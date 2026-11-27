@@ -21,6 +21,7 @@ dependencies = [
     "anthropic>=2.13,<3",
     # Must move together with images/browsers/Dockerfile, and only to a version MCR has published.
     "playwright==1.65.2",
+    "django>=6.1.3,<6.2",
 ]
 
 [project.scripts]
@@ -32,6 +33,7 @@ Issues = "https://github.com/Negroni-Venture-Studios/footfall/issues"
 
 [dependency-groups]
 dev = [
+    "django-stubs>=6.1.2,<6.2",
     "mypy>=2.4.1",
     "pip-audit>=2.10.1",
     "pip-licenses>=5.5.5",
@@ -53,8 +55,9 @@ module-root = ""
 [tool.ruff]
 target-version = "py312"
 line-length = 100
-# The plan's code blocks are sketches of later tasks, not code.
-extend-exclude = ["docs/plans", "docs/specs"]
+force-exclude = true
+# The plan's code blocks are sketches of later tasks, not code; migrations are generated.
+extend-exclude = ["docs/plans", "docs/specs", "footfall/runs/migrations"]
 
 [tool.ruff.lint]
 select = [
@@ -71,6 +74,7 @@ select = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
+"footfall/runs/models.py" = ["RUF012"]  # Django's Meta constraints are lists by design
 "tests/**" = ["S101", "S105", "S106", "S603"]  # pytest asserts; test passwords; fixed commands
 "scripts/**" = ["S603"] # scripts run fixed, trusted commands
 "docs/diagrams/**" = ["E501", "S101"]  # diagram generator: long SVG paths, build-time asserts
@@ -86,7 +90,11 @@ quote-style = "double"
 python_version = "3.12"
 strict = true
 warn_unreachable = true
+plugins = ["mypy_django_plugin.main"]
 files = ["footfall", "tests", "scripts"]
+
+[tool.django-stubs]
+django_settings_module = "footfall.settings"
 
 # ---------------------------------------------------------------- pytest
 [tool.pytest.ini_options]

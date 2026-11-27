@@ -4,11 +4,13 @@ import ipaddress
 import os
 import socket
 from collections.abc import AsyncIterator, Callable, Iterator
+from pathlib import Path
 from typing import Any
 
 import pytest
 from playwright.async_api import Browser, async_playwright
 
+from footfall import db
 from tests.app_server import AppServer
 from tests.fake_api import Api
 
@@ -180,3 +182,11 @@ def no_umask() -> Iterator[None]:
         yield
     finally:
         os.umask(old)
+
+
+@pytest.fixture
+def database(tmp_path: Path) -> Path:
+    """A fresh, migrated run database in a file of the test's own."""
+    file = tmp_path / "footfall.sqlite3"
+    db.setup(file)
+    return file

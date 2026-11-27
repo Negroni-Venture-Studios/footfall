@@ -28,6 +28,9 @@ These packages use the Apache-2.0, BSD-3-Clause, MIT, and PSF-2.0 licences. All 
 | docstring-parser | MIT | The Anthropic client's tool definitions |
 | jiter | MIT | The Anthropic client's JSON parsing |
 | opentelemetry-api | Apache-2.0 | The Anthropic client's tracing hooks |
+| django | BSD-3-Clause | The database of runs: its models and migrations |
+| asgiref | BSD-3-Clause | Django's bridge between synchronous and asynchronous code |
+| sqlparse | BSD-3-Clause | Django's reading of SQL |
 
 ## Fonts
 
