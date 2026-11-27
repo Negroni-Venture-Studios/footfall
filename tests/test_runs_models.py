@@ -100,9 +100,10 @@ def test_a_run_id_is_r_and_26_base32_letters() -> None:
     ids = {new_run_id() for _ in range(50)}
     assert len(ids) == 50
     assert all(re.fullmatch(r"r_[a-z2-7]{26}", i) for i in ids)
-    assert Run.objects.create(
+    made = Run.objects.create(
         mode="quick", app_name="a", source="/s", brief="b", model="m", cost_ceiling_usd=1
-    ).id in {r.id for r in Run.objects.all()}
+    )
+    assert re.fullmatch(r"r_[a-z2-7]{26}", made.id)
 
 
 def test_the_persona_ids_are_read_back_as_a_list() -> None:

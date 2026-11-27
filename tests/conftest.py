@@ -13,13 +13,14 @@ from playwright.async_api import Browser, async_playwright
 
 # Before footfall.db is imported: the run database's settings read this when they load, and no
 # test may be left to reach the default under /var/lib, where a real database may be.
-os.environ["FOOTFALL_DATABASE"] = str(Path(tempfile.gettempdir()) / "footfall-tests-unused.sqlite3")
+UNUSED_DATABASE = Path(tempfile.gettempdir()) / "footfall-tests-unused.sqlite3"
+os.environ["FOOTFALL_DATABASE"] = str(UNUSED_DATABASE)
 
-from django.db import connections
+from django.db import connections  # noqa: E402
 
-from footfall import db
-from tests.app_server import AppServer
-from tests.fake_api import Api
+from footfall import db  # noqa: E402
+from tests.app_server import AppServer  # noqa: E402
+from tests.fake_api import Api  # noqa: E402
 
 LOOPBACK = {"127.0.0.1", "::1"}
 # The names a test may look up, which the system answers from its hosts file.
@@ -200,3 +201,5 @@ def database(tmp_path: Path) -> Iterator[Path]:
         yield file
     finally:
         connections.close_all()
+        # A stray ORM call after this test must not reconnect to this test's file.
+        connections["default"].settings_dict["NAME"] = str(UNUSED_DATABASE)
