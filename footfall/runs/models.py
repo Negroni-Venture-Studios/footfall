@@ -1,7 +1,11 @@
-"""The tables of the run database. A run owns everything under it, so deleting one deletes all."""
+"""The tables of the run database. A run owns everything under it, so deleting one deletes all.
+
+Import `footfall.db` before this module, or call its `setup`: it configures Django, and the
+models cannot be imported until that is done.
+"""
 
 import secrets
-from typing import Final
+from typing import ClassVar, Final
 
 from django.db import models
 
@@ -75,7 +79,7 @@ class RunPersona(models.Model):
     seconds = models.FloatField(default=0)
 
     class Meta:
-        constraints = [
+        constraints: ClassVar[list[models.BaseConstraint]] = [
             models.UniqueConstraint(fields=["run", "persona"], name="one_row_per_persona")
         ]
 
@@ -129,7 +133,7 @@ class Step(models.Model):
     events = models.JSONField(default=list)
 
     class Meta:
-        constraints = [
+        constraints: ClassVar[list[models.BaseConstraint]] = [
             models.UniqueConstraint(fields=["persona", "number"], name="one_row_per_step")
         ]
 

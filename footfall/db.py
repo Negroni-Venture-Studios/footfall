@@ -15,8 +15,9 @@ django.setup()
 def setup(database: Path) -> None:
     """Point Django at `database`, a SQLite file, and bring it up to date.
 
-    A second call, which tests make with a file of their own, closes the open connections
-    and switches to the new file.
+    A second call, which tests make with a file of their own, closes this thread's
+    connection and switches to the new file. Django's connections belong to the thread that
+    opened them, so call this only when no other thread holds one open.
     """
     connections.close_all()
     connection = connections["default"]

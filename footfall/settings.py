@@ -11,9 +11,10 @@ USE_TZ: Final = True
 TIME_ZONE: Final = "UTC"
 DEFAULT_AUTO_FIELD: Final = "django.db.models.BigAutoField"
 
+# `footfall.db.setup` changes the file's name, so this is not Final.
 # One writer at a time, taking the write lock when a transaction begins, so that two
 # writers wait for each other and never fail half way through. WAL lets readers go on.
-DATABASES: Final[dict[str, dict[str, Any]]] = {
+DATABASES: dict[str, dict[str, Any]] = {
     "default": {
         "ENGINE": "django.db.backends.sqlite3",
         "NAME": os.environ.get("FOOTFALL_DATABASE", "/var/lib/footfall/footfall.sqlite3"),

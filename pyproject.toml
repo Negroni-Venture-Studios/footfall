@@ -74,7 +74,6 @@ select = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
-"footfall/runs/models.py" = ["RUF012"]  # Django's Meta constraints are lists by design
 "tests/**" = ["S101", "S105", "S106", "S603"]  # pytest asserts; test passwords; fixed commands
 "scripts/**" = ["S603"] # scripts run fixed, trusted commands
 "docs/diagrams/**" = ["E501", "S101"]  # diagram generator: long SVG paths, build-time asserts

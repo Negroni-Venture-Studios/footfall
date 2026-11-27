@@ -1,12 +1,13 @@
 """The run database: its models, its settings, and what deleting a run takes with it."""
 
+import re
 from datetime import UTC, datetime
 
 import pytest
 from django.core.management import call_command
-from django.db import connection
+from django.db import IntegrityError, connection, transaction
 
-from footfall.runs.models import Charge, Finding, FindingGroup, Run, RunPersona, Step
+from footfall.runs.models import Charge, Finding, FindingGroup, Run, RunPersona, Step, new_run_id
 
 pytestmark = pytest.mark.usefixtures("database")
 
@@ -42,6 +43,10 @@ def test_the_database_is_in_wal_mode() -> None:
         assert cursor.fetchone() == ("wal",)
         cursor.execute("PRAGMA foreign_keys")
         assert cursor.fetchone() == (1,)
+        cursor.execute("PRAGMA synchronous")
+        assert cursor.fetchone() == (1,)  # NORMAL
+        cursor.execute("PRAGMA busy_timeout")
+        assert cursor.fetchone() == (5000,)
 
 
 def test_the_migrations_match_the_models() -> None:
@@ -89,3 +94,35 @@ def test_deleting_a_run_deletes_everything_it_holds() -> None:
     run.delete()
     for model in (Run, RunPersona, Step, FindingGroup, Finding, Charge):
         assert model.objects.count() == 0
+
+
+def test_a_run_id_is_r_and_26_base32_letters() -> None:
+    ids = {new_run_id() for _ in range(50)}
+    assert len(ids) == 50
+    assert all(re.fullmatch(r"r_[a-z2-7]{26}", i) for i in ids)
+    assert Run.objects.create(
+        mode="quick", app_name="a", source="/s", brief="b", model="m", cost_ceiling_usd=1
+    ).id in {r.id for r in Run.objects.all()}
+
+
+def test_the_persona_ids_are_read_back_as_a_list() -> None:
+    _run()
+    assert Run.objects.get(id=RUN_ID).persona_ids == ["low-vision", "edge-cases"]
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT personas FROM runs_run")
+        assert cursor.fetchone() == ('["low-vision", "edge-cases"]',)
+
+
+def test_a_persona_is_in_a_run_once() -> None:
+    run = _run()
+    RunPersona.objects.create(run=run, persona="low-vision", device="phone")
+    with pytest.raises(IntegrityError), transaction.atomic():
+        RunPersona.objects.create(run=run, persona="low-vision", device="laptop")
+
+
+def test_a_step_number_is_in_a_persona_once() -> None:
+    persona = RunPersona.objects.create(run=_run(), persona="low-vision", device="phone")
+    fields = {"tool": "click", "input": {}, "path_before": "/", "path_after": "/"}
+    Step.objects.create(persona=persona, number=1, screenshot_before="a.png", **fields)
+    with pytest.raises(IntegrityError), transaction.atomic():
+        Step.objects.create(persona=persona, number=1, screenshot_before="b.png", **fields)

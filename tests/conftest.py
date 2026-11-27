@@ -3,12 +3,19 @@
 import ipaddress
 import os
 import socket
+import tempfile
 from collections.abc import AsyncIterator, Callable, Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 from playwright.async_api import Browser, async_playwright
+
+# Before footfall.db is imported: the run database's settings read this when they load, and no
+# test may be left to reach the default under /var/lib, where a real database may be.
+os.environ["FOOTFALL_DATABASE"] = str(Path(tempfile.gettempdir()) / "footfall-tests-unused.sqlite3")
+
+from django.db import connections
 
 from footfall import db
 from tests.app_server import AppServer
@@ -185,8 +192,11 @@ def no_umask() -> Iterator[None]:
 
 
 @pytest.fixture
-def database(tmp_path: Path) -> Path:
-    """A fresh, migrated run database in a file of the test's own."""
+def database(tmp_path: Path) -> Iterator[Path]:
+    """A fresh, migrated run database in a file of the test's own, closed afterwards."""
     file = tmp_path / "footfall.sqlite3"
     db.setup(file)
-    return file
+    try:
+        yield file
+    finally:
+        connections.close_all()
