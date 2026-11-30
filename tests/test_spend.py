@@ -21,8 +21,11 @@ class Clock:
         return self.now
 
 
+NOON = datetime(2026, 11, 27, 12, 0, tzinfo=UTC)
+
+
 def test_the_day_stops_every_run_that_shares_it() -> None:
-    day = DaySpend(5.0, 4.5, clock=lambda: datetime.now(UTC))
+    day = DaySpend(5.0, 4.5, clock=Clock(NOON))
     run_a = RunSpend(12.0, day=day)
     run_b = RunSpend(12.0, day=day)
     run_a.add("largest-text", 0.3, "claude-sonnet-5-5", USAGE)
@@ -67,7 +70,7 @@ def test_the_run_reason_names_the_run_ceiling() -> None:
 
 
 def test_the_run_ceiling_is_named_when_both_are_reached() -> None:
-    day = DaySpend(5.0, 4.9, clock=lambda: datetime.now(UTC))
+    day = DaySpend(5.0, 4.9, clock=Clock(NOON))
     spend = RunSpend(0.5, day=day)
     spend.add("largest-text", 0.6, "claude-sonnet-5-5", USAGE)
     assert "the run's cost ceiling of $0.50" in spend.reason
@@ -76,10 +79,46 @@ def test_the_run_ceiling_is_named_when_both_are_reached() -> None:
 @pytest.mark.parametrize("ceiling", [0.0, -1.0, float("nan"), float("inf"), True])
 def test_the_days_ceiling_must_be_a_positive_amount(ceiling: object) -> None:
     with pytest.raises(ValueError, match="cost ceiling"):
-        DaySpend(ceiling, 0.0, clock=lambda: datetime.now(UTC))  # type: ignore[arg-type]
+        DaySpend(ceiling, 0.0, clock=Clock(NOON))  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("spent", [-0.01, float("nan"), float("inf")])
 def test_the_days_starting_spend_must_be_a_finite_amount_not_below_zero(spent: float) -> None:
     with pytest.raises(ValueError, match="spend"):
-        DaySpend(5.0, spent, clock=lambda: datetime.now(UTC))
+        DaySpend(5.0, spent, clock=Clock(NOON))
+
+
+def test_a_day_that_has_spent_exactly_its_ceiling_is_reached() -> None:
+    assert DaySpend(5.0, 5.0, clock=Clock(NOON)).reached()
+    assert not DaySpend(5.0, 4.99, clock=Clock(NOON)).reached()
+
+
+def test_the_day_starts_again_at_exactly_midnight_utc() -> None:
+    clock = Clock(datetime(2026, 11, 27, 23, 59, 59, 999999, tzinfo=UTC))
+    day = DaySpend(5.0, 5.0, clock=clock)
+    assert day.reached()
+    clock.now = datetime(2026, 11, 28, 0, 0, 0, tzinfo=UTC)
+    assert not day.reached()
+    assert day.spent_usd == 0.0
+
+
+def test_the_run_reason_names_the_run_ceiling_when_neither_is_reached() -> None:
+    day = DaySpend(5.0, 1.0, clock=Clock(NOON))
+    spend = RunSpend(0.5, day=day)
+    assert not spend.reached()
+    assert "the run's cost ceiling of $0.50" in spend.reason
+
+
+def test_the_run_reason_names_the_day_only_when_the_day_alone_is_reached() -> None:
+    day = DaySpend(5.0, 5.0, clock=Clock(NOON))
+    assert DAY in RunSpend(12.0, day=day).reason
+
+
+def test_the_day_refuses_a_clock_that_gives_a_naive_time() -> None:
+    with pytest.raises(ValueError, match="UTC-aware"):
+        DaySpend(5.0, 0.0, clock=lambda: datetime(2026, 11, 27, 12, 0))
+    clock = Clock(NOON)
+    day = DaySpend(5.0, 0.0, clock=clock)
+    clock.now = datetime(2026, 11, 28, 12, 0)
+    with pytest.raises(ValueError, match="UTC-aware"):
+        day.reached()

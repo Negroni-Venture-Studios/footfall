@@ -71,7 +71,10 @@ class DaySpend:
         self._spent = float(spent_usd)
 
     def _today(self) -> date:
-        return self._clock().astimezone(UTC).date()
+        now = self._clock()
+        if now.utcoffset() is None:
+            raise ValueError("the day's clock must give UTC-aware times, not naive ones")
+        return now.astimezone(UTC).date()
 
     def _roll(self) -> None:
         today = self._today()
@@ -145,7 +148,7 @@ class RunSpend:
 
     @property
     def reason(self) -> str:
-        if self.spent_usd >= self.ceiling_usd or self._day is None:
+        if self.spent_usd >= self.ceiling_usd or self._day is None or not self._day.reached():
             return (
                 f"the run's cost ceiling of ${self.ceiling_usd:.2f} was reached before the "
                 "tester called finish"
