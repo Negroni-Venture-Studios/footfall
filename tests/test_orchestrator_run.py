@@ -2066,6 +2066,7 @@ async def test_a_link_swapped_in_after_the_check_moves_no_result(
     assert report.status == "finished"
     assert [list(target.iterdir()) for target in targets] == [[], []]
     assert sorted(p.name for p in (tmp_path / "moved-out").iterdir()) == [
+        CHECKS_COPY,
         "low-vision",
         "summary.json",
     ]
