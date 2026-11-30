@@ -52,6 +52,7 @@ from typing import Any, Final, Protocol, TextIO
 from urllib.parse import quote as url_quote
 
 from asgiref.sync import sync_to_async
+from django.db import Error as DatabaseError
 from django.utils import timezone
 from playwright.async_api import Browser, BrowserContext, Page, async_playwright
 from playwright.async_api import Error as PlaywrightError
@@ -134,6 +135,7 @@ __all__ = [
     "PROXY_PORT",
     "RESULTS",
     "RUNC_WARNING",
+    "DatabaseOpenError",
     "NotReadyError",
     "Runner",
     "SaveError",
@@ -205,6 +207,11 @@ class Runner(Protocol):
     async def logs(self, run_id: str, copy: str) -> str: ...
 
     async def stop(self, run_id: str) -> None: ...
+
+
+class DatabaseOpenError(Exception):
+    """The run database could not be opened. Its cause, the database's own error, is kept as
+    `__cause__`; the message says nothing of it, since a database's message can quote a path."""
 
 
 class NotReadyError(LocalRunError):
@@ -1117,7 +1124,10 @@ async def test_folder(
     results = prepare_results(out, personas, checkout)
     try:
         database = Path(os.environ.get("FOOTFALL_DATABASE") or DEFAULT_DATABASE)
-        await sync_to_async(db.setup)(database)
+        try:
+            await sync_to_async(db.setup)(database)
+        except DatabaseError as error:
+            raise DatabaseOpenError("the run database could not be opened") from error
         row = await Run.objects.acreate(
             mode=Run.Mode.FULL,
             app_name=manifest.name,

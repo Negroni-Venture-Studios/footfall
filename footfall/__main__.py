@@ -61,7 +61,7 @@ from django.db import Error as DatabaseError
 from footfall.actions import MaskError, no_legacy_commands
 from footfall.browsers import BrowserConnectError
 from footfall.manifest import ManifestError
-from footfall.orchestrator.run import PROXY_PORT, RUNC_WARNING, test_folder
+from footfall.orchestrator.run import PROXY_PORT, RUNC_WARNING, DatabaseOpenError, test_folder
 from footfall.personas import PersonaError
 from footfall.proxy.control import ProxyControlClient, serve_control
 from footfall.proxy.policy import Policy
@@ -336,12 +336,13 @@ def _test(args: argparse.Namespace, settings: Settings) -> int:
             tail = _inert_tail(strip_invisible(clean_text(error.log_tail, _LOG_TAIL_CAP)))
             print(f"The app's last output:\n{tail}", file=sys.stderr)
         return 1
-    except DatabaseError as error:
+    except DatabaseOpenError as error:
         # The class alone: the database's message can quote a path.
-        say(
-            "could not open the run database, which FOOTFALL_DATABASE names "
-            f"({type(error).__name__})"
-        )
+        cause = type(error.__cause__).__name__
+        say(f"could not open the run database, which FOOTFALL_DATABASE names ({cause})")
+        return 1
+    except DatabaseError as error:
+        say(f"the run database, which FOOTFALL_DATABASE names, failed ({type(error).__name__})")
         return 1
     except (
         ManifestError,

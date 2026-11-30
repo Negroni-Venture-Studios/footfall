@@ -50,6 +50,7 @@ from footfall.orchestrator.records import results_of
 from footfall.orchestrator.run import (
     CANCELLED,
     RUNC_WARNING,
+    DatabaseOpenError,
     execute,
     new_run_id,
     test_folder,
@@ -1637,11 +1638,13 @@ async def test_a_charge_that_cannot_be_saved_fails_the_run(
 async def test_footfall_test_raises_the_databases_own_error_when_it_cannot_be_opened(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, connect: tuple[Connect, list[tuple[str, str]]]
 ) -> None:
-    """`__main__` catches this one, so the test names what it is."""
+    """`__main__` catches this one, so the test names what it is: a DatabaseOpenError, which
+    keeps the database's own error as its cause."""
     monkeypatch.setenv("FOOTFALL_DATABASE", str(tmp_path / "no-such-folder" / "run.sqlite3"))
     runner = FakeRunner(lambda copy: "127.0.0.1:9")
-    with pytest.raises(OperationalError):
+    with pytest.raises(DatabaseOpenError) as caught:
         await run_folder(two_pages(tmp_path), runner, connect[0], tmp_path)
+    assert isinstance(caught.value.__cause__, OperationalError)
     assert runner.calls == []
     assert list((tmp_path / "out").iterdir()) == []  # no folder left to block a later run
 

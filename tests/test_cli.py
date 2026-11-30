@@ -14,13 +14,13 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 import pytest
-from django.db import OperationalError
+from django.db import DatabaseError, OperationalError
 
 import footfall.__main__ as cli
 from footfall.__main__ import ALL_FILES_WARNING, RUNC_WARNING, Settings, main
 from footfall.actions import MaskError
 from footfall.manifest import ManifestError
-from footfall.orchestrator.run import NotReadyError
+from footfall.orchestrator.run import DatabaseOpenError, NotReadyError
 from footfall.proxy.control import ProxyControlClient
 from footfall.runner.client import RunnerClient
 from footfall.runner.service import RunnerError, RunnerService
@@ -348,7 +348,8 @@ def test_a_run_database_that_cannot_be_opened_is_one_line_naming_the_variable(
     """Outside the stack the database may be unopenable. The command says so in one line,
     with the class of the cause and no traceback, and not the message, which can quote a
     path."""
-    error = OperationalError("unable to open " + "/var/lib/footfall/hidden.sqlite3")
+    error = DatabaseOpenError("the run database could not be opened")
+    error.__cause__ = OperationalError("unable to open " + "/var/lib/footfall/hidden.db")
     monkeypatch.setattr(cli, "test_folder", Recorder(error=error))
     assert main(["test", "app", "--model", "fake:s.json"]) == 1
     printed = capsys.readouterr().err
@@ -356,7 +357,21 @@ def test_a_run_database_that_cannot_be_opened_is_one_line_naming_the_variable(
         "footfall test: could not open the run database, which FOOTFALL_DATABASE names "
         "(OperationalError)"
     ]
-    assert "hidden.sqlite3" not in printed
+    assert "hidden.db" not in printed
+    assert "Traceback" not in printed
+
+
+def test_a_database_error_in_the_middle_of_a_run_does_not_say_it_could_not_open(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    error = DatabaseError("database disk image is " + "malformed at /var/lib/footfall/x.db")
+    monkeypatch.setattr(cli, "test_folder", Recorder(error=error))
+    assert main(["test", "app", "--model", "fake:s.json"]) == 1
+    printed = capsys.readouterr().err
+    assert printed.splitlines() == [
+        "footfall test: the run database, which FOOTFALL_DATABASE names, failed (DatabaseError)"
+    ]
+    assert "malformed" not in printed
     assert "Traceback" not in printed
 
 
