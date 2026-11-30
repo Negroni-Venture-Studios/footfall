@@ -1185,6 +1185,27 @@ async def test_a_full_run_records_checks_personas_and_the_merge(
     assert all((results_folder(tmp_path, row) / shot).is_file() for shot in shots)
 
 
+async def test_results_are_read_in_one_transaction(tmp_path: Path) -> None:
+    """The run, its personas, its groups and its findings are one snapshot: every query that
+    reads them runs in the same transaction, so a run saving meanwhile cannot split them."""
+    row = await make_run(two_pages(tmp_path), tmp_path)
+    seen: list[bool] = []
+
+    def watch(execute_query: Any, sql: str, params: Any, many: Any, context: Any) -> Any:
+        if sql.startswith("SELECT"):
+            seen.append(connection.in_atomic_block)
+        return execute_query(sql, params, many, context)
+
+    def read() -> dict[str, Any]:
+        with connection.execute_wrapper(watch):
+            return results_of(row.id)
+
+    results = await sync_to_async(read)()
+    assert results["run"]["id"] == row.id
+    assert len(seen) >= 4  # the run, its charges, findings, personas and groups
+    assert all(seen)
+
+
 async def test_a_quick_run_runs_no_persona_and_makes_no_model_call(
     tmp_path: Path,
     app_server: AppServer,

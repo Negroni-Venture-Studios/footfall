@@ -1228,77 +1228,78 @@ def results_of(run_id: str) -> dict[str, Any]:
     reads the database, so async code calls it through `sync_to_async`. Raises
     Run.DoesNotExist when there is no such run.
     """
-    run = Run.objects.get(id=run_id)
-    spent = sum((charge.usd for charge in Charge.objects.filter(run=run)), Decimal(0))
-    findings = list(FindingRow.objects.filter(run=run).order_by("order", "pk"))
-    members: dict[int, list[int]] = {}
-    for finding in findings:
-        if finding.group_id is not None:
-            members.setdefault(finding.group_id, []).append(finding.pk)
-    return {
-        "note": OBSERVATIONS,
-        "run": {
-            "id": run.id,
-            "state": run.state,
-            "mode": run.mode,
-            "app": run.app_name,
-            "source": run.source,
-            "brief": run.brief,
-            "focus": run.focus,
-            "model": run.model,
-            "personas": list(run.persona_ids),
-            "cost_ceiling_usd": float(run.cost_ceiling_usd),
-            "cost_usd": float(spent),
-            "reason": run.reason,
-            "summary": run.summary,
-            "merge_status": run.merge_status,
-            "created_at": _when(run.created_at),
-            "started_at": _when(run.started_at),
-            "finished_at": _when(run.finished_at),
-        },
-        "personas": [
-            {
-                "persona": persona.persona,
-                "device": persona.device,
-                "status": persona.status,
-                "reason": persona.reason,
-                "score": persona.score,
-                "goal_reached": persona.goal_reached,
-                "summary": persona.summary,
-                "actions": persona.actions,
-                "cost_usd": float(persona.cost_usd),
-                "seconds": persona.seconds,
-            }
-            for persona in RunPersona.objects.filter(run=run).order_by("pk")
-        ],
-        "groups": [
-            {
-                "id": group.pk,
-                "title": group.title,
-                "kind": group.kind,
-                "severity": group.severity,
-                "findings": members.get(group.pk, []),
-            }
-            for group in FindingGroup.objects.filter(run=run).order_by("pk")
-        ],
-        "findings": [
-            {
-                "id": finding.pk,
-                "source": finding.source,
-                "device": finding.device,
-                "title": finding.title,
-                "severity": finding.severity,
-                "page": finding.page,
-                "steps": list(finding.steps),
-                "expected": finding.expected,
-                "actual": finding.actual,
-                "screenshots": list(finding.screenshots),
-                "group": finding.group_id,
-                "order": finding.order,
-            }
-            for finding in findings
-        ],
-    }
+    with transaction.atomic():  # one snapshot, whatever the run saves meanwhile
+        run = Run.objects.get(id=run_id)
+        spent = sum((charge.usd for charge in Charge.objects.filter(run=run)), Decimal(0))
+        findings = list(FindingRow.objects.filter(run=run).order_by("order", "pk"))
+        members: dict[int, list[int]] = {}
+        for finding in findings:
+            if finding.group_id is not None:
+                members.setdefault(finding.group_id, []).append(finding.pk)
+        return {
+            "note": OBSERVATIONS,
+            "run": {
+                "id": run.id,
+                "state": run.state,
+                "mode": run.mode,
+                "app": run.app_name,
+                "source": run.source,
+                "brief": run.brief,
+                "focus": run.focus,
+                "model": run.model,
+                "personas": list(run.persona_ids),
+                "cost_ceiling_usd": float(run.cost_ceiling_usd),
+                "cost_usd": float(spent),
+                "reason": run.reason,
+                "summary": run.summary,
+                "merge_status": run.merge_status,
+                "created_at": _when(run.created_at),
+                "started_at": _when(run.started_at),
+                "finished_at": _when(run.finished_at),
+            },
+            "personas": [
+                {
+                    "persona": persona.persona,
+                    "device": persona.device,
+                    "status": persona.status,
+                    "reason": persona.reason,
+                    "score": persona.score,
+                    "goal_reached": persona.goal_reached,
+                    "summary": persona.summary,
+                    "actions": persona.actions,
+                    "cost_usd": float(persona.cost_usd),
+                    "seconds": persona.seconds,
+                }
+                for persona in RunPersona.objects.filter(run=run).order_by("pk")
+            ],
+            "groups": [
+                {
+                    "id": group.pk,
+                    "title": group.title,
+                    "kind": group.kind,
+                    "severity": group.severity,
+                    "findings": members.get(group.pk, []),
+                }
+                for group in FindingGroup.objects.filter(run=run).order_by("pk")
+            ],
+            "findings": [
+                {
+                    "id": finding.pk,
+                    "source": finding.source,
+                    "device": finding.device,
+                    "title": finding.title,
+                    "severity": finding.severity,
+                    "page": finding.page,
+                    "steps": list(finding.steps),
+                    "expected": finding.expected,
+                    "actual": finding.actual,
+                    "screenshots": list(finding.screenshots),
+                    "group": finding.group_id,
+                    "order": finding.order,
+                }
+                for finding in findings
+            ],
+        }
 
 
 # ---------------------------------------------------------------- footfall test
