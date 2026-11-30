@@ -581,6 +581,8 @@ class _Run:
         error = None if work.cancelled() else work.exception()
         if error is None or cancelled.is_set():
             return Run.State.CANCELLED, CANCELLED
+        if not isinstance(error, Exception):
+            raise error  # KeyboardInterrupt or SystemExit: recorded and raised by `execute`
         _log_failure(self.run_id, error)
         return Run.State.FAILED, _reason(error, self.password)
 
@@ -1126,13 +1128,14 @@ async def execute(
     for the run's own model. Screenshots, each persona's report and trace, and the summary go
     in `results / run_id`. `budget` is each persona's, and `proxy_container` is the egress
     proxy's name on the run's network. Raises when it is cancelled itself, once the run is
-    stopped and recorded as cancelled, and when the run's row cannot be read or saved.
+    stopped and recorded as cancelled, or when a KeyboardInterrupt or SystemExit stops it, once
+    it is stopped and recorded as failed, and when the run's row cannot be read or saved.
     """
     row = await Run.objects.aget(id=run_id)
     workspace = workspaces / run_id
     saver = _Saver()
     run: _Run | None = None
-    interrupted: asyncio.CancelledError | None = None
+    interrupted: BaseException | None = None
     state, reason = Run.State.FINISHED, ""
     try:
         if row.mode == Run.Mode.FULL and day.reached():
@@ -1164,6 +1167,11 @@ async def execute(
     except Exception as error:  # noqa: BLE001  # the run's failure, recorded below
         _log_failure(run_id, error)
         state, reason = Run.State.FAILED, _reason(error, run.password if run else None)
+    except BaseException as error:  # noqa: BLE001  # recorded, then raised again
+        # KeyboardInterrupt, SystemExit: the run is stopped and recorded as failed below,
+        # then the exception goes on.
+        interrupted = error
+        state, reason = Run.State.FAILED, type(error).__name__
     password = run.password if run else None
     try:
         # The runner first: whatever else goes wrong from here, the run is stopped.

@@ -1577,6 +1577,42 @@ async def test_a_charge_that_cannot_be_saved_fails_the_run(
     assert runner.ops()[-1] == "stop"
 
 
+class Interrupt(BaseException):
+    """What KeyboardInterrupt and SystemExit are to `except Exception`: not caught by it. A
+    stand-in, since a real KeyboardInterrupt would stop the test run itself."""
+
+
+async def test_an_interrupt_in_a_stage_still_stops_the_run_and_propagates(
+    tmp_path: Path, app_server: AppServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    serve_two_pages(app_server)
+    connect_browser = without_a_browser(monkeypatch)
+
+    async def interrupted(**options: Any) -> Any:
+        raise Interrupt
+
+    monkeypatch.setattr(run, "run_persona", interrupted)
+    runner = FakeRunner(lambda copy: f"127.0.0.1:{app_server.port}")
+    row = await make_run(two_pages(tmp_path), tmp_path)
+    with pytest.raises(Interrupt):
+        await execute(
+            row.id,
+            runner=runner,
+            day=DaySpend(100.0, 0.0),
+            cancelled=asyncio.Event(),
+            connect=connect_browser,
+            results=tmp_path / "results",
+            workspaces=tmp_path / "workspaces",
+        )
+    row = await Run.objects.aget(id=row.id)
+    assert (row.state, row.reason) == ("failed", "Interrupt")
+    assert row.finished_at is not None
+    assert runner.ops().count("stop") == 1
+    assert runner.ops()[-1] == "stop"
+    assert (await personas_of(row))["low-vision"].status == "failed"
+    assert list((tmp_path / "workspaces").iterdir()) == []
+
+
 async def test_a_run_that_lost_a_row_makes_no_merge_call(
     tmp_path: Path, app_server: AppServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
