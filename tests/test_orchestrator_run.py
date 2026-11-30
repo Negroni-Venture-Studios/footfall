@@ -174,8 +174,8 @@ class FakeRunner:
         self._maybe_fail("start_app")
         return self.address(copy)
 
-    async def start_browsers(self, run_id: str, assets: Sequence[str]) -> str:
-        self.calls.append(("start_browsers", run_id, tuple(assets)))
+    async def start_browsers(self, run_id: str, assets: Sequence[str], personas: int) -> str:
+        self.calls.append(("start_browsers", run_id, tuple(assets), personas))
         self._maybe_fail("start_browsers")
         return ENDPOINT
 
@@ -463,7 +463,7 @@ async def test_test_folder_writes_results(
         ("start_app", run_id, copy, "python3 serve.py", 8080, ("api.example.com",))
         for copy in [*CHROMIUM_PERSONAS, CHECKS_COPY]
     ]
-    assert ("start_browsers", run_id, ("fonts.example.com",)) in runner.calls
+    assert ("start_browsers", run_id, ("fonts.example.com",), 2) in runner.calls  # two personas
     assert runner.ops()[-1] == "stop"
     assert runner.ops().count("stop") == 1
     assert launches == [("chromium", ENDPOINT)]
@@ -1239,6 +1239,8 @@ async def test_a_quick_run_runs_no_persona_and_makes_no_model_call(
     assert not await RunPersona.objects.filter(run=row).aexists()
     assert (await sync_to_async(results_of)(row.id))["personas"] == []
     assert [call[2] for call in runner.calls if call[0] == "start_app"] == [CHECKS_COPY]
+    # The scripted checks open a context for each persona, so the browsers are sized for both.
+    assert [call[3] for call in runner.calls if call[0] == "start_browsers"] == [2]
     assert runner.ops()[-1] == "stop"
     assert not await Charge.objects.filter(run=row).aexists()
     assert not await StepRow.objects.filter(persona__run=row).aexists()
@@ -1422,9 +1424,9 @@ async def test_the_run_moves_through_its_stages(
             seen.append(("prepare", await state()))
             return await super().prepare(*arguments)
 
-        async def start_browsers(self, run_id: str, assets: Sequence[str]) -> str:
+        async def start_browsers(self, run_id: str, assets: Sequence[str], personas: int) -> str:
             seen.append(("start_browsers", await state()))
-            return await super().start_browsers(run_id, assets)
+            return await super().start_browsers(run_id, assets, personas)
 
         async def stop(self, run_id: str) -> None:
             seen.append(("stop", await state()))
@@ -3375,8 +3377,8 @@ async def test_a_mask_that_cannot_be_written_stops_the_run_before_the_browsers_a
     connected: list[str] = []
 
     class MaskFails(FakeRunner):
-        async def start_browsers(self, run_id: str, assets: Sequence[str]) -> str:
-            await super().start_browsers(run_id, assets)
+        async def start_browsers(self, run_id: str, assets: Sequence[str], personas: int) -> str:
+            await super().start_browsers(run_id, assets, personas)
             raise MaskError("the mask for a secret Footfall made could not be written")
 
     async def never(engine: str, endpoint: str) -> Browser:

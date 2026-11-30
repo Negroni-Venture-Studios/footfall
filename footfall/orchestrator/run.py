@@ -202,7 +202,7 @@ class Runner(Protocol):
         self, run_id: str, copy: str, start: str, port: int, egress: Sequence[str]
     ) -> str: ...
 
-    async def start_browsers(self, run_id: str, assets: Sequence[str]) -> str: ...
+    async def start_browsers(self, run_id: str, assets: Sequence[str], personas: int) -> str: ...
 
     async def logs(self, run_id: str, copy: str) -> str: ...
 
@@ -436,7 +436,10 @@ class _Run:
             addresses = await self.prepare()
             browsers: dict[str, Browser] = {}
             stack.push_async_callback(_close_browsers, browsers)
-            endpoint = await self.runner.start_browsers(self.run_id, self.manifest.browser.assets)
+            # The quick checks open a context for each persona too, so both modes count them.
+            endpoint = await self.runner.start_browsers(
+                self.run_id, self.manifest.browser.assets, len(self.personas)
+            )
             for engine in sorted({self.devices[p.device].engine for p in self.personas}):
                 browsers[engine] = await connect(engine, endpoint)
 

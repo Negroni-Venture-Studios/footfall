@@ -17,7 +17,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Final, Literal
+from typing import Any, Final, Literal, get_args
 from urllib.parse import urlsplit
 
 Role = Literal["install", "seed", "app", "browsers"]
@@ -42,11 +42,40 @@ LIMITS: Final[Mapping[Role, Limits]] = MappingProxyType(
         "install": Limits(memory_bytes=_GIB, nano_cpus=1_000_000_000, pids=256),
         "seed": Limits(memory_bytes=512 * _MIB, nano_cpus=1_000_000_000, pids=256),
         "app": Limits(memory_bytes=512 * _MIB, nano_cpus=1_000_000_000, pids=256),
-        # Every persona in a run shares one browsers container. Twelve peaked at 1,985 MiB
-        # under the old 2 GiB on a droplet in phase 1. #26 makes the limits follow the personas.
-        "browsers": Limits(memory_bytes=4 * _GIB, nano_cpus=2_000_000_000, pids=1024),
     }
 )
+
+# A run's browsers have limits of their own, which follow its personas: see `browsers_limits`.
+MIN_PERSONAS: Final = 1
+MAX_PERSONAS: Final = 32
+
+_ROLES: Final[tuple[str, ...]] = get_args(Role)
+
+
+def browsers_limits(personas: int) -> Limits:
+    """Return the limits of the browsers container of a run with this many personas.
+
+    Every persona in a run shares one container. Twelve peaked at 1,985 MiB in phase 1, under
+    a fixed 2 GiB that they filled. Memory is 1 GiB for the browsers and 256 MiB for each
+    persona; CPUs are 1 plus one for every six personas, rounded up; processes are 1,024.
+    That makes 1.25 GiB and 2 CPUs for one persona, 2.5 GiB and 2 for six, 2.75 GiB and 3
+    for seven, and 4 GiB and 3 for twelve. Raises ValueError for a count that is not a whole
+    number from 1 to 32.
+    """
+    if (
+        not isinstance(personas, int)
+        or isinstance(personas, bool)
+        or not MIN_PERSONAS <= personas <= MAX_PERSONAS
+    ):
+        raise ValueError(
+            f"personas must be a whole number from {MIN_PERSONAS} to {MAX_PERSONAS}: {personas!r}"
+        )
+    return Limits(
+        memory_bytes=_GIB + personas * 256 * _MIB,
+        nano_cpus=(1 + -(-personas // 6)) * 1_000_000_000,
+        pids=1024,
+    )
+
 
 # The sandbox in one place: every container gets exactly these, whatever its role. The
 # table cannot be changed, and `container_config` copies all of it, so a setting added here
@@ -159,7 +188,7 @@ def _validate(
     env: Mapping[str, str],
     runtime: str,
 ) -> None:
-    if role not in LIMITS:
+    if role not in _ROLES:
         raise ValueError(f"unknown role: {role!r}")
     if not _RUN_ID.fullmatch(run_id):
         raise ValueError(f"invalid run_id: {run_id!r}")
@@ -212,12 +241,14 @@ def container_config(
     env: Mapping[str, str],
     runtime: str = "runsc",
     proxy_name: str | None = None,
+    personas: int | None = None,
 ) -> dict[str, Any]:
     """Return the body of Docker's `POST /containers/create` for one container.
 
     With `proxy_name`, the container's hosts file names the proxy, at the address in
     `proxy_url`: Docker's own name service does not answer inside gVisor, and the browsers
-    are given the proxy by its name. Raises ValueError for any input outside the shapes
+    are given the proxy by its name. The browsers' limits follow `personas`, which they need
+    and no other role takes. Raises ValueError for any input outside the shapes
     Footfall itself generates.
     """
     _validate(
@@ -231,7 +262,14 @@ def container_config(
         env=env,
         runtime=runtime,
     )
-    limits = LIMITS[role]
+    if role == "browsers":
+        if personas is None:
+            raise ValueError("the browsers need a persona count to be sized by")
+        limits = browsers_limits(personas)
+    elif personas is not None:
+        raise ValueError(f"only the browsers are sized by personas, not {role!r}")
+    else:
+        limits = LIMITS[role]
     extra_hosts = None if proxy_name is None else [_proxy_entry(proxy_name, proxy_url)]
 
     tmpfs = {"/tmp": _TMPFS_OPTIONS}  # noqa: S108

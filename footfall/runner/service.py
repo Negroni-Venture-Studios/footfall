@@ -1045,8 +1045,8 @@ class RunnerService:
             remove = functools.partial(self._remove_copy, run.run_id, copy)
             self._attempt([], f"delete copy {copy}", remove, run.secrets)
 
-    def start_browsers(self, run_id: str, assets: Sequence[str]) -> str:
-        """Start the run's browser container and return its Playwright endpoint.
+    def start_browsers(self, run_id: str, assets: Sequence[str], personas: int) -> str:
+        """Start the run's browser container, sized for `personas`, and return its endpoint.
 
         The endpoint holds the server's secret path, so it goes to the caller and nowhere else,
         not even in the message of an error that quotes it.
@@ -1073,6 +1073,7 @@ class RunnerService:
                     env={},
                     runtime=self._runtime,
                     proxy_name=self._proxy_container,
+                    personas=personas,
                 )
                 failure: RunnerError | None = None
                 try:

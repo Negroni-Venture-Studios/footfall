@@ -95,14 +95,20 @@ class RunnerClient:
         )
         return _text(result)
 
-    async def start_browsers(self, run_id: str, assets: Sequence[str]) -> str:
-        """Start the run's browsers and return their endpoint, whose path is a secret.
+    async def start_browsers(self, run_id: str, assets: Sequence[str], personas: int) -> str:
+        """Start the run's browsers, sized for its personas, and return their endpoint.
+
+        The endpoint's path is a secret.
 
         The runner makes the path in its own container, whose output no GitHub Actions job
         reads as it goes; the orchestrator's output is, so the path is masked here, before
         anything can print it.
         """
-        endpoint = _text(await self._call("start_browsers", run_id=run_id, assets=list(assets)))
+        endpoint = _text(
+            await self._call(
+                "start_browsers", run_id=run_id, assets=list(assets), personas=personas
+            )
+        )
         path = urlsplit(endpoint).path.lstrip("/")
         if path:
             mask(path)

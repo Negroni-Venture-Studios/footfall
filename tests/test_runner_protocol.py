@@ -97,7 +97,7 @@ async def test_round_trip_prepare(live: Live, mask_output: MaskOutput) -> None:
 
     address = await client.start_app(RUN, "anna", "python3 serve.py", 8000, ["api.example.com"])
     assert address == f"{h.engine.ips[f'footfall-{RUN}-app-anna']}:8000"
-    endpoint = await client.start_browsers(RUN, ["fonts.gstatic.com"])
+    endpoint = await client.start_browsers(RUN, ["fonts.gstatic.com"], 3)
     browsers = h.engine.configs[f"footfall-{RUN}-browsers-browsers"]
     address = h.engine.ips[f"footfall-{RUN}-browsers-browsers"]
     assert endpoint == f"ws://{address}:3000{browsers['Cmd'][-1]}"
@@ -176,6 +176,10 @@ async def test_unknown_op_refused(live: Live) -> None:
             "assets must be a list of strings",
         ),
         (b'{"op": "status", "run_id": "r_abcdefghijklmnopqrstuvwxyz"', "request must end"),
+        (
+            b'{"op": "start_browsers", "run_id": "r_abcdefghijklmnopqrstuvwxyz", "assets": []}\n',
+            "missing field: personas",
+        ),
     ],
 )
 async def test_malformed_request_refused(live: Live, data: bytes, error: str) -> None:
@@ -190,6 +194,17 @@ async def test_malformed_request_refused(live: Live, data: bytes, error: str) ->
         reply = await exchange(live.socket, data)
     assert reply["ok"] is False
     assert reply["error"].startswith(error)
+    assert live.harness.engine.calls == []
+
+
+@pytest.mark.parametrize("personas", ["3", True, 2.0, None, 0, 33, -1, [3]])
+async def test_start_browsers_refuses_a_persona_count_that_is_not_a_whole_number(
+    live: Live, personas: Any
+) -> None:
+    request = {"op": "start_browsers", "run_id": RUN, "assets": [], "personas": personas}
+    reply = await exchange(live.socket, json.dumps(request).encode() + b"\n")
+    assert reply["ok"] is False
+    assert reply["error"].startswith("personas must be a whole number from 1 to 32")
     assert live.harness.engine.calls == []
 
 
