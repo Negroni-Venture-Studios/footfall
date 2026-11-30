@@ -585,7 +585,7 @@ async def test_a_persona_stopped_at_its_hard_limit_reports_what_it_spent(
     serve_two_pages(app_server)
 
     async def spends_then_hangs(**options: Any) -> Any:
-        options["spend"].add(options["persona"].id, 0.75)
+        options["spend"].add(options["persona"].id, 0.75, "model-x", Usage(1, 1, 0, 0))
         await asyncio.Event().wait()
 
     connect_browser = without_a_browser(monkeypatch)

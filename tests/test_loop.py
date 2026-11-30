@@ -18,6 +18,7 @@ from playwright.async_api import Browser, BrowserContext, ViewportSize
 
 from footfall.manifest import Brief
 from footfall.personas import DEVICES, PERSONAS, Device, Persona, load_devices, load_personas
+from footfall.spend import RunSpend
 from footfall.tester import loop
 from footfall.tester.guard import Guard
 from footfall.tester.loop import (
@@ -31,7 +32,6 @@ from footfall.tester.loop import (
     PAGE_STOPPED,
     REMINDER,
     Budget,
-    RunSpend,
     run_persona,
 )
 from footfall.tester.model import (

@@ -55,10 +55,11 @@ from footfall.manifest import (
 )
 from footfall.personas import Device, Persona, PersonaError, load_devices, load_personas, select
 from footfall.runner.service import RunnerError
+from footfall.spend import RunSpend
 from footfall.tester import loop as tester_loop
 from footfall.tester.folder import FOLDER_MODE, Folder
 from footfall.tester.guard import Guard
-from footfall.tester.loop import Budget, RunSpend, run_persona
+from footfall.tester.loop import Budget, run_persona
 from footfall.tester.model import model_from_spec
 from footfall.tester.report import OBSERVATIONS, PersonaReport, clean_text, strip_invisible
 from footfall.tester.tools import REDACTED, Executor, Redactor

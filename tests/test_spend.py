@@ -1,0 +1,85 @@
+"""The run's spend and the day's: the ceilings every model call is held to."""
+
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from footfall.spend import DaySpend, ModelCharge, RunSpend
+from footfall.tester.pricing import Usage
+
+DAY = "the day's spend ceiling of $5.00"
+USAGE = Usage(
+    input_tokens=1200, output_tokens=310, cache_creation_input_tokens=0, cache_read_input_tokens=0
+)
+
+
+class Clock:
+    def __init__(self, now: datetime) -> None:
+        self.now = now
+
+    def __call__(self) -> datetime:
+        return self.now
+
+
+def test_the_day_stops_every_run_that_shares_it() -> None:
+    day = DaySpend(5.0, 4.5, clock=lambda: datetime.now(UTC))
+    run_a = RunSpend(12.0, day=day)
+    run_b = RunSpend(12.0, day=day)
+    run_a.add("largest-text", 0.3, "claude-sonnet-5-5", USAGE)
+    assert not run_a.reached()
+    run_b.add("low-vision", 0.3, "claude-sonnet-5-5", USAGE)
+    assert run_a.reached()
+    assert run_b.reached()
+    assert DAY in run_a.reason
+    assert DAY in run_b.reason
+
+
+def test_the_day_starts_again_at_midnight_utc() -> None:
+    clock = Clock(datetime(2026, 11, 27, 23, 59, 59, tzinfo=UTC))
+    day = DaySpend(5.0, 5.0, clock=clock)
+    assert day.reached()
+    clock.now = datetime(2026, 11, 28, 0, 0, 1, tzinfo=UTC)
+    assert not day.reached()
+    day.add(1.25)
+    clock.now += timedelta(hours=1)
+    assert not day.reached()
+    day.add(3.75)
+    assert day.reached()
+
+
+def test_each_charge_is_recorded_with_its_model_and_usage() -> None:
+    charges: list[ModelCharge] = []
+    at = datetime(2026, 11, 27, 9, 30, tzinfo=UTC)
+    spend = RunSpend(12.0, run_id="run-41", record=charges.append, clock=lambda: at)
+    spend.add("largest-text", 0.07, "claude-sonnet-5-5", USAGE)
+    assert charges == [ModelCharge("run-41", "largest-text", "claude-sonnet-5-5", 0.07, USAGE, at)]
+    assert spend.spent_by("largest-text") == pytest.approx(0.07)
+
+
+def test_the_run_reason_names_the_run_ceiling() -> None:
+    spend = RunSpend(0.5)
+    assert not spend.reached()
+    spend.add("largest-text", 0.6, "claude-sonnet-5-5", USAGE)
+    assert spend.reached()
+    assert spend.reason == (
+        "the run's cost ceiling of $0.50 was reached before the tester called finish"
+    )
+
+
+def test_the_run_ceiling_is_named_when_both_are_reached() -> None:
+    day = DaySpend(5.0, 4.9, clock=lambda: datetime.now(UTC))
+    spend = RunSpend(0.5, day=day)
+    spend.add("largest-text", 0.6, "claude-sonnet-5-5", USAGE)
+    assert "the run's cost ceiling of $0.50" in spend.reason
+
+
+@pytest.mark.parametrize("ceiling", [0.0, -1.0, float("nan"), float("inf"), True])
+def test_the_days_ceiling_must_be_a_positive_amount(ceiling: object) -> None:
+    with pytest.raises(ValueError, match="cost ceiling"):
+        DaySpend(ceiling, 0.0, clock=lambda: datetime.now(UTC))  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("spent", [-0.01, float("nan"), float("inf")])
+def test_the_days_starting_spend_must_be_a_finite_amount_not_below_zero(spent: float) -> None:
+    with pytest.raises(ValueError, match="spend"):
+        DaySpend(5.0, spent, clock=lambda: datetime.now(UTC))

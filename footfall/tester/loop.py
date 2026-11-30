@@ -52,7 +52,6 @@ import asyncio
 import base64
 import copy
 import logging
-import math
 import sys
 import time
 from collections.abc import Callable, Mapping
@@ -63,6 +62,7 @@ import anthropic
 
 from footfall.manifest import Brief
 from footfall.personas import Device, Persona
+from footfall.spend import RunSpend, is_amount
 from footfall.tester.model import (
     CLIENT_RETRIES,
     CLIENT_TIMEOUT,
@@ -98,7 +98,6 @@ __all__ = [
     "REMINDER",
     "Budget",
     "Pricing",
-    "RunSpend",
     "run_persona",
 ]
 
@@ -166,54 +165,14 @@ class Budget:
     def __post_init__(self) -> None:
         if not _whole(self.max_actions) or self.max_actions < 1:
             raise ValueError("a budget needs a whole number of actions, at least one")
-        if not _amount(self.max_cost_usd) or not _amount(self.max_seconds):
+        if not is_amount(self.max_cost_usd) or not is_amount(self.max_seconds):
             raise ValueError("a budget needs a finite, positive cost ceiling and time limit")
         if not _whole(self.grace_turns) or self.grace_turns < 0:
             raise ValueError("a budget needs a whole number of grace turns, none or more")
 
 
-class RunSpend:
-    """What a whole run has spent on model calls, by persona, against the run's cost ceiling.
-
-    Every persona of a run shares one, on one event loop. Each adds what each of its model
-    calls cost, and asks before each turn whether the ceiling has been reached.
-    """
-
-    def __init__(self, ceiling_usd: float) -> None:
-        if not _amount(ceiling_usd):
-            raise ValueError("a run's cost ceiling must be a finite, positive number of dollars")
-        self.ceiling_usd = float(ceiling_usd)
-        self._spent: dict[str, float] = {}
-
-    def add(self, spender: str, usd: float) -> None:
-        self._spent[spender] = self._spent.get(spender, 0.0) + usd
-
-    def spent_by(self, spender: str) -> float:
-        return self._spent.get(spender, 0.0)
-
-    @property
-    def spent_usd(self) -> float:
-        return sum(self._spent.values())
-
-    def reached(self) -> bool:
-        return self.spent_usd >= self.ceiling_usd
-
-    @property
-    def reason(self) -> str:
-        return (
-            f"the run's cost ceiling of ${self.ceiling_usd:.2f} was reached before the tester "
-            "called finish"
-        )
-
-
 def _whole(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
-
-
-def _amount(value: object) -> bool:
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        return False
-    return math.isfinite(value) and value > 0
 
 
 def _free(model: str, usage: Usage) -> float:
@@ -393,7 +352,7 @@ class _Run:
                     )
             self.cost += charge
             if self.spend is not None:
-                self.spend.add(self.persona.id, charge)
+                self.spend.add(self.persona.id, charge, model, usage)
 
     async def _answer(
         self, turn: ModelTurn
