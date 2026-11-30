@@ -2,7 +2,7 @@
 it copies.
 
 These tests call `footfall.workspace` directly. The tests of a whole run, which copy the folder
-through `test_folder`, are in `test_local.py`.
+through `test_folder`, are in `test_orchestrator_run.py`.
 """
 
 import contextlib
@@ -19,9 +19,7 @@ from typing import Any
 import pytest
 
 from footfall import workspace
-from footfall.local import (
-    LocalRunError,
-)
+from footfall.workspace import LocalRunError
 from tests.folders import (
     GIT,
     TOKEN_URL,
@@ -928,7 +926,7 @@ def test_all_files_warns_once_for_each_folder_shaped_like_a_git_folder(
     app_files(folder)
     shaped_folder(folder / "vendor" / "meta", "a", "b", "c")
     shaped_folder(folder / "lib" / "cache", "d")
-    with caplog.at_level("WARNING", logger="footfall.local"):
+    with caplog.at_level("WARNING", logger="footfall.workspace"):
         workspace._copy_folder(folder, tmp_path / "workspace", tmp_path / "out")
     warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
     assert len(warnings) == 2, warnings
@@ -944,7 +942,7 @@ def test_git_only_copy_warns_once_for_each_folder_it_leaves_out(
     app_files(folder)
     shaped_folder(folder / "vendor" / "meta", "a", "b", "c")
     names = [PurePosixPath("serve.py"), *(PurePosixPath(f"vendor/meta/{n}") for n in "abc")]
-    with caplog.at_level("WARNING", logger="footfall.local"):
+    with caplog.at_level("WARNING", logger="footfall.workspace"):
         workspace._copy_files(
             folder,
             tmp_path / "workspace",

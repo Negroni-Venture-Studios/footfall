@@ -16,6 +16,6 @@ footfall/tester/guard.py @aallan
 footfall/tester/tools.py @aallan
 footfall/tester/report.py @aallan
 footfall/actions.py @aallan
-footfall/local.py @aallan
+footfall/workspace.py @aallan
 images/ @aallan
 deploy/ @aallan

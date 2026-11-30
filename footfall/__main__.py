@@ -54,8 +54,8 @@ from typing import Any, Final, TextIO
 
 from footfall.actions import MaskError, no_legacy_commands
 from footfall.browsers import BrowserConnectError
-from footfall.local import PROXY_PORT, RUNC_WARNING, LocalRunError, test_folder
 from footfall.manifest import ManifestError
+from footfall.orchestrator.run import PROXY_PORT, RUNC_WARNING, test_folder
 from footfall.personas import PersonaError
 from footfall.proxy.control import ProxyControlClient, serve_control
 from footfall.proxy.policy import Policy
@@ -67,6 +67,7 @@ from footfall.runner.service import RunnerError, RunnerService, RunnerSetupError
 from footfall.tester.loop import Budget
 from footfall.tester.model import DEFAULT_MODEL, ModelSpecError
 from footfall.tester.report import clean_text, strip_invisible
+from footfall.workspace import LocalRunError
 
 __all__ = ["ALL_FILES_WARNING", "RUNC_WARNING", "Settings", "main", "run_proxy", "run_runner"]
 

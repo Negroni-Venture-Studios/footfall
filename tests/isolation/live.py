@@ -23,7 +23,7 @@ from typing import Any, Final
 from urllib.parse import urlsplit
 
 from footfall.actions import mask
-from footfall.local import new_run_id
+from footfall.orchestrator.run import new_run_id
 from footfall.runner.client import RunnerClient
 
 HERE: Final = Path(__file__).resolve().parent

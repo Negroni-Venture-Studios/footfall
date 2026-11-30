@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 
-from footfall.local import wait_ready
+from footfall.orchestrator.run import wait_ready
 from footfall.runner.client import RunnerClient
 from tests.isolation.live import (
     MARK,

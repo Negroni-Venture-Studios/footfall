@@ -17,7 +17,7 @@ from typing import Any, Final
 
 import pytest
 
-from footfall.local import new_run_id
+from footfall.orchestrator.run import new_run_id
 from footfall.runner.engine import DockerEngine
 from footfall.runner.spec import LIMITS
 

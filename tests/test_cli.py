@@ -18,8 +18,8 @@ import pytest
 import footfall.__main__ as cli
 from footfall.__main__ import ALL_FILES_WARNING, RUNC_WARNING, Settings, main
 from footfall.actions import MaskError
-from footfall.local import NotReadyError
 from footfall.manifest import ManifestError
+from footfall.orchestrator.run import NotReadyError
 from footfall.proxy.control import ProxyControlClient
 from footfall.runner.client import RunnerClient
 from footfall.runner.service import RunnerError, RunnerService
