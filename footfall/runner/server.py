@@ -65,7 +65,11 @@ def _is_integer(value: object) -> bool:
 
 
 def _is_persona_count(value: object) -> bool:
-    return _is_integer(value) and MIN_PERSONAS <= value <= MAX_PERSONAS  # type: ignore[operator]
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and MIN_PERSONAS <= value <= MAX_PERSONAS
+    )
 
 
 _TEXT = (_is_text, "must be a string")

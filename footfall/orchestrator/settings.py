@@ -10,6 +10,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Final
 
+from footfall.runner.spec import MAX_PERSONAS
+
 _WHOLE: Final = re.compile(r"[0-9]{1,9}")
 _DOLLARS: Final = re.compile(r"[0-9]+(\.[0-9]+)?")
 
@@ -53,6 +55,11 @@ def load_limits(environ: Mapping[str, str]) -> Limits:
         day_ceiling_usd=ceiling,
         retention_days=whole("FOOTFALL_RETENTION_DAYS", 14),
     )
+    if limits.personas_per_run > MAX_PERSONAS:
+        raise LimitsError(
+            f"FOOTFALL_MAX_PERSONAS_PER_RUN must be at most {MAX_PERSONAS}, the most the "
+            f"browsers are sized for, not {str(limits.personas_per_run)!r}"
+        )
     if limits.personas_per_run > limits.personas_at_once:
         raise LimitsError(
             f"FOOTFALL_MAX_PERSONAS_PER_RUN ({limits.personas_per_run}) must not be above "

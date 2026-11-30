@@ -580,3 +580,10 @@ async def test_a_results_folder_that_cannot_be_deleted_keeps_its_run_for_the_nex
     assert not await Run.objects.filter(id=_id(1)).aexists()
     assert "PermissionError" in caplog.text
     assert "/secret/place" not in caplog.text
+
+
+def test_a_persona_limit_the_browsers_cannot_size_is_refused_and_the_most_they_can_is_not() -> None:
+    both = {"FOOTFALL_MAX_PERSONAS_AT_ONCE": "40"}  # above the browsers' most, so not the cause
+    assert load_limits({**both, "FOOTFALL_MAX_PERSONAS_PER_RUN": "32"}).personas_per_run == 32
+    with pytest.raises(ValueError, match=r"FOOTFALL_MAX_PERSONAS_PER_RUN.*32.*'33'"):
+        load_limits({**both, "FOOTFALL_MAX_PERSONAS_PER_RUN": "33"})
