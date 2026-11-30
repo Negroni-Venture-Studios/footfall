@@ -1,14 +1,16 @@
 """Checks that run on every page of the app, on every persona's device, without a model.
 
-Each page opens in a new page of the browser context it is given, which has the guard
-installed. The checks collect what the page logs and what its requests do, load `checks.js`
-into the page for what only the page can measure, and take one screenshot. Everything that
-comes back from the page is the app's own text: it is checked for its shape, cleaned and cut
-to its caps with `clean_text` before it reaches a `Finding`, and a malformed answer is
-ignored, never raised.
+Every path opens in the first page of the browser context it is given, which has the guard
+installed: the guard closes any other page of the context as a popup. The checks collect
+what the page logs and what its requests do, load `checks.js` into the page for what only the
+page can measure, and take one screenshot. Everything that comes back from the page is the
+app's own text: it is checked for its shape, cleaned and cut to its caps with `clean_text`
+before it reaches a `Finding`, and a malformed answer is ignored, never raised.
 """
 
 import asyncio
+import json
+import logging
 import math
 import re
 from collections.abc import Sequence
@@ -25,6 +27,8 @@ from footfall.tester.folder import Folder
 from footfall.tester.report import CAPS, PAGE_CAP, Finding, Severity, ToolError, clean_text
 from footfall.tester.tools import validate_path
 
+LOG = logging.getLogger(__name__)
+
 __all__ = ["CHECKS_COPY", "PAGE_TIMEOUT", "check_pages", "merge_identical"]
 
 PAGE_TIMEOUT: Final = 30.0  # seconds a page has to load, and to answer the checks
@@ -34,6 +38,12 @@ MIN_TARGET: Final = 44
 EXAMPLES: Final = 5  # examples a finding's `actual` lists
 EXAMPLE_CAP: Final = 100  # characters of each, so that five fit in CAPS["actual"]
 MAX_ENTRIES: Final = 200  # entries read from the page's answer or collected from its events
+# The most characters of the page's answer that are read. checks.js returns at most 200
+# entries in each of its two lists, and each entry holds two strings of at most 200 characters.
+# JSON.stringify writes a control character as six, so an entry is at most 2 * 200 * 6 = 2400
+# characters and some 100 of keys and numbers: about 2,500 * 400 entries = 1,000,000. This
+# is twice that. Anything longer is not from checks.js, and the page could have changed it.
+MAX_ANSWER: Final = 2_000_000
 _SIDEWAYS_SLACK: Final = 1  # pixels a page may scroll sideways before it counts
 _EXPECTED_LOAD: Final = "The page loads within 30 seconds and answers with a status under 400"
 _LOAD_FAILED: Final = "The page did not load"
@@ -70,7 +80,9 @@ def _listing(lead: str, examples: Sequence[str], count: int) -> str:
 
 
 def _many(count: int, noun: str) -> str:
-    return f"{count} {noun}{'' if count == 1 else 's'}"
+    """`count` of `noun`, with the plural, and "at least" when the list stopped at its cap."""
+    more = "at least " if count >= MAX_ENTRIES else ""
+    return f"{more}{count} {noun}{'' if count == 1 else 's'}"
 
 
 def _line(text: object) -> str:
@@ -124,25 +136,26 @@ class _Watch:
     def _on_console(self, message: Any) -> None:
         text = str(message.text)
         if message.type == "error" and not text.startswith(_BROWSER_LOG):
-            self.console.append(_line(text))
+            self._add(self.console, text)
 
     def _on_error(self, error: Any) -> None:
-        self.console.append(_line(f"{error.name}: {error.message}"))
+        self._add(self.console, f"{error.name}: {error.message}")
+
+    @staticmethod
+    def _add(entries: list[str], text: str) -> None:
+        if len(entries) < MAX_ENTRIES:
+            entries.append(_line(text))
 
     def _on_failed(self, request: Request) -> None:
-        if not self._is_document(request) and len(self.requests) < MAX_ENTRIES:
+        if not self._is_document(request):
             failure = request.failure or "failed"
-            self.requests.append(_line(f"{request.method} {self._short(request.url)}: {failure}"))
+            self._add(self.requests, f"{request.method} {self._short(request.url)}: {failure}")
 
     def _on_response(self, response: Response) -> None:
         request = response.request
-        if (
-            response.status >= 400
-            and not self._is_document(request)
-            and len(self.requests) < MAX_ENTRIES
-        ):
+        if response.status >= 400 and not self._is_document(request):
             url = self._short(request.url)
-            self.requests.append(_line(f"{response.status} {request.method} {url}"))
+            self._add(self.requests, f"{response.status} {request.method} {url}")
 
 
 async def _load(page: Page, url: str) -> str | None:
@@ -159,20 +172,37 @@ async def _load(page: Page, url: str) -> str | None:
     return None
 
 
-async def _measure(page: Page) -> dict[str, Any]:
+async def _measure(page: Page, path: str) -> dict[str, Any]:
     """The answer of `checks.js`, or an empty one when the page gives none."""
     try:
-        answer = await asyncio.wait_for(page.evaluate(CHECKS_JS), PAGE_TIMEOUT)
-    except (PlaywrightError, TimeoutError):
+        raw = await asyncio.wait_for(page.evaluate(CHECKS_JS), PAGE_TIMEOUT)
+    except (PlaywrightError, TimeoutError) as error:
+        LOG.warning("%s: the page measurements failed: %s", _line(path), _why(error))
+        return {}
+    # The page can replace JSON.stringify, so the answer is only read when it is a string of a
+    # size that checks.js could have sent, and parses.
+    if not isinstance(raw, str) or len(raw) > MAX_ANSWER:
+        LOG.warning("%s: the page's measurements were not in the form expected", _line(path))
+        return {}
+    try:
+        answer = json.loads(raw)
+    except ValueError:
+        LOG.warning("%s: the page's measurements were not JSON", _line(path))
         return {}
     return answer if isinstance(answer, dict) else {}
 
 
-async def _screenshot(page: Page, folder: Folder, name: str) -> str | None:
+def _why(error: BaseException) -> str:
+    lines = str(error).splitlines()
+    return f"{type(error).__name__}: {_line(lines[0])}" if lines else type(error).__name__
+
+
+async def _screenshot(page: Page, folder: Folder, name: str, path: str) -> str | None:
     try:
         jpeg = await page.screenshot(type="jpeg", quality=70, timeout=PAGE_TIMEOUT * 1000)
         folder.write(f"{name}.jpg", jpeg)
-    except (PlaywrightError, OSError):
+    except (PlaywrightError, OSError) as error:
+        LOG.warning("%s: no screenshot was saved: %s", _line(path), _why(error))
         return None
     return name
 
@@ -223,9 +253,9 @@ async def _check_page(
         why = await _load(page, url)
         if why is not None:
             return blocker(why)
-        answer = await _measure(page)
+        answer = await _measure(page, path)
         slug = re.sub(r"[^a-z0-9]+", "-", device.name.lower()).strip("-")[:20] or "device"
-        shot = await _screenshot(page, screenshots, f"check-{slug}-{number:02d}")
+        shot = await _screenshot(page, screenshots, f"check-{slug}-{number:02d}", path)
     finally:
         watch.stop()
 
@@ -303,8 +333,10 @@ async def check_pages(
 ) -> list[Finding]:
     """Check each of `pages`, paths on the app at `origin`, on `device`, in order.
 
-    `context` is the device's, with the guard installed, and it closes the page the checks
-    open. `touch` says whether the device has
+    `context` is the device's, with the guard installed. The paths share its first page,
+    because the guard closes any other, and the context closes it. `screenshots` is a folder
+    that no other call writes to: a name already in it is not overwritten, and that page's
+    findings then have no screenshot. `touch` says whether the device has
     a touchscreen, which the size of the targets matters for. A page that does not load is a
     blocker, and the next page is checked all the same. Each page that loads has one
     screenshot in `screenshots`.

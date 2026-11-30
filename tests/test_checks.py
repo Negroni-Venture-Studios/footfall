@@ -204,10 +204,123 @@ async def test_a_malformed_answer_from_the_page_is_ignored(
     monkeypatch.setattr(
         scripted,
         "CHECKS_JS",
-        "({scrollWidth: 'wide', clientWidth: null, unnamed: 'many', small: [1, {'role': 5}]})",
+        "JSON.stringify({scrollWidth: 'wide', clientWidth: null, unnamed: 'many', "
+        "small: [1, {'role': 5}]})",
     )
     app_server.page("/odd", "<h1>Odd</h1>")
     assert await check("/odd") == []
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        "({scrollWidth: 5000, clientWidth: 390})",  # not a string
+        "'not json'",
+        "'[1, 2]'",
+        "'x'.repeat(2500000)",
+        "JSON.stringify({scrollWidth: 5000, clientWidth: 390, pad: 'x'.repeat(2500000)})",
+    ],
+)
+async def test_an_answer_that_is_not_checks_js_s_is_ignored(
+    check: Check, app_server: AppServer, monkeypatch: pytest.MonkeyPatch, script: str
+) -> None:
+    monkeypatch.setattr(scripted, "CHECKS_JS", script)
+    app_server.page("/odd", "<h1>Odd</h1><script>console.error('still seen')</script>")
+    [finding] = await check("/odd")
+    assert finding.title == "The page logged errors to the console"
+
+
+async def test_a_page_that_replaces_json_stringify_cannot_flood_the_checks(
+    check: Check, app_server: AppServer
+) -> None:
+    app_server.page(
+        "/hostile",
+        "<h1>Hostile</h1><script>console.error('other finding');"
+        "JSON.stringify = () => 'x'.repeat(5000000);"
+        "Array.prototype.slice = () => { throw new Error('no'); };</script>",
+    )
+    [finding] = await check("/hostile")
+    assert finding.title == "The page logged errors to the console"
+    assert "other finding" in finding.actual
+
+
+async def test_a_failed_measurement_is_logged_and_the_rest_is_kept(
+    check: Check,
+    app_server: AppServer,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(scripted, "CHECKS_JS", "(() => { throw new Error('measure broke') })()")
+    app_server.page("/broken", "<h1>Broken</h1><script>console.error('seen anyway')</script>")
+    [finding] = await check("/broken")
+    assert "seen anyway" in finding.actual
+    assert "/broken: the page measurements failed" in caplog.text
+
+
+async def test_a_screenshot_that_cannot_be_saved_is_logged_by_page(
+    check: Check, app_server: AppServer, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    (tmp_path / "check-pixel-test-01.jpg").write_bytes(b"taken")
+    app_server.page("/shot", "<h1>Shot</h1><script>console.error('boom')</script>")
+    [finding] = await check("/shot")
+    assert finding.screenshots == ()
+    assert (tmp_path / "check-pixel-test-01.jpg").read_bytes() == b"taken"
+    assert "/shot: no screenshot was saved: FileExistsError" in caplog.text
+
+
+async def test_the_second_page_is_numbered_second_and_starts_with_nothing_carried_over(
+    check: Check, app_server: AppServer
+) -> None:
+    app_server.page("/first", "<h1>First</h1><script>console.error('first only')</script>")
+    app_server.page("/second", "<h1>Second</h1><script>console.error('second only')</script>")
+    first, second = await check("/first", "/second")
+    assert "second only" not in first.actual
+    assert "first only" not in second.actual
+    assert (first.screenshots, second.screenshots) == (
+        ("check-pixel-test-01",),
+        ("check-pixel-test-02",),
+    )
+    app_server.page("/clean", "<h1>Clean</h1>")
+    [only] = await check("/first", "/clean")
+    assert only.page == "/first"
+
+
+async def test_a_flood_of_errors_stops_at_the_cap_and_says_at_least(
+    check: Check, app_server: AppServer
+) -> None:
+    app_server.page(
+        "/flood",
+        "<h1>Flood</h1><script>for (let i = 0; i < 260; i++) console.error('e' + i)</script>",
+    )
+    [finding] = await check("/flood")
+    assert finding.actual.startswith("at least 200 console errors")
+    assert "e259" not in finding.actual
+
+
+async def test_a_small_link_in_a_sentence_is_not_a_small_target(
+    check: Check, app_server: AppServer
+) -> None:
+    app_server.page(
+        "/prose",
+        "<h1>Prose</h1><p>Read the <a href='/terms'>terms</a> first.</p>"
+        "<button style='width:20px;height:20px'>Go</button>"
+        "<a href='/home' style='display:block;width:20px;height:20px'>H</a>",
+    )
+    [finding] = await check("/prose")
+    assert "'Go'" in finding.actual and "'H'" in finding.actual
+    assert "terms" not in finding.actual
+    assert "2 small controls" in finding.actual
+
+
+async def test_a_submit_button_with_no_value_has_the_browsers_name(
+    check: Check, app_server: AppServer
+) -> None:
+    app_server.page(
+        "/form",
+        "<form><input type='submit' style='width:80px;height:50px'>"
+        "<input type='reset' style='width:80px;height:50px'></form>",
+    )
+    assert await check("/form") == []
 
 
 async def test_a_path_that_is_not_a_path_is_refused_not_opened(

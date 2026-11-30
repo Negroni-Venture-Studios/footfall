@@ -84,7 +84,11 @@
     const attr = (name) => squash(el.getAttribute(name));
     let own = "";
     if (el.localName === "input") {
-      if (BUTTON_INPUTS.has(inputType(el))) own = squash(el.value);
+      // A submit or reset button with no value has the label the browser gives it.
+      const type = inputType(el);
+      if (BUTTON_INPUTS.has(type)) {
+        own = squash(el.value) || (type === "submit" ? "Submit" : type === "reset" ? "Reset" : "");
+      }
     } else if (el.localName !== "textarea" && el.localName !== "select") {
       own = byContent(el);
     }
@@ -93,6 +97,15 @@
       own || attr("placeholder")
     );
   };
+
+  // A link inside a sentence is exempt from the target size (WCAG 2.5.8): an inline link
+  // whose parent has text of its own.
+  const inSentence = (el) =>
+    el.localName === "a" && getComputedStyle(el).display === "inline" &&
+    el.parentElement !== null &&
+    Array.from(el.parentElement.childNodes).some(
+      (n) => n.nodeType === Node.TEXT_NODE && n.textContent.trim() !== "",
+    );
 
   const root = document.documentElement;
   const unnamed = [];
@@ -105,16 +118,20 @@
       unnamed.push({ role: squash(role), tag: squash(el.localName) });
     }
     const r = el.getBoundingClientRect();
-    if ((r.width < MIN_TARGET || r.height < MIN_TARGET) && small.length < MAX_LISTED) {
+    if (
+      (r.width < MIN_TARGET || r.height < MIN_TARGET) && small.length < MAX_LISTED &&
+      !inSentence(el)
+    ) {
       small.push({
         role: squash(role), name, width: Math.round(r.width), height: Math.round(r.height),
       });
     }
   }
-  return {
+  // The page owns this realm, so the caller reads a string and checks its size and shape.
+  return JSON.stringify({
     scrollWidth: root.scrollWidth,
     clientWidth: root.clientWidth,
     unnamed,
     small,
-  };
+  });
 })()
