@@ -710,6 +710,11 @@ class ProxyServer:
     The connection bounds: `max_connections` in all, `max_per_client` for one address, and
     `max_per_run` open at once for one run, so that a run cannot starve the others. The clients
     the proxy cannot place in a run, which have no allow list, share one pool of `unknown_pool`.
+    The runner starts a container before it allows the container's address, so a container's
+    first connections can land in the pool and wait there, up to `unknown_wait`, for its list;
+    the pool's size bounds every connection waiting for a list, across all runs at once. A
+    connection keeps the place it took when it arrived: one placed in the pool whose client
+    then gets a list is served under its run but counted against the pool until it closes.
     A connection takes its place when it arrives and gives it back when it closes, however it
     ends. Over a bound it is refused with the routine 503.
 
@@ -786,6 +791,9 @@ class ProxyServer:
         self._max_connections = max_connections
         self._max_per_client = max_per_client
         self._max_per_run = max_per_run
+        # The runner starts a container before it allows its address, so a container's first
+        # connections can land in this pool before its list exists. The pool bounds all of them,
+        # for every run together.
         self._unknown_pool = unknown_pool
         self._open_upstream = open_upstream
         self._open = 0

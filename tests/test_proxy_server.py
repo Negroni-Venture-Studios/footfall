@@ -1161,9 +1161,9 @@ async def test_connections_in_all_are_capped() -> None:
             await writer.wait_closed()
 
 
-async def hold(port: int, count: int) -> list[asyncio.StreamWriter]:
-    """Open `count` connections that send nothing, so that the proxy holds each one."""
-    return [(await asyncio.open_connection("127.0.0.1", port))[1] for _ in range(count)]
+async def hold(port: int, count: int, host: str = "127.0.0.1") -> list[asyncio.StreamWriter]:
+    """Open `count` connections to `host` that send nothing, so that the proxy holds each one."""
+    return [(await asyncio.open_connection(host, port))[1] for _ in range(count)]
 
 
 async def release(writers: list[asyncio.StreamWriter]) -> None:
@@ -1214,8 +1214,8 @@ async def test_clients_with_no_list_share_a_small_pool(caplog: pytest.LogCapture
     caplog.set_level(logging.INFO, logger="footfall.proxy.server")
     async with running(unknown_pool=2, max_per_run=1, unknown_wait=5.0) as live:
         async with second_listener(live) as other:
-            first = await hold(live.port, 1)
-            second = [(await asyncio.open_connection(SECOND, other))[1]]
+            first = await hold(live.port, 1)  # from 127.0.0.1
+            second = await hold(other, 1, SECOND)  # from ::1, through the second listener
             try:
                 await open_at_least(live, 2)
                 # Two addresses, neither with a list, and the pool of 2 is full.
