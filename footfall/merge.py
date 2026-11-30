@@ -214,7 +214,7 @@ def _line(index: int, finding: Finding) -> str:
         clean_text(finding.title, CAPS["title"], single_line=True),
         clean_text(finding.page, PAGE_CAP, single_line=True),
         clean_text(finding.device, DEVICE_CAP, single_line=True),
-        clean_text(finding.severity, DEVICE_CAP, single_line=True),
+        finding.severity,
     )
     return f"{index}. " + " | ".join(fields)
 
@@ -232,8 +232,8 @@ def _check(text: str, findings: Sequence[Finding]) -> tuple[list[Group], str]:
     """The groups and summary in an answer. A `ValueError` says which check it failed."""
     try:
         data = json.loads(text)
-    except ValueError as error:
-        raise ValueError("the answer is not JSON") from error
+    except (ValueError, RecursionError) as error:
+        raise ValueError("the answer is not JSON, or is nested too deep to parse") from error
     if not isinstance(data, dict) or set(data) != {"groups", "summary"}:
         raise ValueError("the answer is not an object of groups and a summary")
     if not isinstance(data["groups"], list) or not isinstance(data["summary"], str):

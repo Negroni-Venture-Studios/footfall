@@ -284,6 +284,14 @@ async def test_any_other_error_from_the_call_fails_the_merge_and_is_not_charged(
     assert spend.spent_usd == 0
 
 
+async def test_an_answer_nested_too_deep_to_parse_fails_the_merge_and_is_charged() -> None:
+    spend = run()
+    deep = "[" * 20_000 + "]" * 20_000
+    result = await merge(FINDINGS, client=Scripted(deep), spend=spend)
+    assert (result.status, result.groups, result.summary) == ("failed", [], "")
+    assert spend.spent_by("merge") == pytest.approx(0.0023)
+
+
 async def test_a_model_with_no_price_is_charged_at_the_dearest_rates() -> None:
     spend = run()
     client = Scripted(TWO_GROUPS, model="claude-next-9")
@@ -406,13 +414,14 @@ async def test_the_schema_uses_only_keywords_structured_outputs_support() -> Non
     schema = client.calls[0][2]
     allowed = {"type", "properties", "required", "additionalProperties", "enum", "items"}
 
-    def keywords(node: Any) -> set[str]:
-        """Every schema keyword in the node and below; a property name is not one."""
-        found = set(node) if "type" in node or "enum" in node else set()
-        for key in ("items", *node.get("properties", {})):
-            sub = node["properties"][key] if key != "items" else node.get("items")
-            if isinstance(sub, dict):
-                found |= keywords(sub)
+    def keywords(node: dict[str, Any]) -> set[str]:
+        """Every schema keyword in the node and below; a property's name is not one."""
+        found = set(node)
+        for key, value in node.items():
+            children = value.values() if key == "properties" else [value]
+            for child in children:
+                if isinstance(child, dict):
+                    found |= keywords(child)
         return found
 
     assert keywords(schema) <= allowed
