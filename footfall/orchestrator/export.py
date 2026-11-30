@@ -11,7 +11,7 @@ import contextlib
 import os
 import stat
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final, cast
 
@@ -157,17 +157,28 @@ class Results:
 
     out: Folder
     personas: dict[str, Folder]
+    # The checks' folder, and a folder in it for each persona, once `export_run` made them.
+    checks: Folder | None = None
+    checked: dict[str, Folder] = field(default_factory=dict)
 
     def tidy(self) -> None:
-        """Remove the persona folders a failed run left empty, so that they block no later
-        run."""
+        """Remove the persona folders, and the checks' folders, that a failed run left empty,
+        so that they block no later run. A folder holding files stays."""
         for name in self.personas:
             with contextlib.suppress(OSError):
                 self.out.remove(name)  # only an empty folder
+        if self.checks is not None:
+            for name in self.checked:
+                with contextlib.suppress(OSError):
+                    self.checks.remove(name)
+            with contextlib.suppress(OSError):
+                self.out.remove(CHECKS_COPY)
 
     def close(self) -> None:
-        for folder in self.personas.values():
+        for folder in (*self.personas.values(), *self.checked.values()):
             folder.close()
+        if self.checks is not None:
+            self.checks.close()
         self.out.close()
 
 
@@ -236,17 +247,11 @@ def export_run(source: Path, results: Results) -> None:
                 copied.close()
     checks = source / CHECKS_COPY
     if checks.is_dir():
-        top = results.out.make(CHECKS_COPY)
-        try:
-            for persona_folder in sorted(p for p in checks.iterdir() if p.is_dir()):
-                copied = top.make(persona_folder.name)
-                try:
-                    for shot in sorted(persona_folder.iterdir()):
-                        _copy(shot, copied, shot.name)
-                finally:
-                    copied.close()
-        finally:
-            top.close()
+        results.checks = results.out.make(CHECKS_COPY)
+        for persona_folder in sorted(p for p in checks.iterdir() if p.is_dir()):
+            copied = results.checked[persona_folder.name] = results.checks.make(persona_folder.name)
+            for shot in sorted(persona_folder.iterdir()):
+                _copy(shot, copied, shot.name)
 
 
 def reports_of(run_id: str) -> list[PersonaReport]:

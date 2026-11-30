@@ -1628,6 +1628,10 @@ async def test_a_charge_that_cannot_be_saved_fails_the_run(
         "a row of the run could not be saved (DatabaseError)",
     )
     assert runner.ops()[-1] == "stop"
+    assert not await Charge.objects.filter(run=row).aexists()
+    # The class was logged, and not the database's message, which can quote the row.
+    assert "a row of the run could not be saved (DatabaseError)" in caplog.text
+    assert "malformed" not in caplog.text
 
 
 async def test_footfall_test_raises_the_databases_own_error_when_it_cannot_be_opened(
@@ -1640,6 +1644,38 @@ async def test_footfall_test_raises_the_databases_own_error_when_it_cannot_be_op
         await run_folder(two_pages(tmp_path), runner, connect[0], tmp_path)
     assert runner.calls == []
     assert list((tmp_path / "out").iterdir()) == []  # no folder left to block a later run
+
+
+def exported_checks(tmp_path: Path, files: bool) -> Path:
+    """Export a run's folder holding the checks of one persona, empty or with a screenshot,
+    into a prepared results folder, and tidy it as a failed run does. Returns the folder."""
+    source = tmp_path / "source"
+    (source / CHECKS_COPY / "low-vision").mkdir(parents=True)
+    if files:
+        (source / CHECKS_COPY / "low-vision" / "check-01.jpg").write_bytes(b"shot")
+    out = tmp_path / "failed-out"
+    grace = select(load_personas(load_devices()), ["low-vision"])
+    results = export.prepare_results(out, grace, two_pages(tmp_path))
+    try:
+        export.export_run(source, results)
+        results.tidy()
+    finally:
+        results.close()
+    return out
+
+
+def test_a_failed_run_leaves_no_empty_checks_folder_to_block_the_next(tmp_path: Path) -> None:
+    out = exported_checks(tmp_path, files=False)
+    assert list(out.iterdir()) == []
+    # The next run into the same folder is not refused.
+    export.prepare_results(out, [], two_pages(tmp_path / "again")).close()
+
+
+def test_a_failed_run_keeps_the_checks_screenshots_as_it_keeps_a_personas_files(
+    tmp_path: Path,
+) -> None:
+    out = exported_checks(tmp_path, files=True)
+    assert (out / CHECKS_COPY / "low-vision" / "check-01.jpg").read_bytes() == b"shot"
 
 
 async def test_a_stop_that_fails_on_a_failing_run_is_logged_by_class_alone(
