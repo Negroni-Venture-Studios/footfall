@@ -44,6 +44,11 @@ MAX_ENTRIES: Final = 200  # entries read from the page's answer or collected fro
 # characters and some 100 of keys and numbers: about 2,500 * 400 entries = 1,000,000. This
 # is twice that. Anything longer is not from checks.js, and the page could have changed it.
 MAX_ANSWER: Final = 2_000_000
+# checks.js writes an object holding lists of objects: three levels. A deeper answer is not
+# from it, and parsing one could exhaust the stack.
+MAX_DEPTH: Final = 3
+_STRING: Final = re.compile(r'"(?:[^"\\]|\\.)*"')
+_BRACKET: Final = re.compile(r"[\[\]{}]")
 _SIDEWAYS_SLACK: Final = 1  # pixels a page may scroll sideways before it counts
 _EXPECTED_LOAD: Final = "The page loads within 30 seconds and answers with a status under 400"
 _LOAD_FAILED: Final = "The page did not load"
@@ -79,9 +84,9 @@ def _listing(lead: str, examples: Sequence[str], count: int) -> str:
     return "\n".join([f"{lead}{more}:", *(f"- {example}" for example in shown)])
 
 
-def _many(count: int, noun: str) -> str:
-    """`count` of `noun`, with the plural, and "at least" when the list stopped at its cap."""
-    more = "at least " if count >= MAX_ENTRIES else ""
+def _many(count: int, noun: str, *, cut: bool) -> str:
+    """`count` of `noun`, with the plural, and "at least" when more were left out."""
+    more = "at least " if cut else ""
     return f"{more}{count} {noun}{'' if count == 1 else 's'}"
 
 
@@ -115,6 +120,8 @@ class _Watch:
         self._page = page
         self.console: list[str] = []
         self.requests: list[str] = []
+        self.more_console = False  # errors that came after the list was full
+        self.more_requests = False
         page.on("console", self._on_console)
         page.on("pageerror", self._on_error)
         page.on("requestfailed", self._on_failed)
@@ -136,26 +143,31 @@ class _Watch:
     def _on_console(self, message: Any) -> None:
         text = str(message.text)
         if message.type == "error" and not text.startswith(_BROWSER_LOG):
-            self._add(self.console, text)
+            self.more_console |= not self._add(self.console, text)
 
     def _on_error(self, error: Any) -> None:
-        self._add(self.console, f"{error.name}: {error.message}")
+        self.more_console |= not self._add(self.console, f"{error.name}: {error.message}")
 
     @staticmethod
-    def _add(entries: list[str], text: str) -> None:
-        if len(entries) < MAX_ENTRIES:
-            entries.append(_line(text))
+    def _add(entries: list[str], text: str) -> bool:
+        """Keep `text`, unless the list is at its cap. False when it was left out."""
+        if len(entries) >= MAX_ENTRIES:
+            return False
+        entries.append(_line(text))
+        return True
 
     def _on_failed(self, request: Request) -> None:
         if not self._is_document(request):
             failure = request.failure or "failed"
-            self._add(self.requests, f"{request.method} {self._short(request.url)}: {failure}")
+            text = f"{request.method} {self._short(request.url)}: {failure}"
+            self.more_requests |= not self._add(self.requests, text)
 
     def _on_response(self, response: Response) -> None:
         request = response.request
         if response.status >= 400 and not self._is_document(request):
             url = self._short(request.url)
-            self._add(self.requests, f"{response.status} {request.method} {url}")
+            text = f"{response.status} {request.method} {url}"
+            self.more_requests |= not self._add(self.requests, text)
 
 
 async def _load(page: Page, url: str) -> str | None:
@@ -181,15 +193,27 @@ async def _measure(page: Page, path: str) -> dict[str, Any]:
         return {}
     # The page can replace JSON.stringify, so the answer is only read when it is a string of a
     # size that checks.js could have sent, and parses.
-    if not isinstance(raw, str) or len(raw) > MAX_ANSWER:
+    if not isinstance(raw, str) or len(raw) > MAX_ANSWER or _deep(raw):
         LOG.warning("%s: the page's measurements were not in the form expected", _line(path))
         return {}
     try:
         answer = json.loads(raw)
-    except ValueError:
+    except (ValueError, RecursionError):
         LOG.warning("%s: the page's measurements were not JSON", _line(path))
         return {}
     return answer if isinstance(answer, dict) else {}
+
+
+def _deep(raw: str) -> bool:
+    """Whether the JSON text `raw` nests deeper than MAX_DEPTH. Strings are taken out first,
+    so that a bracket inside one does not count, and the brackets are counted before anything
+    is parsed, which bounds the depth the parser is given."""
+    depth = 0
+    for bracket in _BRACKET.finditer(_STRING.sub('""', raw)):
+        depth += 1 if bracket.group() in "[{" else -1
+        if depth > MAX_DEPTH:
+            return True
+    return False
 
 
 def _why(error: BaseException) -> str:
@@ -270,7 +294,9 @@ async def _check_page(
                 "major",
                 "The page logs no errors to the console",
                 _listing(
-                    _many(len(watch.console), "console error"), watch.console, len(watch.console)
+                    _many(len(watch.console), "console error", cut=watch.more_console),
+                    watch.console,
+                    len(watch.console),
                 ),
             )
         )
@@ -282,7 +308,8 @@ async def _check_page(
                 "major",
                 "Every visible control has an accessible name",
                 _listing(
-                    f"{_many(len(unnamed), 'visible control')} with no accessible name",
+                    f"{_many(len(unnamed), 'visible control', cut=len(unnamed) >= MAX_ENTRIES)}"
+                    " with no accessible name",
                     unnamed,
                     len(unnamed),
                 ),
@@ -295,7 +322,7 @@ async def _check_page(
                 "minor",
                 "Every request the page makes succeeds",
                 _listing(
-                    _many(len(watch.requests), "failed request"),
+                    _many(len(watch.requests), "failed request", cut=watch.more_requests),
                     watch.requests,
                     len(watch.requests),
                 ),
@@ -316,7 +343,11 @@ async def _check_page(
                 f"Touch targets are smaller than {MIN_TARGET} by {MIN_TARGET} pixels",
                 "minor",
                 f"Every visible control is at least {MIN_TARGET} by {MIN_TARGET} CSS pixels",
-                _listing(_many(len(small), "small control"), small, len(small)),
+                _listing(
+                    _many(len(small), "small control", cut=len(small) >= MAX_ENTRIES),
+                    small,
+                    len(small),
+                ),
             )
         )
     return findings
@@ -336,8 +367,8 @@ async def check_pages(
     `context` is the device's, with the guard installed. The paths share its first page,
     because the guard closes any other, and the context closes it. `screenshots` is a folder
     that no other call writes to: a name already in it is not overwritten, and that page's
-    findings then have no screenshot. `touch` says whether the device has
-    a touchscreen, which the size of the targets matters for. A page that does not load is a
+    findings then have no screenshot. `touch` says whether the device
+    has a touchscreen, which the size of the targets matters for. A page that does not load is a
     blocker, and the next page is checked all the same. Each page that loads has one
     screenshot in `screenshots`.
     """

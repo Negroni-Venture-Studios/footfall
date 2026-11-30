@@ -2,6 +2,7 @@
 
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 from playwright.async_api import Browser, BrowserContext, ViewportSize
@@ -230,6 +231,24 @@ async def test_an_answer_that_is_not_checks_js_s_is_ignored(
     assert finding.title == "The page logged errors to the console"
 
 
+async def test_a_deeply_nested_answer_is_refused_and_the_rest_is_kept(
+    check: Check, app_server: AppServer, caplog: pytest.LogCaptureFixture
+) -> None:
+    app_server.page(
+        "/nested",
+        "<h1>Nested</h1><script>console.error('kept');"
+        "JSON.stringify = () => '['.repeat(1500000);</script>",
+    )
+    [finding] = await check("/nested")
+    assert "kept" in finding.actual
+    assert "/nested: the page's measurements were not in the form expected" in caplog.text
+
+
+def test_brackets_in_strings_do_not_count_as_depth() -> None:
+    assert not scripted._deep('{"a": [{"b": "[[[[[[ \\" ]]]]"}]}')
+    assert scripted._deep('{"a": [{"b": [1]}]}')
+
+
 async def test_a_page_that_replaces_json_stringify_cannot_flood_the_checks(
     check: Check, app_server: AppServer
 ) -> None:
@@ -295,6 +314,37 @@ async def test_a_flood_of_errors_stops_at_the_cap_and_says_at_least(
     [finding] = await check("/flood")
     assert finding.actual.startswith("at least 200 console errors")
     assert "e259" not in finding.actual
+
+
+async def test_exactly_the_cap_of_errors_is_not_at_least(
+    check: Check, app_server: AppServer
+) -> None:
+    app_server.page(
+        "/exact",
+        "<h1>Exact</h1><script>for (let i = 0; i < 200; i++) console.error('e' + i)</script>",
+    )
+    [finding] = await check("/exact")
+    assert finding.actual.startswith("200 console errors")
+    assert "e199" not in finding.actual  # five examples only
+
+
+async def test_a_path_stops_listening_when_it_is_done(
+    check: Check, app_server: AppServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    watches: list[scripted._Watch] = []
+
+    class Recorded(scripted._Watch):
+        def __init__(self, *args: Any) -> None:
+            super().__init__(*args)
+            watches.append(self)
+
+    monkeypatch.setattr(scripted, "_Watch", Recorded)
+    app_server.page("/one", "<h1>One</h1><script>console.error('one')</script>")
+    app_server.page("/two", "<h1>Two</h1><script>console.error('two')</script>")
+    await check("/one", "/two")
+    first, second = watches
+    assert (first.console, second.console) == (["one"], ["two"])
+    assert first.requests == second.requests == []
 
 
 async def test_a_small_link_in_a_sentence_is_not_a_small_target(
