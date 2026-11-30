@@ -87,7 +87,9 @@ from footfall.tester.guard import Guard
 from footfall.tester.loop import Budget, run_persona
 from footfall.tester.model import ModelSpecError, make_client, model_from_spec
 from footfall.tester.report import (
+    CAPS,
     OBSERVATIONS,
+    PAGE_CAP,
     Finding,
     GoalReached,
     PersonaReport,
@@ -693,7 +695,13 @@ class _Run:
                 login = self.manifest.login
                 if login is not None and self.account is not None:
                     page = await context.new_page()  # the first page, which the checks use
-                    await sign_in(page, login, *self.account, origin)
+                    try:
+                        await sign_in(page, login, *self.account, origin)
+                    except SignInError as error:
+                        # A broken sign-in form is what a persona should report, so it is a
+                        # finding here, the rest of these checks are skipped, and the run
+                        # goes on. The persona meets the same failure itself.
+                        return [self.sign_in_failed(device, login.page, error)]
                 return await check_pages(
                     context,
                     origin=origin,
@@ -712,6 +720,21 @@ class _Run:
         finally:
             if context is not None:
                 await _close(context, browser)
+
+    def sign_in_failed(self, device: Device, page: str, error: SignInError) -> Finding:
+        """The scripted finding for a context whose sign-in failed, with its cleaned reason."""
+        name = clean_text(device.name, CAPS["title"], single_line=True)
+        return Finding(
+            title="Signing in failed",
+            severity="blocker",
+            page=clean_text(page, PAGE_CAP, single_line=True),
+            steps=(clean_text(f"Sign in on {device.name}", CAPS["step"], single_line=True),),
+            expected="The run's account signs in",
+            actual=clean_text(_clean_tail(str(error), self.password), CAPS["actual"]),
+            screenshots=(),
+            source="scripted",
+            device=name,
+        )
 
     async def run_personas(
         self, browsers: Mapping[str, Browser], addresses: Mapping[str, str]
@@ -941,7 +964,30 @@ class _Run:
                 }
                 for r in reports
             ],
+            "checks": [self.finding_json(finding) for finding in self.checks_found()],
             "cost_usd": sum(r.cost_usd for r in reports),
+        }
+
+    def checks_found(self) -> list[Finding]:
+        """The scripted findings, once identical ones are merged, in the run's order."""
+        return [
+            finding
+            for _, finding, _ in sorted(self.found, key=lambda entry: entry[0])
+            if finding.source == "scripted"
+        ]
+
+    @staticmethod
+    def finding_json(finding: Finding) -> dict[str, Any]:
+        return {
+            "title": finding.title,
+            "severity": finding.severity,
+            "page": finding.page,
+            "steps": list(finding.steps),
+            "expected": finding.expected,
+            "actual": finding.actual,
+            "screenshots": list(finding.screenshots),
+            "source": finding.source,
+            "device": finding.device,
         }
 
 
@@ -1341,7 +1387,7 @@ def _prepare_results(out: Path, personas: Sequence[Persona], tested: Path) -> _R
     folder = _open_results(out, tested)
     made: dict[str, Folder] = {}
     try:
-        names = [*(p.id for p in personas), "summary.json"]
+        names = [*(p.id for p in personas), CHECKS_COPY, "summary.json"]
         for name in names:
             if folder.kind(name) == stat.S_IFLNK:
                 raise OutputError(
@@ -1373,7 +1419,8 @@ def _copy(path: Path, folder: Folder, name: str) -> None:
 
 def _export(source: Path, results: _Results) -> None:
     """Copy what the run wrote in its own folder, `source`, into the results folder in phase
-    1's layout: summary.json, and each persona's report.json, trace.jsonl and screenshots.
+    1's layout: summary.json, and each persona's report.json, trace.jsonl and screenshots, and
+    the scripted checks' screenshots, in `checks/<persona>/`, where the run has them.
     What the run did not write, such as the report of a persona that never ran, is left out.
     The run's own folder is Footfall's, so it is read by path; every result is written by
     name in a folder held open."""
@@ -1389,6 +1436,19 @@ def _export(source: Path, results: _Results) -> None:
                     _copy(shot, copied, shot.name)
             finally:
                 copied.close()
+    checks = source / CHECKS_COPY
+    if checks.is_dir():
+        top = results.out.make(CHECKS_COPY)
+        try:
+            for persona_folder in sorted(p for p in checks.iterdir() if p.is_dir()):
+                copied = top.make(persona_folder.name)
+                try:
+                    for shot in sorted(persona_folder.iterdir()):
+                        _copy(shot, copied, shot.name)
+                finally:
+                    copied.close()
+        finally:
+            top.close()
 
 
 def _reports_of(run_id: str) -> list[PersonaReport]:

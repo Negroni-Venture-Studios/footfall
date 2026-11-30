@@ -38,7 +38,7 @@ from playwright.async_api import Browser, async_playwright
 
 from footfall import workspace
 from footfall.actions import MaskError
-from footfall.browsers import BrowserConnectError, open_context, sign_in
+from footfall.browsers import BrowserConnectError, SignInError, open_context, sign_in
 from footfall.checks import CHECKS_COPY
 from footfall.checks.scripted import check_pages
 from footfall.manifest import ManifestError, load_manifest
@@ -251,7 +251,9 @@ async def make_run(
         persona_ids=list(personas),
         cost_ceiling_usd=cost_ceiling_usd,
     )
-    for persona in select(load_personas(devices), list(personas)):
+    # A quick run runs no persona, so it has no persona rows (`footfall test` and the
+    # service make them for full runs only).
+    for persona in select(load_personas(devices), list(personas)) if mode == "full" else []:
         await RunPersona.objects.acreate(
             run=row, persona=persona.id, device=devices[persona.device].name
         )
@@ -481,8 +483,12 @@ async def test_test_folder_writes_results(
     assert {p: r.status for p, r in (await personas_of(row)).items()} == {
         persona: "finished" for persona in CHROMIUM_PERSONAS
     }
-    # The results folder holds only phase 1's layout.
-    assert sorted(p.name for p in out.iterdir()) == [*CHROMIUM_PERSONAS, "summary.json"]
+    # The results folder holds phase 1's layout, and the checks' screenshots beside it.
+    assert sorted(p.name for p in out.iterdir()) == [
+        CHECKS_COPY,
+        *CHROMIUM_PERSONAS,
+        "summary.json",
+    ]
 
     printed = capsys.readouterr().out
     assert re.split(r"\s{2,}", printed.splitlines()[0]) == [
@@ -501,6 +507,52 @@ async def test_test_folder_writes_results(
     ]
     assert printed.splitlines()[-1] == OBSERVATIONS
     assert ENDPOINT not in printed
+
+
+async def test_footfall_test_exports_the_scripted_findings_and_their_screenshots(
+    tmp_path: Path,
+    app_server: AppServer,
+    connect: tuple[Connect, list[tuple[str, str]]],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    serve_two_pages(app_server, LOGS_AN_ERROR)
+    runner = FakeRunner(lambda copy: f"127.0.0.1:{app_server.port}")
+    reports = await run_folder(
+        two_pages(tmp_path), runner, connect[0], tmp_path, personas=SAME_DEVICE
+    )
+    out = tmp_path / "out"
+    summary = json.loads((out / "summary.json").read_text())
+    # The checks come after the personas, labelled as observations like the rest, once
+    # identical findings are merged: one console finding for the one device.
+    assert list(summary)[-2:] == ["checks", "cost_usd"]
+    (console,) = [c for c in summary["checks"] if c["title"] == CONSOLE_ERRORS]
+    assert console["source"] == "scripted"
+    assert console["screenshots"] == [f"{CHECKS_COPY}/low-vision/check-pixel-7-01.jpg"]
+    assert summary["note"] == OBSERVATIONS
+    # The screenshots of the checks are in --out, at the paths the findings give.
+    assert (out / console["screenshots"][0]).read_bytes()
+    assert (out / CHECKS_COPY / "skims" / "check-pixel-7-01.jpg").is_file()
+    # The personas' part is unchanged: their counts leave the scripted findings out.
+    assert [p["findings"] for p in summary["personas"]] == [len(r.findings) for r in reports]
+    assert sorted(p.name for p in out.iterdir()) == [
+        CHECKS_COPY,
+        *sorted(SAME_DEVICE),
+        "summary.json",
+    ]
+    printed = capsys.readouterr().out
+    total = printed.splitlines()[len(SAME_DEVICE) + 1].split()
+    assert total[:2] == ["total", str(sum(len(r.findings) for r in reports))]
+
+
+async def test_footfall_test_refuses_a_checks_folder_that_is_already_there(
+    tmp_path: Path, app_server: AppServer, connect: tuple[Connect, list[tuple[str, str]]]
+) -> None:
+    serve_two_pages(app_server)
+    (tmp_path / "out" / CHECKS_COPY).mkdir(parents=True)
+    runner = FakeRunner(lambda copy: f"127.0.0.1:{app_server.port}")
+    with pytest.raises(OutputError, match="already exists"):
+        await run_folder(two_pages(tmp_path), runner, connect[0], tmp_path)
+    assert runner.calls == []
 
 
 async def test_contexts_use_the_proxy_container_and_the_device(
@@ -1166,6 +1218,9 @@ async def test_a_quick_run_runs_no_persona_and_makes_no_model_call(
     assert {f.source for f in findings} == {"scripted"}
     assert CONSOLE_ERRORS in {f.title for f in findings}
     assert row.merge_status == "not run"
+    # Persona rows belong to full runs: a quick run neither needs them nor leaves any.
+    assert not await RunPersona.objects.filter(run=row).aexists()
+    assert (await sync_to_async(results_of)(row.id))["personas"] == []
     assert [call[2] for call in runner.calls if call[0] == "start_app"] == [CHECKS_COPY]
     assert runner.ops()[-1] == "stop"
     assert not await Charge.objects.filter(run=row).aexists()
@@ -2106,6 +2161,75 @@ async def test_footfall_signs_the_persona_in_when_the_brief_starts_signed_in(
     assert password.encode() not in everything_written(tmp_path / "out")
     assert password.encode() not in everything_written(tmp_path / "results")
     assert password not in capsys.readouterr().out
+
+
+SIGN_IN_FAILED = "could not sign in: could not press Sign in"
+
+
+async def test_a_sign_in_that_fails_in_the_checks_is_a_finding_not_a_failed_run(
+    tmp_path: Path,
+    demo_folder: Path,
+    local_runner: LocalRunner,
+    connect: tuple[Connect, list[tuple[str, str]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A brief written to test signing in must still reach its personas when the form is
+    broken. The first persona's checks fail to sign in, which is a blocker, the rest of that
+    context's checks are skipped, and the next persona's context is checked as usual."""
+    attempts: list[str] = []
+    checked: list[str] = []
+
+    async def fails_once(page: Any, *arguments: Any) -> None:
+        attempts.append(page.url)
+        if len(attempts) == 1:
+            raise SignInError(SIGN_IN_FAILED)
+        await sign_in(page, *arguments)
+
+    async def counting(context: Any, **options: Any) -> Any:
+        checked.append(options["device"].name)
+        return await check_pages(context, **options)
+
+    monkeypatch.setattr(run, "sign_in", fails_once)
+    monkeypatch.setattr(run, "check_pages", counting)
+    row = await run_row(
+        demo_folder,
+        local_runner,
+        connect[0],
+        tmp_path,
+        personas=CHROMIUM_PERSONAS,
+        brief="signed-out",
+    )
+    assert row.state == "finished", row.reason
+    failed = [f for f in await findings_of(row) if f.title == "Signing in failed"]
+    (finding,) = failed
+    assert (finding.source, finding.severity, finding.page) == ("scripted", "blocker", "/login")
+    devices = load_devices()
+    device = devices[load_personas(devices)[CHROMIUM_PERSONAS[0]].device].name
+    assert finding.device == device
+    assert finding.steps == [f"Sign in on {device}"]
+    assert finding.expected == "The run's account signs in"
+    assert finding.actual == SIGN_IN_FAILED
+    assert finding.screenshots == []
+    assert len(attempts) == 2  # the next persona's context signed in as usual
+    assert len(checked) == 1  # and was checked, which the first context never was
+    # The personas still ran.
+    assert {p.status for p in (await personas_of(row)).values()} == {"finished"}
+
+
+async def test_a_sign_in_that_fails_in_the_quick_checks_still_finishes_the_run(
+    tmp_path: Path,
+    demo_folder: Path,
+    local_runner: LocalRunner,
+    connect: tuple[Connect, list[tuple[str, str]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def fails(page: Any, *arguments: Any) -> None:
+        raise SignInError(SIGN_IN_FAILED)
+
+    monkeypatch.setattr(run, "sign_in", fails)
+    row = await run_row(demo_folder, local_runner, connect[0], tmp_path, mode="quick")
+    assert row.state == "finished", row.reason
+    assert [f.title for f in await findings_of(row)] == ["Signing in failed"]
 
 
 def every_value_in_the_database() -> str:
