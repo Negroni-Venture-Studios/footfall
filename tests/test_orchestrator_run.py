@@ -1517,6 +1517,41 @@ async def test_scripted_checks_that_never_end_fail_the_run_at_their_hard_limit(
     assert (await personas_of(row))["low-vision"].status == "failed"
 
 
+async def test_an_unexpected_error_in_a_stage_is_logged_by_class_and_frames_not_message(
+    tmp_path: Path,
+    app_server: AppServer,
+    connect: tuple[Connect, list[tuple[str, str]]],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    serve_two_pages(app_server)
+    runner = FakeRunner(lambda copy: f"127.0.0.1:{app_server.port}")
+    runner.fail["start_browsers"] = ZeroDivisionError("the-hush-hush-message")
+    row = await run_row(two_pages(tmp_path), runner, connect[0], tmp_path)
+    assert (row.state, row.reason) == ("failed", "ZeroDivisionError")
+    failure = next(r for r in caplog.records if "ZeroDivisionError" in r.getMessage())
+    assert "_maybe_fail" in failure.getMessage()  # a frame of the function that failed
+    assert "the-hush-hush-message" not in caplog.text
+
+
+async def test_an_unexpected_error_before_the_stages_is_logged_the_same_way(
+    tmp_path: Path,
+    app_server: AppServer,
+    connect: tuple[Connect, list[tuple[str, str]]],
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def broken_load(*arguments: Any) -> Any:
+        raise KeyError("-".join(["the", "other", "hush"]))
+
+    monkeypatch.setattr(run, "_load", broken_load)
+    runner = FakeRunner(lambda copy: f"127.0.0.1:{app_server.port}")
+    row = await run_row(two_pages(tmp_path), runner, connect[0], tmp_path)
+    assert (row.state, row.reason) == ("failed", "KeyError")
+    failure = next(r for r in caplog.records if "KeyError" in r.getMessage())
+    assert "broken_load" in failure.getMessage()
+    assert "the-other-hush" not in caplog.text
+
+
 async def test_a_charge_that_cannot_be_saved_fails_the_run(
     tmp_path: Path, app_server: AppServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:

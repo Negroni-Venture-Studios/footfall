@@ -40,6 +40,7 @@ import shutil
 import stat
 import sys
 import time
+import traceback
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
@@ -580,6 +581,7 @@ class _Run:
         error = None if work.cancelled() else work.exception()
         if error is None or cancelled.is_set():
             return Run.State.CANCELLED, CANCELLED
+        _log_failure(self.run_id, error)
         return Run.State.FAILED, _reason(error, self.password)
 
     async def stage(self, state: str) -> None:
@@ -1066,6 +1068,17 @@ def _reason(error: BaseException, password: str | None) -> str:
     return f"{message}\n\n{APP_OUTPUT}\n{tail}" if tail.strip() else message
 
 
+def _log_failure(run_id: str, error: BaseException) -> None:
+    """Log an error that failed a run: its class and the frames it passed through, never its
+    message, which can quote a page, the API's reply or what was typed."""
+    LOG.error(
+        "run %s failed with %s\n%s",
+        run_id,
+        type(error).__name__,
+        "".join(traceback.format_tb(error.__traceback__)),
+    )
+
+
 async def _ready(run: _Run, copy: str, address: str) -> None:
     app = run.manifest.app
     try:
@@ -1147,6 +1160,7 @@ async def execute(
         interrupted = error
         state, reason = Run.State.CANCELLED, CANCELLED
     except Exception as error:  # noqa: BLE001  # the run's failure, recorded below
+        _log_failure(run_id, error)
         state, reason = Run.State.FAILED, _reason(error, run.password if run else None)
     password = run.password if run else None
     try:
