@@ -67,6 +67,15 @@ def test_an_ipv4_mapped_client_address_is_the_ipv4_address(policy: Policy) -> No
     assert policy.decide(BROWSERS, "fonts.gstatic.com", 443).allowed
 
 
+def test_run_of_names_the_run_an_address_belongs_to(policy: Policy) -> None:
+    assert policy.run_of(APP) == RUN
+    assert policy.run_of(f"::ffff:{APP}") == RUN
+    assert policy.run_of("10.89.0.99") is None
+    assert policy.run_of("not an address") is None
+    policy.revoke(APP)
+    assert policy.run_of(APP) is None
+
+
 def test_revoke(policy: Policy) -> None:
     policy.revoke(APP)
     assert policy.decide(APP, "api.example.com", 443).run_id is None

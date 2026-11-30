@@ -175,9 +175,9 @@ async def live() -> AsyncIterator[Live]:
         yield value
 
 
-async def exchange(port: int, data: bytes) -> bytes:
+async def exchange(port: int, data: bytes, host: str = "127.0.0.1") -> bytes:
     """Send bytes to the proxy and return everything it sends back before it closes."""
-    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    reader, writer = await asyncio.open_connection(host, port)
     try:
         writer.write(data)
         await writer.drain()
@@ -217,13 +217,13 @@ async def tunnel(port: int, authority: str) -> AsyncIterator[Tunnel]:
             await writer.wait_closed()
 
 
-async def first_reply(port: int) -> bytes:
+async def first_reply(port: int, host: str = "127.0.0.1") -> bytes:
     """Connect, send nothing, and return what the proxy says before it closes.
 
     A connection over the caps is closed without being read, so a client that had sent a
     request might see the connection reset before it reads the reply.
     """
-    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    reader, writer = await asyncio.open_connection(host, port)
     try:
         async with asyncio.timeout(TIMEOUT):
             return await reader.read()
@@ -1161,6 +1161,130 @@ async def test_connections_in_all_are_capped() -> None:
             await writer.wait_closed()
 
 
+async def hold(port: int, count: int) -> list[asyncio.StreamWriter]:
+    """Open `count` connections that send nothing, so that the proxy holds each one."""
+    return [(await asyncio.open_connection("127.0.0.1", port))[1] for _ in range(count)]
+
+
+async def release(writers: list[asyncio.StreamWriter]) -> None:
+    for writer in writers:
+        writer.close()
+        with contextlib.suppress(OSError):
+            await writer.wait_closed()
+
+
+async def open_at_least(live: Live, count: int) -> None:
+    async with asyncio.timeout(TIMEOUT):
+        while live.proxy.connections < count:
+            await asyncio.sleep(0.01)
+
+
+async def none_open(live: Live) -> None:
+    async with asyncio.timeout(TIMEOUT):
+        while live.proxy.connections:
+            await asyncio.sleep(0.01)
+
+
+async def test_one_run_cannot_take_another_runs_connections(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO, logger="footfall.proxy.server")
+    async with running(max_per_run=3, unknown_wait=5.0) as live, second_listener(live) as other:
+        live.policy.allow(CLIENT, RUN, [ALLOWED])
+        live.policy.allow(SECOND, OTHER_RUN, [ALLOWED])
+        held = await hold(live.port, 3)
+        try:
+            await open_at_least(live, 3)
+            reply = await first_reply(live.port)
+            assert status(reply) == 503
+            assert b"too many connections" in reply
+            # The other run is not starved by it.
+            assert await exchange(other, get(f"http://{ALLOWED}/"), SECOND) == RESPONSE
+        finally:
+            await release(held)
+    refusals = [line for line in proxy_lines(caplog) if "refused (503)" in line]
+    assert len(refusals) == 1
+    fields = dict(part.split("=", 1) for part in refusals[0].split() if "=" in part)
+    assert fields["run"] == RUN
+    assert "cap of 3" in refusals[0]
+    assert "GET" not in refusals[0]
+
+
+async def test_clients_with_no_list_share_a_small_pool(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.INFO, logger="footfall.proxy.server")
+    async with running(unknown_pool=2, max_per_run=1, unknown_wait=5.0) as live:
+        async with second_listener(live) as other:
+            first = await hold(live.port, 1)
+            second = [(await asyncio.open_connection(SECOND, other))[1]]
+            try:
+                await open_at_least(live, 2)
+                # Two addresses, neither with a list, and the pool of 2 is full.
+                assert status(await first_reply(live.port)) == 503
+                assert status(await first_reply(other, SECOND)) == 503
+            finally:
+                await release(first + second)
+            await none_open(live)
+        # A run's own client is counted against its run, not the pool.
+        live.policy.allow(CLIENT, RUN, [ALLOWED])
+        assert await exchange(live.port, get(f"http://{ALLOWED}/")) == RESPONSE
+    refusals = [line for line in proxy_lines(caplog) if "refused (503)" in line]
+    assert refusals
+    assert all(
+        "run=-" in line and "no allow list" in line and "cap of 2" in line for line in refusals
+    )
+
+
+async def test_a_connection_gives_its_place_back_however_it_ends() -> None:
+    async with running(max_per_run=1, unknown_pool=1, unknown_wait=0.05) as live:
+        live.policy.allow(CLIENT, RUN, [ALLOWED])
+
+        async def served() -> None:
+            await none_open(live)
+            assert await exchange(live.port, get(f"http://{ALLOWED}/")) == RESPONSE
+
+        for _ in range(3):  # a client that leaves without sending anything
+            (writer,) = await hold(live.port, 1)
+            await open_at_least(live, 1)
+            await release([writer])
+            await served()
+        for _ in range(3):  # a connection refused after it took its place
+            assert status(await exchange(live.port, get("http://evil.example.com/"))) == 403
+            await served()
+        for _ in range(3):  # a connection the proxy closes, for being bad
+            assert status(await exchange(live.port, b"NOT HTTP\r\n\r\n")) == 400
+            await served()
+        for _ in range(3):  # a connection cancelled as its client's list is revoked
+            (writer,) = await hold(live.port, 1)
+            await open_at_least(live, 1)
+            assert live.proxy.drop(CLIENT) == 1
+            await none_open(live)
+            await release([writer])
+            await served()
+
+
+async def test_a_place_in_the_pool_is_given_back_to_the_pool() -> None:
+    """A connection placed with the clients that had no list, whose client then got one, must
+    give its place back to the pool and not take another from its run."""
+    async with running(max_per_run=1, unknown_pool=1, unknown_wait=5.0) as live:
+        (writer,) = await hold(live.port, 1)
+        try:
+            await open_at_least(live, 1)
+            live.policy.allow(CLIENT, RUN, [ALLOWED])
+            # Now known, the client has the run's one place; the pool's holder does not use it.
+            assert await exchange(live.port, get(f"http://{ALLOWED}/")) == RESPONSE
+        finally:
+            await release([writer])
+        await none_open(live)
+        # The pool is free again: with no list, the client may hold its one place there.
+        live.policy.revoke(CLIENT)
+        (writer,) = await hold(live.port, 1)
+        try:
+            await open_at_least(live, 1)
+            assert status(await first_reply(live.port)) == 503
+        finally:
+            await release([writer])
+
+
 @pytest.mark.parametrize(
     "settings",
     [
@@ -1169,6 +1293,8 @@ async def test_connections_in_all_are_capped() -> None:
         {"unknown_poll": 0},
         {"max_connections": 0},
         {"max_per_client": 0},
+        {"max_per_run": 0},
+        {"unknown_pool": 0},
         {"port": -1},
         {"port": 65536},
         {"max_lookups_per_client": 0},

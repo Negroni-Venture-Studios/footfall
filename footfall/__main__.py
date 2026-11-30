@@ -28,6 +28,7 @@ Settings come from the environment:
 | `FOOTFALL_RUN_COST_CEILING_USD` | `12` |
 | `FOOTFALL_DATABASE` | `/var/lib/footfall/footfall.sqlite3` |
 | `FOOTFALL_RESULTS` | `/var/lib/footfall/results` |
+| `FOOTFALL_PROXY_CONNECTIONS_PER_RUN` | `256` |
 
 `FOOTFALL_RUNTIME=runc` starts containers without gVisor, for development on a machine that
 lacks it, and every command then prints a warning. `FOOTFALL_DISK_BUDGET_MIB` is the most
@@ -38,10 +39,12 @@ whether or not its caller is still there. `FOOTFALL_RUN_COST_CEILING_USD`, which
 dollars from 0.01 to 1000: once its personas together reach it, none starts another turn. The
 tested repository cannot raise it. `FOOTFALL_DATABASE` is the run database, which `footfall test`
 opens and migrates, and `FOOTFALL_RESULTS` the folder each run's screenshots and exports are
-written to, before `--out` gets its copy. `FOOTFALL_RUNS` must belong to root and be writable
-by root alone, as must every folder above it, or the runner will not start. The runner sees
-the folders above it only as its own container shows them, so on the host, where Docker finds
-the folder, each folder above it must be root's alone too.
+written to, before `--out` gets its copy. `FOOTFALL_PROXY_CONNECTIONS_PER_RUN` is the most
+connections one run may hold open through the egress proxy at once; the proxy refuses the
+next with a 503, so that one run cannot starve the others. `FOOTFALL_RUNS` must belong to root
+and be writable by root alone, as must every folder above it, or the runner will not start.
+The runner sees the folders above it only as its own container shows them, so on the host,
+where Docker finds the folder, each folder above it must be root's alone too.
 """
 
 import argparse
@@ -90,6 +93,7 @@ _CONTAINER_NAME: Final = re.compile(r"[a-z0-9][a-z0-9.-]{0,62}")
 _MIB: Final = 1024**2
 _MOST_MIB: Final = 16 * 1024**2  # 16 TiB, far beyond any disk a run could have
 _MOST_MINUTES: Final = 7 * 24 * 60  # a week, far beyond any run's own limits
+_MOST_CONNECTIONS: Final = 65_536  # far beyond the proxy's own limit on all runs together
 _MOST_DOLLARS: Final = 1000  # far beyond the default personas' worst case, $12
 _DOLLARS: Final = re.compile(r"[0-9]{1,4}(\.[0-9]{1,2})?")
 _LOG_TAIL_CAP: Final = 20_000
@@ -115,6 +119,7 @@ _DEFAULTS: Final = {
     "FOOTFALL_RUN_LIFETIME_MINUTES": "90",
     # The design's worst case for a run of the default personas: twelve at $1 each.
     "FOOTFALL_RUN_COST_CEILING_USD": "12",
+    "FOOTFALL_PROXY_CONNECTIONS_PER_RUN": "256",
 }
 
 
@@ -147,6 +152,7 @@ class Settings:
     disk_budget: int  # bytes
     run_lifetime: int  # seconds
     run_cost_ceiling: float  # dollars, for every model call of a footfall test run
+    proxy_connections_per_run: int  # open at once, through the egress proxy
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> "Settings":
@@ -197,6 +203,9 @@ class Settings:
                 ),
                 "FOOTFALL_RUN_COST_CEILING_USD",
             ),
+            proxy_connections_per_run=whole(
+                "FOOTFALL_PROXY_CONNECTIONS_PER_RUN", "connections", _MOST_CONNECTIONS
+            ),
         )
 
 
@@ -238,7 +247,7 @@ async def run_proxy(settings: Settings, *, port: int = PROXY_PORT, allowed_uid: 
     socket, its address on each run's network, and it listens there on `port` for that run.
     The control socket answers only `allowed_uid`, root, which is the runner's user.
     """
-    proxy = ProxyServer(Policy(), port=port)
+    proxy = ProxyServer(Policy(), port=port, max_per_run=settings.proxy_connections_per_run)
     try:
         await serve_control(proxy, settings.proxy_control, allowed_uid=allowed_uid)
     finally:

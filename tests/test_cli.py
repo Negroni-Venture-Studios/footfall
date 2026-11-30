@@ -22,6 +22,8 @@ from footfall.actions import MaskError
 from footfall.manifest import ManifestError
 from footfall.orchestrator.run import DatabaseOpenError, NotReadyError
 from footfall.proxy.control import ProxyControlClient
+from footfall.proxy.policy import Policy
+from footfall.proxy.server import ProxyServer
 from footfall.runner.client import RunnerClient
 from footfall.runner.service import RunnerError, RunnerService
 from footfall.tester.loop import Budget
@@ -79,6 +81,7 @@ def test_settings_have_the_documented_defaults() -> None:
         disk_budget=8 * 1024**3,
         run_lifetime=90 * 60,
         run_cost_ceiling=12.0,
+        proxy_connections_per_run=256,
     )
 
 
@@ -95,6 +98,7 @@ def test_settings_come_from_the_environment() -> None:
             "FOOTFALL_DISK_BUDGET_MIB": "96",
             "FOOTFALL_RUN_LIFETIME_MINUTES": "45",
             "FOOTFALL_RUN_COST_CEILING_USD": "7.50",
+            "FOOTFALL_PROXY_CONNECTIONS_PER_RUN": "40",
         }
     )
     assert settings == Settings(
@@ -108,6 +112,7 @@ def test_settings_come_from_the_environment() -> None:
         disk_budget=96 * 1024**2,
         run_lifetime=45 * 60,
         run_cost_ceiling=7.5,
+        proxy_connections_per_run=40,
     )
 
 
@@ -136,6 +141,12 @@ def test_settings_come_from_the_environment() -> None:
         ("FOOTFALL_RUN_COST_CEILING_USD", "\uff11\uff12"),  # full-width digits
         ("FOOTFALL_RUN_COST_CEILING_USD", ""),
         ("FOOTFALL_RUN_COST_CEILING_USD", "$12"),
+        ("FOOTFALL_PROXY_CONNECTIONS_PER_RUN", "0"),
+        ("FOOTFALL_PROXY_CONNECTIONS_PER_RUN", "-3"),
+        ("FOOTFALL_PROXY_CONNECTIONS_PER_RUN", "2.5"),
+        ("FOOTFALL_PROXY_CONNECTIONS_PER_RUN", "many"),
+        ("FOOTFALL_PROXY_CONNECTIONS_PER_RUN", ""),
+        ("FOOTFALL_PROXY_CONNECTIONS_PER_RUN", "99999999999"),
     ],
 )
 def test_bad_settings_are_refused(
@@ -675,6 +686,25 @@ async def test_the_runner_socket_is_for_the_runner_and_its_group(
         "python3.13": "footfall-python3.13:dev",
         "node26": "footfall-node26:dev",
     }
+
+
+async def test_the_proxy_takes_its_cap_per_run_from_the_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    made: list[dict[str, Any]] = []
+    real = ProxyServer
+
+    def proxy(policy: Policy, **options: Any) -> ProxyServer:
+        made.append(options)
+        return real(policy, **options)
+
+    async def serve_control(*args: Any, **options: Any) -> None:
+        return None
+
+    monkeypatch.setattr(cli, "ProxyServer", proxy)
+    monkeypatch.setattr(cli, "serve_control", serve_control)
+    await cli.run_proxy(Settings.from_env({"FOOTFALL_PROXY_CONNECTIONS_PER_RUN": "37"}))
+    assert [options["max_per_run"] for options in made] == [37]
 
 
 async def refused(port: int) -> bool:

@@ -108,6 +108,17 @@ class Policy:
             held = self._lists.pop(key, None)
         return None if held is None else held[0]
 
+    def run_of(self, ip: str) -> str | None:
+        """The run whose allow list an address holds, or None for an address with none or one
+        that is not an address."""
+        try:
+            key = canonical_address(ip)
+        except ValueError:
+            return None
+        with self._lock:
+            entry = self._lists.get(key)
+        return None if entry is None else entry[0]
+
     def runs(self) -> set[str]:
         """The runs that hold an allow list."""
         with self._lock:
