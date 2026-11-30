@@ -1577,6 +1577,25 @@ async def test_a_charge_that_cannot_be_saved_fails_the_run(
     assert runner.ops()[-1] == "stop"
 
 
+async def test_a_stop_that_fails_on_a_failing_run_is_logged_by_class_alone(
+    tmp_path: Path,
+    app_server: AppServer,
+    connect: tuple[Connect, list[tuple[str, str]]],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    serve_two_pages(app_server)
+    runner = FakeRunner(lambda copy: f"127.0.0.1:{app_server.port}")
+    runner.fail["prepare"] = RunnerError("prepare went wrong")
+    runner.fail["stop"] = RunnerError("could not stop " + "/the/path/the/seed/named")
+    row = await run_row(two_pages(tmp_path), runner, connect[0], tmp_path)
+    assert (row.state, row.reason) == ("failed", "prepare went wrong")  # the first error
+    (logged,) = [r for r in caplog.records if "could not stop run" in r.getMessage()]
+    assert logged.getMessage() == f"could not stop run {row.id} (RunnerError)"
+    assert logged.exc_info is None
+    assert "the/seed/named" not in caplog.text
+    assert "Traceback" not in caplog.text
+
+
 class Interrupt(BaseException):
     """What KeyboardInterrupt and SystemExit are to `except Exception`: not caught by it. A
     stand-in, since a real KeyboardInterrupt would stop the test run itself."""

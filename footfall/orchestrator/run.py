@@ -1202,10 +1202,12 @@ async def _finish(runner: Runner, run_id: str, workspace: Path, *, quiet: bool) 
     when the run is ending on another error, which is then the one recorded."""
     try:
         await runner.stop(run_id)
-    except Exception:
+    except Exception as error:
         if not quiet:
             raise
-        LOG.exception("could not stop run %s", run_id)
+        # The class alone: the runner's message can quote a path the seed named, which a
+        # password cut by a character that shows nothing can ride on.
+        LOG.error("could not stop run %s (%s)", run_id, type(error).__name__)
     finally:
         await asyncio.to_thread(shutil.rmtree, workspace, ignore_errors=True)
 
