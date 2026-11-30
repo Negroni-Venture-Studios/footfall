@@ -33,7 +33,7 @@ from typing import Any
 
 import pytest
 from asgiref.sync import sync_to_async
-from django.db import DatabaseError, connection, connections
+from django.db import DatabaseError, connection
 from playwright.async_api import Browser, async_playwright
 
 from footfall import workspace
@@ -113,22 +113,16 @@ CONSOLE_ERRORS = "The page logged errors to the console"
 
 @pytest.fixture(autouse=True)
 async def rows(
-    database: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    async_database: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> AsyncIterator[Path]:
     """The test's own run database, and its own folder for each run's results.
 
-    The async ORM works in one thread of its own, which may still hold a connection to an
-    earlier test's database, so that connection is closed before the test and after it.
     `test_folder` finds the database through FOOTFALL_DATABASE, and the results folder in
     `run.RESULTS`.
     """
-    await sync_to_async(connections.close_all)()
-    monkeypatch.setenv("FOOTFALL_DATABASE", str(database))
+    monkeypatch.setenv("FOOTFALL_DATABASE", str(async_database))
     monkeypatch.setattr(run, "RESULTS", tmp_path / "results")
-    try:
-        yield database
-    finally:
-        await sync_to_async(connections.close_all)()
+    yield async_database
 
 
 # ---------------------------------------------------------------- fakes

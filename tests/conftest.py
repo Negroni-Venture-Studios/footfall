@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from asgiref.sync import sync_to_async
 from playwright.async_api import Browser, async_playwright
 
 # Before footfall.db is imported: the run database's settings read this when they load, and no
@@ -203,3 +204,19 @@ def database(tmp_path: Path) -> Iterator[Path]:
         connections.close_all()
         # A stray ORM call after this test must not reconnect to this test's file.
         connections["default"].settings_dict["NAME"] = str(UNUSED_DATABASE)
+
+
+@pytest.fixture
+async def async_database(database: Path) -> AsyncIterator[Path]:
+    """`database`, for a test that uses the async ORM.
+
+    The async ORM runs every query in one long-lived thread of asgiref's, which keeps its
+    connection to whichever database file it first opened. A test that does not close it
+    would read an earlier test's file. So that connection is closed before the test, which
+    opens the test's own file, and after it.
+    """
+    await sync_to_async(connections.close_all)()
+    try:
+        yield database
+    finally:
+        await sync_to_async(connections.close_all)()
