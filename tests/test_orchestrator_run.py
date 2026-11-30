@@ -1577,6 +1577,57 @@ async def test_a_charge_that_cannot_be_saved_fails_the_run(
     assert runner.ops()[-1] == "stop"
 
 
+async def test_a_run_that_lost_a_row_makes_no_merge_call(
+    tmp_path: Path, app_server: AppServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A row lost before the merge fails the run at the stage boundary, before a paid call."""
+    serve_two_pages(app_server)
+    connect_browser = without_a_browser(monkeypatch)
+
+    async def spends(**options: Any) -> Any:
+        options["spend"].add(options["persona"].id, 0.5, "model-x", Usage(1, 1, 0, 0))
+        return PersonaReport(
+            persona=options["persona"].id,
+            device=options["device"].name,
+            status="finished",
+            reason="the tester called finish",
+            score=5,
+            goal_reached="yes",
+            summary="Done.",
+            findings=[
+                Finding(
+                    title="A button does nothing",
+                    severity="minor",
+                    page="/",
+                    steps=("Tap it",),
+                    expected="It works",
+                    actual="Nothing happens",
+                    screenshots=(),
+                    source=options["persona"].id,
+                    device=options["device"].name,
+                )
+            ],
+            actions=0,
+            cost_usd=0.5,
+            seconds=1.0,
+        )
+
+    def unsaved(*arguments: Any) -> None:
+        raise DatabaseError("database disk image is malformed")
+
+    merger = OneGroup()
+    monkeypatch.setattr(run, "run_persona", spends)
+    monkeypatch.setattr(run, "_save_charge", unsaved)
+    runner = FakeRunner(lambda copy: f"127.0.0.1:{app_server.port}")
+    row = await run_row(two_pages(tmp_path), runner, connect_browser, tmp_path, merger=merger)
+    assert (row.state, row.reason) == (
+        "failed",
+        "a row of the run could not be saved (DatabaseError)",
+    )
+    assert merger.prompts == []
+    assert row.merge_status == "not run"
+
+
 async def test_existing_results_are_never_overwritten(
     tmp_path: Path, connect: tuple[Connect, list[tuple[str, str]]]
 ) -> None:

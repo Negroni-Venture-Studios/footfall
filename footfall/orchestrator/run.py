@@ -322,20 +322,20 @@ class _Saver:
         self._task = asyncio.create_task(self._save())
 
     def put(self, save: Callable[[], object]) -> None:
-        self._check()
+        self.check()
         self._queue.put_nowait(save)
 
     async def drain(self) -> None:
         """Wait until every row handed over is saved. Raises SaveError if one was not."""
         await self._queue.join()
-        self._check()
+        self.check()
 
     async def close(self) -> None:
         self._task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await self._task
 
-    def _check(self) -> None:
+    def check(self) -> None:
         if self._failed is not None:
             why = type(self._failed).__name__
             raise SaveError(f"a row of the run could not be saved ({why})")
@@ -585,6 +585,8 @@ class _Run:
         return Run.State.FAILED, _reason(error, self.password)
 
     async def stage(self, state: str) -> None:
+        # A run that has lost a row fails here, before its next stage and what that costs.
+        await self.saver.drain()
         self.row.state = state
         await self.row.asave(update_fields=["state"])
 
