@@ -28,7 +28,7 @@ from footfall.orchestrator.run import Runner
 from footfall.orchestrator.settings import Limits
 from footfall.runs.models import Run
 
-__all__ = ["Queue", "QueueFull", "recover", "sweep"]
+__all__ = ["RESTARTED", "Queue", "QueueFull", "recover", "sweep"]
 
 LOG = logging.getLogger(__name__)
 
@@ -111,7 +111,7 @@ class Queue:
     async def _run(self, run_id: str, slots: int) -> None:
         try:
             await self._start(run_id)
-        except Exception as error:
+        except Exception as error:  # noqa: BLE001  # any kind, logged by class only
             # `start` records its own failures. If one escapes, the queue carries on, and
             # its message, which may quote anything, stays out of the log.
             LOG.error("a run's start raised %s", type(error).__name__)
@@ -155,7 +155,7 @@ async def recover(queue: Queue, runner: Runner) -> None:
     for run_id in await sync_to_async(_fail_in_progress)():
         try:
             await runner.stop(run_id)
-        except Exception as error:
+        except Exception as error:  # noqa: BLE001  # any kind, logged by class only
             LOG.warning(
                 "could not stop a run left over from before the restart: %s", type(error).__name__
             )

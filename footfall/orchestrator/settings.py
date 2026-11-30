@@ -37,11 +37,11 @@ def load_limits(environ: Mapping[str, str]) -> Limits:
     def whole(name: str, default: int) -> int:
         value = environ[name] if name in environ else str(default)
         if not _WHOLE.fullmatch(value) or int(value) < 1:
-            raise LimitsError(f"{name} must be a whole number of at least 1, not {value!r}")
+            raise LimitsError(f"{name} must be a whole number from 1 to 999999999, not {value!r}")
         return int(value)
 
     name = "FOOTFALL_DAILY_SPEND_USD"
-    text = environ[name] if name in environ else "50"
+    text = environ.get(name, "50")
     ceiling = float(text) if _DOLLARS.fullmatch(text) else math.nan
     if not math.isfinite(ceiling) or ceiling <= 0:
         raise LimitsError(f"{name} must be a number of dollars above 0, such as 50, not {text!r}")

@@ -2,16 +2,16 @@
 
 import asyncio
 import logging
-import os
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from asgiref.sync import sync_to_async
 
 from footfall.orchestrator.queue import Queue, QueueFull, recover, sweep
 from footfall.orchestrator.settings import Limits, load_limits
-from footfall.runs.models import Run
+from footfall.runs.models import Charge, Finding, FindingGroup, Run, RunPersona, Step
 
 LIMITS = Limits(
     personas_per_run=12,
@@ -236,7 +236,7 @@ def test_the_limits_are_read_from_the_environment() -> None:
 
 
 def test_a_limit_that_is_not_a_whole_number_stops_the_service() -> None:
-    with pytest.raises(ValueError, match="FOOTFALL_MAX_PERSONAS_AT_ONCE.*1.5"):
+    with pytest.raises(ValueError, match=r"FOOTFALL_MAX_PERSONAS_AT_ONCE.*1\.5"):
         load_limits({"FOOTFALL_MAX_PERSONAS_AT_ONCE": "1.5"})
 
 
@@ -263,7 +263,7 @@ def test_a_day_ceiling_that_is_not_a_finite_positive_number_is_refused(value: st
 
 def test_a_persona_limit_above_the_number_that_may_run_at_once_is_refused() -> None:
     with pytest.raises(
-        ValueError, match="FOOTFALL_MAX_PERSONAS_PER_RUN.*FOOTFALL_MAX_PERSONAS_AT_ONCE"
+        ValueError, match=r"FOOTFALL_MAX_PERSONAS_PER_RUN.*FOOTFALL_MAX_PERSONAS_AT_ONCE"
     ):
         load_limits({"FOOTFALL_MAX_PERSONAS_PER_RUN": "13"})
 
@@ -301,18 +301,28 @@ class FakeRunner:
         raise AssertionError
 
 
+class _RecordingQueue(Queue):
+    """A queue that notes each submit it accepts."""
+
+    def __init__(
+        self,
+        limits: Limits,
+        start: Callable[[str], Awaitable[None]],
+        submitted: list[tuple[str, int]],
+    ) -> None:
+        super().__init__(limits, start)
+        self._submitted = submitted
+
+    def submit(self, run_id: str, slots: int) -> int:
+        place = super().submit(run_id, slots)
+        self._submitted.append((run_id, slots))
+        return place
+
+
 class Recorder:
     def __init__(self, limits: Limits = LIMITS) -> None:
-        self.queue = Queue(limits, self._start)
         self.submitted: list[tuple[str, int]] = []
-        real = self.queue.submit
-
-        def submit(run_id: str, slots: int) -> int:
-            place = real(run_id, slots)
-            self.submitted.append((run_id, slots))
-            return place
-
-        self.queue.submit = submit  # type: ignore[method-assign]
+        self.queue = _RecordingQueue(limits, self._start, self.submitted)
 
     async def _start(self, run_id: str) -> None:
         raise AssertionError
@@ -336,8 +346,6 @@ def _row(n: int, state: str, mode: str = "full", personas: int = 2, **fields: ob
 async def test_runs_left_running_are_failed_and_stopped_and_queued_runs_keep_their_places(
     async_database: Path,
 ) -> None:
-    from asgiref.sync import sync_to_async
-
     await sync_to_async(_row)(0, "running")
     await sync_to_async(_row)(1, "queued", personas=3)
     runner = FakeRunner()
@@ -355,8 +363,6 @@ async def test_runs_left_running_are_failed_and_stopped_and_queued_runs_keep_the
 async def test_every_stage_of_a_run_in_progress_is_failed_and_stopped(
     async_database: Path,
 ) -> None:
-    from asgiref.sync import sync_to_async
-
     for n, state in enumerate(["preparing", "checking", "running", "merging"]):
         await sync_to_async(_row)(n, state)
     await sync_to_async(_row)(4, "finished")
@@ -370,8 +376,6 @@ async def test_every_stage_of_a_run_in_progress_is_failed_and_stopped(
 async def test_queued_runs_are_submitted_in_the_order_they_were_made_with_their_slots(
     async_database: Path,
 ) -> None:
-    from asgiref.sync import sync_to_async
-
     early = NOW - timedelta(hours=3)
     for n, (mode, personas, hours) in enumerate([("full", 4, 1), ("quick", 4, 2), ("full", 2, 3)]):
         await sync_to_async(_row)(n, "queued", mode, personas)
@@ -385,8 +389,6 @@ async def test_queued_runs_are_submitted_in_the_order_they_were_made_with_their_
 async def test_a_queued_run_that_no_longer_fits_is_failed_and_the_rest_are_submitted(
     async_database: Path,
 ) -> None:
-    from asgiref.sync import sync_to_async
-
     await sync_to_async(_row)(0, "queued", personas=6)  # Over the lowered limit of 5.
     await sync_to_async(_row)(1, "queued", personas=2)
     await Run.objects.filter(id=_id(0)).aupdate(created_at=NOW - timedelta(hours=2))
@@ -401,8 +403,6 @@ async def test_a_queued_run_that_no_longer_fits_is_failed_and_the_rest_are_submi
 
 
 async def test_a_queued_run_past_the_queue_limit_is_failed(async_database: Path) -> None:
-    from asgiref.sync import sync_to_async
-
     for n in range(3):
         await sync_to_async(_row)(n, "queued", personas=1)
         await Run.objects.filter(id=_id(n)).aupdate(created_at=NOW - timedelta(hours=3 - n))
@@ -417,8 +417,6 @@ async def test_a_queued_run_past_the_queue_limit_is_failed(async_database: Path)
 async def test_a_failure_to_stop_one_run_does_not_stop_recovery_of_the_others(
     async_database: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    from asgiref.sync import sync_to_async
-
     await sync_to_async(_row)(0, "running")
     await sync_to_async(_row)(1, "checking")
     await sync_to_async(_row)(2, "queued", personas=1)
@@ -446,8 +444,6 @@ def _results(base: Path, n: int) -> Path:
 async def test_the_sweep_deletes_old_runs_and_their_folders_and_keeps_new_ones(
     async_database: Path, tmp_path: Path
 ) -> None:
-    from asgiref.sync import sync_to_async
-
     results = tmp_path / "results"
     await sync_to_async(_row)(0, "finished", finished_at=NOW - timedelta(days=15))
     await sync_to_async(_row)(1, "finished", finished_at=NOW - timedelta(days=13))
@@ -462,8 +458,6 @@ async def test_the_sweep_deletes_old_runs_and_their_folders_and_keeps_new_ones(
 async def test_the_sweep_takes_failed_and_cancelled_runs_but_never_one_in_progress_or_undated(
     async_database: Path, tmp_path: Path
 ) -> None:
-    from asgiref.sync import sync_to_async
-
     long_ago = NOW - timedelta(days=90)
     await sync_to_async(_row)(0, "failed", finished_at=long_ago)
     await sync_to_async(_row)(1, "cancelled", finished_at=long_ago)
@@ -477,34 +471,73 @@ async def test_the_sweep_takes_failed_and_cancelled_runs_but_never_one_in_progre
 async def test_the_sweep_cuts_off_at_exactly_the_retention_period(
     async_database: Path, tmp_path: Path
 ) -> None:
-    from asgiref.sync import sync_to_async
-
     await sync_to_async(_row)(0, "finished", finished_at=NOW - timedelta(days=14, seconds=1))
     await sync_to_async(_row)(1, "finished", finished_at=NOW - timedelta(days=14))
     assert await sweep(14, tmp_path, NOW) == 1
     assert [r.id async for r in Run.objects.all()] == [_id(1)]
 
 
-async def test_the_sweep_deletes_the_rows_below_a_run_and_a_missing_folder_is_fine(
+def _children(run: Run) -> None:
+    persona = RunPersona.objects.create(run=run, persona="low-vision", device="phone")
+    Step.objects.create(
+        persona=persona,
+        number=1,
+        tool="click",
+        input={},
+        path_before="/",
+        path_after="/",
+        screenshot_before="a.png",
+    )
+    group = FindingGroup.objects.create(run=run, title="t", kind="bug", severity="high")
+    Finding.objects.create(
+        run=run,
+        source="s",
+        device="phone",
+        title="t",
+        severity="high",
+        page="/",
+        group=group,
+        order=1,
+    )
+    Charge.objects.create(
+        run=run,
+        spender="s",
+        model="m",
+        usd=1,
+        input_tokens=1,
+        output_tokens=1,
+        cache_read_tokens=0,
+        cache_write_tokens=0,
+        at=NOW,
+    )
+
+
+CHILD_MODELS = (RunPersona, Step, FindingGroup, Finding, Charge)
+
+
+async def test_the_sweep_takes_everything_below_a_run_and_a_missing_folder_is_fine(
     async_database: Path, tmp_path: Path
 ) -> None:
-    from asgiref.sync import sync_to_async
-
-    await sync_to_async(_row)(0, "finished", finished_at=NOW - timedelta(days=20))
+    old = await sync_to_async(_row)(0, "finished", finished_at=NOW - timedelta(days=20))
+    new = await sync_to_async(_row)(1, "finished", finished_at=NOW - timedelta(days=2))
+    await sync_to_async(_children)(old)
+    await sync_to_async(_children)(new)
     assert await sweep(14, tmp_path / "never-made", NOW) == 1
+    for model in CHILD_MODELS:
+        assert await model.objects.acount() == 1, model
+    assert await RunPersona.objects.filter(run_id=_id(1)).aexists()
+    assert await Charge.objects.filter(run_id=_id(1)).aexists()
 
 
 async def test_the_sweep_never_follows_a_link_out_of_the_results_folder(
     async_database: Path, tmp_path: Path
 ) -> None:
-    from asgiref.sync import sync_to_async
-
     results = tmp_path / "results"
     results.mkdir()
     outside = tmp_path / "elsewhere"
     outside.mkdir()
     (outside / "keep.txt").write_text("keep")
-    os.symlink(outside, results / _id(0))
+    (results / _id(0)).symlink_to(outside)
     await sync_to_async(_row)(0, "finished", finished_at=NOW - timedelta(days=20))
     assert await sweep(14, results, NOW) == 1
     assert (outside / "keep.txt").read_text() == "keep"
@@ -514,8 +547,6 @@ async def test_the_sweep_never_follows_a_link_out_of_the_results_folder(
 async def test_the_sweep_leaves_a_folder_whose_name_is_not_a_run_id(
     async_database: Path, tmp_path: Path
 ) -> None:
-    from asgiref.sync import sync_to_async
-
     results = tmp_path / "results"
     results.mkdir()
     (results / "notes").mkdir()
@@ -533,8 +564,6 @@ async def test_a_results_folder_that_cannot_be_deleted_keeps_its_run_for_the_nex
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     import shutil
-
-    from asgiref.sync import sync_to_async
 
     results = tmp_path / "results"
     _results(results, 0)
