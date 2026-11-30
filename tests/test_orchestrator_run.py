@@ -2874,6 +2874,9 @@ async def test_a_link_in_place_of_a_tracked_folder_is_never_followed(
     row = await Run.objects.aget()
     assert row.state == "failed"
     assert "keys" in row.reason
+    # Its personas never started, so they fail with it, as `execute` fails them.
+    records = [p async for p in RunPersona.objects.filter(run=row)]
+    assert [(p.status, p.reason) for p in records] == [("failed", run.FAILED_FIRST)]
 
 
 async def test_a_crafted_index_cannot_reach_through_a_link(

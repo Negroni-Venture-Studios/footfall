@@ -1612,6 +1612,7 @@ async def test_folder(
             row.state, row.reason = Run.State.FAILED, _reason(error, None)
             row.finished_at = timezone.now()
             await row.asave(update_fields=["state", "reason", "finished_at"])
+            await _end_personas(row, FAILED_FIRST)
             raise
         await execute(
             row.id,
