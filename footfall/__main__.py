@@ -26,6 +26,8 @@ Settings come from the environment:
 | `FOOTFALL_DISK_BUDGET_MIB` | `8192` |
 | `FOOTFALL_RUN_LIFETIME_MINUTES` | `90` |
 | `FOOTFALL_RUN_COST_CEILING_USD` | `12` |
+| `FOOTFALL_DATABASE` | `/var/lib/footfall/footfall.sqlite3` |
+| `FOOTFALL_RESULTS` | `/var/lib/footfall/results` |
 
 `FOOTFALL_RUNTIME=runc` starts containers without gVisor, for development on a machine that
 lacks it, and every command then prints a warning. `FOOTFALL_DISK_BUDGET_MIB` is the most
@@ -34,7 +36,9 @@ disk, in MiB, that the runner lets one run use, counting every copy of its app.
 whether or not its caller is still there. `FOOTFALL_RUN_COST_CEILING_USD`, which
 `--cost-ceiling` overrides, is the most a `footfall test` run may spend on model calls, in
 dollars from 0.01 to 1000: once its personas together reach it, none starts another turn. The
-tested repository cannot raise it. `FOOTFALL_RUNS` must belong to root and be writable
+tested repository cannot raise it. `FOOTFALL_DATABASE` is the run database, which `footfall test`
+opens and migrates, and `FOOTFALL_RESULTS` the folder each run's screenshots and exports are
+written to, before `--out` gets its copy. `FOOTFALL_RUNS` must belong to root and be writable
 by root alone, as must every folder above it, or the runner will not start. The runner sees
 the folders above it only as its own container shows them, so on the host, where Docker finds
 the folder, each folder above it must be root's alone too.
@@ -51,6 +55,8 @@ from collections.abc import Coroutine, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, TextIO
+
+from django.db import Error as DatabaseError
 
 from footfall.actions import MaskError, no_legacy_commands
 from footfall.browsers import BrowserConnectError
@@ -329,6 +335,13 @@ def _test(args: argparse.Namespace, settings: Settings) -> int:
         if error.log_tail:
             tail = _inert_tail(strip_invisible(clean_text(error.log_tail, _LOG_TAIL_CAP)))
             print(f"The app's last output:\n{tail}", file=sys.stderr)
+        return 1
+    except DatabaseError as error:
+        # The class alone: the database's message can quote a path.
+        say(
+            "could not open the run database, which FOOTFALL_DATABASE names "
+            f"({type(error).__name__})"
+        )
         return 1
     except (
         ManifestError,

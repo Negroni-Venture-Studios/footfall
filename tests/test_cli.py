@@ -14,6 +14,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 import pytest
+from django.db import OperationalError
 
 import footfall.__main__ as cli
 from footfall.__main__ import ALL_FILES_WARNING, RUNC_WARNING, Settings, main
@@ -339,6 +340,30 @@ def test_a_run_that_cannot_go_ahead_says_why(
     if isinstance(error, ManifestError):  # a line for each problem, as written
         assert len(lines) == 1 + len(error.problems)
         assert lines[1] == "  - app.port: is required"
+
+
+def test_a_run_database_that_cannot_be_opened_is_one_line_naming_the_variable(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Outside the stack the database may be unopenable. The command says so in one line,
+    with the class of the cause and no traceback, and not the message, which can quote a
+    path."""
+    error = OperationalError("unable to open " + "/var/lib/footfall/hidden.sqlite3")
+    monkeypatch.setattr(cli, "test_folder", Recorder(error=error))
+    assert main(["test", "app", "--model", "fake:s.json"]) == 1
+    printed = capsys.readouterr().err
+    assert printed.splitlines() == [
+        "footfall test: could not open the run database, which FOOTFALL_DATABASE names "
+        "(OperationalError)"
+    ]
+    assert "hidden.sqlite3" not in printed
+    assert "Traceback" not in printed
+
+
+def test_the_docstring_lists_the_database_and_results_settings() -> None:
+    doc = cli.__doc__ or ""
+    assert "| `FOOTFALL_DATABASE` | `/var/lib/footfall/footfall.sqlite3` |" in doc
+    assert "| `FOOTFALL_RESULTS` | `/var/lib/footfall/results` |" in doc
 
 
 # Unicode's default-ignorable code points (DerivedCoreProperties.txt), which a comparison

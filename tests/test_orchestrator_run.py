@@ -33,7 +33,7 @@ from typing import Any
 
 import pytest
 from asgiref.sync import sync_to_async
-from django.db import DatabaseError, connection
+from django.db import DatabaseError, OperationalError, connection
 from playwright.async_api import Browser, async_playwright
 from playwright.async_api import Error as PlaywrightError
 
@@ -1628,6 +1628,18 @@ async def test_a_charge_that_cannot_be_saved_fails_the_run(
         "a row of the run could not be saved (DatabaseError)",
     )
     assert runner.ops()[-1] == "stop"
+
+
+async def test_footfall_test_raises_the_databases_own_error_when_it_cannot_be_opened(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, connect: tuple[Connect, list[tuple[str, str]]]
+) -> None:
+    """`__main__` catches this one, so the test names what it is."""
+    monkeypatch.setenv("FOOTFALL_DATABASE", str(tmp_path / "no-such-folder" / "run.sqlite3"))
+    runner = FakeRunner(lambda copy: "127.0.0.1:9")
+    with pytest.raises(OperationalError):
+        await run_folder(two_pages(tmp_path), runner, connect[0], tmp_path)
+    assert runner.calls == []
+    assert list((tmp_path / "out").iterdir()) == []  # no folder left to block a later run
 
 
 async def test_a_stop_that_fails_on_a_failing_run_is_logged_by_class_alone(
