@@ -1,0 +1,553 @@
+"""The queue's order and limits, recovery after a restart, and the retention sweep."""
+
+import asyncio
+import logging
+import os
+from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from footfall.orchestrator.queue import Queue, QueueFull, recover, sweep
+from footfall.orchestrator.settings import Limits, load_limits
+from footfall.runs.models import Run
+
+LIMITS = Limits(
+    personas_per_run=12,
+    personas_at_once=12,
+    queued_runs=20,
+    day_ceiling_usd=50.0,
+    retention_days=14,
+)
+NOW = datetime(2026, 11, 30, 12, 0, tzinfo=UTC)
+
+
+def _id(n: int) -> str:
+    return "r_" + "abcdefghijklmnopqrstuvwxyz"[:25] + "abcdefg"[n]
+
+
+class Gates:
+    """A `start` that records the order runs began in and holds each until released."""
+
+    def __init__(self) -> None:
+        self.started: list[str] = []
+        self.ended: list[str] = []
+        self.gates: dict[str, asyncio.Event] = {}
+
+    async def start(self, run_id: str) -> None:
+        self.started.append(run_id)
+        gate = self.gates.setdefault(run_id, asyncio.Event())
+        await gate.wait()
+        self.ended.append(run_id)
+
+    def release(self, run_id: str) -> None:
+        self.gates.setdefault(run_id, asyncio.Event()).set()
+
+
+async def _settle() -> None:
+    for _ in range(20):
+        await asyncio.sleep(0)
+
+
+async def _serving(queue: Queue) -> asyncio.Task[None]:
+    task = asyncio.create_task(queue.serve())
+    await _settle()
+    return task
+
+
+async def _stop(task: asyncio.Task[None]) -> None:
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+async def test_the_head_run_waits_and_nothing_overtakes_it() -> None:
+    gates = Gates()
+    queue = Queue(LIMITS, gates.start)
+    a, b, c = _id(0), _id(1), _id(2)
+    assert [queue.submit(a, 8), queue.submit(b, 6), queue.submit(c, 1)] == [1, 2, 3]
+    serving = await _serving(queue)
+    # The 8 runs. The 6 does not fit beside it, and the 1, which would, does not overtake it.
+    assert gates.started == [a]
+    gates.release(a)
+    await _settle()
+    # The 6 starts, and the 1 starts beside it, as 12 slots hold 6 and 1.
+    assert gates.started == [a, b, c]
+    gates.release(b)
+    gates.release(c)
+    await _settle()
+    assert gates.ended == [a, b, c]
+    await _stop(serving)
+
+
+async def test_a_run_that_does_not_fit_beside_the_running_ones_keeps_the_others_behind() -> None:
+    gates = Gates()
+    queue = Queue(LIMITS, gates.start)
+    a, b, c = _id(0), _id(1), _id(2)
+    queue.submit(a, 8)
+    queue.submit(b, 6)
+    queue.submit(c, 1)
+    serving = await _serving(queue)
+    assert gates.started == [a]
+    gates.release(c)  # Releasing a run that has not started changes nothing.
+    await _settle()
+    assert gates.started == [a]
+    gates.release(a)
+    gates.release(b)
+    await _settle()
+    assert gates.started == [a, b, c]
+    await _stop(serving)
+
+
+async def test_two_runs_submitted_together_both_run() -> None:
+    gates = Gates()
+    queue = Queue(LIMITS, gates.start)
+    serving = await _serving(queue)
+    a, b = _id(0), _id(1)
+    queue.submit(a, 5)
+    queue.submit(b, 5)
+    await _settle()
+    assert gates.started == [a, b]
+    await _stop(serving)
+
+
+async def test_a_run_submitted_to_an_idle_queue_starts() -> None:
+    gates = Gates()
+    queue = Queue(LIMITS, gates.start)
+    serving = await _serving(queue)
+    queue.submit(_id(0), 1)
+    await _settle()
+    assert gates.started == [_id(0)]
+    await _stop(serving)
+
+
+def test_the_queue_refuses_a_run_past_its_limit() -> None:
+    queue = Queue(Limits(12, 12, 2, 50.0, 14), Gates().start)
+    queue.submit(_id(0), 1)
+    queue.submit(_id(1), 1)
+    with pytest.raises(QueueFull, match="2"):
+        queue.submit(_id(2), 1)
+
+
+def test_a_run_with_more_personas_than_a_run_may_have_is_refused() -> None:
+    queue = Queue(Limits(5, 12, 20, 50.0, 14), Gates().start)
+    with pytest.raises(ValueError, match="5"):
+        queue.submit(_id(0), 6)
+    assert queue.submit(_id(0), 5) == 1
+
+
+def test_a_run_of_no_personas_is_refused() -> None:
+    queue = Queue(LIMITS, Gates().start)
+    with pytest.raises(ValueError, match="at least 1"):
+        queue.submit(_id(0), 0)
+
+
+async def test_a_cancelled_run_leaves_the_queue_and_the_next_moves_up() -> None:
+    gates = Gates()
+    queue = Queue(LIMITS, gates.start)
+    a, b, c = _id(0), _id(1), _id(2)
+    queue.submit(a, 8)
+    queue.submit(b, 6)
+    queue.submit(c, 1)
+    serving = await _serving(queue)
+    assert queue.cancel(b) is True
+    await _settle()
+    assert gates.started == [a, c]  # With the 6 gone the 1 is the head, and fits.
+    assert queue.cancel(b) is False
+    await _stop(serving)
+
+
+async def test_cancel_never_touches_a_run_that_has_started_or_is_unknown() -> None:
+    gates = Gates()
+    queue = Queue(LIMITS, gates.start)
+    queue.submit(_id(0), 1)
+    serving = await _serving(queue)
+    assert queue.cancel(_id(0)) is False
+    assert queue.cancel(_id(5)) is False
+    await _settle()
+    assert gates.ended == []
+    await _stop(serving)
+
+
+async def test_a_start_that_raises_frees_its_slots_and_the_queue_keeps_serving(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    started: list[str] = []
+
+    async def start(run_id: str) -> None:
+        started.append(run_id)
+        if run_id == _id(0):
+            raise RuntimeError("secret-token-in-a-message")
+
+    queue = Queue(Limits(12, 12, 20, 50.0, 14), start)
+    queue.submit(_id(0), 12)
+    queue.submit(_id(1), 12)
+    with caplog.at_level(logging.ERROR):
+        serving = await _serving(queue)
+    assert started == [_id(0), _id(1)]
+    assert "RuntimeError" in caplog.text
+    assert "secret-token-in-a-message" not in caplog.text
+    assert caplog.records[0].exc_info is None
+    await _stop(serving)
+
+
+async def test_a_run_that_ends_frees_its_slots_for_a_later_submit() -> None:
+    gates = Gates()
+    queue = Queue(LIMITS, gates.start)
+    serving = await _serving(queue)
+    queue.submit(_id(0), 12)
+    await _settle()
+    gates.release(_id(0))
+    await _settle()
+    queue.submit(_id(1), 12)
+    await _settle()
+    assert gates.started == [_id(0), _id(1)]
+    await _stop(serving)
+
+
+async def test_stopping_the_queue_stops_the_runs_it_started() -> None:
+    gates = Gates()
+    queue = Queue(LIMITS, gates.start)
+    queue.submit(_id(0), 1)
+    serving = await _serving(queue)
+    assert gates.started == [_id(0)]
+    await _stop(serving)
+    await _settle()
+    assert gates.ended == []  # The run was cancelled, not allowed to finish.
+
+
+# ----------------------------------------------------------------- limits
+
+
+def test_the_limits_default() -> None:
+    assert load_limits({}) == Limits(12, 12, 20, 50.0, 14)
+
+
+def test_the_limits_are_read_from_the_environment() -> None:
+    environ = {
+        "FOOTFALL_MAX_PERSONAS_PER_RUN": "3",
+        "FOOTFALL_MAX_PERSONAS_AT_ONCE": "7",
+        "FOOTFALL_MAX_QUEUED_RUNS": "9",
+        "FOOTFALL_DAILY_SPEND_USD": "12.5",
+        "FOOTFALL_RETENTION_DAYS": "30",
+    }
+    assert load_limits(environ) == Limits(3, 7, 9, 12.5, 30)
+
+
+def test_a_limit_that_is_not_a_whole_number_stops_the_service() -> None:
+    with pytest.raises(ValueError, match="FOOTFALL_MAX_PERSONAS_AT_ONCE.*1.5"):
+        load_limits({"FOOTFALL_MAX_PERSONAS_AT_ONCE": "1.5"})
+
+
+@pytest.mark.parametrize("value", ["0", "-3", "", " 4", "four", "٣", "1e2", "9" * 5000])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "FOOTFALL_MAX_PERSONAS_PER_RUN",
+        "FOOTFALL_MAX_PERSONAS_AT_ONCE",
+        "FOOTFALL_MAX_QUEUED_RUNS",
+        "FOOTFALL_RETENTION_DAYS",
+    ],
+)
+def test_a_count_below_one_or_not_a_number_is_refused(name: str, value: str) -> None:
+    with pytest.raises(ValueError, match=name):
+        load_limits({name: value})
+
+
+@pytest.mark.parametrize("value", ["0", "0.0", "-5", "", "nan", "inf", "1e3", "ten", "9" * 400])
+def test_a_day_ceiling_that_is_not_a_finite_positive_number_is_refused(value: str) -> None:
+    with pytest.raises(ValueError, match="FOOTFALL_DAILY_SPEND_USD"):
+        load_limits({"FOOTFALL_DAILY_SPEND_USD": value})
+
+
+def test_a_persona_limit_above_the_number_that_may_run_at_once_is_refused() -> None:
+    with pytest.raises(
+        ValueError, match="FOOTFALL_MAX_PERSONAS_PER_RUN.*FOOTFALL_MAX_PERSONAS_AT_ONCE"
+    ):
+        load_limits({"FOOTFALL_MAX_PERSONAS_PER_RUN": "13"})
+
+
+def test_a_run_needing_more_slots_than_may_run_at_once_is_refused() -> None:
+    queue = Queue(Limits(12, 4, 20, 50.0, 14), Gates().start)
+    with pytest.raises(ValueError, match="4"):
+        queue.submit(_id(0), 5)
+
+
+# ----------------------------------------------------------------- recovery
+
+
+class FakeRunner:
+    def __init__(self, fail_for: set[str] | None = None) -> None:
+        self.stopped: list[str] = []
+        self.fail_for = fail_for or set()
+
+    async def stop(self, run_id: str) -> None:
+        self.stopped.append(run_id)
+        if run_id in self.fail_for:
+            raise ConnectionError("a path /secret/place")
+
+    # The rest of the protocol is never used by recover.
+    async def prepare(self, *args: object) -> str | None:
+        raise AssertionError
+
+    async def start_app(self, *args: object) -> str:
+        raise AssertionError
+
+    async def start_browsers(self, *args: object) -> str:
+        raise AssertionError
+
+    async def logs(self, *args: object) -> str:
+        raise AssertionError
+
+
+class Recorder:
+    def __init__(self, limits: Limits = LIMITS) -> None:
+        self.queue = Queue(limits, self._start)
+        self.submitted: list[tuple[str, int]] = []
+        real = self.queue.submit
+
+        def submit(run_id: str, slots: int) -> int:
+            place = real(run_id, slots)
+            self.submitted.append((run_id, slots))
+            return place
+
+        self.queue.submit = submit  # type: ignore[method-assign]
+
+    async def _start(self, run_id: str) -> None:
+        raise AssertionError
+
+
+def _row(n: int, state: str, mode: str = "full", personas: int = 2, **fields: object) -> Run:
+    return Run.objects.create(
+        id=_id(n),
+        state=state,
+        mode=mode,
+        app_name="shop",
+        source="/work/shop",
+        brief="Buy a mug.",
+        model="a-model",
+        persona_ids=[f"p{i}" for i in range(personas)],
+        cost_ceiling_usd=3,
+        **fields,
+    )
+
+
+async def test_runs_left_running_are_failed_and_stopped_and_queued_runs_keep_their_places(
+    async_database: Path,
+) -> None:
+    from asgiref.sync import sync_to_async
+
+    await sync_to_async(_row)(0, "running")
+    await sync_to_async(_row)(1, "queued", personas=3)
+    runner = FakeRunner()
+    recorder = Recorder()
+    await recover(recorder.queue, runner)
+    failed = await Run.objects.aget(id=_id(0))
+    assert failed.state == "failed"
+    assert failed.reason == "the orchestrator restarted"
+    assert failed.finished_at is not None
+    assert runner.stopped == [_id(0)]
+    assert recorder.submitted == [(_id(1), 3)]
+    assert (await Run.objects.aget(id=_id(1))).state == "queued"
+
+
+async def test_every_stage_of_a_run_in_progress_is_failed_and_stopped(
+    async_database: Path,
+) -> None:
+    from asgiref.sync import sync_to_async
+
+    for n, state in enumerate(["preparing", "checking", "running", "merging"]):
+        await sync_to_async(_row)(n, state)
+    await sync_to_async(_row)(4, "finished")
+    runner = FakeRunner()
+    await recover(Recorder().queue, runner)
+    assert sorted(runner.stopped) == sorted(_id(n) for n in range(4))
+    assert (await Run.objects.aget(id=_id(4))).state == "finished"
+    assert await Run.objects.filter(state="failed").acount() == 4
+
+
+async def test_queued_runs_are_submitted_in_the_order_they_were_made_with_their_slots(
+    async_database: Path,
+) -> None:
+    from asgiref.sync import sync_to_async
+
+    early = NOW - timedelta(hours=3)
+    for n, (mode, personas, hours) in enumerate([("full", 4, 1), ("quick", 4, 2), ("full", 2, 3)]):
+        await sync_to_async(_row)(n, "queued", mode, personas)
+        await Run.objects.filter(id=_id(n)).aupdate(created_at=early + timedelta(hours=3 - hours))
+    recorder = Recorder()
+    await recover(recorder.queue, FakeRunner())
+    # Made in the order 2, 1, 0; a quick run takes one slot whatever its personas.
+    assert recorder.submitted == [(_id(2), 2), (_id(1), 1), (_id(0), 4)]
+
+
+async def test_a_queued_run_that_no_longer_fits_is_failed_and_the_rest_are_submitted(
+    async_database: Path,
+) -> None:
+    from asgiref.sync import sync_to_async
+
+    await sync_to_async(_row)(0, "queued", personas=6)  # Over the lowered limit of 5.
+    await sync_to_async(_row)(1, "queued", personas=2)
+    await Run.objects.filter(id=_id(0)).aupdate(created_at=NOW - timedelta(hours=2))
+    await Run.objects.filter(id=_id(1)).aupdate(created_at=NOW - timedelta(hours=1))
+    recorder = Recorder(Limits(5, 12, 20, 50.0, 14))
+    await recover(recorder.queue, FakeRunner())
+    refused = await Run.objects.aget(id=_id(0))
+    assert refused.state == "failed"
+    assert "5" in refused.reason
+    assert refused.finished_at is not None
+    assert recorder.submitted == [(_id(1), 2)]
+
+
+async def test_a_queued_run_past_the_queue_limit_is_failed(async_database: Path) -> None:
+    from asgiref.sync import sync_to_async
+
+    for n in range(3):
+        await sync_to_async(_row)(n, "queued", personas=1)
+        await Run.objects.filter(id=_id(n)).aupdate(created_at=NOW - timedelta(hours=3 - n))
+    recorder = Recorder(Limits(12, 12, 2, 50.0, 14))
+    await recover(recorder.queue, FakeRunner())
+    assert recorder.submitted == [(_id(0), 1), (_id(1), 1)]
+    last = await Run.objects.aget(id=_id(2))
+    assert last.state == "failed"
+    assert "2" in last.reason
+
+
+async def test_a_failure_to_stop_one_run_does_not_stop_recovery_of_the_others(
+    async_database: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from asgiref.sync import sync_to_async
+
+    await sync_to_async(_row)(0, "running")
+    await sync_to_async(_row)(1, "checking")
+    await sync_to_async(_row)(2, "queued", personas=1)
+    runner = FakeRunner(fail_for={_id(0)})
+    recorder = Recorder()
+    with caplog.at_level(logging.WARNING):
+        await recover(recorder.queue, runner)
+    assert sorted(runner.stopped) == [_id(0), _id(1)]
+    assert recorder.submitted == [(_id(2), 1)]
+    assert "ConnectionError" in caplog.text
+    assert "/secret/place" not in caplog.text
+    assert await Run.objects.filter(state="failed").acount() == 2
+
+
+# ----------------------------------------------------------------- the sweep
+
+
+def _results(base: Path, n: int) -> Path:
+    folder = base / _id(n)
+    folder.mkdir(parents=True)
+    (folder / "report.json").write_text("{}")
+    return folder
+
+
+async def test_the_sweep_deletes_old_runs_and_their_folders_and_keeps_new_ones(
+    async_database: Path, tmp_path: Path
+) -> None:
+    from asgiref.sync import sync_to_async
+
+    results = tmp_path / "results"
+    await sync_to_async(_row)(0, "finished", finished_at=NOW - timedelta(days=15))
+    await sync_to_async(_row)(1, "finished", finished_at=NOW - timedelta(days=13))
+    old, new = _results(results, 0), _results(results, 1)
+    assert await sweep(14, results, NOW) == 1
+    assert not await Run.objects.filter(id=_id(0)).aexists()
+    assert await Run.objects.filter(id=_id(1)).aexists()
+    assert not old.exists()
+    assert new.exists()
+
+
+async def test_the_sweep_takes_failed_and_cancelled_runs_but_never_one_in_progress_or_undated(
+    async_database: Path, tmp_path: Path
+) -> None:
+    from asgiref.sync import sync_to_async
+
+    long_ago = NOW - timedelta(days=90)
+    await sync_to_async(_row)(0, "failed", finished_at=long_ago)
+    await sync_to_async(_row)(1, "cancelled", finished_at=long_ago)
+    await sync_to_async(_row)(2, "running", finished_at=long_ago)
+    await sync_to_async(_row)(3, "queued", finished_at=long_ago)
+    await sync_to_async(_row)(4, "finished")  # No finished_at.
+    assert await sweep(14, tmp_path / "results", NOW) == 2
+    assert sorted([r.id async for r in Run.objects.all()]) == [_id(2), _id(3), _id(4)]
+
+
+async def test_the_sweep_cuts_off_at_exactly_the_retention_period(
+    async_database: Path, tmp_path: Path
+) -> None:
+    from asgiref.sync import sync_to_async
+
+    await sync_to_async(_row)(0, "finished", finished_at=NOW - timedelta(days=14, seconds=1))
+    await sync_to_async(_row)(1, "finished", finished_at=NOW - timedelta(days=14))
+    assert await sweep(14, tmp_path, NOW) == 1
+    assert [r.id async for r in Run.objects.all()] == [_id(1)]
+
+
+async def test_the_sweep_deletes_the_rows_below_a_run_and_a_missing_folder_is_fine(
+    async_database: Path, tmp_path: Path
+) -> None:
+    from asgiref.sync import sync_to_async
+
+    await sync_to_async(_row)(0, "finished", finished_at=NOW - timedelta(days=20))
+    assert await sweep(14, tmp_path / "never-made", NOW) == 1
+
+
+async def test_the_sweep_never_follows_a_link_out_of_the_results_folder(
+    async_database: Path, tmp_path: Path
+) -> None:
+    from asgiref.sync import sync_to_async
+
+    results = tmp_path / "results"
+    results.mkdir()
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("keep")
+    os.symlink(outside, results / _id(0))
+    await sync_to_async(_row)(0, "finished", finished_at=NOW - timedelta(days=20))
+    assert await sweep(14, results, NOW) == 1
+    assert (outside / "keep.txt").read_text() == "keep"
+    assert (results / _id(0)).is_symlink()
+
+
+async def test_the_sweep_leaves_a_folder_whose_name_is_not_a_run_id(
+    async_database: Path, tmp_path: Path
+) -> None:
+    from asgiref.sync import sync_to_async
+
+    results = tmp_path / "results"
+    results.mkdir()
+    (results / "notes").mkdir()
+    await sync_to_async(_row)(0, "finished", finished_at=NOW - timedelta(days=20))
+    await Run.objects.filter(id=_id(0)).aupdate(id="..")
+    assert await sweep(14, results, NOW) == 1
+    assert (results / "notes").is_dir()
+    assert results.is_dir()
+
+
+async def test_a_results_folder_that_cannot_be_deleted_keeps_its_run_for_the_next_sweep(
+    async_database: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import shutil
+
+    from asgiref.sync import sync_to_async
+
+    results = tmp_path / "results"
+    _results(results, 0)
+    await sync_to_async(_row)(0, "finished", finished_at=NOW - timedelta(days=20))
+    await sync_to_async(_row)(1, "finished", finished_at=NOW - timedelta(days=20))
+
+    def refuse(path: object, *args: object, **kwargs: object) -> None:
+        raise PermissionError("/secret/place")
+
+    monkeypatch.setattr(shutil, "rmtree", refuse)
+    with caplog.at_level(logging.WARNING):
+        assert await sweep(14, results, NOW) == 1
+    assert await Run.objects.filter(id=_id(0)).aexists()
+    assert not await Run.objects.filter(id=_id(1)).aexists()
+    assert "PermissionError" in caplog.text
+    assert "/secret/place" not in caplog.text
