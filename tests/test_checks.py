@@ -1,0 +1,247 @@
+"""The scripted checks, against a real local Chromium and pages from `tests/app_server.py`."""
+
+from collections.abc import AsyncIterator, Awaitable, Callable
+from pathlib import Path
+
+import pytest
+from playwright.async_api import Browser, BrowserContext, ViewportSize
+
+from footfall.checks import scripted
+from footfall.checks.scripted import CHECKS_COPY, PAGE_TIMEOUT, check_pages, merge_identical
+from footfall.personas import Device
+from footfall.tester.folder import Folder
+from footfall.tester.guard import Guard
+from footfall.tester.report import CAPS, Finding
+from tests.app_server import AppServer
+
+PHONE = Device(name="Pixel test", playwright="Pixel 7", engine="chromium", kind="phone")
+SCREEN: ViewportSize = {"width": 390, "height": 664}
+
+Check = Callable[..., Awaitable[list[Finding]]]
+
+
+@pytest.fixture
+async def check(
+    loopback_browser: Browser, app_server: AppServer, tmp_path: Path
+) -> AsyncIterator[Check]:
+    """Check the given pages of the app with a fresh context, with the guard installed."""
+    contexts: list[BrowserContext] = []
+    folder = Folder.at(tmp_path)
+
+    async def run(*pages: str, touch: bool = True) -> list[Finding]:
+        context = await loopback_browser.new_context(service_workers="block", viewport=SCREEN)
+        contexts.append(context)
+        await Guard(app_server.origin, frozenset()).install(context)
+        return await check_pages(
+            context,
+            origin=app_server.origin,
+            pages=list(pages),
+            device=PHONE,
+            touch=touch,
+            screenshots=folder,
+        )
+
+    try:
+        yield run
+    finally:
+        for context in contexts:
+            await context.close()
+        folder.close()
+
+
+def titles(findings: list[Finding]) -> list[str]:
+    return [finding.title for finding in findings]
+
+
+def test_the_checks_copy_has_a_name_and_the_timeout_is_thirty_seconds() -> None:
+    assert (CHECKS_COPY, PAGE_TIMEOUT) == ("checks", 30.0)
+
+
+async def test_a_console_error_becomes_a_major_finding(
+    check: Check, app_server: AppServer, tmp_path: Path
+) -> None:
+    app_server.page(
+        "/tasks",
+        "<title>T</title><h1>Tasks</h1><script>console.error('tasks failed to load: 7')</script>",
+    )
+    [finding] = await check("/tasks")
+    assert finding.title == "The page logged errors to the console"
+    assert finding.severity == "major"
+    assert "tasks failed to load: 7" in finding.actual
+    assert finding.expected == "The page logs no errors to the console"
+    assert (finding.source, finding.device, finding.page) == ("scripted", "Pixel test", "/tasks")
+    assert finding.steps == ("Open /tasks on Pixel test",)
+    [shot] = finding.screenshots
+    assert (tmp_path / f"{shot}.jpg").read_bytes().startswith(b"\xff\xd8")
+
+
+async def test_an_uncaught_error_is_a_console_error(check: Check, app_server: AppServer) -> None:
+    app_server.page(
+        "/settings",
+        "<h1>Settings</h1><script>document.getElementById('theme-picker').value = 1</script>",
+    )
+    [finding] = await check("/settings")
+    assert finding.title == "The page logged errors to the console"
+    assert "TypeError" in finding.actual
+
+
+async def test_a_button_with_no_name_is_found(check: Check, app_server: AppServer) -> None:
+    app_server.page(
+        "/icons",
+        "<h1>Icons</h1><button><svg width='50' height='50'><circle r='20' cx='25' cy='25'/></svg>"
+        "</button><button>Save</button><button aria-label='Close' style='width:50px;height:50px'>"
+        "</button>",
+    )
+    [finding] = await check("/icons", touch=False)
+    assert finding.title == "Controls have no accessible name"
+    assert finding.severity == "major"
+    assert "button" in finding.actual
+    assert finding.expected == "Every visible control has an accessible name"
+
+
+async def test_a_small_target_counts_only_on_a_touch_device(
+    check: Check, app_server: AppServer
+) -> None:
+    app_server.page("/small", "<h1>Small</h1><button style='width:30px;height:30px'>Go</button>")
+    [finding] = await check("/small", touch=True)
+    assert finding.title == "Touch targets are smaller than 44 by 44 pixels"
+    assert finding.severity == "minor"
+    assert "Go" in finding.actual
+    assert await check("/small", touch=False) == []
+
+
+async def test_a_page_wider_than_the_screen_scrolls_sideways(
+    check: Check, app_server: AppServer
+) -> None:
+    app_server.page("/wide", "<body style='margin:0'><div style='width:2000px'>Wide</div>")
+    [finding] = await check("/wide")
+    assert finding.title == "The page scrolls sideways"
+    assert finding.severity == "minor"
+    assert "2000" in finding.actual and "390" in finding.actual
+
+
+async def test_a_page_that_fits_the_screen_has_no_findings(
+    check: Check, app_server: AppServer
+) -> None:
+    app_server.page("/fine", "<h1>Fine</h1><button style='width:60px;height:60px'>Go</button>")
+    assert await check("/fine") == []
+
+
+async def test_a_failed_request_is_a_minor_finding(check: Check, app_server: AppServer) -> None:
+    app_server.page("/images", "<h1>Images</h1><img alt='Logo' src='/missing-logo.png'>")
+    app_server.reply("/missing-logo.png", "no", status=500)
+    [finding] = await check("/images")
+    assert finding.title == "Requests from the page failed"
+    assert finding.severity == "minor"
+    assert "/missing-logo.png" in finding.actual
+    assert "500" in finding.actual
+
+
+async def test_a_page_that_never_loads_is_a_blocker_and_the_next_page_is_still_checked(
+    check: Check, app_server: AppServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(scripted, "PAGE_TIMEOUT", 0.5)
+    app_server.reply("/slow", "<h1>Slow</h1>", headers={"Content-Type": "text/html"}, delay=4)
+    app_server.page("/next", "<h1>Next</h1><script>console.error('second page broke')</script>")
+    findings = await check("/slow", "/next")
+    assert [(f.title, f.severity, f.page) for f in findings] == [
+        ("The page did not load", "blocker", "/slow"),
+        ("The page logged errors to the console", "major", "/next"),
+    ]
+    assert findings[0].screenshots == ()
+    assert (
+        findings[0].expected
+        == "The page loads within 30 seconds and answers with a status under 400"
+    )
+
+
+async def test_a_page_that_answers_an_error_is_one_blocker_and_nothing_else(
+    check: Check, app_server: AppServer
+) -> None:
+    app_server.reply("/gone", "<h1>Gone</h1>", status=404, headers={"Content-Type": "text/html"})
+    [finding] = await check("/gone")
+    assert (finding.title, finding.severity) == ("The page did not load", "blocker")
+    assert "404" in finding.actual
+    assert finding.screenshots == ()
+
+
+async def test_a_page_that_leaves_the_app_is_a_blocker(
+    check: Check, app_server: AppServer, other_server: AppServer
+) -> None:
+    app_server.redirect("/away", other_server.origin + "/")
+    [finding] = await check("/away")
+    assert finding.title == "The page did not load"
+
+
+async def test_page_text_in_a_finding_is_cleaned_and_capped(
+    check: Check, app_server: AppServer
+) -> None:
+    app_server.page(
+        "/noisy",
+        "<h1>Noisy</h1><script>console.error('x‮evil' + 'y'.repeat(5000))</script>",
+    )
+    [finding] = await check("/noisy")
+    assert 0 < len(finding.actual) <= CAPS["actual"]
+    assert "‮" not in finding.actual
+    assert len(finding.title) <= CAPS["title"]
+
+
+async def test_only_five_examples_are_listed(check: Check, app_server: AppServer) -> None:
+    app_server.page(
+        "/many",
+        "<h1>Many</h1><script>for (let i = 0; i < 9; i++) console.error('problem number ' + i)"
+        "</script>",
+    )
+    [finding] = await check("/many")
+    assert "problem number 4" in finding.actual
+    assert "problem number 5" not in finding.actual
+    assert "9" in finding.actual
+
+
+async def test_a_malformed_answer_from_the_page_is_ignored(
+    check: Check, app_server: AppServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        scripted,
+        "CHECKS_JS",
+        "({scrollWidth: 'wide', clientWidth: null, unnamed: 'many', small: [1, {'role': 5}]})",
+    )
+    app_server.page("/odd", "<h1>Odd</h1>")
+    assert await check("/odd") == []
+
+
+async def test_a_path_that_is_not_a_path_is_refused_not_opened(
+    check: Check, app_server: AppServer
+) -> None:
+    [finding] = await check("//elsewhere.test/")
+    assert finding.title == "The page did not load"
+    assert app_server.hits == []
+
+
+def finding(**changes: object) -> Finding:
+    fields: dict[str, object] = {
+        "title": "The page scrolls sideways",
+        "severity": "minor",
+        "page": "/tasks",
+        "steps": ("Open /tasks on Pixel test",),
+        "expected": "The page fits the width of the screen",
+        "actual": "2000 wide",
+        "screenshots": ("check-pixel-test-01",),
+        "source": "scripted",
+        "device": "Pixel test",
+    }
+    return Finding(**{**fields, **changes})  # type: ignore[arg-type]
+
+
+def test_identical_findings_from_two_personas_become_one() -> None:
+    first = finding()
+    again = finding(screenshots=("check-pixel-test-02",))
+    other_device = finding(device="Laptop")
+    other_page = finding(page="/settings")
+    other_actual = finding(actual="2100 wide")
+    other_title = finding(title="The page did not load")
+    merged = merge_identical(
+        [first, again, other_device, other_page, again, other_actual, other_title]
+    )
+    assert merged == [first, other_device, other_page, other_actual, other_title]
+    assert merge_identical([]) == []

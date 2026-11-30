@@ -50,7 +50,7 @@ A due date of 15 December reads 12/15/2026 whatever the reader's language or reg
 
 ## Bug 12: the settings page throws a JavaScript error
 
-`static/settings.js` looks for a `theme-picker` element that the page does not have. The browser logs a TypeError as soon as the page loads. The page still shows and works. A tester sees nothing wrong because only the browser's console shows the error. The scripted checks in phase 2 are meant to catch it.
+`static/settings.js` looks for a `theme-picker` element that the page does not have. The browser logs a TypeError as soon as the page loads. The page still shows and works. A tester sees nothing wrong because only the browser's console shows the error. The scripted checks find it. They read the console on every page and report the error as a finding.
 
 ## What is built properly
 
