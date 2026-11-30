@@ -35,6 +35,7 @@ import pytest
 from asgiref.sync import sync_to_async
 from django.db import DatabaseError, connection
 from playwright.async_api import Browser, async_playwright
+from playwright.async_api import Error as PlaywrightError
 
 from footfall import workspace
 from footfall.actions import MaskError
@@ -1293,6 +1294,40 @@ async def test_cancelling_a_run_stops_its_personas_and_its_containers(
     assert list((tmp_path / "workspaces").iterdir()) == []
 
 
+async def test_cancelling_a_run_closes_a_real_personas_browser_context(
+    tmp_path: Path,
+    app_server: AppServer,
+    connect: tuple[Connect, list[tuple[str, str]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With a real local browser, the context a persona was using is closed when the run is
+    cancelled in the persona's loop."""
+    serve_two_pages(app_server)
+    cancelled = asyncio.Event()
+    contexts: list[Any] = []
+    real_close = run._close
+
+    async def recording_close(context: Any, browser: Any) -> None:
+        contexts.append(context)
+        await real_close(context, browser)
+
+    async def cancelled_in_its_loop(**options: Any) -> Any:
+        cancelled.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(run, "_close", recording_close)
+    monkeypatch.setattr(run, "run_persona", cancelled_in_its_loop)
+    runner = FakeRunner(lambda copy: f"127.0.0.1:{app_server.port}")
+    async with asyncio.timeout(60):
+        row = await run_row(two_pages(tmp_path), runner, connect[0], tmp_path, cancelled=cancelled)
+    assert row.state == "cancelled"
+    assert len(contexts) == 2  # the checks' context, then the persona's, which was cancelled
+    for context in contexts:
+        with pytest.raises(PlaywrightError):
+            await context.new_page()  # a closed context opens no page
+    assert runner.ops()[-1] == "stop"
+
+
 async def test_a_run_cancelled_from_outside_is_stopped_and_recorded(
     tmp_path: Path, app_server: AppServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1568,7 +1603,10 @@ async def test_an_unexpected_error_before_the_stages_is_logged_the_same_way(
 
 
 async def test_a_charge_that_cannot_be_saved_fails_the_run(
-    tmp_path: Path, app_server: AppServer, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    app_server: AppServer,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """A row that cannot be saved is never dropped in silence."""
     serve_two_pages(app_server)
