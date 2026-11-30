@@ -44,14 +44,14 @@ from footfall.checks import CHECKS_COPY
 from footfall.checks.scripted import check_pages
 from footfall.manifest import ManifestError, load_manifest
 from footfall.merge import FakeMergeClient, MergeReply, merge
-from footfall.orchestrator import run
+from footfall.orchestrator import export, run
+from footfall.orchestrator.export import format_table
+from footfall.orchestrator.records import results_of
 from footfall.orchestrator.run import (
     CANCELLED,
     RUNC_WARNING,
     execute,
-    format_table,
     new_run_id,
-    results_of,
     test_folder,
     wait_ready,
 )
@@ -1620,7 +1620,7 @@ async def test_a_charge_that_cannot_be_saved_fails_the_run(
         raise DatabaseError("database disk image is malformed")
 
     monkeypatch.setattr(run, "run_persona", spends)
-    monkeypatch.setattr(run, "_save_charge", unsaved)
+    monkeypatch.setattr(run, "save_charge", unsaved)
     runner = FakeRunner(lambda copy: f"127.0.0.1:{app_server.port}")
     row = await run_row(two_pages(tmp_path), runner, connect_browser, tmp_path)
     assert (row.state, row.reason) == (
@@ -1737,7 +1737,7 @@ async def test_a_run_that_lost_a_row_makes_no_merge_call(
 
     merger = OneGroup()
     monkeypatch.setattr(run, "run_persona", spends)
-    monkeypatch.setattr(run, "_save_charge", unsaved)
+    monkeypatch.setattr(run, "save_charge", unsaved)
     runner = FakeRunner(lambda copy: f"127.0.0.1:{app_server.port}")
     row = await run_row(two_pages(tmp_path), runner, connect_browser, tmp_path, merger=merger)
     assert (row.state, row.reason) == (
@@ -1871,7 +1871,7 @@ async def test_a_checkout_git_will_not_read_is_still_found_by_its_git_folder(
         monkeypatch.setattr(workspace, "_run_git", refusing)
     assert workspace.worktree_top(top / "app") == top.resolve()
     with pytest.raises(OutputError, match="is a link"):
-        run._prepare_results(Path("x") / "results", [], workspace.worktree_top(top / "app"))
+        export.prepare_results(Path("x") / "results", [], workspace.worktree_top(top / "app"))
     assert list(elsewhere.iterdir()) == []
 
 
@@ -1946,7 +1946,7 @@ def test_results_need_only_search_permission_on_the_folders_above_them(
         out = Path("a") / "out"
     else:
         out = search_only / "a" / "out"
-    folder = run._open_results(out, tested)
+    folder = export.open_results(out, tested)
     try:
         folder.write("summary.json", b"{}")
     finally:
@@ -1968,14 +1968,14 @@ def test_a_parent_that_cannot_be_opened_on_the_way_up_is_an_output_error(
 
     monkeypatch.setattr(os, "open", refusing)
     with pytest.raises(OutputError, match="Input/output error"):
-        run._open_results(tmp_path / "out-7140", two_pages(tmp_path))
+        export.open_results(tmp_path / "out-7140", two_pages(tmp_path))
 
 
 @pytest.mark.usefixtures("no_umask")
 def test_results_are_made_for_their_owner_alone(tmp_path: Path) -> None:
     (grace,) = select(load_personas(load_devices()), ["low-vision"])
     out = tmp_path / "new" / "out"
-    results = run._prepare_results(out, [grace], two_pages(tmp_path))
+    results = export.prepare_results(out, [grace], two_pages(tmp_path))
     try:
         run._write_json(results.out, "summary.json", {"run": "r"}, None)
         # Each way `footfall test` writes in a persona's folder: the report, the trace's
@@ -2036,7 +2036,7 @@ def test_a_link_above_the_results_outside_the_tested_folder_is_followed(tmp_path
     (tmp_path / "linked").symlink_to(real)
     (grace,) = select(load_personas(load_devices()), ["low-vision"])
     out = tmp_path / "linked" / "deeper" / "out"
-    run._prepare_results(out, [grace], two_pages(tmp_path)).close()
+    export.prepare_results(out, [grace], two_pages(tmp_path)).close()
     assert (real / "deeper" / "out" / "low-vision").is_dir()
 
 
