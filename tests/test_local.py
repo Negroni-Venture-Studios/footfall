@@ -60,6 +60,21 @@ from footfall.tester.screen import CaptureError, capture
 from footfall.tester.tools import Executor
 from tests.app_server import AppServer
 from tests.conftest import MaskOutput
+from tests.folders import (
+    GIT,
+    MANIFEST,
+    TOKEN_URL,
+    app_files,
+    commit_all,
+    git,
+    git_output,
+    hostile_repository,
+    linked_file,
+    moved_git_folder,
+    shaped_folder,
+    tracked_two_pages,
+    two_pages,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 DEMO = ROOT / "demo-app"
@@ -71,20 +86,6 @@ HOME = (
     '<a href="/second" style="font-size:30px">Second</a>'
 )
 SECOND = "<!doctype html><title>Second</title><h1>Second page</h1>"
-MANIFEST = """\
-name = "Two pages"
-
-[app]
-runtime = "python3.13"
-start = "python3 serve.py"
-port = 8080
-ready = "/healthz"
-ready_timeout = 2
-egress = ["api.example.com"]
-
-[browser]
-assets = ["fonts.example.com"]
-"""
 CHROMIUM_PERSONAS = ["low-vision", "one-handed"]  # both on Chromium devices, so one local browser
 
 
@@ -178,15 +179,6 @@ async def connect() -> AsyncIterator[tuple[Connect, list[tuple[str, str]]]]:
         finally:
             for browser in launched:
                 await browser.close()
-
-
-def two_pages(tmp_path: Path, manifest: str = MANIFEST) -> Path:
-    folder = tmp_path / "app"
-    (folder / "footfall" / "briefs").mkdir(parents=True)
-    (folder / "footfall.toml").write_text(manifest)
-    (folder / "footfall" / "briefs" / "default.md").write_text("Look around both pages.\n")
-    (folder / "serve.py").write_text("print('not run in these tests')\n")
-    return folder
 
 
 def serve_two_pages(app: AppServer) -> None:
@@ -871,9 +863,9 @@ async def test_a_checkout_git_will_not_read_is_still_found_by_its_git_folder(
             return real(git, folder, arguments, **options)
 
         monkeypatch.setattr(workspace, "_run_git", refusing)
-    assert workspace._worktree_top(top / "app") == top.resolve()
+    assert workspace.worktree_top(top / "app") == top.resolve()
     with pytest.raises(OutputError, match="is a link"):
-        local._prepare_results(Path("x") / "results", [], workspace._worktree_top(top / "app"))
+        local._prepare_results(Path("x") / "results", [], workspace.worktree_top(top / "app"))
     assert list(elsewhere.iterdir()) == []
 
 
@@ -1377,20 +1369,6 @@ async def test_footfall_signs_the_persona_in_when_the_brief_starts_signed_in(
 # ---------------------------------------------------------------- which files are copied
 
 
-GIT = shutil.which("git") or "git"
-
-
-def git(folder: Path, *arguments: str) -> None:
-    subprocess.run([GIT, "-C", str(folder), *arguments], check=True, capture_output=True)
-
-
-def git_output(folder: Path, *arguments: str) -> str:
-    done = subprocess.run(
-        [GIT, "-C", str(folder), *arguments], check=True, capture_output=True, text=True
-    )
-    return done.stdout
-
-
 @pytest.mark.parametrize("untracked", [False, True])
 async def test_only_the_files_git_tracks_are_copied(
     tmp_path: Path,
@@ -1447,14 +1425,6 @@ async def test_results_inside_a_repository_are_not_copied(
 
 F01_SECRET = ".env.f01-secret"
 F01_PLAIN = "f01-notes-untracked.txt"
-
-
-def tracked_two_pages(tmp_path: Path) -> Path:
-    """The two-page app in a repository that tracks every file of it."""
-    folder = two_pages(tmp_path)
-    git(folder, "init", "-q")
-    git(folder, "add", ".")
-    return folder
 
 
 async def run_to_prepare(
@@ -1910,24 +1880,6 @@ async def test_git_that_hangs_or_cannot_start_is_reported(
 # ---------------------------------------------------------------- a hostile repository
 
 
-def hostile_repository(folder: Path, marker: Path) -> None:
-    """A repository whose listing would fetch a missing .gitignore lazily, through a promisor
-    remote whose upload-pack command is a shell command of the repository's choosing."""
-    folder.mkdir()
-    git(folder, "init", "-q")
-    (folder / "index.html").write_text("hi\n")
-    git(folder, "add", "index.html")
-    missing = "1234567890123456789012345678901234567890"
-    git(folder, "update-index", "--add", "--cacheinfo", f"100644,{missing},.gitignore")
-    git(folder, "update-index", "--skip-worktree", ".gitignore")
-    git(folder, "config", "core.repositoryformatversion", "1")
-    git(folder, "config", "extensions.partialClone", "origin")
-    git(folder, "config", "remote.origin.url", str(folder))
-    git(folder, "config", "remote.origin.promisor", "true")
-    git(folder, "config", "remote.origin.uploadpack", f"touch {marker}; git-upload-pack")
-    (folder / "notes.txt").write_text("untracked\n")
-
-
 def test_a_hostile_repository_makes_git_run_its_command_without_footfalls_settings(
     tmp_path: Path,
 ) -> None:
@@ -1998,26 +1950,6 @@ async def test_names_in_errors_are_quoted(
 
 
 # ---------------------------------------------------------------- git folders in other places
-
-TOKEN_URL = "https://token-not-real@example.com/app.git"
-
-
-def app_files(folder: Path) -> None:
-    """The two-page app's own files, written into an existing folder."""
-    (folder / "footfall" / "briefs").mkdir(parents=True)
-    (folder / "footfall.toml").write_text(MANIFEST)
-    (folder / "footfall" / "briefs" / "default.md").write_text("Look around both pages.\n")
-    (folder / "serve.py").write_text("print('not run in these tests')\n")
-
-
-def moved_git_folder(folder: Path, name: str) -> Path:
-    """A repository whose git folder is `name`, reached through a .git file."""
-    git(folder, "init", "-q")
-    moved = folder / name
-    (folder / ".git").rename(moved)
-    (folder / ".git").write_text(f"gitdir: {name}\n")
-    git(folder, "config", "remote.origin.url", TOKEN_URL)
-    return moved
 
 
 async def refused_without_the_token(
@@ -2252,16 +2184,6 @@ async def test_outside_github_actions_nothing_is_masked(
     assert mask_output.read() == ""
 
 
-def shaped_folder(folder: Path, *names: str) -> Path:
-    """A folder in the app shaped like a git folder, with the files named in it."""
-    folder.mkdir(parents=True)
-    (folder / "HEAD").write_text("ref: refs/heads/main\n")
-    (folder / "objects").mkdir()
-    for name in names:
-        (folder / name).write_text(f"{name}\n")
-    return folder
-
-
 async def test_a_mask_that_cannot_be_written_stops_the_run_before_the_browsers_are_used(
     tmp_path: Path, app_server: AppServer
 ) -> None:
@@ -2287,27 +2209,7 @@ async def test_a_mask_that_cannot_be_written_stops_the_run_before_the_browsers_a
     assert runner.ops()[-1] == "stop"
 
 
-def commit_all(folder: Path) -> None:
-    git(folder, "add", "-A")
-    git(
-        folder,
-        "-c",
-        "user.name=Test",
-        "-c",
-        "user.email=test@example.invalid",
-        "commit",
-        "-qm",
-        "x",
-    )
-
-
 # ---------------------------------------------------------------- discovery, fix round 3
-
-
-def linked_file(folder: Path) -> os.stat_result:
-    """A file in the folder with a second name, so that the hard-link check must run."""
-    os.link(folder / "serve.py", folder / "serve-again.py")
-    return (folder / "serve-again.py").lstat()
 
 
 def refused_for(folder: Path, match: str) -> None:

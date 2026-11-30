@@ -2,14 +2,9 @@
 
 The orchestrator holds the Anthropic key and drives the browsers; the runner, over its socket,
 holds Docker. Nothing here starts a container or opens the Docker socket (AGENTS.md rule 1).
-A run copies the folder into the workspaces root and asks the runner to prepare it, to start
-one copy of the app for each persona and one browser container, and to stop it all at the end,
-whatever happened in between. It copies only the files git tracks, so that a `.env` the
-developer keeps out of git never reaches a container (AGENTS.md rule 3), whatever the tested
-branch's own `.gitignore` says. Untracked files that git does not ignore are copied only when
-the caller asks for them, and each is named on standard error first, since the branch's
-`.gitignore` decides which they are. A folder outside git is copied only when the caller asks
-for every file.
+A run copies the folder into the workspaces root, by the rules in `footfall.workspace`, and
+asks the runner to prepare it, to start one copy of the app for each persona and one browser
+container, and to stop it all at the end, whatever happened in between.
 
 When the manifest has a `[login]` section, the run makes a throwaway username and password.
 The password reaches a container only through the seed step's environment (AGENTS.md rule 3).
@@ -69,18 +64,18 @@ from footfall.tester.report import OBSERVATIONS, PersonaReport, clean_text, stri
 from footfall.tester.tools import REDACTED, Executor, Redactor
 from footfall.tester.trace import Trace
 from footfall.workspace import (
-    _NOT_A_FOLDER,
-    _SEARCH,
+    NOT_A_FOLDER,
+    SEARCH,
+    Identity,
     Listing,
     LocalRunError,
     OutputError,
-    _Identity,
-    _shown,
-    _worktree_top,
     copy_folder,
     list_files,
     name_untracked,
     refuse_a_link_into,
+    shown,
+    worktree_top,
 )
 
 __all__ = [
@@ -474,7 +469,7 @@ async def _ready(runner: Runner, run: _Run, copy: str, address: str) -> None:
 _MOST_LEVELS: Final = 4096  # folders above one that are believed, before giving up
 
 
-def _lies_in(fd: int, top: _Identity) -> bool:
+def _lies_in(fd: int, top: Identity) -> bool:
     """Whether the open folder `fd` is the folder `top` identifies or lies inside it, as the
     file system has it, whatever names led there. Each folder above is opened only to search
     it. Raises OutputError when one cannot be opened."""
@@ -485,7 +480,7 @@ def _lies_in(fd: int, top: _Identity) -> bool:
             if (info.st_dev, info.st_ino) == top:
                 return True
             try:
-                parent = os.open("..", _SEARCH | os.O_DIRECTORY, dir_fd=current)
+                parent = os.open("..", SEARCH | os.O_DIRECTORY, dir_fd=current)
             except OSError as error:
                 why = error.strerror or type(error).__name__
                 raise OutputError(
@@ -515,13 +510,13 @@ def _open_results(out: Path, tested: Path) -> Folder:
     try:
         info = tested.stat()
     except OSError as error:
-        raise OutputError(f"cannot read {_shown(tested)} ({error.strerror})") from None
+        raise OutputError(f"cannot read {shown(tested)} ({error.strerror})") from None
     top = (info.st_dev, info.st_ino)
     first = 1 if out.is_absolute() else 0
     parts = out.parts[first:]
     # Every folder above the results is opened only to go through it, which needs search
     # permission alone; the results folder itself is opened to be read.
-    current = os.open(out.anchor or ".", _SEARCH | os.O_DIRECTORY)
+    current = os.open(out.anchor or ".", SEARCH | os.O_DIRECTORY)
     try:
         for index, part in enumerate(parts, start=1):
             where = Path(*out.parts[: first + index])
@@ -530,18 +525,18 @@ def _open_results(out: Path, tested: Path) -> Folder:
                     os.mkdir(part, FOLDER_MODE, dir_fd=current)
             above_out = index < len(parts)
             follow = above_out and (part == ".." or not _lies_in(current, top))
-            access = _SEARCH if above_out else os.O_RDONLY
+            access = SEARCH if above_out else os.O_RDONLY
             flags = access | os.O_DIRECTORY | (0 if follow else os.O_NOFOLLOW)
             try:
                 inner = os.open(part, flags, dir_fd=current)
             except OSError as error:
-                if error.errno in _NOT_A_FOLDER:
+                if error.errno in NOT_A_FOLDER:
                     raise OutputError(
-                        f"{_shown(where)} is a link or a file, and Footfall writes no results "
+                        f"{shown(where)} is a link or a file, and Footfall writes no results "
                         "through a link; choose another results folder with --out"
                     ) from None
                 why = error.strerror or type(error).__name__
-                raise OutputError(f"cannot open {_shown(where)} ({why})") from None
+                raise OutputError(f"cannot open {shown(where)} ({why})") from None
             os.close(current)
             current = inner
     except BaseException:
@@ -674,7 +669,7 @@ async def test_folder(
         if missing:
             raise PersonaError(f"Playwright has no device called {missing[0]!r}")
         # The branch decides its whole checkout, not only the folder tested in it.
-        checkout = await asyncio.to_thread(_worktree_top, folder)
+        checkout = await asyncio.to_thread(worktree_top, folder)
         results = _prepare_results(out, personas, checkout)
         stack.callback(results.close)
         run = _Run(

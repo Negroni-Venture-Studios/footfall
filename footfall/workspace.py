@@ -36,7 +36,7 @@ GIT_TIMEOUT: Final = 60.0
 _FOLDER_FLAGS: Final = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 # A folder opened only to go through it, which needs search permission and not read: O_PATH
 # on Linux, O_SEARCH on macOS, and a plain read where the system has neither.
-_SEARCH: Final = getattr(os, "O_PATH", 0) or getattr(os, "O_SEARCH", 0) or os.O_RDONLY
+SEARCH: Final = getattr(os, "O_PATH", 0) or getattr(os, "O_SEARCH", 0) or os.O_RDONLY
 # The configuration files of a git folder, which can hold a token in a remote's address.
 _GIT_CONFIGS: Final = ("config", "config.worktree")
 _READ_FLAGS: Final = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -44,7 +44,7 @@ _WRITE_FLAGS: Final = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
 _CHUNK: Final = 1024 * 1024
 _GIT_PASSED: Final = ("PATH", "HOME", "XDG_CONFIG_HOME", "LANG", "LC_ALL")
 # The errors that mean one part of a path is a link or a file, not a folder.
-_NOT_A_FOLDER: Final = frozenset({errno.ELOOP, errno.ENOTDIR, errno.EMLINK})
+NOT_A_FOLDER: Final = frozenset({errno.ELOOP, errno.ENOTDIR, errno.EMLINK})
 
 
 class LocalRunError(Exception):
@@ -60,7 +60,7 @@ class OutputError(LocalRunError):
     where results would go."""
 
 
-type _Identity = tuple[int, int]  # (st_dev, st_ino)
+type Identity = tuple[int, int]  # (st_dev, st_ino)
 
 
 class _Linked:
@@ -82,7 +82,7 @@ class _Linked:
             if not any(folder.is_relative_to(top) for top in tops):
                 tops.append(folder)
         self._folders = tuple(tops)
-        self._found: frozenset[_Identity] | None = None
+        self._found: frozenset[Identity] | None = None
 
     def holds(self, info: os.stat_result) -> bool:
         """Whether the file `info` describes is also one of the git folders' files.
@@ -103,16 +103,16 @@ class _Linked:
             self._found = self._collect()
         return (info.st_dev, info.st_ino) in self._found
 
-    def _collect(self) -> frozenset[_Identity]:
+    def _collect(self) -> frozenset[Identity]:
         def unreadable(error: OSError) -> NoReturn:
             why = error.strerror or type(error).__name__
             raise LocalRunError(
-                f"a file to copy has another name, and {_shown(error.filename)}, in the "
+                f"a file to copy has another name, and {shown(error.filename)}, in the "
                 f"repository's git folder, could not be read to check that the other name is "
                 f"not there ({why}); {_LINK_ADVICE}"
             )
 
-        found: set[_Identity] = set()
+        found: set[Identity] = set()
         for top in self._folders:
             for path, _, files in os.walk(top, onerror=unreadable):  # never into a link
                 for name in files:
@@ -137,7 +137,7 @@ class Listing:
     configuration files in them, with the files in those folders that have other names."""
 
     names: list[PurePosixPath]
-    git_dirs: frozenset[_Identity]
+    git_dirs: frozenset[Identity]
     untracked: frozenset[PurePosixPath] = frozenset()  # listed by --others, not in the index
     linked: _Linked = _NO_LINKS
 
@@ -212,7 +212,7 @@ def _run_git(
         )
     except subprocess.TimeoutExpired:
         raise LocalRunError(
-            f"git took more than {GIT_TIMEOUT:g} seconds to read {_shown(folder)}; {advice}"
+            f"git took more than {GIT_TIMEOUT:g} seconds to read {shown(folder)}; {advice}"
         ) from None
     except OSError as error:
         why = error.strerror or type(error).__name__
@@ -220,7 +220,7 @@ def _run_git(
     if done.returncode not in ok:
         said = done.stderr.decode("utf-8", "replace").strip().splitlines()
         why = clean_text(said[0], 200, single_line=True) if said else "no reason given"
-        raise LocalRunError(f"git cannot read the files in {_shown(folder)} ({why}); {advice}")
+        raise LocalRunError(f"git cannot read the files in {shown(folder)} ({why}); {advice}")
     return done.stdout
 
 
@@ -267,27 +267,27 @@ def _superproject_git_folders(git: str, folder: Path, *, advice: str = _GIT_ADVI
         current = Path(superproject)
         found += _git_folder_paths(git, current, advice=advice)
     raise LocalRunError(
-        f"{_shown(folder)} lies in submodules more than {_MOST_SUPERPROJECTS} levels deep"
+        f"{shown(folder)} lies in submodules more than {_MOST_SUPERPROJECTS} levels deep"
     )
 
 
 def _git_folders(
     git: str, folder: Path, paths: Sequence[Path] | None = None
-) -> frozenset[_Identity]:
+) -> frozenset[Identity]:
     """The identities of the repository's git folder and of its common folder, which for a
     linked worktree is another folder and holds the configuration, and of the configuration
     files in each, `config` and `config.worktree`. No name may lead into such a folder, and
     no file that is one of those files, by a hard link under any name, is copied. `paths`
     are the folders, as `_git_folder_paths` finds them, when the caller has them already.
     """
-    identities: set[_Identity] = set()
+    identities: set[Identity] = set()
     for path in _git_folder_paths(git, folder) if paths is None else paths:
         try:
             info = path.stat()
         except OSError as error:
             why = error.strerror or type(error).__name__
             raise LocalRunError(
-                f"cannot find the git folder of {_shown(folder)} ({why}); {_GIT_ADVICE}"
+                f"cannot find the git folder of {shown(folder)} ({why}); {_GIT_ADVICE}"
             ) from None
         identities.add((info.st_dev, info.st_ino))
         for name in _GIT_CONFIGS:
@@ -335,7 +335,7 @@ def list_files(folder: Path, *, untracked: bool = False) -> Listing:
     sparse = _run_git(git, folder, asked).strip() == b"true"
     if sparse or any(entry[:2] in (b"S ", b"s ") for entry in entries):
         raise LocalRunError(
-            f"{_shown(folder)} is a sparse checkout, or git skips some of its files in the "
+            f"{shown(folder)} is a sparse checkout, or git skips some of its files in the "
             "working tree, so a file there may be one of yours under a name the branch "
             "tracks rather than the branch's own; test a full checkout, or pass --all-files"
         )
@@ -413,7 +413,7 @@ def _refuse_other_names(git: str, folder: Path, names: Collection[PurePosixPath]
                 found = []  # a file where the branch tracks a folder: nothing is as tracked
             except OSError as error:
                 why = error.strerror or type(error).__name__
-                where = f"{_shown(inside)} in {_shown(folder)}" if inside.parts else _shown(folder)
+                where = f"{shown(inside)} in {shown(folder)}" if inside.parts else shown(folder)
                 raise LocalRunError(
                     f"cannot list {where} ({why}), so Footfall cannot tell whether the "
                     "changed, staged, or assume-unchanged files the branch tracks there are "
@@ -432,10 +432,10 @@ def _refuse_other_names(git: str, folder: Path, names: Collection[PurePosixPath]
 
     others = sorted(name for name in names if not as_tracked(name))
     if others:
-        shown = ", ".join(_shown(name) for name in others[:_NAMED])
+        named = ", ".join(shown(name) for name in others[:_NAMED])
         more = f" and {len(others) - _NAMED} more" if len(others) > _NAMED else ""
         raise LocalRunError(
-            f"{shown}{more}: tracked by the branch and changed, staged, or marked "
+            f"{named}{more}: tracked by the branch and changed, staged, or marked "
             "assume-unchanged in this checkout, under a name that differs from the name on "
             "disk, by case or by the form of a letter, so your own git excludes cannot be "
             "matched to it and a file of yours may be under the branch's name; "
@@ -489,7 +489,7 @@ def _refuse_yours(
     if configured:
         # git opens a relative one from the worktree's top, not from where Footfall runs.
         path = Path(configured)
-        sources = [path if path.is_absolute() else _worktree_top(folder) / path]
+        sources = [path if path.is_absolute() else worktree_top(folder) / path]
     else:
         sources = _default_excludes()
     # The repository's own file goes last: a later file's pattern wins, and git lets
@@ -506,7 +506,7 @@ def _refuse_yours(
     excluded = {PurePosixPath(os.fsdecode(n)) for n in output.split(b"\0") if n}
 
     def named(yours: list[PurePosixPath]) -> str:
-        names = ", ".join(_shown(name) for name in yours[:_NAMED])
+        names = ", ".join(shown(name) for name in yours[:_NAMED])
         return names + (f" and {len(yours) - _NAMED} more" if len(yours) > _NAMED else "")
 
     refusals = []
@@ -561,22 +561,22 @@ def refuse_a_link_into(folder: Path) -> None:
             return  # a folder that is not there; reading the manifest says so
         except OSError as error:
             why = error.strerror or type(error).__name__
-            raise LocalRunError(f"cannot look at {_shown(here)} ({why})") from None
+            raise LocalRunError(f"cannot look at {shown(here)} ({why})") from None
         if not linked:
             if inside is None and os.path.lexists(here / ".git"):
                 inside = here
             continue
         if inside is not None:
             raise LocalRunError(
-                f"{_shown(here.relative_to(inside))} in the checkout at {_shown(inside)} is a "
-                f"link, and the folder to test, {_shown(folder)}, is reached through it; a "
+                f"{shown(here.relative_to(inside))} in the checkout at {shown(inside)} is a "
+                f"link, and the folder to test, {shown(folder)}, is reached through it; a "
                 "branch's link could lead the run out of its checkout, so name the folder by "
                 "its own path, if it is one to test at all"
             )
         followed += 1
         if followed > _MOST_LINKS:
             raise LocalRunError(
-                f"the folder to test, {_shown(folder)}, is reached through more than "
+                f"the folder to test, {shown(folder)}, is reached through more than "
                 f"{_MOST_LINKS} links; name it by its own path"
             )
         # The operator's own link: its target is walked from the folder that holds it, or
@@ -595,7 +595,7 @@ def _default_excludes() -> list[Path]:
     return [Path(home) / ".config" / "git" / "ignore"] if home else []
 
 
-def _worktree_top(folder: Path) -> Path:
+def worktree_top(folder: Path) -> Path:
     """The top of the git worktree `folder` lies in, all of which the tested branch decides.
 
     git is asked first. When it cannot say, because it is missing or will not read the
@@ -622,14 +622,14 @@ def _worktree_top(folder: Path) -> Path:
         except OSError as error:
             why = error.strerror or type(error).__name__
             raise OutputError(
-                f"cannot tell where the tested checkout's top is: {_shown(candidate)} cannot "
+                f"cannot tell where the tested checkout's top is: {shown(candidate)} cannot "
                 f"be looked in ({why})"
             ) from None
         return candidate
     return folder
 
 
-def _known_git_folders(folder: Path) -> frozenset[_Identity]:
+def _known_git_folders(folder: Path) -> frozenset[Identity]:
     """The git folders of the repository `folder` is in, or none when git cannot say."""
     try:
         return _git_folders(_git(), folder)
@@ -647,24 +647,24 @@ def _read_small(path: Path) -> bytes:
     any error in opening or reading it, and for a NUL, which no path holds."""
 
     def unreadable(error: OSError) -> _Undiscoverable:
-        return _Undiscoverable(f"Footfall cannot read {_shown(path)} ({error.strerror})")
+        return _Undiscoverable(f"Footfall cannot read {shown(path)} ({error.strerror})")
 
     try:
         if not stat.S_ISREG(path.lstat().st_mode):
-            raise _Undiscoverable(f"{_shown(path)} is not a plain file")
+            raise _Undiscoverable(f"{shown(path)} is not a plain file")
         handle = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError as error:
         raise unreadable(error) from None
     try:
         if not stat.S_ISREG(os.fstat(handle).st_mode):
-            raise _Undiscoverable(f"{_shown(path)} is not a plain file")
+            raise _Undiscoverable(f"{shown(path)} is not a plain file")
         data = os.read(handle, _SMALL_FILE)
     except OSError as error:
         raise unreadable(error) from None
     finally:
         os.close(handle)
     if b"\0" in data:
-        raise _Undiscoverable(f"{_shown(path)} holds a NUL")
+        raise _Undiscoverable(f"{shown(path)} holds a NUL")
     return data
 
 
@@ -682,9 +682,9 @@ def _must_be_git_shaped(path: Path, named_by: Path | None = None) -> Path:
     if _git_shaped(path):
         return path
     if named_by is None:
-        raise _Undiscoverable(f"{_shown(path)} is not shaped like a git folder")
+        raise _Undiscoverable(f"{shown(path)} is not shaped like a git folder")
     raise _Undiscoverable(
-        f"{_shown(named_by)} names {_shown(path)}, which is not shaped like a git folder"
+        f"{shown(named_by)} names {shown(path)}, which is not shaped like a git folder"
     )
 
 
@@ -715,20 +715,20 @@ def _discovered_git_folders(folder: Path) -> list[Path]:
                 continue
             except OSError as error:
                 raise _Undiscoverable(
-                    f"Footfall cannot read {_shown(entry)} ({error.strerror})"
+                    f"Footfall cannot read {shown(entry)} ({error.strerror})"
                 ) from None
             if stat.S_ISDIR(info.st_mode):
                 found.append(_must_be_git_shaped(entry))
                 continue
             if not stat.S_ISREG(info.st_mode):
                 raise _Undiscoverable(
-                    f"{_shown(entry)} is a link or another kind of file, which Footfall does "
+                    f"{shown(entry)} is a link or another kind of file, which Footfall does "
                     "not follow"
                 )
             line = _first_line(_read_small(entry))
             if not line.startswith("gitdir: "):
                 raise _Undiscoverable(
-                    f"Footfall cannot tell where the git folder {_shown(entry)} names is"
+                    f"Footfall cannot tell where the git folder {shown(entry)} names is"
                 )
             gitdir = _must_be_git_shaped(here / line.removeprefix("gitdir: "), entry)
             found.append(gitdir)
@@ -739,7 +739,7 @@ def _discovered_git_folders(folder: Path) -> list[Path]:
                 continue
             except OSError as error:
                 raise _Undiscoverable(
-                    f"Footfall cannot read {_shown(commondir)} ({error.strerror})"
+                    f"Footfall cannot read {shown(commondir)} ({error.strerror})"
                 ) from None
             common = gitdir / _first_line(_read_small(commondir))
             found.append(_must_be_git_shaped(common, commondir))
@@ -781,25 +781,25 @@ def name_untracked(names: Iterable[PurePosixPath]) -> None:
     without control or invisible characters and with any `##[` broken, since a name is the
     tested branch's to choose and could otherwise write to the terminal, forge a line, or
     give a GitHub Actions job a command."""
-    shown = [no_legacy_commands(strip_invisible(_shown(name))) for name in sorted(names)]
-    if not shown:
+    cleaned = [no_legacy_commands(strip_invisible(shown(name))) for name in sorted(names)]
+    if not cleaned:
         return
     print(
         "footfall test: --untracked copies these files, which git neither tracks nor ignores, "
         "as the folder's own .gitignore decides:",
         file=sys.stderr,
     )
-    for name in shown:
+    for name in cleaned:
         print(f"  {name}", file=sys.stderr)
 
 
-def _refuse_a_git_folder(base: Path, git_dirs: frozenset[_Identity]) -> None:
+def _refuse_a_git_folder(base: Path, git_dirs: frozenset[Identity]) -> None:
     """Refuse a folder to copy that is a git folder, or lies inside one."""
     for path in (base, *base.parents):
         info = path.stat()
         if (info.st_dev, info.st_ino) in git_dirs:
             raise LocalRunError(
-                f"cannot copy {_shown(base)}: it is, or is inside, the repository's git folder"
+                f"cannot copy {shown(base)}: it is, or is inside, the repository's git folder"
             )
 
 
@@ -807,7 +807,7 @@ def _inside(path: Path, folder: Path) -> bool:
     return path == folder or path.is_relative_to(folder)
 
 
-def _shown(name: object) -> str:
+def shown(name: object) -> str:
     """A name from git's output or the disk, quoted and safe to print."""
     return quote(str(name), 120)
 
@@ -835,7 +835,7 @@ def _warn_left_out(where: object) -> None:
     LOG.warning(
         "left out %s: it is shaped like a git folder, with HEAD and objects or a commondir, "
         "and may hold a repository's configuration",
-        _shown(where),
+        shown(where),
     )
 
 
@@ -853,7 +853,7 @@ def _open_folders(
     *,
     create: bool,
     name: PurePosixPath,
-    git_dirs: frozenset[_Identity] = frozenset(),
+    git_dirs: frozenset[Identity] = frozenset(),
     untracked: bool = False,
 ) -> int:
     """Open the folder `parts` below the open folder `top`, one name at a time and never
@@ -875,21 +875,21 @@ def _open_folders(
             except FileNotFoundError:
                 raise
             except OSError as error:
-                if error.errno in _NOT_A_FOLDER:
+                if error.errno in NOT_A_FOLDER:
                     side = "workspace" if create else "folder"
                     raise LocalRunError(
-                        f"cannot copy {_shown(name)}: {_shown(where)} in the {side} is a link "
+                        f"cannot copy {shown(name)}: {shown(where)} in the {side} is a link "
                         "or a file, not a folder, and Footfall copies nothing through a link"
                     ) from None
                 why = error.strerror or type(error).__name__
-                raise LocalRunError(f"cannot open {_shown(where)} ({why})") from None
+                raise LocalRunError(f"cannot open {shown(where)} ({why})") from None
             os.close(current)
             current = inner
             if git_dirs:
                 info = os.fstat(current)
                 if (info.st_dev, info.st_ino) in git_dirs:
                     raise LocalRunError(
-                        f"cannot copy {_shown(name)}: {_shown(where)} is the repository's own "
+                        f"cannot copy {shown(name)}: {shown(where)} is the repository's own "
                         "git folder"
                     )
             if untracked and _shaped_like_a_git_folder(functools.partial(_kind, folder=current)):
@@ -901,11 +901,11 @@ def _open_folders(
 
 
 def _refuse_a_git_config(
-    name: object, info: os.stat_result, git_dirs: frozenset[_Identity], linked: _Linked
+    name: object, info: os.stat_result, git_dirs: frozenset[Identity], linked: _Linked
 ) -> None:
     if (info.st_dev, info.st_ino) in git_dirs or linked.holds(info):
         raise LocalRunError(
-            f"cannot copy {_shown(name)}: it is the repository's git configuration, or another "
+            f"cannot copy {shown(name)}: it is the repository's git configuration, or another "
             "file of its git folder, linked under another name, and can hold a token"
         )
 
@@ -915,7 +915,7 @@ def _copy_file(
     target: int,
     leaf: str,
     name: PurePosixPath,
-    git_dirs: frozenset[_Identity] = frozenset(),
+    git_dirs: frozenset[Identity] = frozenset(),
     linked: _Linked = _NO_LINKS,
 ) -> None:
     """Copy one regular file between two open folders, refusing one that changes kind, and
@@ -924,7 +924,7 @@ def _copy_file(
     try:
         info = os.fstat(reader)
         if not stat.S_ISREG(info.st_mode):
-            raise LocalRunError(f"cannot copy {_shown(name)}: it changed while it was copied")
+            raise LocalRunError(f"cannot copy {shown(name)}: it changed while it was copied")
         _refuse_a_git_config(name, info, git_dirs, linked)
         mode = stat.S_IMODE(info.st_mode) & 0o777  # no set-id or sticky bits
         writer = os.open(leaf, _WRITE_FLAGS, mode, dir_fd=target)
@@ -947,7 +947,7 @@ def _copy_files(
     names: Sequence[PurePosixPath],
     out: Path | None,
     *,
-    git_dirs: frozenset[_Identity] = frozenset(),
+    git_dirs: frozenset[Identity] = frozenset(),
     untracked: frozenset[PurePosixPath] = frozenset(),
     linked: _Linked = _NO_LINKS,
 ) -> None:
@@ -977,7 +977,7 @@ def _copy_files(
     try:
         top = os.fstat(source_top)
         if (top.st_dev, top.st_ino) in git_dirs:
-            raise LocalRunError(f"cannot copy {_shown(base)}: it is the repository's git folder")
+            raise LocalRunError(f"cannot copy {shown(base)}: it is the repository's git folder")
         target_top = os.open(workspace, _FOLDER_FLAGS)
         warned: set[str] = set()
         try:
@@ -987,11 +987,11 @@ def _copy_files(
                     # git never adds such a name, but a crafted index can hold one, and it
                     # would lead out of the folder.
                     raise LocalRunError(
-                        f"cannot copy {_shown(name)}: it is not a name inside the folder"
+                        f"cannot copy {shown(name)}: it is not a name inside the folder"
                     )
                 if any(is_dot_git(part) for part in parts):
                     raise LocalRunError(
-                        f"cannot copy {_shown(name)}: it is in the repository's git folder"
+                        f"cannot copy {shown(name)}: it is in the repository's git folder"
                     )
                 if left_out is not None and parts[: len(left_out)] == left_out:
                     continue
@@ -1018,7 +1018,7 @@ def _copy_name(
     source_top: int,
     target_top: int,
     name: PurePosixPath,
-    git_dirs: frozenset[_Identity] = frozenset(),
+    git_dirs: frozenset[Identity] = frozenset(),
     *,
     untracked: bool = False,
     linked: _Linked = _NO_LINKS,
@@ -1038,14 +1038,12 @@ def _copy_name(
             return  # tracked, but deleted since
         if stat.S_ISDIR(info.st_mode):
             raise LocalRunError(
-                f"{_shown(name)} is a folder git lists without its files, such as a "
+                f"{shown(name)} is a folder git lists without its files, such as a "
                 "submodule, another repository, or a tracked file now replaced by a folder; "
                 f"{_GIT_ADVICE}"
             )
         if not (stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)):
-            raise LocalRunError(
-                f"cannot copy {_shown(name)}: it is not a file, a link, or a folder"
-            )
+            raise LocalRunError(f"cannot copy {shown(name)}: it is not a file, a link, or a folder")
         target = _open_folders(target_top, parents, create=True, name=name)
         try:
             if stat.S_ISLNK(info.st_mode):
@@ -1062,7 +1060,7 @@ def _copy_folder(
     folder: Path,
     workspace: Path,
     out: Path | None,
-    git_dirs: frozenset[_Identity] = frozenset(),
+    git_dirs: frozenset[Identity] = frozenset(),
     linked: _Linked = _NO_LINKS,
 ) -> None:
     """Copy all of the folder into its workspace, links as links, leaving out the results,
@@ -1078,7 +1076,7 @@ def _copy_folder(
     base = folder.resolve()
     _refuse_a_git_folder(base, git_dirs)
     if _shaped_like_a_git_folder(lambda name: _kind(str(base / name))):
-        raise LocalRunError(f"cannot copy {_shown(base)}: it is shaped like a git folder")
+        raise LocalRunError(f"cannot copy {shown(base)}: it is shaped like a git folder")
     results = out.resolve() if out is not None else None
 
     def left_out(path: Path, name: str) -> bool:

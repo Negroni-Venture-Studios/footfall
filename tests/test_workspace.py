@@ -22,7 +22,7 @@ from footfall import workspace
 from footfall.local import (
     LocalRunError,
 )
-from tests.test_local import (
+from tests.folders import (
     GIT,
     TOKEN_URL,
     app_files,
@@ -40,7 +40,7 @@ from tests.test_local import (
 
 def test_outside_git_the_tested_folder_is_the_top(tmp_path: Path) -> None:
     folder = two_pages(tmp_path)
-    assert workspace._worktree_top(folder) == folder
+    assert workspace.worktree_top(folder) == folder
 
 
 def test_a_tested_folder_reached_through_a_link_above_its_checkout_is_accepted(
@@ -428,7 +428,7 @@ def test_a_tracked_name_the_folder_lists_differently_is_refused(
     monkeypatch.setattr(os, "listdir", aliasing)
     with pytest.raises(LocalRunError, match="differs from the name on disk") as refused:
         workspace.list_files(folder)
-    assert workspace._shown(PurePosixPath(sub + tracked)) in str(refused.value)
+    assert workspace.shown(PurePosixPath(sub + tracked)) in str(refused.value)
     # Pass 6, item 5: a clone of a branch that tracks both names would be refused the same
     # way, and checking it out again would not help, so the refusal says what would. So
     # would a clone of a branch that tracks one name this volume cannot keep as spelt.
@@ -463,7 +463,7 @@ def test_a_tracked_folder_the_disk_lists_differently_is_refused(
     listed_as(monkeypatch, "CAF\u00c9", "caf\u00e9")
     with pytest.raises(LocalRunError, match="differs from the name on disk") as refused:
         workspace.list_files(folder)
-    assert workspace._shown(PurePosixPath("CAF\u00c9/prod.env")) in str(refused.value)
+    assert workspace.shown(PurePosixPath("CAF\u00c9/prod.env")) in str(refused.value)
 
 
 KELVIN_NAME = "\u212aey.env"  # KELVIN SIGN, which NFC makes a plain K and git leaves alone
@@ -523,7 +523,7 @@ def test_a_name_git_may_compose_some_other_way_matches_no_tracked_name(
     git(folder, "config", "core.precomposeUnicode", "true")
     with pytest.raises(LocalRunError, match="differs from the name on disk") as refused:
         workspace.list_files(folder)
-    assert workspace._shown(PurePosixPath(raw)) in str(refused.value)
+    assert workspace.shown(PurePosixPath(raw)) in str(refused.value)
 
 
 @pytest.mark.parametrize("which", ["footfall/briefs", ""])
@@ -547,9 +547,9 @@ def test_a_folder_that_cannot_be_listed_is_named_with_the_reason(
         workspace.list_files(folder)
     said = str(refused.value)
     if which:
-        assert said.startswith(f'cannot list "{which}" in {workspace._shown(folder)} (')
+        assert said.startswith(f'cannot list "{which}" in {workspace.shown(folder)} (')
     else:
-        assert said.startswith(f"cannot list {workspace._shown(folder)} (")
+        assert said.startswith(f"cannot list {workspace.shown(folder)} (")
     assert "Permission denied" in said
     assert "the changed, staged, or assume-unchanged files" in said
     assert "differs from the name on disk" not in said
@@ -572,7 +572,7 @@ def test_a_tracked_name_that_opens_your_file_by_another_name_is_refused(
         exclude.write(f"{on_disk}\n")
     with pytest.raises(LocalRunError, match="differs from the name on disk") as refused:
         workspace.list_files(folder)
-    assert workspace._shown(PurePosixPath(tracked)) in str(refused.value)
+    assert workspace.shown(PurePosixPath(tracked)) in str(refused.value)
 
 
 @pytest.mark.parametrize(("platform", "composes"), [("linux", False), ("darwin", True)])
