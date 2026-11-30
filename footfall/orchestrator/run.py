@@ -1121,7 +1121,11 @@ async def execute(
     state, reason = Run.State.FINISHED, ""
     try:
         if row.mode == Run.Mode.FULL and day.reached():
-            state, reason = Run.State.FAILED, day.reason
+            state = Run.State.FAILED
+            reason = (
+                f"the day's spend ceiling of ${day.ceiling_usd:.2f} had been reached before "
+                "the run started"
+            )
         else:
             row.state, row.started_at = Run.State.PREPARING, timezone.now()
             await row.asave(update_fields=["state", "started_at"])

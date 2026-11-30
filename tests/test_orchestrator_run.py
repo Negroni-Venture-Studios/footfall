@@ -1324,7 +1324,12 @@ async def test_a_run_whose_day_is_spent_fails_before_preparing(
     day = DaySpend(5.0, 5.0)
     runner = FakeRunner(lambda copy: "127.0.0.1:9")
     row = await run_row(two_pages(tmp_path), runner, connect[0], tmp_path, day=day)
-    assert (row.state, row.reason) == ("failed", day.reason)
+    # The run never started, so it does not say a tester was stopped before it finished.
+    assert (row.state, row.reason) == (
+        "failed",
+        "the day's spend ceiling of $5.00 had been reached before the run started",
+    )
+    assert "tester" not in row.reason
     assert "prepare" not in runner.ops()
     assert runner.ops() == ["stop"]  # asked to stop all the same, as every run is
     assert row.started_at is None
