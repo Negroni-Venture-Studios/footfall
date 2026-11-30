@@ -289,11 +289,16 @@ async def merge(
     """Group `findings` by problem in one model call.
 
     Skipped, with no call, without a client, without findings, or once the run's ceiling
-    is reached. Failed, with no groups, when the call raises or its answer fails a check.
+    is reached. Failed, with no call, when a finding's severity is not one of the four. Failed,
+    with no groups, when the call raises or its answer fails a check.
     A call that returns is charged to `spend` as `merge` whether or not its answer passes.
     """
     if client is None or not findings or spend.reached():
         return Merged("skipped", [], "")
+    if any(finding.severity not in _SEVERITIES for finding in findings):
+        # A `Literal` is only a type, and a severity goes into the prompt as it is.
+        LOG.warning("the merge was given a finding with a severity that is not a known one")
+        return Merged("failed", [], "")
     try:
         reply = await client.complete(SYSTEM, _prompt(findings), SCHEMA)
     except MergeError as error:
