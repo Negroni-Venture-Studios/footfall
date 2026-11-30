@@ -390,7 +390,7 @@ def test_a_log_line_cannot_give_a_github_actions_job_a_command(
     """Part B, Minor 3: a log line can name a folder of the tested branch's choosing, such as
     a git-shaped folder left out of the copy, so the handler on standard error strips what
     shows nothing and breaks every `##[`, as the app's output is treated."""
-    from footfall import local
+    from footfall import workspace
 
     installed: list[logging.Handler] = []
     monkeypatch.setattr(
@@ -402,10 +402,10 @@ def test_a_log_line_cannot_give_a_github_actions_job_a_command(
     stream = io.StringIO()
     assert isinstance(handler, logging.StreamHandler)
     handler.setStream(stream)
-    logger = logging.getLogger("footfall.local")
+    logger = logging.getLogger("footfall.workspace")
     logger.addHandler(handler)
     try:
-        local._warn_left_out(PurePosixPath("x##[error]y\u200b#\u180b#[warning]z"))
+        workspace._warn_left_out(PurePosixPath("x##[error]y\u200b#\u180b#[warning]z"))
     finally:
         logger.removeHandler(handler)
     said = stream.getvalue()
