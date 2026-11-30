@@ -47,8 +47,6 @@ MAX_ANSWER: Final = 2_000_000
 # checks.js writes an object holding lists of objects: three levels. A deeper answer is not
 # from it, and parsing one could exhaust the stack.
 MAX_DEPTH: Final = 3
-_STRING: Final = re.compile(r'"(?:[^"\\]|\\.)*"')
-_BRACKET: Final = re.compile(r"[\[\]{}]")
 _SIDEWAYS_SLACK: Final = 1  # pixels a page may scroll sideways before it counts
 _EXPECTED_LOAD: Final = "The page loads within 30 seconds and answers with a status under 400"
 _LOAD_FAILED: Final = "The page did not load"
@@ -205,14 +203,28 @@ async def _measure(page: Page, path: str) -> dict[str, Any]:
 
 
 def _deep(raw: str) -> bool:
-    """Whether the JSON text `raw` nests deeper than MAX_DEPTH. Strings are taken out first,
-    so that a bracket inside one does not count, and the brackets are counted before anything
-    is parsed, which bounds the depth the parser is given."""
+    """Whether the JSON text `raw` nests deeper than MAX_DEPTH. It is read once, in a single
+    pass, tracking whether it is inside a string, so that a bracket in one does not count, and
+    stopping as soon as the depth passes the limit. That bounds the depth the parser is
+    given, and no input makes the pass take longer than its length."""
     depth = 0
-    for bracket in _BRACKET.finditer(_STRING.sub('""', raw)):
-        depth += 1 if bracket.group() in "[{" else -1
-        if depth > MAX_DEPTH:
-            return True
+    in_string = escaped = False
+    for char in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char in "[{":
+            depth += 1
+            if depth > MAX_DEPTH:
+                return True
+        elif char in "]}":
+            depth -= 1
     return False
 
 

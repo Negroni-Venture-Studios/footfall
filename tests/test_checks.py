@@ -1,5 +1,6 @@
 """The scripted checks, against a real local Chromium and pages from `tests/app_server.py`."""
 
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -244,6 +245,33 @@ async def test_a_deeply_nested_answer_is_refused_and_the_rest_is_kept(
     assert "/nested: the page's measurements were not in the form expected" in caplog.text
 
 
+async def test_an_answer_built_to_slow_the_scan_is_refused_quickly(
+    check: Check, app_server: AppServer, caplog: pytest.LogCaptureFixture
+) -> None:
+    app_server.page(
+        "/slowscan",
+        "<h1>Slow scan</h1><script>console.error('kept');"
+        "JSON.stringify = () => '\"\\\\'.repeat(1000000);</script>",
+    )
+    started = time.monotonic()
+    [finding] = await check("/slowscan")
+    assert time.monotonic() - started < 20
+    assert "kept" in finding.actual
+    assert "/slowscan: the page's measurements were not" in caplog.text
+
+
+def test_the_depth_scan_of_a_hostile_string_is_linear() -> None:
+    started = time.monotonic()
+    assert not scripted._deep('"\\' * 1_000_000)
+    assert time.monotonic() - started < 2
+
+
+def test_escapes_in_strings_do_not_confuse_the_depth_scan() -> None:
+    assert not scripted._deep('{"a":"\\\\","b":"]]]]"}')
+    assert not scripted._deep('{"a":[{"b":"\\"[[[["}]}')
+    assert scripted._deep('{"a":"\\\\"}[[[[')
+
+
 def test_brackets_in_strings_do_not_count_as_depth() -> None:
     assert not scripted._deep('{"a": [{"b": "[[[[[[ \\" ]]]]"}]}')
     assert scripted._deep('{"a": [{"b": [1]}]}')
@@ -340,11 +368,15 @@ async def test_a_path_stops_listening_when_it_is_done(
 
     monkeypatch.setattr(scripted, "_Watch", Recorded)
     app_server.page("/one", "<h1>One</h1><script>console.error('one')</script>")
-    app_server.page("/two", "<h1>Two</h1><script>console.error('two')</script>")
+    app_server.page(
+        "/two", "<h1>Two</h1><script>console.error('two')</script><img alt='x' src='/gone.png'>"
+    )
+    app_server.reply("/gone.png", "no", status=404)
     await check("/one", "/two")
     first, second = watches
     assert (first.console, second.console) == (["one"], ["two"])
-    assert first.requests == second.requests == []
+    assert first.requests == []
+    assert any("/gone.png" in request for request in second.requests)
 
 
 async def test_a_small_link_in_a_sentence_is_not_a_small_target(
