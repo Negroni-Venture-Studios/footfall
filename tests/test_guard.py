@@ -697,12 +697,13 @@ async def test_the_guard_logs_a_browser_errors_class_never_its_message(
 def test_a_blocked_host_is_redacted_before_it_is_logged(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A host reaches the guard in lower case, so only a password in lower case could be one
-    whole."""
+    """A host reaches the guard in lower case. The password has capitals, as a run's always
+    may, and the redactor still finds its lower-case form."""
     from footfall.tester.tools import Redactor
 
     host = PAGE_SECRET.lower()
-    guard = Guard(ORIGIN, frozenset(), redact=Redactor({host}))
+    assert host != PAGE_SECRET
+    guard = Guard(ORIGIN, frozenset(), redact=Redactor({PAGE_SECRET}))
     with caplog.at_level(logging.INFO, logger="footfall.tester.guard"):
         guard.record("blocked_request", f'blocked a request to "{host}.test"')
         guard.record("blocked_request", f'blocked a request to "{host}.test"')

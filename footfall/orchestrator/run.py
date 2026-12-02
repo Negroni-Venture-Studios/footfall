@@ -15,10 +15,10 @@ Footfall signs in each browser context of the scripted checks, and each persona 
 brief starts signed in. Either way the tester is given the account in its first message, and
 every executor redacts the password from the trace and the report wherever it appears whole,
 once characters that show nothing are taken out, and whatever whitespace stands where it has
-whitespace. Otherwise the match is exact: the password typed in two parts, or written in
-another case, reversed, encoded or with other characters between its own, is not found, and
-stays. Every text saved in the run database is redacted the same way once more first. No log
-line and no printed table holds the tester's text at all. A screenshot can still show the
+whitespace. The match ignores case. Otherwise it is exact: the password typed in two parts,
+reversed, encoded or with other characters between its own, is not found, and stays. Every
+text saved in the run database is redacted the same way once more first. No log line and no
+printed table holds the tester's text at all. A screenshot can still show the
 password, if the app displays what was typed in plain text. Hiding it better, in text as in
 screenshots, is left to issue #7.
 

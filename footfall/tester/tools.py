@@ -508,17 +508,17 @@ class Redactor:
     that a secret split by one is still found. Where a secret has whitespace, any run of
     whitespace in the text matches it, so that a password is found whether the text keeps
     its spaces, tabs and new lines or has them changed, as making a field one line changes
-    them. Otherwise the match is exact: a secret in another case, or with other characters
-    between its own, is not found. Secrets are tried longest first, so that one holding
-    another is replaced whole. A secret made only of characters that show nothing, or of
-    whitespace, would match nothing sensible, and goes.
+    them. The match ignores case, because a page can change a secret's case, as a URL's host
+    does. A secret with other characters between its own is not found. Secrets are tried
+    longest first, so that one holding another is replaced whole. A secret made only of
+    characters that show nothing, or of whitespace, would match nothing sensible, and goes.
     """
 
     def __init__(self, secrets: Iterable[str] = ()) -> None:
         visible = {strip_invisible(secret) for secret in secrets}
         self.secrets = tuple(sorted((x for x in visible if x.strip()), key=len, reverse=True))
         self._patterns = tuple(
-            re.compile(r"\s+".join(re.escape(part) for part in secret.split()))
+            re.compile(r"\s+".join(re.escape(part) for part in secret.split()), re.IGNORECASE)
             for secret in self.secrets
         )
 

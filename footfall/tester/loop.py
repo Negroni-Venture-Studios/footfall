@@ -44,8 +44,8 @@ may hold page text, the API's reply or the password the tester typed (AGENTS.md 
 The report's free text is redacted with the executor's `Redactor` after it is cleaned and
 stripped of characters that show nothing, so that a password split by them is caught too,
 and again before and after a field is made one line, so that no change to its whitespace
-hides one. The match is otherwise exact: a password written in another case, or with other
-characters between its own, is not found.
+hides one. The match ignores case. A password with other characters between its own is not
+found.
 """
 
 import asyncio
