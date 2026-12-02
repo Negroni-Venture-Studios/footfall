@@ -118,18 +118,28 @@ def other_server() -> Iterator[AppServer]:
 
 
 @pytest.fixture
-async def loopback_browser(other_server: AppServer) -> AsyncIterator[Browser]:
-    """A local Chromium whose name lookups never leave this machine.
+async def loopback_browser(
+    request: pytest.FixtureRequest, other_server: AppServer
+) -> AsyncIterator[Browser]:
+    """A local Chromium whose name lookups never leave this machine, or a local WebKit for
+    a test that passes this fixture "webkit" with `indirect=True`.
 
-    The names in OTHER_HOSTS go to `other_server`, 127.0.0.1 and localhost stay as they
-    are, and every other name fails to resolve.
+    In Chromium the names in OTHER_HOSTS go to `other_server`, 127.0.0.1 and localhost stay
+    as they are, and every other name fails to resolve. WebKit takes no such rules, so a
+    test that asks for it serves only pages that load nothing from another host.
     """
+    engine = getattr(request, "param", "chromium")
     rules = [f"MAP {host} 127.0.0.1:{other_server.port}" for host in OTHER_HOSTS]
     rules += ["MAP * ~NOTFOUND", "EXCLUDE 127.0.0.1", "EXCLUDE localhost"]
     async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch(
-            args=[f"--host-resolver-rules={', '.join(rules)}"]
-        )
+        if engine == "webkit":
+            browser = await playwright.webkit.launch()
+        elif engine == "chromium":
+            browser = await playwright.chromium.launch(
+                args=[f"--host-resolver-rules={', '.join(rules)}"]
+            )
+        else:
+            raise ValueError(f"no such browser engine: {engine!r}")
         try:
             yield browser
         finally:

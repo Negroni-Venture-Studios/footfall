@@ -1,4 +1,5 @@
-"""The scripted checks, against a real local Chromium and pages from `tests/app_server.py`."""
+"""The scripted checks, against a real local Chromium and pages from `tests/app_server.py`.
+The tests where the engines differ run in a real local WebKit as well."""
 
 import logging
 import time
@@ -19,6 +20,14 @@ from tests.app_server import AppServer
 
 PHONE = Device(name="Pixel test", playwright="Pixel 7", engine="chromium", kind="phone")
 SCREEN: ViewportSize = {"width": 390, "height": 664}
+# The part of Tiny Tasks' policy that refuses inline scripts and styles. In WebKit it also
+# refuses the style element Playwright adds to a page to take a screenshot. WebKit logs the
+# refusal as a console error.
+STRICT = {
+    "Content-Security-Policy": "default-src 'self'; script-src 'self'",
+    "Content-Type": "text/html; charset=utf-8",
+}
+BOTH_ENGINES = pytest.mark.parametrize("loopback_browser", ["chromium", "webkit"], indirect=True)
 
 Check = Callable[..., Awaitable[list[Finding]]]
 
@@ -78,6 +87,37 @@ async def test_a_console_error_becomes_a_major_finding(
     assert finding.steps == ("Open /tasks on Pixel test as largest-text",)
     [shot] = finding.screenshots
     assert (tmp_path / f"{shot}.jpg").read_bytes().startswith(b"\xff\xd8")
+
+
+@BOTH_ENGINES
+async def test_the_screenshot_adds_no_console_error_to_a_page_with_a_strict_policy(
+    check: Check, app_server: AppServer, tmp_path: Path
+) -> None:
+    app_server.reply(
+        "/strict", "<!doctype html><title>Strict</title><h1>Strict</h1>", headers=STRICT
+    )
+    assert await check("/strict") == []
+    assert (tmp_path / "check-pixel-test-01.jpg").read_bytes().startswith(b"\xff\xd8")
+
+
+@BOTH_ENGINES
+async def test_a_page_with_a_strict_policy_has_only_its_own_console_error(
+    check: Check, app_server: AppServer
+) -> None:
+    app_server.reply(
+        "/owners",
+        "<!doctype html><title>Owners</title><h1>Owners</h1><script src='/owners.js'></script>",
+        headers=STRICT,
+    )
+    app_server.reply(
+        "/owners.js",
+        "console.error('the owners list failed to load: 41')",
+        headers={"Content-Type": "text/javascript; charset=utf-8"},
+    )
+    [finding] = await check("/owners")
+    assert finding.title == "The page logged errors to the console"
+    assert finding.actual == "1 console error:\n- the owners list failed to load: 41"
+    assert finding.screenshots == ("check-pixel-test-01",)
 
 
 async def test_an_uncaught_error_is_a_console_error(check: Check, app_server: AppServer) -> None:
