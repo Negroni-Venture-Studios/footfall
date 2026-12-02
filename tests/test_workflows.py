@@ -36,3 +36,18 @@ def test_ci_sets_up_the_uv_the_footfall_image_copies_in() -> None:
             step = after.split("\n      - ", 1)[0]
             assert "          version: ${{ steps.uv.outputs.version }}\n" in step, workflow.name
     assert setups == 6
+
+
+def test_a_slow_browser_install_leaves_the_tests_their_time() -> None:
+    """The browsers' install has a limit of its own because a slow Ubuntu mirror can stall it.
+    Even if the install uses its whole limit, the job's limit leaves the tests at least 20 minutes.
+    """
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+    job = ci.split("\n  test:\n", 1)[1].split("\n  security:\n", 1)[0]
+    install = job.split("- name: Install Chromium and WebKit", 1)[1].split("\n      - ", 1)[0]
+    job_limit = re.search(r"^    timeout-minutes: (\d+)$", job, re.MULTILINE)
+    install_limit = re.search(r"^        timeout-minutes: (\d+)$", install, re.MULTILINE)
+    assert job_limit, "the test job needs a limit"
+    assert install_limit, "the browsers' install needs a limit of its own"
+    # The suite takes 9 to 12 minutes on CI's runners.
+    assert int(job_limit[1]) - int(install_limit[1]) >= 20
