@@ -21,7 +21,8 @@ prints its table. It copies only the files git tracks, unless `--untracked` adds
 untracked files git does not ignore or `--all-files` copies every file. `--quick` runs the
 scripted checks alone. `footfall status`, `footfall results`, `footfall cancel` and
 `footfall runs` ask the orchestrator about a run, or the newest fifty. `footfall test` is
-`footfall run --wait` with phase 1's table, and the results written to `--out`.
+`footfall run --wait` with phase 1's table, and the results written to `--out`; its standard
+output is phase 1's, with the run's place in the queue on standard error.
 `footfall runner` serves the runner, the one process that holds the Docker socket, on its
 Unix socket. `footfall proxy` serves the egress proxy and its control socket. The
 development compose file, `deploy/dev/compose.yaml`, runs them together.
@@ -473,6 +474,9 @@ def _submit(args: argparse.Namespace, settings: Settings, *, wait: bool, out: Pa
                 untracked=args.untracked,
                 wait=wait,
                 out=out,
+                # `footfall test` keeps phase 1's standard output, so its place goes beside
+                # its other progress; `footfall run` prints it as its answer.
+                queued=_say(command) if command == "test" else None,
                 said=_progress(command),
             )
         )

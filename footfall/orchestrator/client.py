@@ -475,13 +475,15 @@ async def submit_folder(
     wait: bool = True,
     out: Path | None = None,
     stdout: TextIO | None = None,
+    queued: Callable[[str], None] | None = None,
     said: Callable[[RunStatus], None] | None = None,
 ) -> list[PersonaReport] | None:
     """Start a run of a local folder and print its id and its place in the queue.
 
     With `wait`, wait until the run is over, then write its results into `out`, when there is
     one, in phase 1's layout, from the run's own folder, `results / run_id`, and print phase
-    1's table. Returns each persona's report, or None without `wait`.
+    1's table. Returns each persona's report, or None without `wait`. The line about the run's
+    place is printed, unless `queued` is given, which is handed it instead.
 
     Only the files git tracks are copied, unless `untracked` adds the untracked files git
     does not ignore or `all_files` copies every file; the two cannot be asked for together,
@@ -520,7 +522,11 @@ async def submit_folder(
             workspaces=workspaces,
             out=out,
         )
-        print(f"Run {started.run_id} is queued at place {started.place}.", file=printed)
+        place = f"Run {started.run_id} is queued at place {started.place}."
+        if queued is None:
+            print(place, file=printed)
+        else:
+            queued(place)
         if not wait:
             return None
         await wait_for(client, started.run_id, said=said)

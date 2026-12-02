@@ -221,6 +221,7 @@ def test_cli_test_arguments(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 
     assert folder == Path("demo-app")
     assert client.socket_path == tmp_path / "o.sock"
     assert callable(options.pop("said"))
+    assert callable(options.pop("queued"))  # `footfall test`'s place goes to standard error
     assert options == {
         "persona_ids": ["low-vision", "one-handed"],
         "brief_name": "smoke",
@@ -1108,9 +1109,12 @@ def test_footfall_test_prints_the_same_table_as_before(
             ]
         )
     assert code == 1  # a persona failed, as in phase 1
-    printed = capsys.readouterr().out
-    run = queued_line(printed)
-    assert printed == f"Run {run} is queued at place 1.\n{expected}The results are in {out}.\n"
+    printed = capsys.readouterr()
+    # Standard output is phase 1's exactly: the table, then where the results are. The place
+    # in the queue, which phase 1 had no queue to give, goes to standard error.
+    assert printed.out == f"{expected}The results are in {out}.\n"
+    queued = r"^footfall test: Run r_[a-z2-7]{26} is queued at place 1\.$"
+    assert len(re.findall(queued, printed.err, re.M)) == 1
     assert sorted(p.name for p in out.iterdir()) == sorted(TABLE_PERSONAS)
 
 
@@ -1160,7 +1164,7 @@ def test_a_failed_run_says_why_with_the_apps_last_output(
         "| OSError: port in use",
     ]
     assert "Traceback" not in printed.err
-    assert len(printed.out.splitlines()) == 1  # its place, and no table
+    assert printed.out == ""  # no table, and its place went to standard error
     assert list(out.iterdir()) == []  # nothing was written, so a run can follow
 
 
@@ -1364,7 +1368,11 @@ def test_stopping_footfall_test_while_it_waits_cancels_the_run(
             assert main([*argv, "--out", str(tmp_path / "out")]) == 130
         finally:
             stopper.join()
-        run = queued_line(capsys.readouterr().out)
+        printed = capsys.readouterr()
+        assert printed.out == ""  # `footfall test`'s standard output is only phase 1's
+        found = re.search(r"^footfall test: Run (r_[a-z2-7]{26}) is queued", printed.err, re.M)
+        assert found is not None
+        run = found[1]
         wait_until(served, run, "cancelled")
     assert execute.events[run].is_set()
 
