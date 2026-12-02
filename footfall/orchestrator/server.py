@@ -219,7 +219,8 @@ class Orchestrator:
         self.queue = Queue(limits, self._start)
 
     def running(self) -> list[str]:
-        """The runs started and not yet ended, in the order they started."""
+        """The runs that have an event to stop them, in the order it was made: those started
+        and not yet ended, and one asked to stop a moment before it starts."""
         return list(self._cancels)
 
     async def answer(self, op: str, fields: Mapping[str, Any]) -> object:
@@ -319,8 +320,19 @@ class Orchestrator:
         if state not in _OVER:
             # Started, or taken from the queue a moment ago and about to start, when the
             # event set here is the one the run is given.
+            made = run_id not in self._cancels
             self._cancels.setdefault(run_id, asyncio.Event()).set()
             LOG.info("run %s was asked to stop", run_id)
+            if made:
+                # The state read may be older than the event: a run that started and ended in
+                # between has already forgotten its events, and none is left for this one.
+                try:
+                    state = await sync_to_async(_state_of)(run_id)
+                except Run.DoesNotExist:  # a refused start took its row away
+                    state = Run.State.QUEUED
+                    self._cancels.pop(run_id, None)
+                if state in _OVER:
+                    self._cancels.pop(run_id, None)
         return {"run_id": run_id, "state": state}
 
     async def _start(self, run_id: str) -> None:

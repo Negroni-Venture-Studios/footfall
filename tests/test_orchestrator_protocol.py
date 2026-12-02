@@ -496,6 +496,37 @@ async def test_cancel_sets_a_started_runs_event(workspaces: Path, tmp_path: Path
         assert live.orchestrator.running() == []
 
 
+async def test_a_cancel_that_read_queued_leaves_no_event_for_a_run_that_ended_meanwhile(
+    workspaces: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    execute = FakeExecute()
+    async with serving(workspaces, execute) as live:
+        run = run_id(31)
+        workspace_for(workspaces, run, tmp_path)
+        await live.client.start(**start_fields(run))
+        execute.release.set()
+
+        async def ended() -> bool:
+            return execute.ended == [run] and live.orchestrator.running() == []
+
+        await eventually(ended)
+        real = server._state_of
+        reads: list[str] = []
+
+        def stale(run_id: str) -> str:
+            # The cancel's first read is of the row as it was while the run was still queued;
+            # by the time the cancel acts on it, the run has started and ended.
+            reads.append(run_id)
+            return "queued" if len(reads) == 1 else real(run_id)
+
+        monkeypatch.setattr(server, "_state_of", stale)
+        answer = await live.orchestrator.cancel(run)
+        assert answer["state"] == "finished"  # as it read the row again
+        await settle()
+        assert live.orchestrator.running() == []
+        assert (await row(run)).state == "finished"
+
+
 async def test_cancel_changes_nothing_for_a_run_that_is_over(
     live: Live, workspaces: Path, tmp_path: Path
 ) -> None:
