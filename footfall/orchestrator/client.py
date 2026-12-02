@@ -43,6 +43,7 @@ from footfall.workspace import (
     list_files,
     name_untracked,
     refuse_a_link_into,
+    shown,
     worktree_top,
 )
 
@@ -353,7 +354,9 @@ async def _start(
         await copy_folder(prepared.folder, workspace, prepared.listing, out=out)
         return await client.start(
             run_id=run_id,
-            source=str(prepared.folder),
+            # Absolute, as phase 1 walks the tested folder's path, so that it names the same
+            # folder whatever the working folder of a later command.
+            source=str(prepared.folder.absolute()),
             mode=mode,
             personas=[persona.id for persona in prepared.personas],
             brief=prepared.brief,
@@ -508,9 +511,12 @@ async def submit_folder(
 
 async def export_results(found: Mapping[str, Any], out: Path, results: Path) -> None:
     """Write a run's results into `out`, in phase 1's layout, from its own folder in
-    `results`. Only a run that is over has all its results; any other is refused with
-    LocalRunError. When the tested folder is still there, no link inside its checkout is
-    followed on the way to `out`."""
+    `results`, following no link inside the tested folder's checkout on the way, as
+    `footfall test` does.
+
+    Raises LocalRunError for a run that is not over yet, which has not written all its
+    results, and for one whose tested folder is not an absolute path or is no longer there,
+    since then Footfall cannot tell which links are the tested branch's."""
     run = _run_of(found)
     run_id = _text(run, "id")
     state = _text(run, "state")
@@ -520,7 +526,19 @@ async def export_results(found: Mapping[str, Any], out: Path, results: Path) -> 
         )
     personas = [_text(p, "persona") for p in map(_object, _list(found.get("personas")))]
     source = Path(_text(run, "source"))
-    tested = await asyncio.to_thread(worktree_top, source) if source.is_dir() else None
+    if not source.is_absolute():
+        raise LocalRunError(
+            f"run {run_id} names its tested folder as {shown(source)}, not an absolute "
+            "path, so Footfall cannot tell which links on the way to the results are the "
+            "tested branch's; it writes no results for this run"
+        )
+    if not await asyncio.to_thread(source.is_dir):
+        raise LocalRunError(
+            f"the folder run {run_id} tested, {shown(source)}, is no longer there, so "
+            "Footfall cannot tell which links on the way to the results are the tested "
+            "branch's; put the checkout back there to write them"
+        )
+    tested = await asyncio.to_thread(worktree_top, source)
     exported = prepare_results(out, personas, tested)
     try:
         export_run(results / run_id, exported)

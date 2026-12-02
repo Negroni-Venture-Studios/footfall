@@ -203,6 +203,11 @@ class ServedInThread:
         assert self._loop is not None
         return asyncio.run_coroutine_threadsafe(work(), self._loop).result(timeout=30)
 
+    def soon(self, work: Callable[[], object]) -> None:
+        """Call `work` on the orchestrator's loop, as an event's `set` must be."""
+        assert self._loop is not None
+        self._loop.call_soon_threadsafe(work)
+
     def __enter__(self) -> "ServedInThread":
         self._thread.start()
         self._ready.wait(timeout=30)

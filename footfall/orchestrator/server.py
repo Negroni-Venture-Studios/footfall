@@ -102,6 +102,10 @@ def _is_text(value: object) -> bool:
     return isinstance(value, str)
 
 
+def _is_absolute_path(value: object) -> bool:
+    return isinstance(value, str) and "\0" not in value and Path(value).is_absolute()
+
+
 def _is_optional_text(value: object) -> bool:
     return value is None or isinstance(value, str)
 
@@ -124,6 +128,7 @@ def _is_ceiling(value: object) -> bool:
 
 _RUN = (_is_run_id, "must be a run id, r_ and 26 of the letters a to z and digits 2 to 7")
 _TEXT = (_is_text, "must be a string")
+_ABSOLUTE = (_is_absolute_path, "must be the tested folder's absolute path")
 _OPTIONAL_TEXT = (_is_optional_text, "must be a string or null")
 _MODE = (_is_mode, "must be full or quick")
 _PERSONA_IDS = (_is_persona_ids, "must be a list of persona ids, at least one")
@@ -135,7 +140,7 @@ _CEILING = (
 _OPS: Final[Mapping[str, Mapping[str, tuple[Callable[[object], bool], str]]]] = {
     "start": {
         "run_id": _RUN,
-        "source": _TEXT,
+        "source": _ABSOLUTE,
         "mode": _MODE,
         "personas": _PERSONA_IDS,
         "brief": _TEXT,

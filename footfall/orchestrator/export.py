@@ -102,24 +102,21 @@ def lies_in(fd: int, top: Identity) -> bool:
         os.close(current)
 
 
-def open_results(out: Path, tested: Path | None) -> Folder:
+def open_results(out: Path, tested: Path) -> Folder:
     """Open the results folder `out`, one part at a time from the root, or from the working
     folder when `out` is relative, making each part that is missing, mode 0o700.
 
     `tested` is the checkout under test, all of which is the tested branch's, so in any
     folder that lies inside it a part that is a link is refused with OutputError, whatever
     path led there. Anywhere else a link is the operator's own, as /var and /tmp are on a
-    Mac, or a home folder can be, and is followed. With no checkout, because the tested
-    folder is gone, every link above `out` is the operator's. `out` itself is never followed
-    when it is a link, wherever it is.
+    Mac, or a home folder can be, and is followed. `out` itself is never followed when it is
+    a link, wherever it is.
     """
-    top: Identity | None = None
-    if tested is not None:
-        try:
-            info = tested.stat()
-        except OSError as error:
-            raise OutputError(f"cannot read {shown(tested)} ({error.strerror})") from None
-        top = (info.st_dev, info.st_ino)
+    try:
+        info = tested.stat()
+    except OSError as error:
+        raise OutputError(f"cannot read {shown(tested)} ({error.strerror})") from None
+    top = (info.st_dev, info.st_ino)
     first = 1 if out.is_absolute() else 0
     parts = out.parts[first:]
     # Every folder above the results is opened only to go through it, which needs search
@@ -132,8 +129,7 @@ def open_results(out: Path, tested: Path | None) -> Folder:
                 with contextlib.suppress(FileExistsError):
                     os.mkdir(part, FOLDER_MODE, dir_fd=current)
             above_out = index < len(parts)
-            inside = top is not None and lies_in(current, top)
-            follow = above_out and (part == ".." or not inside)
+            follow = above_out and (part == ".." or not lies_in(current, top))
             access = SEARCH if above_out else os.O_RDONLY
             flags = access | os.O_DIRECTORY | (0 if follow else os.O_NOFOLLOW)
             try:
@@ -186,7 +182,7 @@ class Results:
         self.out.close()
 
 
-def prepare_results(out: Path, personas: Sequence[str], tested: Path | None) -> Results:
+def prepare_results(out: Path, personas: Sequence[str], tested: Path) -> Results:
     """Open the results folder, making it if it is missing, make a folder in it for each
     persona, by its id, refusing to overwrite what an earlier run left there, and return
     them all, open.
