@@ -25,6 +25,18 @@ async def test_the_browser_takes_another_host_to_the_other_server(
     assert {hit.host for hit in other_server.hits} == {"evil.test"}
 
 
+@pytest.mark.parametrize("loopback_browser", ["webkit"], indirect=True)
+async def test_webkit_reaches_a_page_on_ipv6_loopback_without_the_proxy(
+    loopback_browser: Browser, other_server: AppServer
+) -> None:
+    with AppServer(host="::1") as six:
+        six.page("/six", "<h1>Six</h1>")
+        page = await loopback_browser.new_page()
+        await page.goto(six.origin + "/six")
+        assert (await page.inner_text("body"), other_server.paths()) == ("Six", [])
+        assert six.paths() == ["/six"]
+
+
 @pytest.mark.parametrize("method", ["connect", "connect_ex"])
 def test_a_connection_off_this_machine_is_refused(method: str) -> None:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
