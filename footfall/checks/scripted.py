@@ -2,10 +2,12 @@
 
 Every path opens in the first page of the browser context it is given, which has the guard
 installed: the guard closes any other page of the context as a popup. The checks collect
-what the page logs and what its requests do, load `checks.js` into the page for what only the
-page can measure, and take one screenshot. Everything that comes back from the page is the
-app's own text: it is checked for its shape, cleaned and cut to its caps with `clean_text`
-before it reaches a `Finding`, and a malformed answer is ignored, never raised.
+what the page logs and what its requests do, and load `checks.js` into the page for what only
+the page can measure. Then they stop collecting and take one screenshot. What the browser
+logs while it takes the screenshot is Footfall's doing, not the page's. Everything that comes
+back from the page is the app's own text: it is checked for its shape, cleaned and cut to its
+caps with `clean_text` before it reaches a `Finding`, and a malformed answer is ignored, never
+raised.
 """
 
 import asyncio
@@ -114,7 +116,7 @@ def _text(entry: dict[str, Any], key: str) -> str | None:
 
 
 class _Watch:
-    """What one page logs and what its requests do, from before it loads."""
+    """What one page logs and what its requests do, from before it loads until it is measured."""
 
     def __init__(self, page: Page, origin: str) -> None:
         self._origin = origin
@@ -292,10 +294,13 @@ async def _check_page(
         if why is not None:
             return blocker(why)
         answer = await _measure(page, path)
-        slug = re.sub(r"[^a-z0-9]+", "-", device.name.lower()).strip("-")[:20] or "device"
-        shot = await _screenshot(page, screenshots, f"check-{slug}-{number:02d}", path)
     finally:
         watch.stop()
+    # The watch has stopped before the screenshot. In WebKit Playwright adds a style element to
+    # the page to take one. A content security policy that refuses inline styles refuses that
+    # element. WebKit then logs a console error that the page did not cause.
+    slug = re.sub(r"[^a-z0-9]+", "-", device.name.lower()).strip("-")[:20] or "device"
+    shot = await _screenshot(page, screenshots, f"check-{slug}-{number:02d}", path)
 
     def found(title: str, severity: Severity, expected: str, actual: str) -> Finding:
         return _finding(path, persona, device, shot, title, severity, expected, actual)
