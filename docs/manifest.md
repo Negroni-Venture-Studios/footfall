@@ -76,7 +76,7 @@ The username is `tester-` and eight more characters. The password has 32 charact
 
 To sign in, Footfall opens `login.page` and fills the two fields whose labels match `username_label` and `password_label` exactly. It then presses the button whose name matches `submit` exactly. The app must then take the browser to another of its pages. A sign-in that leaves the browser on the sign-in page has failed.
 
-The scripted checks sign in for each persona before they load the pages. If a sign-in fails, Footfall records a blocker finding that names that persona and its device. It skips the rest of that persona's checks and carries on with the run. The personas meet the same failure when they sign in.
+The scripted checks sign in for each persona before they load the pages. If a sign-in fails, Footfall records a blocker finding for that persona and its device. It skips the rest of that persona's checks and carries on with the run. The personas meet the same failure when they sign in.
 
 Each persona starts signed in unless the brief says otherwise. A persona that starts signed out gets the account in its first message and signs in itself.
 

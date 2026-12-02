@@ -20,12 +20,12 @@ You run Footfall's commands in the orchestrator's container with `docker compose
 |---|---|
 | `footfall run <folder>` | Copies the folder and queues a run of it. It prints the run's id and its place in the queue |
 | `footfall status <run>` | Prints the run's state, its place in the queue, what it has spent, and the status of each persona |
-| `footfall results <run>` | Prints the run's table of personas and how many problems the scripted checks found. `--json` prints its findings and their groups. `--out` copies its files into a folder once the run has ended |
+| `footfall results <run>` | Prints the run's table of personas and how many problems the scripted checks found. For a run that has not finished it says how the run stands and exits with 1. `--json` prints its findings and their groups. `--out` copies its files into a folder once the run has ended |
 | `footfall cancel <run>` | Takes a waiting run out of the queue, or stops a run under way |
 | `footfall runs` | Lists the newest fifty runs |
 | `footfall test <folder>` | Queues a run, waits for it to end, prints its table, and copies its files into `--out` |
 
-`footfall run --wait` waits for the run to end and then prints its table. A line after the table says how many problems the scripted checks found and which command lists them. While it waits it prints each new state on standard error. `footfall run --quick` runs the scripted checks alone and needs no API key. `footfall run --quick --wait` prints that line alone. `footfall test` also waits for the run and prints the same table. It prints the run's place in the queue and the line on the scripted checks on standard error. It exits with 1 when a persona failed.
+`footfall run --wait` waits for the run to end and then prints its table. A line after the table says how many problems the scripted checks found. When they found any, the line includes the command that lists them. While it waits it prints each new state on standard error. `footfall run --quick` runs the scripted checks alone and needs no API key. `footfall run --quick --wait` prints that line alone. `footfall test` also waits for the run and prints the same table. It prints the run's place in the queue and the line on the scripted checks on standard error. It exits with 1 when a persona failed.
 
 ## A run's stages
 
@@ -125,7 +125,7 @@ The scripted checks find what a script can see without a model. They run against
 | The page scrolls sideways | Minor |
 | Touch targets are smaller than 44 by 44 pixels | Minor, on a device with touch only |
 
-Footfall takes one screenshot of each page. A finding's step names the device and the persona whose settings found it. The checks often find the same problem for two personas on one device. Footfall merges two findings into one when their title, page, device, and description of what happened are the same. The finding it keeps names the first persona and has that persona's screenshot.
+The checks take one screenshot of each page for each persona. Each finding's step says which device and persona the checks used, such as `Open / on Pixel 7 as low-vision`. The checks often find the same problem for two personas on one device. Footfall merges two findings into one when their title, page, device, and description of what happened are the same. It keeps the first persona's finding and its screenshot.
 
 A sign-in that fails is a blocker finding for that persona's device. The checks for that persona stop there. The run goes on. The personas meet the same failure when they sign in.
 
@@ -170,7 +170,7 @@ The orchestrator keeps each run in a SQLite database. It holds the run, its pers
 
 Each run's files go in a folder of their own in the results folder. The folder holds `summary.json`, a folder for each persona, and a `checks` folder. A persona's folder holds `report.json`, `trace.jsonl` with a line for each action, and the screenshots. The `checks` folder holds a folder of the scripted checks' screenshots for each persona. `summary.json` lists how each persona ended, the scripted checks' findings, and what the merge cost.
 
-The table that `footfall run --wait`, `footfall results`, and `footfall test` print has a line for each persona. It has a line for the merge when the merge cost anything. Its total counts the merge too.
+The table that `footfall run --wait`, `footfall results`, and `footfall test` print has a line for each persona. It has a line for the merge when the merge cost anything. Its total includes the merge's cost.
 
 `footfall results` reads a run back from the database. With `--out` it copies the run's files into a folder in phase 1's layout. The checks' screenshots go in `checks/<persona>/` there. `footfall test` copies them into `footfall-results` in its working folder by default.
 

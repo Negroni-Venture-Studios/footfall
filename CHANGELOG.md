@@ -16,13 +16,14 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 - `footfall run --quick --wait` prints how many problems the scripted checks found.
 - `footfall status <run>` says how a run is going.
 - `footfall results <run>` prints a run's results or writes them to a folder.
+- `footfall results` on a run that has not finished says how the run stands and exits with 1.
 - `footfall cancel <run>` takes a run off the queue or stops it.
 - `footfall runs` lists the newest fifty runs.
 - Scripted checks load each of the manifest's pages on every persona's device before the personas start.
-- Each scripted finding names the persona and the device that found it.
+- A scripted finding's step says which persona and device the checks used.
 - One model call groups the run's findings that describe the same problem.
 - `summary.json` lists the scripted checks' findings. `--out` also copies their screenshots into `checks/<persona>/`.
-- A run's table has a line for the merge's cost. Its total counts that cost.
+- A run's table has a line for the merge's cost. Its total includes that cost.
 - `summary.json` and `footfall results --json` give the merge's cost as `merge_cost_usd`.
 - All the runs on a server share a spend ceiling of $50 a day. `FOOTFALL_DAILY_SPEND_USD` changes it.
 - Once the day's ceiling is reached a full run fails with a reason that says it never started.

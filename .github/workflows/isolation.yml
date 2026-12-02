@@ -36,8 +36,8 @@ jobs:
       # traceback, as captured output would. No secret is masked in the log because
       # none of them is written to the job's output. The masks job checks the log for
       # a mask command and for a browsers address with its path in clear. A later step
-      # checks every service's log for a seed's password. The step that prints the
-      # stack's logs cuts whatever follows the password's label.
+      # checks every service's log for a seed's password. In the step that prints the
+      # stack's logs, sed replaces whatever follows the password's label.
       PYTEST: pytest -m isolation -p no:cacheprovider -v --tb=short --capture=sys
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -191,8 +191,8 @@ jobs:
             exit 1
           fi
       - name: The stack's logs
-        # A leak the step before found must not reach the job's log here. The step cuts
-        # whatever follows the password's label.
+        # A leaked password must not reach the job's log. Here sed replaces whatever follows
+        # the password's label with [cut].
         if: always()
         working-directory: deploy/dev
         run: |
