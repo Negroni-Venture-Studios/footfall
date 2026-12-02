@@ -80,7 +80,7 @@ jobs:
   test:
     name: test (${{ matrix.python }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -101,7 +101,26 @@ jobs:
           version: ${{ steps.uv.outputs.version }}
           python-version: ${{ matrix.python }}
       - run: uv sync --locked
+      # GitHub's runners fetch Ubuntu's packages from a nearby mirror first. When that mirror is
+      # slow, apt stays on it (https://github.com/actions/runner-images/issues/14823). This step
+      # points apt at archive.ubuntu.com. It fails if the runner's apt sources are not in the form
+      # it expects.
+      - name: Fetch Ubuntu's packages from archive.ubuntu.com
+        run: |
+          sources=/etc/apt/sources.list.d/ubuntu.sources
+          sudo sed -i -E \
+            -e 's#mirror\+file:/etc/apt/apt-mirrors\.txt#http://archive.ubuntu.com/ubuntu/#' \
+            -e 's#http://[a-z0-9.-]+\.archive\.ubuntu\.com/ubuntu/?#http://archive.ubuntu.com/ubuntu/#' \
+            "$sources"
+          grep -q 'http://archive.ubuntu.com/ubuntu/' "$sources"
+          if grep -q 'mirror+file' "$sources"; then
+            echo "$sources still names a mirror file" >&2
+            exit 1
+          fi
+      # Ubuntu's mirrors are sometimes slow. A stalled install fails here after 10 minutes.
+      # An install that finishes in time leaves the tests at least 20 of the job's 30 minutes.
       - name: Install Chromium and WebKit for Playwright, the version pinned by uv.lock
+        timeout-minutes: 10
         run: uv run playwright install --with-deps chromium webkit
       - name: Tests, with the coverage floor in pyproject.toml
         run: uv run pytest --cov --cov-report=term
