@@ -34,6 +34,7 @@ __all__ = [
     "SaveError",
     "Saver",
     "SavingTrace",
+    "end_persona_rows",
     "end_personas",
     "redacted",
     "results_of",
@@ -42,6 +43,7 @@ __all__ = [
     "save_groups",
     "save_step",
     "scrubbed",
+    "when",
 ]
 
 LOG = logging.getLogger(__name__)
@@ -192,14 +194,19 @@ def redacted(finding: Finding, redactor: Redactor) -> Finding:
     )
 
 
-async def end_personas(row: Run, why: str) -> None:
+def end_persona_rows(run_id: str, why: str) -> None:
     """Fail each persona of the run that had not ended when the run did."""
-    await RunPersona.objects.filter(
-        run=row, status__in=[RunPersona.Status.WAITING, RunPersona.Status.RUNNING]
-    ).aupdate(status=RunPersona.Status.FAILED, reason=why)
+    RunPersona.objects.filter(
+        run_id=run_id, status__in=[RunPersona.Status.WAITING, RunPersona.Status.RUNNING]
+    ).update(status=RunPersona.Status.FAILED, reason=why)
 
 
-def _when(moment: datetime | None) -> str | None:
+async def end_personas(row: Run, why: str) -> None:
+    """`end_persona_rows`, for the row of a run in async code."""
+    await sync_to_async(end_persona_rows)(row.pk, why)
+
+
+def when(moment: datetime | None) -> str | None:
     return moment.isoformat() if moment is not None else None
 
 
@@ -237,9 +244,9 @@ def results_of(run_id: str) -> dict[str, Any]:
                 "reason": run.reason,
                 "summary": run.summary,
                 "merge_status": run.merge_status,
-                "created_at": _when(run.created_at),
-                "started_at": _when(run.started_at),
-                "finished_at": _when(run.finished_at),
+                "created_at": when(run.created_at),
+                "started_at": when(run.started_at),
+                "finished_at": when(run.finished_at),
             },
             "personas": [
                 {

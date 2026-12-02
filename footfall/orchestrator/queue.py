@@ -11,7 +11,6 @@ from the rows, failing the runs that were under way, which nothing is left to ca
 
 import asyncio
 import logging
-import re
 import shutil
 from collections import deque
 from collections.abc import Awaitable, Callable
@@ -26,20 +25,18 @@ from django.utils import timezone
 from footfall import db  # noqa: F401
 from footfall.orchestrator.run import Runner
 from footfall.orchestrator.settings import Limits
-from footfall.runs.models import Run
+from footfall.runs.models import RUN_ID_PATTERN, Run
 
 __all__ = ["RESTARTED", "Queue", "QueueFull", "recover", "sweep"]
 
 LOG = logging.getLogger(__name__)
 
-_RUN_ID: Final = re.compile(r"r_[a-z2-7]{26}")
 _IN_PROGRESS: Final = (
     Run.State.PREPARING,
     Run.State.CHECKING,
     Run.State.RUNNING,
     Run.State.MERGING,
 )
-_OVER: Final = (Run.State.FINISHED, Run.State.FAILED, Run.State.CANCELLED)
 RESTARTED: Final = "the orchestrator restarted"
 
 
@@ -175,13 +172,13 @@ async def recover(queue: Queue, runner: Runner) -> None:
 
 def _sweep(retention_days: int, results: Path, now: datetime) -> int:
     cutoff = now - timedelta(days=retention_days)
-    old = Run.objects.filter(state__in=_OVER, finished_at__lt=cutoff)
+    old = Run.objects.filter(state__in=Run.OVER, finished_at__lt=cutoff)
     deleted = 0
     for run_id in list(old.values_list("id", flat=True)):
         folder = results / run_id
         # Only a real folder directly under `results`, named as a run is: never a link, which
         # could lead anywhere, and never a name that could climb out.
-        if _RUN_ID.fullmatch(run_id) and folder.is_dir() and not folder.is_symlink():
+        if RUN_ID_PATTERN.fullmatch(run_id) and folder.is_dir() and not folder.is_symlink():
             try:
                 shutil.rmtree(folder)
             except OSError as error:

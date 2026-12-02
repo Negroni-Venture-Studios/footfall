@@ -114,6 +114,8 @@ from footfall.runner.client import RunnerClient
 from footfall.runner.engine import DockerEngine
 from footfall.runner.server import serve
 from footfall.runner.service import RunnerService, RunnerSetupError
+from footfall.runs.models import RUN_ID_PATTERN
+from footfall.spend import MOST_DOLLARS, is_cost_ceiling
 from footfall.tester.model import DEFAULT_MODEL, ModelSpecError
 from footfall.tester.report import clean_text, strip_invisible
 from footfall.workspace import LocalRunError
@@ -142,7 +144,6 @@ _MIB: Final = 1024**2
 _MOST_MIB: Final = 16 * 1024**2  # 16 TiB, far beyond any disk a run could have
 _MOST_MINUTES: Final = 7 * 24 * 60  # a week, far beyond any run's own limits
 _MOST_CONNECTIONS: Final = 65_536  # far beyond the proxy's own limit on all runs together
-_MOST_DOLLARS: Final = 1000  # far beyond the default personas' worst case, $12
 _DOLLARS: Final = re.compile(r"[0-9]{1,4}(\.[0-9]{1,2})?")
 _LOG_TAIL_CAP: Final = 20_000
 # What each line of the app's output is printed behind: not white space, which the GitHub
@@ -151,7 +152,6 @@ _QUOTED: Final = "| "
 _LINE_CAP: Final = 1_000  # the most characters printed of an error message, or of a problem
 _PROBLEMS_CAP: Final = 20_000  # the most characters printed of a manifest's problems
 _STOPPED: Final = 130  # the exit code when a command is stopped by a signal
-_RUN_ID: Final = re.compile(r"r_[a-z2-7]{26}")
 _APP_NAME_CAP: Final = 40  # the most characters of an app's name in the list of runs
 
 _DEFAULTS: Final = {
@@ -182,11 +182,11 @@ class SettingsError(ValueError):
 
 
 def dollars(text: str, name: str) -> float:
-    """A cost ceiling in dollars, from 0.01 to `_MOST_DOLLARS`, with at most two decimal
+    """A cost ceiling in dollars, from 0.01 to `MOST_DOLLARS`, with at most two decimal
     places. Raises SettingsError, naming `name`, for anything else."""
-    if not _DOLLARS.fullmatch(text) or not 0 < float(text) <= _MOST_DOLLARS:
+    if not _DOLLARS.fullmatch(text) or not is_cost_ceiling(float(text)):
         raise SettingsError(
-            f"{name} must be a number of dollars from 0.01 to {_MOST_DOLLARS}, such as 12 or "
+            f"{name} must be a number of dollars from 0.01 to {MOST_DOLLARS}, such as 12 or "
             f"7.50, not {text!r}"
         )
     return float(text)
@@ -653,7 +653,7 @@ def _cost_ceiling(text: str) -> float:
 
 
 def _run_id(text: str) -> str:
-    if not _RUN_ID.fullmatch(text):
+    if not RUN_ID_PATTERN.fullmatch(text):
         raise argparse.ArgumentTypeError(
             f"{text[:40]!r} is not a run id, which is r_ and 26 letters and digits, as "
             "footfall run printed it"

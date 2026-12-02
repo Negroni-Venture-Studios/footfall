@@ -32,7 +32,7 @@ from footfall.orchestrator.export import (
 )
 from footfall.orchestrator.run import APP_OUTPUT
 from footfall.personas import Persona, load_devices, load_personas, select
-from footfall.runs.models import new_run_id
+from footfall.runs.models import Run, new_run_id
 from footfall.spend import is_amount
 from footfall.tester.model import model_from_spec
 from footfall.tester.report import PersonaReport
@@ -69,7 +69,7 @@ __all__ = [
 # its cap, which JSON's escapes can make several times longer.
 _REPLY_LIMIT: Final = 64 * 1024 * 1024
 _GARBLED: Final = "the orchestrator sent a reply this client does not understand"
-OVER: Final = frozenset({"finished", "failed", "cancelled"})
+OVER: Final = frozenset(Run.OVER)
 POLL_SECONDS = 2.0  # between two looks at a run being waited for; read when used
 RETRY_SECONDS = 1.0  # between two cancels of a run the orchestrator did not know; read when used
 CANCEL_TIMEOUT = 10.0  # the most an interrupted command waits for its run to be cancelled

@@ -4,7 +4,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from footfall.spend import DaySpend, ModelCharge, RunSpend
+from footfall.spend import MOST_DOLLARS, DaySpend, ModelCharge, RunSpend, is_cost_ceiling
 from footfall.tester.pricing import Usage
 
 DAY = "the day's spend ceiling of $5.00"
@@ -122,3 +122,28 @@ def test_the_day_refuses_a_clock_that_gives_a_naive_time() -> None:
     clock.now = datetime(2026, 11, 28, 12, 0)
     with pytest.raises(ValueError, match="UTC-aware"):
         day.reached()
+
+
+@pytest.mark.parametrize(
+    ("value", "ok"),
+    [
+        (0.01, True),
+        (12, True),
+        (7.5, True),
+        (1000, True),
+        (0, False),
+        (-3, False),
+        (1000.01, False),
+        (12.345, False),
+        (float("nan"), False),
+        (float("inf"), False),
+        (True, False),
+        ("12", False),
+        (None, False),
+    ],
+)
+def test_a_cost_ceiling_is_dollars_from_a_cent_to_the_most_with_two_decimals(
+    value: object, ok: bool
+) -> None:
+    assert is_cost_ceiling(value) is ok
+    assert MOST_DOLLARS == 1000

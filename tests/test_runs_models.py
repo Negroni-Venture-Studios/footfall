@@ -7,7 +7,16 @@ import pytest
 from django.core.management import call_command
 from django.db import IntegrityError, connection, transaction
 
-from footfall.runs.models import Charge, Finding, FindingGroup, Run, RunPersona, Step, new_run_id
+from footfall.runs.models import (
+    RUN_ID_PATTERN,
+    Charge,
+    Finding,
+    FindingGroup,
+    Run,
+    RunPersona,
+    Step,
+    new_run_id,
+)
 
 pytestmark = pytest.mark.usefixtures("database")
 
@@ -127,3 +136,15 @@ def test_a_step_number_is_in_a_persona_once() -> None:
     Step.objects.create(persona=persona, number=1, screenshot_before="a.png", **fields)
     with pytest.raises(IntegrityError), transaction.atomic():
         Step.objects.create(persona=persona, number=1, screenshot_before="b.png", **fields)
+
+
+def test_the_run_id_pattern_matches_what_new_run_id_makes_and_nothing_else() -> None:
+    assert all(RUN_ID_PATTERN.fullmatch(new_run_id()) for _ in range(50))
+    assert RUN_ID_PATTERN.fullmatch(RUN_ID)
+    for bad in ("", "r_abc", RUN_ID + "a", "R_" + RUN_ID[2:], "r_" + "1" * 26, RUN_ID + "\n"):
+        assert not RUN_ID_PATTERN.fullmatch(bad)
+
+
+def test_a_run_is_over_when_it_has_finished_failed_or_been_cancelled() -> None:
+    assert set(Run.OVER) == {Run.State.FINISHED, Run.State.FAILED, Run.State.CANCELLED}
+    assert not set(Run.OVER) & {Run.State.QUEUED, Run.State.RUNNING, Run.State.MERGING}

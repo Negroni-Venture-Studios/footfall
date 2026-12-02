@@ -4,12 +4,14 @@ Import `footfall.db` before this module, or call its `setup`: it configures Djan
 models cannot be imported until that is done.
 """
 
+import re
 import secrets
 from typing import ClassVar, Final
 
 from django.db import models
 
 _BASE32: Final = "abcdefghijklmnopqrstuvwxyz234567"
+RUN_ID_PATTERN: Final = re.compile(r"r_[a-z2-7]{26}")  # what `new_run_id` makes
 
 
 def new_run_id() -> str:
@@ -27,6 +29,9 @@ class Run(models.Model):
         FINISHED = "finished"
         FAILED = "failed"
         CANCELLED = "cancelled"
+
+    # The states a run does not leave.
+    OVER: ClassVar = (State.FINISHED, State.FAILED, State.CANCELLED)
 
     class Mode(models.TextChoices):
         FULL = "full"

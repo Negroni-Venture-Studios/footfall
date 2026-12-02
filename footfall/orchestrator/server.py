@@ -28,9 +28,7 @@ import contextlib
 import functools
 import json
 import logging
-import math
 import os
-import re
 import shutil
 import socket
 import stat
@@ -52,7 +50,7 @@ from django.utils import timezone
 from footfall import db
 from footfall.manifest import ManifestError, load_brief, load_manifest
 from footfall.orchestrator.queue import Queue, QueueFull, recover, sweep
-from footfall.orchestrator.records import results_of
+from footfall.orchestrator.records import end_persona_rows, results_of, when
 from footfall.orchestrator.run import (
     CANCELLED,
     FAILED_FIRST,
@@ -63,14 +61,13 @@ from footfall.orchestrator.run import (
 )
 from footfall.orchestrator.settings import Limits, load_limits
 from footfall.personas import PersonaError, load_devices, load_personas, select
-from footfall.runs.models import Charge, Run, RunPersona
-from footfall.spend import DaySpend
+from footfall.runs.models import RUN_ID_PATTERN, Charge, Run, RunPersona
+from footfall.spend import MOST_DOLLARS, DaySpend, is_cost_ceiling
 from footfall.tester.loop import Budget
 from footfall.tester.model import ModelSpecError, model_from_spec
 
 __all__ = [
     "MAX_REQUEST",
-    "MOST_DOLLARS",
     "Orchestrator",
     "Refused",
     "day_spend",
@@ -83,11 +80,8 @@ LOG = logging.getLogger(__name__)
 
 MAX_REQUEST: Final = 64 * 1024
 MAX_CONNECTIONS: Final = 64
-MOST_DOLLARS: Final = 1000  # a run's cost ceiling, as `--cost-ceiling` takes it
 RUNS_LISTED: Final = 50
 SWEEP_EVERY = 3600.0  # seconds between sweeps; read when used, so that a test can shorten it
-_RUN_ID: Final = re.compile(r"r_[a-z2-7]{26}")
-_OVER: Final = (Run.State.FINISHED, Run.State.FAILED, Run.State.CANCELLED)
 _READ_TIMEOUT: Final = 30.0
 _DISCARD_LIMIT: Final = 1024 * 1024
 _MAX_ERROR: Final = 4000
@@ -96,7 +90,7 @@ _FOLDER_MODE: Final = 0o700
 
 
 def _is_run_id(value: object) -> bool:
-    return isinstance(value, str) and _RUN_ID.fullmatch(value) is not None
+    return isinstance(value, str) and RUN_ID_PATTERN.fullmatch(value) is not None
 
 
 def _is_text(value: object) -> bool:
@@ -119,14 +113,6 @@ def _is_persona_ids(value: object) -> bool:
     return isinstance(value, list) and bool(value) and all(isinstance(i, str) for i in value)
 
 
-def _is_ceiling(value: object) -> bool:
-    """Whether `value` is a cost ceiling as `--cost-ceiling` takes one: dollars from 0.01 to
-    `MOST_DOLLARS`, with at most two decimal places."""
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        return False
-    return math.isfinite(value) and 0 < value <= MOST_DOLLARS and round(value, 2) == value
-
-
 _RUN = (_is_run_id, "must be a run id, r_ and 26 of the letters a to z and digits 2 to 7")
 _TEXT = (_is_text, "must be a string")
 _ABSOLUTE = (_is_absolute_path, "must be the tested folder's absolute path")
@@ -134,7 +120,7 @@ _OPTIONAL_TEXT = (_is_optional_text, "must be a string or null")
 _MODE = (_is_mode, "must be full or quick")
 _PERSONA_IDS = (_is_persona_ids, "must be a list of persona ids, at least one")
 _CEILING = (
-    _is_ceiling,
+    is_cost_ceiling,
     f"must be a number of dollars from 0.01 to {MOST_DOLLARS}, with at most two decimal places",
 )
 
@@ -318,7 +304,7 @@ class Orchestrator:
             LOG.info("run %s was cancelled while it was queued", run_id)
             return {"run_id": run_id, "state": Run.State.CANCELLED}
         state = await sync_to_async(_state_of)(run_id)
-        if state not in _OVER:
+        if state not in Run.OVER:
             # Started, or taken from the queue a moment ago and about to start, when the
             # event set here is the one the run is given.
             made = run_id not in self._cancels
@@ -332,7 +318,7 @@ class Orchestrator:
                 except Run.DoesNotExist:  # a refused start took its row away
                     state = Run.State.QUEUED
                     self._cancels.pop(run_id, None)
-                if state in _OVER:
+                if state in Run.OVER:
                     self._cancels.pop(run_id, None)
         return {"run_id": run_id, "state": state}
 
@@ -408,10 +394,6 @@ def _state_of(run_id: str) -> str:
     return Run.objects.only("state").get(id=run_id).state
 
 
-def _when(moment: datetime | None) -> str | None:
-    return moment.isoformat() if moment is not None else None
-
-
 def _newest() -> list[dict[str, Any]]:
     rows = Run.objects.order_by("-created_at", "-id")[:RUNS_LISTED]
     return [
@@ -420,17 +402,11 @@ def _newest() -> list[dict[str, Any]]:
             "state": run.state,
             "mode": run.mode,
             "app_name": run.app_name,
-            "created_at": _when(run.created_at),
-            "finished_at": _when(run.finished_at),
+            "created_at": when(run.created_at),
+            "finished_at": when(run.finished_at),
         }
         for run in rows
     ]
-
-
-def _end_personas(run_id: str, why: str) -> None:
-    RunPersona.objects.filter(
-        run_id=run_id, status__in=[RunPersona.Status.WAITING, RunPersona.Status.RUNNING]
-    ).update(status=RunPersona.Status.FAILED, reason=why)
 
 
 def _cancel_queued(run_id: str) -> None:
@@ -438,15 +414,15 @@ def _cancel_queued(run_id: str) -> None:
         Run.objects.filter(id=run_id, state=Run.State.QUEUED).update(
             state=Run.State.CANCELLED, reason=CANCELLED, finished_at=timezone.now()
         )
-        _end_personas(run_id, CANCELLED)
+        end_persona_rows(run_id, CANCELLED)
 
 
 def _fail_row(run_id: str, why: str) -> None:
     with transaction.atomic():
-        Run.objects.filter(id=run_id).exclude(state__in=_OVER).update(
+        Run.objects.filter(id=run_id).exclude(state__in=Run.OVER).update(
             state=Run.State.FAILED, reason=why, finished_at=timezone.now()
         )
-        _end_personas(run_id, FAILED_FIRST)
+        end_persona_rows(run_id, FAILED_FIRST)
 
 
 def _remove_workspace(workspace: Path) -> None:

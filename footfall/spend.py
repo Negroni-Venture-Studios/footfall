@@ -11,10 +11,13 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
+from typing import Final
 
 from footfall.tester.pricing import Usage
 
-__all__ = ["DaySpend", "ModelCharge", "RunSpend", "is_amount"]
+__all__ = ["MOST_DOLLARS", "DaySpend", "ModelCharge", "RunSpend", "is_amount", "is_cost_ceiling"]
+
+MOST_DOLLARS: Final = 1000  # far beyond the default personas' worst case, $12
 
 
 def is_amount(value: object) -> bool:
@@ -22,6 +25,14 @@ def is_amount(value: object) -> bool:
     if isinstance(value, bool) or not isinstance(value, int | float):
         return False
     return math.isfinite(value) and value > 0
+
+
+def is_cost_ceiling(value: object) -> bool:
+    """Whether the value is a run's cost ceiling: dollars from 0.01 to `MOST_DOLLARS`, with at
+    most two decimal places. The command line and the orchestrator both ask this."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return False
+    return is_amount(value) and value <= MOST_DOLLARS and round(value, 2) == value
 
 
 def _utc_now() -> datetime:
