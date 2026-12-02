@@ -898,10 +898,13 @@ async def test_the_service_answers_on_the_socket_path_it_is_given(
 class Answers(OrchestratorClient):
     """A client whose `start` fails as the test says, and which records each cancel."""
 
-    def __init__(self, start: BaseException, cancel: BaseException | None) -> None:
+    def __init__(
+        self, start: BaseException, cancel: BaseException | None, *later: BaseException | None
+    ) -> None:
         super().__init__(Path("/nowhere/o.sock"))
         self.failure = start
-        self.cancel_failure = cancel
+        # What each cancel in turn does; the last one's answer is every later cancel's.
+        self.cancel_failures = [cancel, *later]
         self.cancelled: list[str] = []
         self.started: list[str] = []
 
@@ -911,8 +914,9 @@ class Answers(OrchestratorClient):
 
     async def cancel(self, run_id: str) -> str:
         self.cancelled.append(run_id)
-        if self.cancel_failure is not None:
-            raise self.cancel_failure
+        failure = self.cancel_failures[min(len(self.cancelled), len(self.cancel_failures)) - 1]
+        if failure is not None:
+            raise failure
         return "cancelled"
 
 
@@ -929,6 +933,11 @@ async def submit(client: OrchestratorClient, tmp_path: Path, workspaces: Path) -
         results=tmp_path / "results",
         all_files=True,
     )
+
+
+@pytest.fixture(autouse=True)
+def _no_wait_between_cancels(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(orchestrator_client, "RETRY_SECONDS", 0.0)
 
 
 @pytest.mark.parametrize(
@@ -958,7 +967,45 @@ async def test_a_start_that_does_not_go_ahead_keeps_the_copy_only_if_the_run_may
         await submit(client, tmp_path, workspaces)
     (run,) = client.started
     assert (workspaces / run).is_dir() is kept
-    assert client.cancelled == ([run] if isinstance(start, asyncio.CancelledError) else [])
+    asked = 0
+    if isinstance(start, asyncio.CancelledError):
+        # A first "no such run" is asked again before the copy goes.
+        asked = 2 if isinstance(cancel, OrchestratorRefused) else 1
+    assert client.cancelled == [run] * asked
+
+
+async def test_a_run_the_orchestrator_finds_on_the_second_cancel_keeps_its_copy(
+    tmp_path: Path, workspaces: Path
+) -> None:
+    # The server was still handling the start the first time it was asked.
+    client = Answers(asyncio.CancelledError(), OrchestratorRefused("there is no run r_x"), None)
+    with pytest.raises(asyncio.CancelledError):
+        await submit(client, tmp_path, workspaces)
+    (run,) = client.started
+    assert client.cancelled == [run, run]
+    assert (workspaces / run).is_dir()  # the run's cancel deletes it, not the command line
+
+
+async def test_the_second_no_such_run_deletes_the_copy_after_a_wait(
+    tmp_path: Path, workspaces: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    waits: list[float] = []
+    real = asyncio.sleep
+
+    async def sleep(seconds: float) -> None:
+        waits.append(seconds)
+        await real(0)
+
+    monkeypatch.setattr(orchestrator_client, "RETRY_SECONDS", 1.0)
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    refused = OrchestratorRefused("there is no run")
+    client = Answers(asyncio.CancelledError(), refused, refused)
+    with pytest.raises(asyncio.CancelledError):
+        await submit(client, tmp_path, workspaces)
+    (run,) = client.started
+    assert client.cancelled == [run, run]
+    assert waits == [1.0]
+    assert not (workspaces / run).exists()
 
 
 async def test_results_go_to_a_folder_only_for_a_run_waited_for(

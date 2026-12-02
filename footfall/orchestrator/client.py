@@ -71,6 +71,7 @@ _REPLY_LIMIT: Final = 64 * 1024 * 1024
 _GARBLED: Final = "the orchestrator sent a reply this client does not understand"
 OVER: Final = frozenset({"finished", "failed", "cancelled"})
 POLL_SECONDS = 2.0  # between two looks at a run being waited for; read when used
+RETRY_SECONDS = 1.0  # between two cancels of a run the orchestrator did not know; read when used
 CANCEL_TIMEOUT = 10.0  # the most an interrupted command waits for its run to be cancelled
 
 
@@ -328,15 +329,26 @@ async def _remove(workspace: Path) -> None:
 
 
 async def _withdraw(client: OrchestratorClient, run_id: str, workspace: Path) -> None:
-    """After an interruption part way through starting: cancel the run if the orchestrator
-    has it, or else delete its workspace."""
-    try:
-        async with asyncio.timeout(CANCEL_TIMEOUT):
-            await client.cancel(run_id)
-    except (OrchestratorRefused, OrchestratorUnreachable):
-        await _remove(workspace)  # the orchestrator never took the run
-    except (OrchestratorError, TimeoutError):
-        pass  # it may have the run; if so, the run's end deletes the workspace
+    """After an interruption once `start` has been sent: cancel the run if the orchestrator
+    has it, whose end or cancel deletes its workspace.
+
+    The orchestrator may still be handling the `start` that was sent, so a first answer that
+    there is no such run proves nothing. It is asked again after `RETRY_SECONDS`, and the
+    workspace is deleted only when it says so a second time, or cannot be reached.
+    """
+    for attempt in (1, 2):
+        try:
+            async with asyncio.timeout(CANCEL_TIMEOUT):
+                await client.cancel(run_id)
+            return
+        except OrchestratorUnreachable:
+            break  # the orchestrator never took the run
+        except OrchestratorRefused:
+            if attempt == 1:
+                await asyncio.sleep(RETRY_SECONDS)
+        except (OrchestratorError, TimeoutError):
+            return  # it may have the run; if so, the run's end deletes the workspace
+    await _remove(workspace)
 
 
 async def _start(
