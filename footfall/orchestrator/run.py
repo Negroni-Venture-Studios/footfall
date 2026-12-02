@@ -58,7 +58,6 @@ from playwright.async_api import Error as PlaywrightError
 
 # Importing footfall.db configures Django, which the models need before they are imported.
 from footfall import db  # noqa: F401
-from footfall.actions import MaskError
 from footfall.browsers import (
     BrowserConnectError,
     SignInError,
@@ -874,7 +873,6 @@ _TOLD: Final = (
     ModelSpecError,
     BrowserConnectError,
     SignInError,
-    MaskError,
     SaveError,
 )
 

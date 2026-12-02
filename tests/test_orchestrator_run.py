@@ -39,7 +39,6 @@ from playwright.async_api import Browser, async_playwright
 from playwright.async_api import Error as PlaywrightError
 
 from footfall import workspace
-from footfall.actions import MaskError
 from footfall.browsers import BrowserConnectError, SignInError, open_context, sign_in
 from footfall.checks import CHECKS_COPY
 from footfall.checks.scripted import check_pages
@@ -80,7 +79,6 @@ from footfall.tester.screen import CaptureError, capture
 from footfall.tester.tools import Executor
 from footfall.workspace import LocalRunError, OutputError, copy_folder
 from tests.app_server import AppServer
-from tests.conftest import MaskOutput
 from tests.folders import (
     GIT,
     MANIFEST,
@@ -3269,8 +3267,7 @@ async def test_a_tracked_git_fixture_is_still_copied(
 async def test_in_github_actions_the_orchestrator_writes_no_mask_command(
     tmp_path: Path,
     app_server: AppServer,
-    mask_output: MaskOutput,
-    capsys: pytest.CaptureFixture[str],
+    capfd: pytest.CaptureFixture[str],
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     # The orchestrator's output reaches a job log only through `docker compose logs`, which
@@ -3290,11 +3287,12 @@ async def test_in_github_actions_the_orchestrator_writes_no_mask_command(
     row = await run_row(folder, runner, unreachable, tmp_path)
     assert (row.state, row.reason) == ("failed", "seed failed with exit code 1")
     password = runner.envs[0]["FOOTFALL_PASSWORD"]  # the seed step did get it
-    captured = capsys.readouterr()
-    assert mask_output.read() == ""
-    for text in (captured.out, captured.err, caplog.text):
+    captured = capfd.readouterr()  # what reaches the descriptors, which `sys.stdout` does too
+    for text in (captured.out, captured.err):
         assert "::add-mask::" not in text
         assert password not in text
+    assert "::add-mask::" not in caplog.text
+    assert password not in caplog.text
 
     # The other secret the service makes, the browsers' endpoint path, is not masked either:
     # a run that reaches the browsers writes no mask command and no path.
@@ -3310,56 +3308,12 @@ async def test_in_github_actions_the_orchestrator_writes_no_mask_command(
     await run_row(two_pages(tmp_path / "plain"), second, never, tmp_path)
     assert seen == [ENDPOINT]
     path = ENDPOINT.split("/", 3)[3]
-    captured = capsys.readouterr()
-    assert mask_output.read() == ""
-    for text in (captured.out, captured.err, caplog.text):
+    captured = capfd.readouterr()  # what reaches the descriptors, which `sys.stdout` does too
+    for text in (captured.out, captured.err):
         assert "::add-mask::" not in text
         assert path not in text
-
-
-async def test_outside_github_actions_nothing_is_masked(
-    tmp_path: Path, mask_output: MaskOutput, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
-    folder = two_pages(tmp_path, LOGIN_MANIFEST)
-    runner = FakeRunner(lambda copy: "127.0.0.1:9")
-    runner.fail["prepare"] = RunnerError("seed failed with exit code 1")
-
-    async def unreachable(engine: str, endpoint: str) -> Browser:
-        raise BrowserConnectError("never reached")
-
-    row = await run_row(folder, runner, unreachable, tmp_path)
-    assert (row.state, row.reason) == ("failed", "seed failed with exit code 1")
-    assert mask_output.read() == ""
-
-
-async def test_a_mask_that_cannot_be_written_stops_the_run_before_the_browsers_are_used(
-    tmp_path: Path, app_server: AppServer
-) -> None:
-    """The browsers' path must not be used unmasked: a MaskError when it arrives stops the
-    run, and the run is still stopped."""
-    serve_two_pages(app_server)
-    folder = two_pages(tmp_path)
-    connected: list[str] = []
-
-    class MaskFails(FakeRunner):
-        async def start_browsers(self, run_id: str, assets: Sequence[str], personas: int) -> str:
-            await super().start_browsers(run_id, assets, personas)
-            raise MaskError("the mask for a secret Footfall made could not be written")
-
-    async def never(engine: str, endpoint: str) -> Browser:
-        connected.append(endpoint)
-        raise AssertionError("the browsers were used")
-
-    runner = MaskFails(lambda copy: f"127.0.0.1:{app_server.port}")
-    row = await run_row(folder, runner, never, tmp_path)
-    assert row.state == "failed"
-    assert row.reason == "the mask for a secret Footfall made could not be written"
-    assert connected == []
-    assert runner.ops()[-1] == "stop"
-
-
-# ---------------------------------------------------------------- discovery, fix round 3
+    assert "::add-mask::" not in caplog.text
+    assert path not in caplog.text
 
 
 def refused_for(folder: Path, match: str) -> None:

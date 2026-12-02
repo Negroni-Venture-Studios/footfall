@@ -1,17 +1,23 @@
-# Footfall's development stack: the egress proxy, the runner, and an
-# orchestrator to run `footfall test` in. Build the images first, as
+# Footfall's development stack: the egress proxy, the runner, and the
+# orchestrator, which serves runs on its Unix socket. Build the images first, as
 # images/README.md describes, then, from this folder:
 #
 #   sudo install -d -o 10001 -g 10001 -m 0750 /var/lib/footfall /var/lib/footfall/workspaces
 #   sudo install -d -o root -g root -m 0700 /var/lib/footfall-runs
 #   FOOTFALL_REPO=/path/to/a/repository docker compose up -d
-#   docker compose exec orchestrator footfall test /repo/<the app's folder>
+#   docker compose exec orchestrator footfall run /repo/demo-app --wait
+#   docker compose exec orchestrator footfall results <the run's id>
 #
-# FOOTFALL_REPO defaults to this repository, whose demo app is tested with
-# `footfall test /repo/demo-app`. The repository is mounted read-only with its
-# .git, so that footfall test copies only the files git tracks, and an
-# untracked .env stays behind. The results land in
-# /var/lib/footfall/footfall-results on the host.
+# FOOTFALL_REPO defaults to this repository, whose demo app that tests. For
+# another repository, give the app's folder in it instead. Without --wait,
+# `footfall run` prints the run's id and its place in the queue and returns, and
+# `footfall status`, `footfall results`, `footfall cancel` and `footfall runs`
+# ask about it afterwards. The commands run as the orchestrator's own user, the only one that
+# may reach its socket. The repository is mounted read-only with its .git, so
+# that footfall run copies only the files git tracks, and an untracked .env
+# stays behind. The run database and each run's results are in
+# /var/lib/footfall on the host: footfall.sqlite3 and results/<the run's id>.
+# `footfall results <run> --out <folder>` writes a run's results to a folder.
 #
 # Each run's files are in /var/lib/footfall-runs, which must be root's alone:
 # the runner, which is root, writes there and names its folders to Docker, so
@@ -106,18 +112,22 @@ services:
   orchestrator:
     image: footfall:dev
     container_name: footfall-orchestrator
-    # It waits for `docker compose exec orchestrator footfall test ...`, and
-    # listens on no port.
-    entrypoint: ["sleep", "infinity"]
+    # It serves runs on its Unix socket, and listens on no port. The commands
+    # that `docker compose exec orchestrator footfall ...` runs ask it.
+    command: ["orchestrator"]
     restart: unless-stopped
     environment:
       # The Anthropic key reaches this container and no other.
       - ANTHROPIC_API_KEY
+      - FOOTFALL_DATABASE=/var/lib/footfall/footfall.sqlite3
+      - FOOTFALL_RESULTS=/var/lib/footfall/results
       - FOOTFALL_RUNTIME=${FOOTFALL_RUNTIME:-runsc}
       - FOOTFALL_PROXY_CONTAINER=footfall-proxy
     volumes:
       - /var/lib/footfall:/var/lib/footfall
       - runner-socket:/run/footfall
+      # Its own socket, which no other service mounts.
+      - orchestrator-socket:/run/footfall-orchestrator
       - ${FOOTFALL_REPO:-../..}:/repo:ro
     # Docker's default bridge, for the Anthropic API. The runner connects it
     # to each run's network, so that it can drive the browsers.
@@ -139,3 +149,4 @@ volumes:
   # Each takes its owner and mode from the folder in the footfall image.
   runner-socket:
   proxy-control:
+  orchestrator-socket:

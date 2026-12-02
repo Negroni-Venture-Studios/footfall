@@ -1,6 +1,6 @@
 """The isolation tests' view of the real stack: runs, probes and the proxy's log.
 
-A test runs in the dev stack's orchestrator container, as `footfall test` does, and reaches
+A test runs in the dev stack's orchestrator container, where the commands run, and reaches
 the runner by its socket. It never talks to Docker. A probe is `probes/probe.py` started by
 the runner as an app copy, so it has exactly an app's settings, and the test reads what it
 found from the copy's logs.
@@ -22,7 +22,6 @@ from pathlib import Path
 from typing import Any, Final
 from urllib.parse import urlsplit
 
-from footfall.actions import mask
 from footfall.orchestrator.run import new_run_id
 from footfall.runner.client import RunnerClient
 
@@ -158,10 +157,9 @@ def make_workspace(run_id: str, *, app: Path = DEMO_APP) -> Path:
 
 
 def throwaway_account() -> tuple[str, str]:
-    """An account for a run's seed step, made as `footfall test` makes one, its password
-    masked in a GitHub Actions log before anything can print it."""
+    """An account for a run's seed step, made as the orchestrator makes one. No test prints
+    its password, and a failure's short traceback shows no arguments."""
     password = secrets.token_urlsafe(24)
-    mask(password)
     return "tester-" + secrets.token_hex(4), password
 
 

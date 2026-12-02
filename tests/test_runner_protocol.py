@@ -19,7 +19,6 @@ import pytest
 from footfall.runner.client import RunnerClient
 from footfall.runner.server import MAX_REQUEST, serve
 from footfall.runner.service import DISK_REASON, RunnerError
-from tests.conftest import MaskOutput
 from tests.runner_fakes import Harness, make_harness
 
 RUN = "r_abcdefghijklmnopqrstuvwxyz"
@@ -75,7 +74,7 @@ async def exchange(path: Path, data: bytes) -> dict[str, Any]:
     return reply
 
 
-async def test_round_trip_prepare(live: Live, mask_output: MaskOutput) -> None:
+async def test_round_trip_prepare(live: Live) -> None:
     h, client = live.harness, live.client
     workspace = h.workspace()
     runtime = await client.prepare(
@@ -101,9 +100,6 @@ async def test_round_trip_prepare(live: Live, mask_output: MaskOutput) -> None:
     browsers = h.engine.configs[f"footfall-{RUN}-browsers-browsers"]
     address = h.engine.ips[f"footfall-{RUN}-browsers-browsers"]
     assert endpoint == f"ws://{address}:3000{browsers['Cmd'][-1]}"
-    # The orchestrator never writes a mask command: through `docker compose logs` its prefix
-    # would turn the line into the path in clear.
-    assert mask_output.read() == ""
     assert len(browsers["Cmd"][-1]) == 33
     assert browsers["Cmd"][:2] == ["node", "/opt/footfall/gate.js"]
     h.engine.output["app"] = "listening on 8000\n"

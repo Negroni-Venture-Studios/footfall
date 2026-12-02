@@ -1,15 +1,15 @@
-"""That a secret Footfall masks is hidden in the GitHub Actions log of the isolation run.
+"""That an app's output gives the GitHub Actions job of the isolation run no command, and
+that Footfall writes no mask command to it.
 
-The isolation workflow runs pytest in the orchestrator through `docker compose exec`, so the
-orchestrator's standard output is the step's, which the Actions runner reads as it goes.
-This test masks a value made for it alone, as Footfall masks a password, then prints it.
-The run's log must show `FOOTFALL-MASK-CHECK ***`: the workflow's masks job reads the log
-through the API and fails the run unless it does, and unless the value never shows in clear.
-Were the mask to fail, the log would show a random value that guards nothing.
+The isolation workflow runs pytest in the orchestrator through `docker compose exec`, so a
+command's standard error, which the test passes on, is the step's, which the Actions runner
+reads as it goes. The run's throwaway password lives in the orchestrator service alone, and
+no process writes an `::add-mask::` line for it, which `docker compose logs` would prefix
+and so print in clear. The workflow's masks job reads the log through the API and fails the
+run if an annotation was forged or the log shows a mask command.
 """
 
 import os
-import secrets
 import shutil
 import subprocess
 import sys
@@ -17,20 +17,9 @@ from pathlib import Path
 
 import pytest
 
-from footfall.actions import mask
 from tests.isolation.live import DEMO_APP, HERE
 
 pytestmark = pytest.mark.isolation
-
-
-def test_a_masked_value_is_hidden_in_the_actions_log() -> None:
-    if os.environ.get("FOOTFALL_TEST_HOST_PORT") and os.environ.get("GITHUB_ACTIONS") != "true":
-        pytest.fail("the isolation workflow passes GITHUB_ACTIONS to the orchestrator")
-    if os.environ.get("GITHUB_ACTIONS") != "true":
-        pytest.skip("only a GitHub Actions job reads ::add-mask::")
-    value = "footfall-mask-check-" + secrets.token_urlsafe(16)
-    mask(value)
-    os.write(1, f"FOOTFALL-MASK-CHECK {value}\n".encode())
 
 
 # An install that prints two workflow commands, the current form and the legacy one, and fails.
@@ -44,7 +33,10 @@ def test_the_apps_last_output_gives_the_job_no_command(tmp_path: Path) -> None:
     """Audit F-03 in a real job: an app whose install prints workflow commands and fails.
     footfall test prints the app's last output on its standard error, which this test passes
     on to the step's own, so the Actions runner reads it; the masks job then fails the run if
-    the job has an annotation the app forged, and unless the log shows the lines as text."""
+    the job has an annotation the app forged, and unless the log shows the lines as text.
+    The command line never holds the run's password, and no `::add-mask::` line is written."""
+    if os.environ.get("FOOTFALL_TEST_HOST_PORT") and os.environ.get("GITHUB_ACTIONS") != "true":
+        pytest.fail("the isolation workflow passes GITHUB_ACTIONS to the orchestrator")
     if os.environ.get("GITHUB_ACTIONS") != "true":
         pytest.skip("only a GitHub Actions job reads workflow commands")
     folder = tmp_path / "forger"
@@ -67,7 +59,7 @@ def test_the_apps_last_output_gives_the_job_no_command(tmp_path: Path) -> None:
             "--out",
             str(tmp_path / "results"),
         ],
-        stderr=subprocess.PIPE,
+        capture_output=True,
         text=True,
         timeout=600,
         check=False,
@@ -81,3 +73,5 @@ def test_the_apps_last_output_gives_the_job_no_command(tmp_path: Path) -> None:
     for line in done.stderr.splitlines():
         assert not line.lstrip().startswith("::"), line
         assert "##[" not in line, line
+    for text in (done.stdout, done.stderr):
+        assert "::add-mask::" not in text

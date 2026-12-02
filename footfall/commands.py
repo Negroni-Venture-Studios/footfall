@@ -100,7 +100,7 @@ def _inert_tail(text: str) -> str:
     commands: a line that starts with `::` once leading white space is trimmed, and `##[`
     anywhere in a line, in a comparison that can skip characters that show nothing. The
     output is written by the code under test, so each line is put behind a bar and every
-    `##[` is broken, and only Footfall's own writes, such as its masks, are read as commands.
+    `##[` is broken, and only Footfall's own writes are read as commands.
 
     This comes after the tail is cleaned and its invisible characters are stripped, since
     those steps remove characters, a zero-width space or a carriage return, say, that could

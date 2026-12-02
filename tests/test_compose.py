@@ -95,6 +95,7 @@ def test_each_service_mounts_exactly_what_it_needs() -> None:
     assert listed(BLOCKS["orchestrator"], "volumes") == [
         "/var/lib/footfall:/var/lib/footfall",
         "runner-socket:/run/footfall",
+        "orchestrator-socket:/run/footfall-orchestrator",
         "${FOOTFALL_REPO:-../..}:/repo:ro",
     ]
     assert "FOOTFALL_RUNS: /var/lib/footfall-runs" in BLOCKS["runner"]
@@ -123,14 +124,41 @@ def test_the_key_reaches_only_the_orchestrator() -> None:
     assert "env_file" not in COMPOSE
 
 
-def test_the_orchestrator_listens_on_nothing_and_reads_the_app_only() -> None:
+def test_the_orchestrator_serves_its_socket_and_only_it_holds_the_key() -> None:
     block = BLOCKS["orchestrator"]
-    assert '    entrypoint: ["sleep", "infinity"]' in block
+    # It runs the service, and no longer waits for a command to be exec'd into it.
+    assert '    command: ["orchestrator"]' in block
+    assert "entrypoint" not in block
+    assert "sleep" not in block
+    # Its socket, in a folder of its own that no other service mounts (mode 0600 inside a
+    # 0700 folder, which the image makes), so that only its own user can ask it anything.
+    assert "      - orchestrator-socket:/run/footfall-orchestrator" in block
+    for name in ("proxy", "runner"):
+        assert "orchestrator-socket" not in BLOCKS[name]
+        assert "/run/footfall-orchestrator" not in BLOCKS[name]
+    assert "\n  orchestrator-socket:" in COMPOSE.split("\nvolumes:\n", 1)[1]
+    # The database and the results are under the folder the host keeps, outside the container.
+    assert "      - FOOTFALL_DATABASE=/var/lib/footfall/footfall.sqlite3" in block
+    assert "      - FOOTFALL_RESULTS=/var/lib/footfall/results" in block
+    # The key reaches it and no other service, and the service listens on no port.
+    assert "      - ANTHROPIC_API_KEY\n" in block + "\n"
+    assert "ANTHROPIC" not in BLOCKS["proxy"] + BLOCKS["runner"]
+    assert "ports:" not in block
     # The whole repository, its .git included, so that git can say what it tracks.
     assert "      - ${FOOTFALL_REPO:-../..}:/repo:ro" in block
     assert "--all-files" not in COMPOSE
     assert "      - runner-socket:/run/footfall" in block
     assert "proxy-control" not in block  # it cannot reach the proxy's control socket
+    # It keeps its user, the image's, so that `docker compose exec orchestrator footfall`
+    # runs as the user whose socket it is.
+    assert "user:" not in block
+
+
+def test_the_header_gives_the_run_commands() -> None:
+    header = COMPOSE.split("\nname:", 1)[0]
+    assert "docker compose exec orchestrator footfall run /repo/demo-app --wait" in header
+    assert "footfall results" in header
+    assert "footfall test" not in header
 
 
 def test_only_the_proxy_and_the_runner_share_the_control_socket() -> None:
@@ -144,6 +172,8 @@ def test_the_image_makes_the_socket_folders() -> None:
     dockerfile = (ROOT / "images" / "footfall" / "Dockerfile").read_text()
     assert "--owner root --group footfall --mode 0750 /run/footfall " in dockerfile
     assert "--owner footfall --group footfall --mode 0700 /run/footfall-proxy" in dockerfile
+    # The orchestrator's own: its user's alone, and the user that runs the commands.
+    assert "--owner footfall --group footfall --mode 0700 /run/footfall-orchestrator" in dockerfile
 
 
 TEST_OVERLAY = (ROOT / "deploy" / "dev" / "compose.test.yaml").read_text()
@@ -168,8 +198,8 @@ def test_the_test_overlay_widens_only_what_r54_allows() -> None:
     # The isolation tests must test the stack's own settings. The overlay may run the
     # orchestrator from the test stage (R7), copy the proxy's log to a host folder, give
     # the runner a small disk budget (R54), and tell the orchestrator whether it runs in
-    # GitHub Actions, so that it masks its secrets in the log, and nothing else: no socket,
-    # port, capability, privilege, user or network, and no hardening changed.
+    # GitHub Actions, which the test of an app's forged annotations needs, and nothing else:
+    # no socket, port, capability, privilege, user or network, and no hardening changed.
     assert overlay_blocks() == {
         "proxy": "\n".join(
             [
