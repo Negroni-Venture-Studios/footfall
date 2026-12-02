@@ -222,20 +222,26 @@ def _plural(count: int, one: str, many: str) -> str:
     return f"{count} {one if count == 1 else many}"
 
 
-def _accessibility_warnings(items: list[tuple[int, _Parsed]], width: int, height: int) -> list[str]:
+def _accessibility_warnings(
+    items: list[tuple[int, _Parsed]], width: int, height: int, scale: float
+) -> list[str]:
     area = width * height
     unnamed = [
         f"[{n}]"
         for n, p in items
         if p.kind != "text" and not p.name and p.visible_area <= BIG_SHARE * area
     ]
-    small = [
-        f"[{n}] {p.size[0]}x{p.size[1]}"
-        for n, p in items
-        if p.kind != "text"
-        and not p.cut
-        and (p.raw_size[0] < MIN_TARGET or p.raw_size[1] < MIN_TARGET)
-    ]
+    small = []
+    for n, p in items:
+        if p.kind == "text" or p.cut:
+            continue
+        # The guideline counts CSS pixels, as the scripted checks do. A page zoomed out to fit
+        # a phone draws each control smaller than its CSS size. Dividing the size on the
+        # screen by the zoom gives the CSS size back. Rounding it to a thousandth keeps a whole
+        # size whole. At a zoom of 0.4204 the division alone turns 39 into 38.99999999999999.
+        w, h = (round(side / scale, 3) for side in p.raw_size)
+        if w < MIN_TARGET or h < MIN_TARGET:
+            small.append(f"[{n}] {math.floor(w)}x{math.floor(h)}")
     warnings = []
     if unnamed:
         has = "has" if len(unnamed) == 1 else "have"
@@ -315,11 +321,16 @@ async def capture(
     if scale is None or not MIN_SCALE <= scale <= MAX_SCALE:
         raise _unexpected("`scale` is not a zoom a screen can have")
 
-    size = page.viewport_size
-    width = size["width"] if size else _count(data.get("width"), MAX_VIEWPORT)
-    height = size["height"] if size else _count(data.get("height"), MAX_VIEWPORT)
+    # The snapshot reports the screen's size and hit-tests each centre within that size. A
+    # classic scrollbar makes it narrower than the viewport. A page that reports a larger one
+    # is held to the viewport.
+    width = _count(data.get("width"), MAX_VIEWPORT)
+    height = _count(data.get("height"), MAX_VIEWPORT)
     if not width or not height:
         raise _unexpected("the viewport has no size")
+    size = page.viewport_size
+    if size:
+        width, height = min(width, size["width"]), min(height, size["height"])
 
     ignored = max(0, len(entries) - MAX_ENTRIES)
     parsed = [_parse_entry(raw, width, height, fit) for raw in entries[:MAX_ENTRIES]]
@@ -344,7 +355,7 @@ async def capture(
     ]
     omitted = max(0, listed_total - len(elements) - malformed)
 
-    warnings = _accessibility_warnings(kept, width, height)
+    warnings = _accessibility_warnings(kept, width, height, scale)
     notes = []
     frames = _count(data.get("frames"), 10**9) or 0
     if frames:

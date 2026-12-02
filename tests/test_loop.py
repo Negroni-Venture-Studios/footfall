@@ -93,7 +93,9 @@ async def world(
         await page.goto(app_server.origin + path)
         trace = Trace(tmp_path / f"trace-{len(contexts)}.jsonl")
         shots = tmp_path / f"shots-{len(contexts)}"
-        executor = Executor(page, guard, trace, shots, touch=False, redact=redact)
+        executor = Executor(
+            page, guard, trace, shots, touch=False, engine="chromium", redact=redact
+        )
         return World(executor, trace, shots)
 
     try:

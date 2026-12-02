@@ -30,6 +30,7 @@ from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import Frame, Page, Request, Response
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
+from footfall.personas import Engine
 from footfall.tester.folder import FILE_MODE, FOLDER_MODE, Folder
 from footfall.tester.guard import Guard, GuardEvent
 from footfall.tester.report import (
@@ -588,7 +589,8 @@ class Executor:
 
     `screenshots` is where the screenshots go: a folder held open, in which each is written
     by name, or a path, made when the first is saved. `touch` says whether taps use the
-    touchscreen, as the device does. Each string in
+    touchscreen, as the device does. `engine` is the device's browser engine, "chromium" or
+    "webkit". It says in what pixels a tap's point goes to the browser. Each string in
     `redact`, such as the throwaway password the tester types to sign in, is replaced by
     "[password]" in the trace, the free text of the report from `finish` and any
     `CaptureError`, wherever it appears whole, as `Redactor` finds it: once characters that
@@ -606,13 +608,17 @@ class Executor:
         screenshots: Path | Folder,
         *,
         touch: bool,
+        engine: Engine,
         redact: frozenset[str] = frozenset(),
     ) -> None:
+        if engine not in ("chromium", "webkit"):
+            raise ValueError(f"no such browser engine: {engine!r}")
         self._page = page
         self._guard = guard
         self._trace = trace
         self._dir = screenshots
         self._touch = touch
+        self._engine = engine
         self._redactor = Redactor(redact)
         self._screen: Screen | None = None
         self._shot: str | None = None
@@ -936,8 +942,7 @@ class Executor:
         The two differ by the page's zoom: on a page zoomed out to fit a phone, 100 of the
         screen's pixels are 238 of the page's.
         """
-        browser = self._page.context.browser
-        if browser is None or browser.browser_type.name != "chromium":
+        if self._engine == "webkit":
             return x, y
         scale = self._current().scale
         return x / scale, y / scale

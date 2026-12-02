@@ -1401,6 +1401,7 @@ class _Run:
                     Trace(folder.path / "trace.jsonl", folder),
                     screenshots,
                     touch=bool(self.descriptors[device.playwright].get("has_touch")),
+                    engine=device.engine,
                     redact=self.redact,
                 )
                 report = await run_persona(

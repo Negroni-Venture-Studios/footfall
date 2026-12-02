@@ -456,7 +456,12 @@ async def test_go_to_a_protocol_relative_address_is_refused(
         page = await context.new_page()
         await _goto(page, browsers.app + "/")
         executor = Executor(
-            page, guard, Trace(tmp_path / "trace.jsonl"), tmp_path / "shots", touch=True
+            page,
+            guard,
+            Trace(tmp_path / "trace.jsonl"),
+            tmp_path / "shots",
+            touch=True,
+            engine="chromium",
         )
         await executor.first_look()
         outcome = await executor.run("go", {"to": "//example.com/"})

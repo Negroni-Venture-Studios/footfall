@@ -72,9 +72,14 @@ MakeSession = Callable[..., Awaitable[Session]]
 
 
 def session_maker(
-    browser: Browser, app_server: AppServer, tmp_path: Path, contexts: list[BrowserContext]
+    browser: Browser,
+    engine: Engine,
+    app_server: AppServer,
+    tmp_path: Path,
+    contexts: list[BrowserContext],
 ) -> MakeSession:
-    """Makes sessions on the app in `browser`, keeping each context in `contexts` to close."""
+    """Makes sessions on the app in `browser`, whose engine is `engine`. It keeps each context
+    in `contexts` for the caller to close."""
 
     async def make(
         path: str = "/buttons", *, redact: frozenset[str] = frozenset(), **options: Any
@@ -89,7 +94,13 @@ def session_maker(
         trace = Trace(tmp_path / f"trace-{len(contexts)}.jsonl")
         shots = tmp_path / f"shots-{len(contexts)}"
         executor = Executor(
-            page, guard, trace, shots, touch=options.get("has_touch", False), redact=redact
+            page,
+            guard,
+            trace,
+            shots,
+            touch=options.get("has_touch", False),
+            engine=engine,
+            redact=redact,
         )
         first = await executor.first_look()
         return Session(executor, page, guard, trace, shots, first)
@@ -105,7 +116,7 @@ async def session(
     app_server.page("/second", "<title>Second</title><h1>Second page</h1>")
     contexts: list[BrowserContext] = []
     try:
-        yield session_maker(loopback_browser, app_server, tmp_path, contexts)
+        yield session_maker(loopback_browser, "chromium", app_server, tmp_path, contexts)
     finally:
         for context in contexts:
             await context.close()
@@ -113,7 +124,7 @@ async def session(
 
 @pytest.fixture
 async def engine_session(
-    engine: str, app_server: AppServer, tmp_path: Path
+    engine: Engine, app_server: AppServer, tmp_path: Path
 ) -> AsyncIterator[MakeSession]:
     """Sessions as `session` makes them, in a browser of the engine the test names. Its pages
     are on 127.0.0.1, so it needs none of `loopback_browser`'s name rules."""
@@ -121,7 +132,7 @@ async def engine_session(
         browser = await getattr(playwright, engine).launch()
         contexts: list[BrowserContext] = []
         try:
-            yield session_maker(browser, app_server, tmp_path, contexts)
+            yield session_maker(browser, engine, app_server, tmp_path, contexts)
         finally:
             for context in contexts:
                 await context.close()
@@ -366,7 +377,9 @@ async def test_run_before_the_first_look_is_refused(
     try:
         page = await context.new_page()
         guard = Guard(app_server.origin, frozenset())
-        executor = Executor(page, guard, Trace(tmp_path / "t.jsonl"), tmp_path / "s", touch=False)
+        executor = Executor(
+            page, guard, Trace(tmp_path / "t.jsonl"), tmp_path / "s", touch=False, engine="chromium"
+        )
         with pytest.raises(RuntimeError, match="first_look"):
             await executor.run("look", {})
     finally:
@@ -1260,7 +1273,9 @@ async def test_screenshots_are_never_overwritten(
         shots = tmp_path / "shots"
         shots.mkdir()
         (shots / "01.jpg").write_bytes(b"earlier")
-        executor = Executor(page, guard, Trace(tmp_path / "t.jsonl"), shots, touch=False)
+        executor = Executor(
+            page, guard, Trace(tmp_path / "t.jsonl"), shots, touch=False, engine="chromium"
+        )
         with pytest.raises(FileExistsError):
             await executor.first_look()
         assert (shots / "01.jpg").read_bytes() == b"earlier"
@@ -1821,6 +1836,7 @@ async def test_a_first_look_at_a_page_that_throws_the_password_hides_it(
             Trace(tmp_path / "t.jsonl"),
             tmp_path / "shots",
             touch=False,
+            engine="chromium",
             redact=frozenset({SECRET}),
         )
         with pytest.raises(CaptureError) as caught:
@@ -1991,6 +2007,7 @@ def no_browser_executor(tmp_path: Path) -> tuple[Executor, Trace]:
         trace,
         tmp_path / "shots",
         touch=False,
+        engine="webkit",
         redact=frozenset({SECRET_32}),
     )
     executor._screen = cast(Screen, SimpleNamespace(path="/", traced_path=""))
