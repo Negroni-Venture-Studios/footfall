@@ -127,7 +127,8 @@ async def loopback_browser(
 
     Chromium sends the names in OTHER_HOSTS to `other_server` and fails to resolve every
     other name. WebKit has no such rules. It takes `other_server` as its proxy for every host
-    instead. Both reach 127.0.0.1 and localhost directly.
+    instead. Both reach 127.0.0.1 and localhost directly. WebKit also reaches ::1 directly.
+    Chromium's rules refuse it.
     """
     engine = getattr(request, "param", "chromium")
     if engine not in ("chromium", "webkit"):
@@ -138,7 +139,7 @@ async def loopback_browser(
         if engine == "webkit":
             proxy: ProxySettings = {
                 "server": f"http://127.0.0.1:{other_server.port}",
-                "bypass": "127.0.0.1,localhost",
+                "bypass": "127.0.0.1,localhost,[::1]",
             }
             browser = await playwright.webkit.launch(proxy=proxy)
         else:
