@@ -20,7 +20,7 @@ uv run playwright install chromium webkit
 uv run pre-commit install
 ```
 
-The tests never reach the internet. The tests that start containers need Docker with gVisor on Linux. They run only in the isolation workflow (`.github/workflows/isolation.yml`). Docker Desktop on a Mac has no gVisor. For development there the runner accepts `FOOTFALL_RUNTIME=runc`. Footfall warns you while it is set. The isolation tests refuse to run at all. Never set it on a server.
+The default suite never reaches the internet. The tests that start containers need Docker with gVisor on Linux. They run only in the isolation workflow (`.github/workflows/isolation.yml`). Their containers reach `pypi.org` and `example.com` through the egress proxy. Docker Desktop on a Mac has no gVisor. For development there the runner accepts `FOOTFALL_RUNTIME=runc`. Footfall warns you while it is set. The isolation tests refuse to run at all. Never set it on a server.
 
 ## Everyday commands
 
@@ -34,6 +34,16 @@ uv run python scripts/check_licences.py
 uv run pre-commit run --all-files  # the fast checks; CI also runs coverage and the security scans
 python3 docs/diagrams/build.py     # after changing a diagram in docs/diagrams/
 ```
+
+### Changing the run database
+
+The run database's tables come from the Django models in `footfall/runs/models.py`. Make a new migration whenever you change a model:
+
+```bash
+FOOTFALL_DATABASE=$(mktemp) uv run django-admin makemigrations runs --settings footfall.settings
+```
+
+Django opens the run database before it writes a migration. The default is the orchestrator's own database in `/var/lib/footfall`. The command points `FOOTFALL_DATABASE` at a temporary file instead. `tests/test_runs_models.py` fails while a model and its migrations differ.
 
 ## How a change gets into `main`
 
@@ -62,8 +72,10 @@ Merge with a squash or a merge commit. Branches are deleted after merging.
 - **Keep to the security requirements.** [AGENTS.md](AGENTS.md) lists them: only the runner talks to Docker, container settings come from one file, no secrets in containers, tools that take paths and never URLs, an append-only conversation, tester text labelled as observations, no secrets in logs, and no test on the internet. Every requirement gets tests as it is built. Keep them passing and extend them.
 - **Type hints throughout.** mypy checks them in strict mode.
 - **British English** in documentation and interface text. Write it in sentence case with no em or en dashes.
+- **Other projects.** Link another project and say what it is where you first name it in a document.
 - **Commit messages** are in the imperative mood. Write "Add the egress proxy", not "Added the egress proxy". Keep the first line under 72 characters.
 - **Changelog.** Add a line under `[Unreleased]` in CHANGELOG.md for anything a user or operator would notice.
+- **Commands and settings.** The docstring of `footfall/__main__.py` has every command and every `FOOTFALL_` setting with its default. [docs/architecture.md](docs/architecture.md) has the same settings and the commands people run. Add a new command or setting to both.
 
 ## Dependencies
 
