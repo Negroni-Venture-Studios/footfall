@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 from asgiref.sync import sync_to_async
-from playwright.async_api import Browser, async_playwright
+from playwright.async_api import Browser, ProxySettings, async_playwright
 
 # Before footfall.db is imported: the run database's settings read this when they load, and no
 # test may be left to reach the default under /var/lib, where a real database may be.
@@ -26,9 +26,10 @@ from tests.fake_api import Api  # noqa: E402
 LOOPBACK = {"127.0.0.1", "::1"}
 # The names a test may look up, which the system answers from its hosts file.
 LOOPBACK_NAMES = {"", "localhost"}
-# Host names the browser tests use for "somewhere else". The browser resolves them to the
-# second server, and every other name to nothing, so a browser test reaches no network
-# even when the code under test lets a request through.
+# Host names the browser tests use for "somewhere else". Chromium resolves them to the
+# second server and every other name to nothing. WebKit sends every host but this machine to
+# the second server as its proxy. Either way a browser test reaches no network even when the
+# code under test lets a request through.
 OTHER_HOSTS = ("evil.test", "assets.test")
 
 
@@ -121,25 +122,29 @@ def other_server() -> Iterator[AppServer]:
 async def loopback_browser(
     request: pytest.FixtureRequest, other_server: AppServer
 ) -> AsyncIterator[Browser]:
-    """A local Chromium whose name lookups never leave this machine, or a local WebKit for
-    a test that passes this fixture "webkit" with `indirect=True`.
+    """A local browser whose requests never leave this machine: Chromium, or WebKit for a
+    test that passes this fixture "webkit" with `indirect=True`.
 
-    In Chromium the names in OTHER_HOSTS go to `other_server`, 127.0.0.1 and localhost stay
-    as they are, and every other name fails to resolve. WebKit takes no such rules, so a
-    test that asks for it serves only pages that load nothing from another host.
+    Chromium sends the names in OTHER_HOSTS to `other_server` and fails to resolve every
+    other name. WebKit has no such rules. It takes `other_server` as its proxy for every host
+    instead. Both reach 127.0.0.1 and localhost directly.
     """
     engine = getattr(request, "param", "chromium")
+    if engine not in ("chromium", "webkit"):
+        raise ValueError(f"no such browser engine: {engine!r}")
     rules = [f"MAP {host} 127.0.0.1:{other_server.port}" for host in OTHER_HOSTS]
     rules += ["MAP * ~NOTFOUND", "EXCLUDE 127.0.0.1", "EXCLUDE localhost"]
     async with async_playwright() as playwright:
         if engine == "webkit":
-            browser = await playwright.webkit.launch()
-        elif engine == "chromium":
+            proxy: ProxySettings = {
+                "server": f"http://127.0.0.1:{other_server.port}",
+                "bypass": "127.0.0.1,localhost",
+            }
+            browser = await playwright.webkit.launch(proxy=proxy)
+        else:
             browser = await playwright.chromium.launch(
                 args=[f"--host-resolver-rules={', '.join(rules)}"]
             )
-        else:
-            raise ValueError(f"no such browser engine: {engine!r}")
         try:
             yield browser
         finally:

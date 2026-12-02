@@ -3,9 +3,26 @@
 import socket
 
 import pytest
+from playwright.async_api import Browser
+
+from tests.app_server import AppServer
 
 # TEST-NET-1 (RFC 5737): documentation only, so nothing would answer even if a packet left.
 ELSEWHERE = ("192.0.2.1", 9)
+
+
+@pytest.mark.parametrize("loopback_browser", ["chromium", "webkit"], indirect=True)
+async def test_the_browser_takes_another_host_to_the_other_server(
+    loopback_browser: Browser, app_server: AppServer, other_server: AppServer
+) -> None:
+    app_server.page("/here", "<h1>Here</h1>")
+    other_server.page("/there", "<h1>There</h1>")
+    page = await loopback_browser.new_page()
+    await page.goto(app_server.origin + "/here")
+    await page.goto("http://evil.test/there")
+    assert await page.inner_text("h1") == "There"
+    assert app_server.paths() == ["/here"]
+    assert {hit.host for hit in other_server.hits} == {"evil.test"}
 
 
 @pytest.mark.parametrize("method", ["connect", "connect_ex"])
