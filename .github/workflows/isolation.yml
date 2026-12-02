@@ -120,18 +120,20 @@ jobs:
         run: |
           $COMPOSE up -d
           $COMPOSE ps
-      - name: Wait for the orchestrator's socket
-        # The orchestrator opens and migrates its database, recovers, and then answers. The
-        # commands the tests run find nothing before that.
+      - name: Wait for the orchestrator to answer
+        # The orchestrator opens and migrates its database, recovers, and then answers on its
+        # socket. The step asks it, with `footfall runs`, every two seconds for up to two
+        # minutes, and the step is stopped after five.
+        timeout-minutes: 5
         working-directory: deploy/dev
         run: |
           for attempt in $(seq 1 60); do
-            if $COMPOSE exec -T orchestrator test -S /run/footfall-orchestrator/orchestrator.sock; then
+            if $COMPOSE exec -T orchestrator footfall runs; then
               exit 0
             fi
             sleep 2
           done
-          echo "::error::The orchestrator did not answer on its socket in two minutes."
+          echo "::error::The orchestrator did not answer in two minutes."
           $COMPOSE logs --no-color orchestrator || true
           exit 1
       - name: The sandbox, the proxy, the runner and the browsers
@@ -141,7 +143,7 @@ jobs:
             --ignore=tests/isolation/test_end_to_end.py \
             --ignore=tests/isolation/test_docker_host.py \
             --ignore=tests/isolation/test_runner_host.py
-      - name: footfall test end to end, with each container's memory measured
+      - name: footfall run end to end, with each container's memory measured
         if: success() || failure()
         working-directory: deploy/dev
         run: |
@@ -170,6 +172,20 @@ jobs:
           sudo cp -r /var/lib/footfall/test-results "$FOOTFALL_TEST_RESULTS" || mkdir -p "$FOOTFALL_TEST_RESULTS"
           sudo chown -R "$(id -u):$(id -g)" "$FOOTFALL_TEST_RESULTS"
           uv run $PYTEST tests/isolation/test_runner_host.py tests/isolation/test_docker_host.py
+      - name: The orchestrator's log never holds a seed's password
+        # test_seed_password.py's seed prints the password after FOOTFALL-PW:, which the runner
+        # and the orchestrator redact. Whatever follows the label in the log must be a marker.
+        if: success() || failure()
+        working-directory: deploy/dev
+        run: |
+          $COMPOSE logs --no-color orchestrator > "$RUNNER_TEMP/orchestrator.log" || true
+          leaked=$(grep -o 'FOOTFALL-PW:[^[:space:]"\\]*' "$RUNNER_TEMP/orchestrator.log" \
+            | grep -vcE '^FOOTFALL-PW:(\[redacted\]|\[password\])$' || true)
+          echo "In the orchestrator's log: $leaked seed passwords not redacted."
+          if [ "$leaked" -gt 0 ]; then
+            echo "::error::The orchestrator's log shows a seed's password. Delete this run's logs."
+            exit 1
+          fi
       - name: The stack's logs
         if: always()
         working-directory: deploy/dev

@@ -10,16 +10,21 @@ afterwards, on the host, that nothing labelled with the run is left.
 """
 
 import json
-import os
-import re
-import subprocess
-import sys
 import time
+from pathlib import Path
 from typing import Any
 
 import pytest
 
-from tests.isolation.live import DEMO_APP, HERE, WORKSPACES, ProxyLog, record_result
+from tests.isolation.live import (
+    DEMO_APP,
+    HERE,
+    QUEUED,
+    WORKSPACES,
+    ProxyLog,
+    footfall,
+    record_result,
+)
 
 pytestmark = pytest.mark.isolation
 
@@ -29,24 +34,9 @@ PERSONAS = ("largest-text", "low-vision")
 # scripted checks see, since they read the browser's console.
 CONSOLE_ERRORS = "The page logged errors to the console"
 WAY_BACK = "The settings page has no way back to the list"  # what the script's testers report
-QUEUED = re.compile(r"^Run (r_[a-z2-7]{26}) is queued at place \d+\.$", re.MULTILINE)
 
 
-def footfall(*args: str, timeout: int) -> subprocess.CompletedProcess[str]:
-    """One of the commands, as a person runs it in the orchestrator container. Its output is
-    captured, never passed on: a run's throwaway password is in the orchestrator alone, and
-    the test checks that no command line, and none of their output, ever holds it."""
-    return subprocess.run(
-        [sys.executable, "-m", "footfall", *args],
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=False,
-        env={**os.environ, "ANTHROPIC_API_KEY": ""},
-    )
-
-
-def test_footfall_run_tests_the_demo_app_end_to_end(proxy_log: ProxyLog) -> None:
+def test_footfall_run_tests_the_demo_app_end_to_end(tmp_path: Path, proxy_log: ProxyLog) -> None:
     done = footfall(
         "run",
         str(DEMO_APP),
@@ -80,19 +70,34 @@ def test_footfall_run_tests_the_demo_app_end_to_end(proxy_log: ProxyLog) -> None
         f["source"] == "scripted" and f["title"] == CONSOLE_ERRORS and f["page"] == "/settings"
         for f in findings
     ), findings
-    # Each persona reported, from the account the seed step made, so /settings opened.
     for persona in PERSONAS:
         assert [f["title"] for f in findings if f["source"] == persona] == [WAY_BACK], persona
+    # The export, which `footfall results --out` writes in footfall test's layout. Each
+    # persona's trace has the page it ended each step on: /settings opened rather than the
+    # sign-in page, so the account the seed step made worked.
+    out = tmp_path / "results"
+    exported = footfall("results", run_id, "--out", str(out), timeout=120)
+    assert exported.returncode == 0, exported.stderr[-2000:]
+    for persona in PERSONAS:
+        steps = [
+            json.loads(line) for line in (out / persona / "trace.jsonl").read_text().splitlines()
+        ]
+        assert [(s["tool"], s["path_after"]) for s in steps] == [
+            ("go", "/settings"),
+            ("go", "/"),
+            ("finish", "/"),
+        ]
+        shots = sorted(p.name for p in (out / persona / "screenshots").iterdir())
+        assert len(shots) >= 3, shots
     # The merge, which needed no model, grouped findings with one title: the two personas'.
     assert run["merge_status"] == "merged"
     assert results["groups"], results["groups"]
     way_back = [g for g in results["groups"] if g["title"] == WAY_BACK]
     assert len(way_back) == 1 and len(way_back[0]["findings"]) == len(PERSONAS), results["groups"]
 
-    # No command line held the run's password, so none of the output could: the orchestrator
-    # keeps it, and writes no mask command, which `docker compose logs` would prefix and so
-    # print in clear.
-    for text in (done.stdout, done.stderr, shown.stdout, shown.stderr):
+    # The orchestrator writes no mask command, which `docker compose logs` would prefix and so
+    # print in clear. (`test_seed_password.py` shows the password itself stays out.)
+    for text in (done.stdout, done.stderr, shown.stdout, shown.stderr, exported.stdout):
         assert "::add-mask::" not in text
 
     # The run's workspace is gone too, which the orchestrator deletes as the run ends.

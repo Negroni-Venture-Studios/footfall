@@ -3269,7 +3269,9 @@ async def test_in_github_actions_the_orchestrator_writes_no_mask_command(
     app_server: AppServer,
     capfd: pytest.CaptureFixture[str],
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
     # The orchestrator's output reaches a job log only through `docker compose logs`, which
     # prefixes each line, so a mask command written there would print the secret in clear.
     folder = two_pages(tmp_path, LOGIN_MANIFEST)
@@ -3314,6 +3316,9 @@ async def test_in_github_actions_the_orchestrator_writes_no_mask_command(
         assert path not in text
     assert "::add-mask::" not in caplog.text
     assert path not in caplog.text
+
+
+# ---------------------------------------------------------------- refusing a linked file
 
 
 def refused_for(folder: Path, match: str) -> None:

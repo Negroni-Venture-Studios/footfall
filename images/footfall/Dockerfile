@@ -77,7 +77,7 @@ ENTRYPOINT ["footfall"]
 # ---------------------------------------------------------------- test
 # The isolation tests' orchestrator: the image above with the development
 # dependencies and tests/, so that pytest runs in a container on each run's
-# network, as footfall test does. Built only with `--target test`, in the
+# network, as the commands do. Built only with `--target test`, in the
 # isolation workflow; deploy/dev/compose.test.yaml uses it.
 FROM runtime AS test
 

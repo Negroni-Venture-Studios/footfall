@@ -88,7 +88,9 @@ def test_the_isolation_run_captures_at_the_sys_level_only() -> None:
     assert "--tb=short" in pytest_line.group(1).split()
     end_to_end = (ROOT / "tests" / "isolation" / "test_end_to_end.py").read_text()
     assert "add-mask" in end_to_end  # it asserts that no such line is written
-    assert "capture_output=True" in end_to_end  # its output is checked, never passed on
+    live = (ROOT / "tests" / "isolation" / "live.py").read_text()
+    assert "capture_output=True" in live  # the commands' output is checked, never passed on
+    assert "footfall(" in end_to_end
 
 
 def test_a_job_fails_the_run_when_the_isolation_log_shows_a_secret_or_a_forged_command() -> None:
@@ -115,8 +117,10 @@ def test_a_job_fails_the_run_when_the_isolation_log_shows_a_secret_or_a_forged_c
 
 def test_the_workflow_waits_for_the_orchestrator_to_serve_before_it_runs_a_test() -> None:
     workflow = (ROOT / ".github" / "workflows" / "isolation.yml").read_text()
-    wait = workflow.index("Wait for the orchestrator's socket")
-    assert "test -S /run/footfall-orchestrator/orchestrator.sock" in workflow[wait:]
+    wait = workflow.index("Wait for the orchestrator to answer")
+    step = workflow[wait : workflow.index("      - name: The sandbox")]
+    assert "$COMPOSE exec -T orchestrator footfall runs" in step
+    assert "timeout-minutes: 5" in step
     assert (
         workflow.index("$COMPOSE up -d")
         < wait

@@ -15,6 +15,8 @@ import re
 import secrets
 import shutil
 import socket
+import subprocess
+import sys
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -47,6 +49,22 @@ WORKSPACES: Final = Path(setting("FOOTFALL_WORKSPACES", "/var/lib/footfall/works
 DEMO_APP: Final = Path(setting("FOOTFALL_DEMO_APP", "/repo/demo-app"))
 PROXY_LOG: Final = Path(setting("FOOTFALL_TEST_PROXY_LOG", "/var/lib/footfall/test-logs/proxy.log"))
 RESULTS: Final = Path(setting("FOOTFALL_TEST_RESULTS", "/var/lib/footfall/test-results"))
+
+
+QUEUED: Final = re.compile(r"^Run (r_[a-z2-7]{26}) is queued at place \d+\.$", re.MULTILINE)
+
+
+def footfall(*args: str, timeout: int) -> subprocess.CompletedProcess[str]:
+    """One of Footfall's commands, as a person runs it in the orchestrator container, whose
+    service answers it. Its output is captured and checked, never passed on to the job."""
+    return subprocess.run(
+        [sys.executable, "-m", "footfall", *args],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+        env={**os.environ, "ANTHROPIC_API_KEY": ""},
+    )
 
 
 def lines(text: str, tag: str) -> list[dict[str, Any]]:

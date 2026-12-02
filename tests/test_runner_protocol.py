@@ -74,7 +74,8 @@ async def exchange(path: Path, data: bytes) -> dict[str, Any]:
     return reply
 
 
-async def test_round_trip_prepare(live: Live) -> None:
+async def test_round_trip_prepare(live: Live, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")  # as in a job, where nothing is masked
     h, client = live.harness, live.client
     workspace = h.workspace()
     runtime = await client.prepare(
