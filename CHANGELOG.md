@@ -51,6 +51,10 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 - `docs/manifest.md` says how to write an app's manifest, briefs, and seed data.
 - `docs/personas.md` describes the personas, their devices, and what the tests expect of them.
 
+### Fixed
+
+- A tester's tap on a phone lands where its screenshot shows the element, however the page is scrolled or zoomed.
+
 ### Security
 
 - Each app and its browsers run in their own containers under gVisor. A container has no capabilities, a read-only root, limits on memory, processes, and disk, and a network of its own.

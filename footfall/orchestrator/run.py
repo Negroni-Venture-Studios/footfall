@@ -640,6 +640,7 @@ class _Run:
                         ),
                         screenshots,
                         touch=self.touch(device),
+                        engine=device.engine,
                         redact=self.redact,
                     )
                     report = await run_persona(

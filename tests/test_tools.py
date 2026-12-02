@@ -1,6 +1,10 @@
-"""The tester's six tools: their definitions, and the executor, against a real local Chromium."""
+"""The tests of the tester's six tools and of the executor, in a real local browser.
+
+Most tests run in Chromium. Those on what the two engines do differently run in WebKit too.
+"""
 
 import asyncio
+import base64
 import json
 import logging
 import re
@@ -12,11 +16,11 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from playwright.async_api import Browser, BrowserContext, Page
+from playwright.async_api import Browser, BrowserContext, Page, async_playwright
 from playwright.async_api import Error as PlaywrightError
 
 from footfall.manifest import Brief
-from footfall.personas import DEVICES, PERSONAS, load_devices, load_personas
+from footfall.personas import DEVICES, PERSONAS, Engine, load_devices, load_personas
 from footfall.tester import tools
 from footfall.tester.guard import Guard
 from footfall.tester.prompt import system_prompt
@@ -69,19 +73,21 @@ class Session:
 MakeSession = Callable[..., Awaitable[Session]]
 
 
-@pytest.fixture
-async def session(
-    loopback_browser: Browser, app_server: AppServer, tmp_path: Path
-) -> AsyncIterator[MakeSession]:
-    app_server.page("/buttons", BUTTONS)
-    app_server.page("/second", "<title>Second</title><h1>Second page</h1>")
-    contexts: list[BrowserContext] = []
+def session_maker(
+    browser: Browser,
+    engine: Engine,
+    app_server: AppServer,
+    tmp_path: Path,
+    contexts: list[BrowserContext],
+) -> MakeSession:
+    """Makes sessions on the app in `browser`, whose engine is `engine`. It keeps each context
+    in `contexts` for the caller to close."""
 
     async def make(
         path: str = "/buttons", *, redact: frozenset[str] = frozenset(), **options: Any
     ) -> Session:
         options.setdefault("viewport", PHONE)
-        context = await loopback_browser.new_context(service_workers="block", **options)
+        context = await browser.new_context(service_workers="block", **options)
         contexts.append(context)
         guard = Guard(app_server.origin, frozenset())
         await guard.install(context)
@@ -90,16 +96,49 @@ async def session(
         trace = Trace(tmp_path / f"trace-{len(contexts)}.jsonl")
         shots = tmp_path / f"shots-{len(contexts)}"
         executor = Executor(
-            page, guard, trace, shots, touch=options.get("has_touch", False), redact=redact
+            page,
+            guard,
+            trace,
+            shots,
+            touch=options.get("has_touch", False),
+            engine=engine,
+            redact=redact,
         )
         first = await executor.first_look()
         return Session(executor, page, guard, trace, shots, first)
 
+    return make
+
+
+@pytest.fixture
+async def session(
+    loopback_browser: Browser, app_server: AppServer, tmp_path: Path
+) -> AsyncIterator[MakeSession]:
+    app_server.page("/buttons", BUTTONS)
+    app_server.page("/second", "<title>Second</title><h1>Second page</h1>")
+    contexts: list[BrowserContext] = []
     try:
-        yield make
+        yield session_maker(loopback_browser, "chromium", app_server, tmp_path, contexts)
     finally:
         for context in contexts:
             await context.close()
+
+
+@pytest.fixture
+async def engine_session(
+    engine: Engine, app_server: AppServer, tmp_path: Path
+) -> AsyncIterator[MakeSession]:
+    """Sessions as `session` makes them, in a browser of the engine the test names. Its pages
+    are on 127.0.0.1, so it needs none of `loopback_browser`'s name rules."""
+    async with async_playwright() as playwright:
+        browser = await getattr(playwright, engine).launch()
+        contexts: list[BrowserContext] = []
+        try:
+            yield session_maker(browser, engine, app_server, tmp_path, contexts)
+        finally:
+            for context in contexts:
+                await context.close()
+            await browser.close()
 
 
 def number_of(screen: Screen | None, name: str) -> int:
@@ -347,7 +386,9 @@ async def test_run_before_the_first_look_is_refused(
     try:
         page = await context.new_page()
         guard = Guard(app_server.origin, frozenset())
-        executor = Executor(page, guard, Trace(tmp_path / "t.jsonl"), tmp_path / "s", touch=False)
+        executor = Executor(
+            page, guard, Trace(tmp_path / "t.jsonl"), tmp_path / "s", touch=False, engine="chromium"
+        )
         with pytest.raises(RuntimeError, match="first_look"):
             await executor.run("look", {})
     finally:
@@ -613,6 +654,211 @@ async def test_a_tap_after_a_slow_scroll_lands_on_the_element_it_names(
     assert await s.page.evaluate("log") == [middle]
 
 
+# What Playwright's Pixel 7 descriptor sets, but for its user agent.
+PIXEL_7 = {
+    "viewport": {"width": 412, "height": 839},
+    "device_scale_factor": 2.625,
+    "is_mobile": True,
+    "has_touch": True,
+}
+# Seven colours, so that no two buttons fewer than seven apart share one.
+COLOURS = [
+    (208, 0, 0),
+    (0, 160, 0),
+    (0, 0, 208),
+    (224, 192, 0),
+    (192, 0, 192),
+    (0, 192, 192),
+    (255, 128, 0),
+]
+LOG_CLICKS = """<script>
+window.log = [];
+for (const b of document.querySelectorAll("button")) {
+  b.addEventListener("click", () => log.push(b.textContent));
+}
+</script>"""
+
+
+def coloured(name: str, number: int, style: str) -> str:
+    """A button of one solid colour, its name drawn in no colour at all, so that the middle
+    of it shows its colour in a screenshot."""
+    red, green, blue = COLOURS[number % len(COLOURS)]
+    return (
+        f"<button style='{style};margin:0;padding:0;border:0;color:transparent;"
+        f"background:rgb({red},{green},{blue})'>{name}</button>"
+    )
+
+
+# A page 600 CSS pixels wide on a phone 412 wide, as Tiny Tasks was at 200% text on a Pixel 7.
+# Chromium widens the layout viewport to the page, 600 by 1,222 CSS pixels. A scroll first
+# moves the screen within it, by up to 383 pixels. Rows are 70 pixels tall. A tap counted from
+# the layout viewport's corner lands five or six rows away, on another colour.
+WIDE = (
+    '<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">'
+    "<title>Wide</title><body style='margin:0'><div style='width:600px;height:10px'></div>"
+    + "".join(coloured(f"Row {n}", n, "display:block;width:380px;height:70px") for n in range(40))
+    + LOG_CLICKS
+)
+# A page with no viewport tag. A phone lays it out 980 CSS pixels wide and zooms out until it
+# fits. The screen then shows 980 CSS pixels in its 412. A cell at x 600 is on the screen, at 252.
+ZOOMED = (
+    "<!doctype html><title>Zoomed</title><body style='margin:0'>"
+    + "".join(
+        coloured(
+            f"Cell {x}-{y}",
+            x + 6 * y,
+            f"position:absolute;left:{150 * x}px;top:{150 * y}px;width:150px;height:150px",
+        )
+        for x in range(6)
+        for y in range(12)
+    )
+    + LOG_CLICKS
+)
+
+
+async def colour_at(page: Page, jpeg: bytes, x: int, y: int) -> tuple[int, ...]:
+    """The red, green and blue of the screenshot's pixel at (x, y), as a browser reads it."""
+    browser = page.context.browser
+    assert browser is not None
+    context = await browser.new_context()
+    try:
+        viewer = await context.new_page()
+        rgb = await viewer.evaluate(
+            """async ([data, x, y]) => {
+              const image = new Image();
+              image.src = "data:image/jpeg;base64," + data;
+              await image.decode();
+              const canvas = document.createElement("canvas");
+              canvas.width = image.width;
+              canvas.height = image.height;
+              const drawing = canvas.getContext("2d");
+              drawing.drawImage(image, 0, 0);
+              return Array.from(drawing.getImageData(x, y, 1, 1).data.slice(0, 3));
+            }""",
+            [base64.b64encode(jpeg).decode(), x, y],
+        )
+    finally:
+        await context.close()
+    return tuple(rgb)
+
+
+async def assert_shows(s: Session, screen: Screen, name: str, number: int) -> None:
+    """The screenshot shows the button numbered `number` at the centre the screen gives it."""
+    (target,) = [e for e in screen.elements if e.name == name]
+    seen = await colour_at(s.page, screen.jpeg, *target.centre)
+    wanted = COLOURS[number % len(COLOURS)]
+    assert max(abs(a - b) for a, b in zip(seen, wanted, strict=True)) <= 40, (name, seen)
+
+
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+async def test_a_tap_after_a_scroll_on_a_page_wider_than_the_screen_lands_where_it_names(
+    engine_session: MakeSession, app_server: AppServer, engine: str
+) -> None:
+    # A run on a Pixel 7 tapped "Mark done: Buy oat milk" after a scroll. The tap landed 306
+    # pixels lower, on another task. The list and the screenshot must show each element where
+    # a tap at its centre lands.
+    app_server.page("/wide", WIDE)
+    s = await engine_session("/wide", **PIXEL_7)
+    down = await s.executor.run("scroll", {"direction": "down"})
+    assert down.screen is not None
+    if engine == "chromium":
+        # The scroll moved the screen within the layout viewport, as it did in the run.
+        assert await s.page.evaluate("visualViewport.offsetTop") > 300
+    rows = [e for e in down.screen.elements if e.name.startswith("Row ")]
+    assert rows[0].name != "Row 0"
+    target = rows[len(rows) // 2].name
+    await assert_shows(s, down.screen, target, int(target.split()[1]))
+    await tap_name(s, down, target)
+    assert await s.page.evaluate("log") == [target]
+
+
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+async def test_a_page_zoomed_out_to_fit_the_screen_is_listed_and_tapped_as_shown(
+    engine_session: MakeSession, app_server: AppServer
+) -> None:
+    app_server.page("/zoomed", ZOOMED)
+    s = await engine_session("/zoomed", **PIXEL_7)
+    assert s.first.screen is not None
+    names = {e.name for e in s.first.screen.elements}
+    assert {f"Cell {x}-{y}" for x in range(6) for y in range(12)} <= names
+    target = "Cell 4-7"  # from x 600 to 750 and y 1,050 to 1,200 in CSS pixels
+    await assert_shows(s, s.first.screen, target, 4 + 6 * 7)
+    tapped = await tap_name(s, s.first, target)
+    assert tapped.screen is not None
+    x, y = next(e.centre for e in tapped.screen.elements if e.name == target)
+    await s.executor.run("tap", {"element": None, "x": x, "y": y})
+    assert await s.page.evaluate("log") == [target, target]
+
+
+# A page zoomed in to twice its size. Its rows are 70 CSS pixels tall and 140 on the screen.
+ZOOMED_IN = (
+    '<!doctype html><meta name="viewport" content="width=device-width, initial-scale=2">'
+    "<title>Zoomed in</title><body style='margin:0'>"
+    + "".join(coloured(f"Row {n}", n, "display:block;width:200px;height:70px") for n in range(40))
+    + LOG_CLICKS
+)
+
+
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+async def test_a_tap_after_a_scroll_on_a_zoomed_in_page_lands_where_it_names(
+    engine_session: MakeSession, app_server: AppServer, engine: str
+) -> None:
+    # Chromium zooms the page in and the scroll moves the screen within it. A tap that left
+    # out the zoom would land about three rows away, and one that left out the offset six.
+    # WebKit on macOS keeps this page at its own size.
+    app_server.page("/zoomed-in", ZOOMED_IN)
+    s = await engine_session("/zoomed-in", **PIXEL_7)
+    down = await s.executor.run("scroll", {"direction": "down"})
+    assert down.screen is not None
+    if engine == "chromium":
+        assert await s.page.evaluate("visualViewport.scale") == 2
+        assert await s.page.evaluate("visualViewport.offsetTop") > 100
+    rows = [e for e in down.screen.elements if e.name.startswith("Row ")]
+    assert rows[0].name != "Row 0"
+    target = rows[len(rows) // 2].name
+    await assert_shows(s, down.screen, target, int(target.split()[1]))
+    await tap_name(s, down, target)
+    assert await s.page.evaluate("log") == [target]
+
+
+async def test_a_click_on_a_zoomed_out_page_lands_where_it_names(
+    session: MakeSession, app_server: AppServer
+) -> None:
+    # A phone without touch clicks with the mouse. Footfall's WebKit devices click only on
+    # laptops, which never zoom, so the test of `_point` covers WebKit's clicks.
+    app_server.page("/zoomed", ZOOMED)
+    s = await session("/zoomed", **{**PIXEL_7, "has_touch": False})
+    assert s.first.screen is not None
+    target = "Cell 4-7"
+    tapped = await tap_name(s, s.first, target)
+    assert tapped.screen is not None
+    x, y = next(e.centre for e in tapped.screen.elements if e.name == target)
+    await s.executor.run("tap", {"element": None, "x": x, "y": y})
+    assert await s.page.evaluate("log") == [target, target]
+
+
+# A page zoomed out to fit, with a scroller under the middle of the screen. On a Pixel 7 the
+# middle, (206, 419), is (490, 998) in the page's CSS pixels. A wheel turned at (206, 419) of
+# the page's would miss the scroller. The page itself has nowhere to scroll.
+SCROLLER = (
+    "<!doctype html><title>Scroller</title><body style='margin:0'>"
+    "<div style='width:900px;height:1800px'></div>"
+    "<div id='box' style='position:absolute;left:400px;top:800px;width:500px;height:500px;"
+    "overflow:auto'><div style='height:3000px'>Inside</div></div>"
+)
+
+
+async def test_a_scroll_on_a_zoomed_out_page_turns_the_wheel_in_the_middle_of_the_screen(
+    session: MakeSession, app_server: AppServer
+) -> None:
+    # Chromium only: Playwright has no mouse wheel for a WebKit phone.
+    app_server.page("/scroller", SCROLLER)
+    s = await session("/scroller", **PIXEL_7)
+    assert await s.page.evaluate("visualViewport.scale") < 0.5
+    await s.executor.run("scroll", {"direction": "down"})
+    assert await s.page.evaluate("document.getElementById('box').scrollTop") > 0
+
+
 # A form that posts and is sent back to the same address, as Tiny Tasks' forms are. Each
 # document numbers itself. The test can then tell the page after the post from the one before.
 POST_BACK = """<!doctype html><title>Form</title>
@@ -826,6 +1072,29 @@ async def test_a_page_that_scrolls_between_snapshot_and_screenshot_is_read_again
     assert outcome.screen.elements[0].name == "Paragraph 5"
 
 
+async def test_a_screen_that_moves_within_a_wide_page_between_snapshot_and_screenshot_is_read_again(
+    session: MakeSession, app_server: AppServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A sideways scroll on a page wider than the screen moves only the screen, within the
+    # layout viewport. The page's own scroll position stays where it was.
+    app_server.page("/wide", WIDE)
+    s = await session("/wide", **PIXEL_7)
+
+    async def sideways(page: Page) -> None:
+        await page.mouse.wheel(150, 0)
+        await page.wait_for_function("visualViewport.offsetLeft > 0")
+        assert await page.evaluate("scrollX") == 0
+
+    read, reads = reading(between=sideways)
+    monkeypatch.setattr(tools, "capture", read)
+    outcome = await s.executor.run("look", {})
+    assert len(reads) == 2
+    assert outcome.screen is not None
+    rows = [e for e in outcome.screen.elements if e.name.startswith("Row ")]
+    # Each row is 380 pixels wide. With 150 off the left edge, what shows runs from 0 to 230.
+    assert {row.centre[0] for row in rows} == {115}
+
+
 async def test_a_page_reloaded_between_snapshot_and_screenshot_is_read_again(
     session: MakeSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1013,7 +1282,9 @@ async def test_screenshots_are_never_overwritten(
         shots = tmp_path / "shots"
         shots.mkdir()
         (shots / "01.jpg").write_bytes(b"earlier")
-        executor = Executor(page, guard, Trace(tmp_path / "t.jsonl"), shots, touch=False)
+        executor = Executor(
+            page, guard, Trace(tmp_path / "t.jsonl"), shots, touch=False, engine="chromium"
+        )
         with pytest.raises(FileExistsError):
             await executor.first_look()
         assert (shots / "01.jpg").read_bytes() == b"earlier"
@@ -1281,6 +1552,41 @@ def test_touch_must_be_given() -> None:
         Executor(None, None, None, None)  # type: ignore[arg-type,call-arg]
 
 
+def test_the_engine_must_be_given() -> None:
+    with pytest.raises(TypeError, match="engine"):
+        Executor(None, None, None, None, touch=False)  # type: ignore[arg-type,call-arg]
+
+
+def test_an_engine_footfall_does_not_run_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="firefox"):
+        Executor(
+            cast(Page, SimpleNamespace(on=lambda *_: None)),
+            cast(Guard, _NoGuard()),
+            Trace(tmp_path / "trace.jsonl"),
+            tmp_path / "shots",
+            touch=False,
+            engine="firefox",  # type: ignore[arg-type]
+        )
+
+
+@pytest.mark.parametrize(("engine", "sent"), [("chromium", (250.0, 125.0)), ("webkit", (100, 50))])
+def test_a_point_on_the_screen_goes_to_the_engine_in_its_own_pixels(
+    tmp_path: Path, engine: Engine, sent: tuple[float, float]
+) -> None:
+    # Chromium takes a point in the page's CSS pixels and WebKit in the screen's. The engine is
+    # the one the executor was given. Its page here has no browser to ask.
+    executor = Executor(
+        cast(Page, SimpleNamespace(on=lambda *_: None)),
+        cast(Guard, _NoGuard()),
+        Trace(tmp_path / "trace.jsonl"),
+        tmp_path / "shots",
+        touch=False,
+        engine=engine,
+    )
+    executor._screen = cast(Screen, SimpleNamespace(scale=0.4))
+    assert executor._point(100, 50) == sent
+
+
 # ------------------------------------------------------------------ hard pages, failures, secrets
 
 
@@ -1539,6 +1845,7 @@ async def test_a_first_look_at_a_page_that_throws_the_password_hides_it(
             Trace(tmp_path / "t.jsonl"),
             tmp_path / "shots",
             touch=False,
+            engine="chromium",
             redact=frozenset({SECRET}),
         )
         with pytest.raises(CaptureError) as caught:
@@ -1709,6 +2016,7 @@ def no_browser_executor(tmp_path: Path) -> tuple[Executor, Trace]:
         trace,
         tmp_path / "shots",
         touch=False,
+        engine="webkit",
         redact=frozenset({SECRET_32}),
     )
     executor._screen = cast(Screen, SimpleNamespace(path="/", traced_path=""))
