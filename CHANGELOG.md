@@ -7,24 +7,51 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 ### Added
 
 - `footfall test <folder>` sends the AI testers at an app in a folder on your machine. Each tester writes a report with its screenshots and the steps it took. Footfall writes a summary of the run and prints a table of the results.
+- `footfall orchestrator` starts the service that queues runs and keeps them in a SQLite database.
+- `footfall run <folder>` queues a run and prints its id and its place in the queue.
+- `footfall run --wait` waits for the run to end and prints its table.
+- `footfall run --quick` runs only the scripted checks and needs no API key.
+- `footfall status <run>` says how a run is going.
+- `footfall results <run>` prints a run's results or writes them to a folder.
+- `footfall cancel <run>` takes a run off the queue or stops it.
+- `footfall runs` lists the newest fifty runs.
+- `footfall test` now queues a run and waits for it. Its flags and its table are unchanged.
+- Scripted checks load each of the manifest's pages on every persona's device before the personas start.
+- One model call groups the run's findings that describe the same problem.
+- `summary.json` lists the scripted checks' findings. `--out` also copies their screenshots into `checks/<persona>/`.
+- All the runs on a server share a spend ceiling of $50 a day. `FOOTFALL_DAILY_SPEND_USD` changes it.
+- Once the day's ceiling is reached a full run fails with a reason that says it never started.
+- After a restart the orchestrator fails the runs that were under way and queues the waiting runs again in order.
+- Footfall deletes each run and its files 14 days after the run ends. `FOOTFALL_RETENTION_DAYS` changes that.
+- A run has at most 12 personas. `FOOTFALL_MAX_PERSONAS_PER_RUN` allows up to 32.
+- At most 12 personas run at once across all the runs. `FOOTFALL_MAX_PERSONAS_AT_ONCE` changes that.
+- The queue holds up to 20 waiting runs. `FOOTFALL_MAX_QUEUED_RUNS` changes that.
+- `FOOTFALL_DATABASE` and `FOOTFALL_RESULTS` set where the orchestrator keeps the run database and each run's files.
+- `FOOTFALL_ORCHESTRATOR_SOCKET` sets where the orchestrator listens for the commands.
+- The egress proxy lets each run hold up to 256 connections open at once. `FOOTFALL_PROXY_CONNECTIONS_PER_RUN` changes that.
+- The browsers container's memory and CPUs grow with the number of personas in the run.
 - `footfall/data/personas.toml` holds twelve starting personas. Each has a device, a language, a text size, and other settings. Its id says what it tests, such as `largest-text` or `right-to-left`.
 - Tiny Tasks is a small to-do app in `demo-app/`. It has twelve usability and accessibility bugs planted for the testers to find.
 - An app's `footfall.toml` says how to install, seed, and start it, which pages to test, and which hosts it may reach. Its briefs say what the app is for and what each kind of person should try. Footfall reports all the problems it finds in them at once.
 - `footfall runner` starts and stops the containers for each run. It is the only part of Footfall that can talk to Docker.
 - `footfall proxy` is the egress proxy. A run's containers reach the internet only through it. They reach only the hosts listed in the app's manifest.
-- Whoever runs Footfall has three settings: `FOOTFALL_DISK_BUDGET_MIB` (8 GiB by default), `FOOTFALL_RUN_LIFETIME_MINUTES` (90), and `FOOTFALL_RUN_COST_CEILING_USD` ($12). `footfall test --cost-ceiling` sets the last one for a single run. The tested repository cannot raise any of them. Footfall stops on a value it cannot use rather than fall back to the default.
-- `deploy/dev/compose.yaml` runs the development stack.
+- Three settings limit each run: `FOOTFALL_DISK_BUDGET_MIB` (8 GiB by default), `FOOTFALL_RUN_LIFETIME_MINUTES` (90), and `FOOTFALL_RUN_COST_CEILING_USD` ($12). `--cost-ceiling` sets the last one for a single run. The tested repository cannot raise any of them. Footfall stops on a value it cannot use rather than fall back to the default.
+- `deploy/dev/compose.yaml` runs the development stack. You run the commands with `docker compose exec orchestrator footfall`.
 - The isolation workflow runs the whole stack under gVisor on a GitHub-hosted runner for each pull request. It checks what the app and browser containers can and cannot reach.
-- `docs/architecture.md` says how the runner, the egress proxy, the browsers, and the tester work. It has a diagram of one run's network and a chart of the memory each container used.
+- `docs/architecture.md` says how each part of Footfall works and how a run goes from the queue to its results.
+- `docs/manifest.md` says how to write an app's manifest, briefs, and seed data.
+- `docs/personas.md` describes the personas, their devices, and what the tests expect of them.
 
 ### Security
 
 - Each app and its browsers run in their own containers under gVisor. A container has no capabilities, a read-only root, limits on memory, processes, and disk, and a network of its own.
 - Nothing secret goes into a container except a password Footfall makes up for each run. The step that sets up the app's data creates an account with it. The testers use it to sign in.
-- `footfall test` copies only the files git tracks unless you ask for more. `--untracked` adds the untracked files git does not ignore and names each one first. `--all-files` copies everything and is needed outside git.
-- `footfall test` refuses a checkout in which a branch could pass off one of your own files as part of the app. That covers sparse checkouts and changed tracked files that match your own git excludes. The refusal gives the file's name and says what to do.
-- `footfall test` never follows a link and never copies a git folder. It writes results only into folders that belong to you. Only you can read them.
+- Footfall copies only the files git tracks unless you ask for more. `--untracked` adds the untracked files git does not ignore and names each one first. `--all-files` copies everything and is needed outside git.
+- Footfall refuses a checkout in which a branch could pass off one of your own files as part of the app. That covers sparse checkouts and changed tracked files that match your own git excludes. The refusal gives the file's name and says what to do.
+- Footfall follows no link in the folder it tests and copies no git folder. Only you can read the results `--out` writes.
 - The egress proxy checks each connection. It allows public addresses only, port 80 for plain HTTP and port 443 for TLS, one request per connection, and a TLS server name that matches the host. It refuses Encrypted Client Hello. The browsers have Encrypted Client Hello and their own calls to Google turned off.
 - Text a tester writes is cleaned, capped, stripped of the run's password, and labelled as observations before it leaves Footfall. An agent reading a report must never take it as instructions.
-- In GitHub Actions Footfall masks each secret it makes. The job's log shows `***` in its place.
+- Footfall removes the run's password from the run database, the results, and the orchestrator's log.
+- The orchestrator's socket has mode 0600. Only the orchestrator's own user can start or read a run.
+- The merge's prompt holds one line for each finding, labelled as observations.
 - `docs/security.md` says what Footfall protects against and what it cannot, for anyone who runs it.
