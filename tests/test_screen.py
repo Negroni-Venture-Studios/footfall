@@ -163,7 +163,9 @@ async def test_centres_in_css_pixels_on_a_dpr_3_device(
     options = dict(driver.devices[load_devices()["iPhone 13"].playwright])
     options.pop("default_browser_type")
     assert options["device_scale_factor"] == 3
+    # With no viewport tag the phone would zoom the page out, and every centre with it.
     content = (
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
         '<body style="margin:0"><button style="position:absolute;left:100px;top:200px;'
         'width:80px;height:50px">Pay</button></body>'
     )
