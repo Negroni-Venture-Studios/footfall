@@ -70,6 +70,8 @@ All the runs on the server share a second ceiling of $50 a day. The day starts a
 
 ## What each container holds
 
+The runner, the orchestrator, and the egress proxy run Footfall's own code on Docker's default runtime. The runner starts every container of a run under gVisor.
+
 | Container | Holds | Can reach |
 |---|---|---|
 | Runner | Docker's socket, as root, and every run's files | Docker and the proxy's control socket. It has no network |
