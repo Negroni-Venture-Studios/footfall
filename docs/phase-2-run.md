@@ -1,6 +1,6 @@
 # Phase 2's runs on a droplet
 
-A full run of [Tiny Tasks](../demo-app/README.md) on a droplet gave a merged report of 17 groups for $0.61. Its ceiling was $12. The day's ceiling was $50. Phase 2 is done when the run gives a merged report with its costs within its limits. So phase 2 is done.
+Footfall tested [Tiny Tasks](../demo-app/README.md) on a droplet and produced a merged report of 17 groups. The run cost $0.61 against a ceiling of $12. The day's ceiling was $50. Phase 2 is done when a run produces a merged report. This run produced one.
 
 Tiny Tasks is the demo app, with twelve planted bugs. The testers and the scripted checks found 9 of them. On 2 December 2026 Footfall tested it twice on the same droplet as phase 1. In the full run the scripted checks went first, then all twelve personas, then the merge. The quick run was the scripted checks alone. Two faults in Footfall showed up in the full run. Each put findings that Footfall itself caused into the report.
 
@@ -27,7 +27,7 @@ Each run was `footfall run /repo/demo-app --wait` inside the development stack, 
 | Actions | 74 | None |
 | Cost | $0.61 | $0.00 |
 
-The times come from the run's own record. The command first copies the app and then checks on the run every 2 seconds. Timed around it the two runs took 2 min 32 s and 59 s.
+The times come from the run's own record. The command first copies the app and then checks on the run every 2 seconds. Timed around the command the two runs took 2 min 32 s and 59 s.
 
 Every persona finished on its own by calling `finish`. The most any persona cost was $0.09.
 
@@ -101,15 +101,15 @@ The testers missed bugs 1, 3, and 5. Each needs a deliberate act: a wrong passwo
 
 ## Why the testers took few actions
 
-Each tester took 1 to 11 actions, 74 in all. long-labels took one action and reported five findings. All twelve called `finish` themselves. None came near the 40 actions the brief allows, or the $1 and 10 minutes each persona may spend. The run's spend stayed at 5% of its ceiling.
+The twelve testers took 74 actions between them. The most any took was 11. long-labels took one action and reported five findings. All twelve called `finish` themselves. None came near the 40 actions the brief allows, or the $1 and 10 minutes each persona may spend. The run's spend stayed at 5% of its ceiling.
 
-The testers chose to stop there. Several wrote in their summaries which parts of the task they had not tried. That is not a fault in Footfall. The testers' prompt, the brief, and the personas are the same as in phase 1. Phase 1's runs took 76 and 78 actions. A tester sees the brief, its persona, and the screen after each action. The scripted checks' findings never reach it.
+The testers decided to stop there. Several wrote in their summaries which parts of the task they had not tried. The testers' prompt, the brief, and the personas are the same as in phase 1. Phase 1's runs took 76 and 78 actions. A tester sees the brief, its persona, and the screen after each action. The scripted checks' findings never reach it.
 
-A tester finishes when it judges its goal met. long-labels' goal is to check that each label on every settings page fits. Tiny Tasks has one settings page. long-labels opened it, saw that every label fitted, and finished. Its five findings came from the two screens it saw. Footfall lists accessibility warnings with each screen. On the first screen they listed the settings link as a control with no name. They listed the delete buttons as touch targets 16 by 16 pixels. In long-labels' dark colour scheme the task titles on that screen were hard to read. The settings page showed its English labels and its empty Preferences section.
+A tester finishes when it judges its goal met. long-labels' goal is to check that each label on every settings page fits. Tiny Tasks has one settings page. long-labels opened it, saw that every label fitted, and finished. Its five findings came from the two screens it saw. Footfall lists accessibility warnings with each screen. The first screen's warnings include the settings link as a control with no name and the delete buttons as touch targets 16 by 16 pixels. In long-labels' dark colour scheme the task titles on that screen were hard to read. The settings page showed its English labels and its empty Preferences section.
 
 ## What the runs found in Footfall
 
-- **Taps on a wide page.** low-vision uses a Pixel 7 at 200% text. There Tiny Tasks is 562 pixels wide on a screen 412 pixels wide. After a scroll low-vision asked to tap "Mark done: Buy oat milk". Footfall tapped 306 pixels below that button. The tap hit the button for "Book train to Cardiff". That task went back to not done. low-vision reported it as a bug in the app. Phase 1's first run had the same tap by the same persona, also 306 pixels out. #24 made the tester wait for a scroll to stop. The tap still missed. Chromium's viewports on a phone explain the 306 pixels. When a page is wider than the screen, Chromium gives it a layout viewport as wide as the page and in the screen's proportions. Here that is 562 by 1,145 pixels, on a screen of 412 by 839. The visible part of the page can then move 306 pixels down inside the layout viewport while `scrollY` stays where it is. [`snapshot.js`](../footfall/tester/snapshot.js) uses `getBoundingClientRect` to read each element's position relative to the layout viewport. Playwright takes the screenshot and makes the tap relative to the visible part. `WHERE_JS` in [`tools.py`](../footfall/tester/tools.py) watches only `scrollX` and `scrollY`. Neither the wait for stillness nor the check that the page kept still can see the gap. The fault needs a Chromium phone, a page wider than the screen, and a scroll before the tap. Taps after a scroll in WebKit landed on their targets.
+- **Taps on a wide page.** low-vision uses a Pixel 7 at 200% text. There Tiny Tasks is 562 pixels wide on a screen 412 pixels wide. After a scroll low-vision asked to tap "Mark done: Buy oat milk". Footfall tapped 306 pixels below that button. The tap hit the button for "Book train to Cardiff". That task went back to not done. low-vision reported it as a bug in the app. low-vision made the same tap in phase 1's first run, also 306 pixels out. #24 made the tester wait for a scroll to stop. The tap still missed. Chromium on a phone causes the 306 pixels. When a page is wider than the screen, Chromium gives it a layout viewport as wide as the page and in the screen's proportions. Here that is 562 by 1,145 pixels, on a screen of 412 by 839. The visible part of the page can then move 306 pixels down inside the layout viewport while `scrollY` stays where it is. [`snapshot.js`](../footfall/tester/snapshot.js) uses `getBoundingClientRect` to read each element's position relative to the layout viewport. Playwright takes the screenshot and makes the tap relative to the visible part. `WHERE_JS` in [`tools.py`](../footfall/tester/tools.py) reads only `scrollX` and `scrollY`. The wait for stillness and the check that the page kept still both rely on it. Neither detects the gap. The fault needs a Chromium phone, a page wider than the screen, and a scroll before the tap. Taps after a scroll in WebKit landed on their targets.
 - **Console errors from screenshots.** Playwright adds an empty `<style>` element to a WebKit page before each screenshot and removes it afterwards. Tiny Tasks' content security policy refuses inline styles. WebKit then logs "Refused to apply a stylesheet" as a console error. The scripted checks read the console until their screenshot is done. On the five WebKit devices they found an error that Footfall caused on every page. Five of the 14 console findings hold only that error. The other five WebKit findings hold it beside bug 12's TypeError. In Chromium Playwright adds no style. The four Chromium devices logged only bug 12's error.
 
 ## Cost
@@ -120,7 +120,7 @@ The day's spend was $0.61 of its $50 ceiling. `footfall runs` lists every run in
 
 ## Memory
 
-With twelve personas the browsers container peaked at 2,098 MiB, 51% of its limit. That limit now follows the run's personas. It is 1 GiB plus 256 MiB for each persona. Twelve personas get 4 GiB. In phase 1 the browsers peaked at 1,985 and 1,940 MiB under a fixed 2 GiB.
+With twelve personas the browsers container peaked at 2,098 MiB. That is 51% of its limit. The limit is 1 GiB plus 256 MiB for each persona. Twelve personas get 4 GiB. In phase 1 the browsers peaked at 1,985 and 1,940 MiB under a fixed 2 GiB.
 
 `scripts/measure_memory.py` sampled each container through the full run and read each one's own peak from its cgroup.
 
