@@ -11,17 +11,25 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 - `footfall orchestrator` starts the service that queues runs and keeps them in a SQLite database.
 - `footfall run <folder>` queues a run and prints its id and its place in the queue.
 - `footfall run --wait` waits for the run to end and prints its table.
+- A line after a run's table says how many problems the scripted checks found.
 - `footfall run --quick` runs only the scripted checks and needs no API key.
+- `footfall run --quick --wait` prints how many problems the scripted checks found.
 - `footfall status <run>` says how a run is going.
 - `footfall results <run>` prints a run's results or writes them to a folder.
 - `footfall cancel <run>` takes a run off the queue or stops it.
 - `footfall runs` lists the newest fifty runs.
 - Scripted checks load each of the manifest's pages on every persona's device before the personas start.
+- Each scripted finding names the persona and the device that found it.
 - One model call groups the run's findings that describe the same problem.
 - `summary.json` lists the scripted checks' findings. `--out` also copies their screenshots into `checks/<persona>/`.
+- A run's table has a line for the merge's cost. Its total counts that cost.
+- `summary.json` and `footfall results --json` give the merge's cost as `merge_cost_usd`.
 - All the runs on a server share a spend ceiling of $50 a day. `FOOTFALL_DAILY_SPEND_USD` changes it.
 - Once the day's ceiling is reached a full run fails with a reason that says it never started.
+- Stopping the orchestrator fails the runs under way with the reason "the orchestrator stopped".
+- The development stack gives the orchestrator a minute to stop before Docker kills it.
 - After a restart the orchestrator fails the runs that were under way and queues the waiting runs again in order.
+- A restart also fails the unfinished personas of the runs under way and deletes their copies of the tested folder.
 - Footfall deletes each run and its files 14 days after the run ends. `FOOTFALL_RETENTION_DAYS` changes that.
 - A run has at most 12 personas. `FOOTFALL_MAX_PERSONAS_PER_RUN` allows up to 32 when `FOOTFALL_MAX_PERSONAS_AT_ONCE` is at least as high.
 - At most 12 personas run at once across all the runs. `FOOTFALL_MAX_PERSONAS_AT_ONCE` changes that.

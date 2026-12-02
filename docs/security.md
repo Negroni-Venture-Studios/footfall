@@ -12,7 +12,7 @@ The app's install step, its seed step, and every copy of it run in containers un
 
 The code runs as an unprivileged user with no Linux capabilities and cannot gain any. It cannot write to its own image. The runner limits each container's memory, CPU, and processes. It stops a run that uses more than 8 GiB of disk or lasts longer than 90 minutes.
 
-Only the runner holds Docker's socket. It starts containers only with the settings in [`footfall/runner/spec.py`](../footfall/runner/spec.py). Nothing in a tested repository can change them.
+Only the runner holds Docker's socket. It starts containers only with the settings in [`footfall/runner/spec.py`](../footfall/runner/spec.py). A function there sizes the browsers container by the run's number of personas, from 1 to 32. Nothing else in a tested repository can change a container's settings.
 
 By default `footfall run` and `footfall test` copy only the files git tracks. `--untracked` adds the untracked files git does not ignore. `--all-files` copies everything. A `.env` that git ignores then reaches the app. A secret committed to the repository always reaches it.
 
@@ -53,6 +53,8 @@ The orchestrator keeps each run in a SQLite database. The database holds what ea
 Each run's screenshots, reports, and traces go in a folder in `/var/lib/footfall/results`. Only the orchestrator's user can read them.
 
 Footfall deletes a run and its files 14 days after the run ends. You can change that with `FOOTFALL_RETENTION_DAYS`.
+
+The orchestrator deletes a run's copy of the tested folder when the run ends. After a restart it deletes the copies left by the runs that were under way.
 
 ## The orchestrator's socket
 
@@ -99,7 +101,7 @@ The runner measures a run's disk use by walking its folders. An app can hide wha
 
 Footfall's own three containers have no memory limits. One that grows without limit can take all of your server's memory. Adding limits is [issue #13](https://github.com/Negroni-Venture-Studios/footfall/issues/13).
 
-Footfall removes the throwaway password wherever it appears whole in what it keeps or prints. It removes it from the reports, the step traces, the run database, the results, and the app's output in a failed run's reason. The isolation tests run a seed step that prints the password. They check that the commands' error output and the results show a marker in its place. They also check that the orchestrator's log never shows the password. A screenshot can still show the password when the app shows what was typed. Hiding it in screenshots is [issue #7](https://github.com/Negroni-Venture-Studios/footfall/issues/7).
+Footfall removes the throwaway password wherever it appears whole in what it keeps or prints. It removes it from the reports, the step traces, the run database, the results, and the app's output in a failed run's reason. The isolation tests run a seed step that prints the password. They check that the commands' error output and the results show a marker in its place. The isolation workflow then checks the logs of the proxy, the runner, and the orchestrator the same way. A screenshot can still show the password when the app shows what was typed. Hiding it in screenshots is [issue #7](https://github.com/Negroni-Venture-Studios/footfall/issues/7).
 
 A tester can be wrong. A page can also mislead it. Footfall keeps every screenshot and every step so that you can check a finding.
 

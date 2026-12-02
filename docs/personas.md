@@ -15,7 +15,7 @@ A persona uses one of the nine devices in `footfall/data/devices.toml`.
 | `engine` | `chromium` or `webkit`. It must be the descriptor's own browser |
 | `kind` | `phone`, `tablet`, or `laptop` |
 
-WebKit stands in for Safari and Chromium for Chrome.
+WebKit stands in for Safari. Chromium stands in for Chrome.
 
 | Device | Descriptor | Engine | Kind | Width in CSS pixels | Touch |
 |---|---|---|---|---|---|

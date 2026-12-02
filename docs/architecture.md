@@ -20,12 +20,12 @@ You run Footfall's commands in the orchestrator's container with `docker compose
 |---|---|
 | `footfall run <folder>` | Copies the folder and queues a run of it. It prints the run's id and its place in the queue |
 | `footfall status <run>` | Prints the run's state, its place in the queue, what it has spent, and the status of each persona |
-| `footfall results <run>` | Prints the run's table of personas. `--json` prints its findings and their groups. `--out` copies its files into a folder once the run has ended |
+| `footfall results <run>` | Prints the run's table of personas and how many problems the scripted checks found. `--json` prints its findings and their groups. `--out` copies its files into a folder once the run has ended |
 | `footfall cancel <run>` | Takes a waiting run out of the queue, or stops a run under way |
 | `footfall runs` | Lists the newest fifty runs |
 | `footfall test <folder>` | Queues a run, waits for it to end, prints its table, and copies its files into `--out` |
 
-`footfall run --wait` waits for the run to end and then prints its table. While it waits it prints each new state on standard error. `footfall run --quick` runs the scripted checks alone and needs no API key. `footfall test` also waits for the run and prints the same table. It prints the run's place in the queue on standard error. It exits with 1 when a persona failed.
+`footfall run --wait` waits for the run to end and then prints its table. A line after the table says how many problems the scripted checks found and which command lists them. While it waits it prints each new state on standard error. `footfall run --quick` runs the scripted checks alone and needs no API key. `footfall run --quick --wait` prints that line alone. `footfall test` also waits for the run and prints the same table. It prints the run's place in the queue and the line on the scripted checks on standard error. It exits with 1 when a persona failed.
 
 ## A run's stages
 
@@ -63,13 +63,15 @@ One run's apps cannot reach another run's because each run has its own network.
 
 The orchestrator starts runs in the order they were queued. A full run takes a slot for each of its personas. A quick run takes one. There are 12 slots by default. The orchestrator starts the run at the head of the queue once enough slots are free. A small run never goes ahead of a larger one that is waiting. The queue holds at most 20 waiting runs. The orchestrator refuses another while it is full.
 
-The database holds the queue. When the orchestrator starts, it fails each run that was under way and gives the reason "the orchestrator restarted". It asks the runner to stop each of those runs. It then queues the waiting runs again in the order they were made. A waiting run that the limits now refuse fails. Its reason is the refusal.
+When the orchestrator is stopped it fails each run under way with the reason "the orchestrator stopped". A run someone asked to cancel is cancelled. The development stack gives the orchestrator a minute to stop the runs before Docker kills it.
+
+The database holds the queue. When the orchestrator starts, it fails each run that was still under way and gives the reason "the orchestrator restarted". It also fails each of those runs' personas that had not ended. It asks the runner to stop each of those runs. It then queues the waiting runs again in the order they were made. A waiting run that the limits now refuse fails. Its reason is the refusal. Last, the orchestrator deletes every workspace but those of the runs it queued again.
 
 The orchestrator deletes a run and its files 14 days after the run ends. It looks for old runs when it starts and then once an hour.
 
 ## The runner
 
-The runner checks everything the orchestrator sends it before anything starts. The orchestrator sends only a run id, a workspace path, a runtime, copy names, commands, a port, host names, the throwaway account, and the number of personas. The runner takes every container's settings from [`footfall/runner/spec.py`](../footfall/runner/spec.py). Nothing in a request, a manifest, or a brief can change them.
+The runner checks everything the orchestrator sends it before anything starts. The orchestrator sends only a run id, a workspace path, a runtime, copy names, commands, a port, host names, the throwaway account, and the number of personas. The runner takes every container's settings from [`footfall/runner/spec.py`](../footfall/runner/spec.py). A function there sizes the browsers container's memory and CPUs by the run's number of personas, from 1 to 32. Nothing else in a request, a manifest, or a brief can change a container's settings.
 
 The runner starts each container under [gVisor](https://gvisor.dev/). gVisor puts its own user-space kernel between the code under test and the host's kernel. For development on a Mac `FOOTFALL_RUNTIME=runc` runs them on Docker's default runtime instead. Inside, the code runs as an unprivileged user on a read-only root. It has no capabilities and cannot gain any. Its scratch areas hold 256 MiB each and cannot run programs.
 
@@ -123,7 +125,7 @@ The scripted checks find what a script can see without a model. They run against
 | The page scrolls sideways | Minor |
 | Touch targets are smaller than 44 by 44 pixels | Minor, on a device with touch only |
 
-Footfall takes one screenshot of each page. Personas on the same device often find the same problems. Footfall merges two findings into one when their title, page, device, and description of what happened are the same.
+Footfall takes one screenshot of each page. A finding's step names the device and the persona whose settings found it. The checks often find the same problem for two personas on one device. Footfall merges two findings into one when their title, page, device, and description of what happened are the same. The finding it keeps names the first persona and has that persona's screenshot.
 
 A sign-in that fails is a blocker finding for that persona's device. The checks for that persona stop there. The run goes on. The personas meet the same failure when they sign in.
 
@@ -164,9 +166,11 @@ The personas' model calls and the merge's count against both ceilings. Once eith
 
 ## Results and the run database
 
-The orchestrator keeps each run in a SQLite database. It holds the run, its personas, their steps, the findings and their groups, and the cost of each model call. [Django](https://www.djangoproject.com/) is a Python web framework. Footfall uses its ORM for the tables and their migrations alone. The orchestrator brings the database up to date when it starts.
+The orchestrator keeps each run in a SQLite database. It holds the run, its personas, their steps, the findings and their groups, and the cost of each model call. [Django](https://www.djangoproject.com/) is a Python web framework. Footfall uses its models and migrations. The orchestrator brings the database up to date when it starts.
 
-Each run's files go in a folder of their own in the results folder. The folder holds `summary.json`, a folder for each persona, and a `checks` folder. A persona's folder holds `report.json`, `trace.jsonl` with a line for each action, and the screenshots. The `checks` folder holds a folder of the scripted checks' screenshots for each persona. `summary.json` lists how each persona ended and the scripted checks' findings.
+Each run's files go in a folder of their own in the results folder. The folder holds `summary.json`, a folder for each persona, and a `checks` folder. A persona's folder holds `report.json`, `trace.jsonl` with a line for each action, and the screenshots. The `checks` folder holds a folder of the scripted checks' screenshots for each persona. `summary.json` lists how each persona ended, the scripted checks' findings, and what the merge cost.
+
+The table that `footfall run --wait`, `footfall results`, and `footfall test` print has a line for each persona. It has a line for the merge when the merge cost anything. Its total counts the merge too.
 
 `footfall results` reads a run back from the database. With `--out` it copies the run's files into a folder in phase 1's layout. The checks' screenshots go in `checks/<persona>/` there. `footfall test` copies them into `footfall-results` in its working folder by default.
 
@@ -225,7 +229,7 @@ The browsers' peak was measured under an earlier limit of 2 GiB.
 
 </details>
 
-With the browsers at their 4 GiB limit a run of twelve would need about 4,900 MiB at its busiest moment. That is phase 1's 2,706 MiB less the browsers' 1,985 MiB, plus 4,096 MiB for the browsers and 47 MiB for the scripted checks' copy of the app. A droplet with 8 GB holds that.
+With the browsers at their 4 GiB limit a run of twelve could use up to 4,864 MiB at its busiest moment. That is phase 1's 2,706 MiB less the browsers' 1,985 MiB, plus 4,096 MiB for the browsers and 47 MiB for the scripted checks' copy of the app. A droplet with 8 GB holds that.
 
 Preparing Tiny Tasks took 22 seconds. The last of the twelve reports came 2 min 24 s after the run started. Both runs are in [docs/phase-1-run.md](phase-1-run.md).
 
