@@ -33,8 +33,11 @@ jobs:
       # level only leaves the file descriptors as the job's own output, so what a test
       # writes straight to one, such as an app's forged workflow commands, which the
       # masks job then looks for, reaches the log at once, and not after a failure's
-      # traceback, as captured output would. No secret is masked in the log: none of
-      # them is written to the job's output at all, and the masks job checks that.
+      # traceback, as captured output would. No secret is masked in the log because
+      # none of them is written to the job's output. The masks job checks the log for
+      # a mask command and for a browsers address with its path in clear. A later step
+      # checks every service's log for a seed's password. The step that prints the
+      # stack's logs cuts whatever follows the password's label.
       PYTEST: pytest -m isolation -p no:cacheprovider -v --tb=short --capture=sys
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -172,26 +175,30 @@ jobs:
           sudo cp -r /var/lib/footfall/test-results "$FOOTFALL_TEST_RESULTS" || mkdir -p "$FOOTFALL_TEST_RESULTS"
           sudo chown -R "$(id -u):$(id -g)" "$FOOTFALL_TEST_RESULTS"
           uv run $PYTEST tests/isolation/test_runner_host.py tests/isolation/test_docker_host.py
-      - name: The orchestrator's log never holds a seed's password
+      - name: No service's log holds a seed's password
         # test_seed_password.py's seed prints the password after FOOTFALL-PW:, which the runner
-        # and the orchestrator redact. Whatever follows the label in the log must be a marker.
+        # and the orchestrator redact. Whatever follows the label in the proxy's, the runner's,
+        # and the orchestrator's logs must be a marker. The step prints only the count.
         if: success() || failure()
         working-directory: deploy/dev
         run: |
-          $COMPOSE logs --no-color orchestrator > "$RUNNER_TEMP/orchestrator.log" || true
-          leaked=$(grep -o 'FOOTFALL-PW:[^[:space:]"\\]*' "$RUNNER_TEMP/orchestrator.log" \
+          $COMPOSE logs --no-color proxy runner orchestrator > "$RUNNER_TEMP/services.log" || true
+          leaked=$(grep -o 'FOOTFALL-PW:[^[:space:]"\\]*' "$RUNNER_TEMP/services.log" \
             | grep -vcE '^FOOTFALL-PW:(\[redacted\]|\[password\])$' || true)
-          echo "In the orchestrator's log: $leaked seed passwords not redacted."
+          echo "In the services' logs: $leaked seed passwords not redacted."
           if [ "$leaked" -gt 0 ]; then
-            echo "::error::The orchestrator's log shows a seed's password. Delete this run's logs."
+            echo "::error::A service's log shows a seed's password. Delete this run's logs."
             exit 1
           fi
       - name: The stack's logs
+        # A leak the step before found must not reach the job's log here. The step cuts
+        # whatever follows the password's label.
         if: always()
         working-directory: deploy/dev
         run: |
-          $COMPOSE logs --no-color --timestamps || true
-          sudo cat /var/lib/footfall/test-logs/proxy.log || true
+          hide='s/FOOTFALL-PW:[^[:space:]"\\]*/FOOTFALL-PW:[cut]/g'
+          { $COMPOSE logs --no-color --timestamps || true; } | sed -E "$hide"
+          { sudo cat /var/lib/footfall/test-logs/proxy.log || true; } | sed -E "$hide"
       - name: Stop the dev stack
         if: always()
         working-directory: deploy/dev

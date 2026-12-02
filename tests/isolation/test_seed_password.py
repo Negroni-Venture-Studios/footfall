@@ -4,7 +4,11 @@ A seed step is the one place the password reaches a container, in `FOOTFALL_PASS
 test's app has a seed that prints it and fails. The runner redacts the password from the
 step's log, and the orchestrator does again before it keeps or prints what the log held, so
 the command line's output, and the results, must show `FOOTFALL-PW:` followed by a marker and
-nothing else. The workflow reads `docker compose logs orchestrator` for the same afterwards.
+nothing else. The workflow reads every service's log for the same afterwards.
+
+A failed assertion prints the values it compares and the message it is given. Each assertion
+here compares a count or a code, and each message has whatever follows the label cut, so that
+a failure never prints a password that leaked.
 """
 
 import json
@@ -24,9 +28,17 @@ SEED = """seed = "printf 'FOOTFALL-PW:%s\\\\n' \\"$FOOTFALL_PASSWORD\\"; exit 4"
 MARKERS = {"[redacted]", "[password]"}  # the runner's, and the orchestrator's
 
 
+LABELLED = re.compile(r"FOOTFALL-PW:([^\s\"\\]*)")
+
+
 def shown_after_the_label(text: str) -> list[str]:
     """What follows each `FOOTFALL-PW:` in `text`, up to the next space or quote."""
-    return re.findall(r"FOOTFALL-PW:([^\s\"\\]*)", text)
+    return LABELLED.findall(text)
+
+
+def cut(text: str) -> str:
+    """`text` with whatever follows each `FOOTFALL-PW:` cut, for a failure's message."""
+    return LABELLED.sub("FOOTFALL-PW:[cut]", text)
 
 
 def test_the_seeds_password_is_redacted_in_every_output(tmp_path: Path) -> None:
@@ -48,12 +60,15 @@ def test_the_seeds_password_is_redacted_in_every_output(tmp_path: Path) -> None:
         "largest-text",
         timeout=600,
     )
-    assert done.returncode == 1, done.stderr[-2000:]
+    code = done.returncode
+    assert code == 1, cut(done.stderr[-2000:])
     queued = QUEUED.search(done.stdout)
-    assert queued is not None, done.stdout[-2000:]
+    assert queued is not None, cut(done.stdout[-2000:])
     shown = footfall("results", queued.group(1), "--json", timeout=120)
-    assert shown.returncode == 0, shown.stderr[-2000:]
-    assert "reason" in json.loads(shown.stdout)["run"]
+    code = shown.returncode
+    assert code == 0, cut(shown.stderr[-2000:])
+    has_reason = "reason" in json.loads(shown.stdout)["run"]
+    assert has_reason
     for name, output in (
         ("stdout", done.stdout),
         ("stderr", done.stderr),
@@ -61,5 +76,7 @@ def test_the_seeds_password_is_redacted_in_every_output(tmp_path: Path) -> None:
     ):
         after = shown_after_the_label(output)
         if name != "stdout":  # the queue line and the table do not hold the seed's output
-            assert after, f"{name} does not show the seed's output: {output[-1500:]}"
-        assert set(after) <= MARKERS, f"{name} shows something after the label"
+            seen = len(after)
+            assert seen > 0, f"{name} does not show the seed's output: {cut(output[-1500:])}"
+        leaked = sum(1 for value in after if value not in MARKERS)
+        assert leaked == 0, f"{name} shows {leaked} values after the label that are not a marker"
