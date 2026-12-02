@@ -24,6 +24,7 @@ import pytest
 from django.db import DatabaseError, OperationalError
 
 import footfall.__main__ as cli
+import footfall.commands as commands
 from footfall.__main__ import ALL_FILES_WARNING, RUNC_WARNING, Settings, main
 from footfall.manifest import ManifestError
 from footfall.orchestrator import client as orchestrator_client
@@ -188,7 +189,7 @@ def test_bad_settings_are_refused(
 ) -> None:
     monkeypatch.setenv(name, value)
     recorder = Recorder()
-    monkeypatch.setattr(cli, "submit_folder", recorder)
+    monkeypatch.setattr(commands, "submit_folder", recorder)
     assert main(["test", "app", "--model", "fake:script.json"]) == 2
     assert name in capsys.readouterr().err
     assert recorder.calls == []
@@ -199,7 +200,7 @@ def test_cli_test_arguments(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 
     monkeypatch.setenv("FOOTFALL_WORKSPACES", str(tmp_path / "workspaces"))
     monkeypatch.setenv("FOOTFALL_RESULTS", str(tmp_path / "results"))
     recorder = Recorder()
-    monkeypatch.setattr(cli, "submit_folder", recorder)
+    monkeypatch.setattr(commands, "submit_folder", recorder)
     code = main(
         [
             "test",
@@ -241,7 +242,7 @@ def test_cli_test_arguments(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 
 def test_cli_test_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test-not-a-real-key")  # gitleaks:allow
     recorder = Recorder()
-    monkeypatch.setattr(cli, "submit_folder", recorder)
+    monkeypatch.setattr(commands, "submit_folder", recorder)
     assert main(["test", "app"]) == 0
     ((client, _, options),) = recorder.calls
     assert client.socket_path == Path("/run/footfall-orchestrator/orchestrator.sock")
@@ -260,7 +261,7 @@ def test_the_runs_cost_ceiling_comes_from_the_flag_then_the_environment(
     """Ruling R74: the operator sets the run's cost ceiling, by flag or environment; the
     tested repository has no say in it."""
     recorder = Recorder()
-    monkeypatch.setattr(cli, "submit_folder", recorder)
+    monkeypatch.setattr(commands, "submit_folder", recorder)
     monkeypatch.setenv("FOOTFALL_RUN_COST_CEILING_USD", "20")
     assert main(["test", "app", "--model", "fake:s.json"]) == 0
     assert main(["test", "app", "--model", "fake:s.json", "--cost-ceiling", "3.5"]) == 0
@@ -272,7 +273,7 @@ def test_a_bad_cost_ceiling_flag_is_a_setting_error(
     value: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     recorder = Recorder()
-    monkeypatch.setattr(cli, "submit_folder", recorder)
+    monkeypatch.setattr(commands, "submit_folder", recorder)
     with pytest.raises(SystemExit) as stopped:
         main(["test", "app", "--model", "fake:s.json", f"--cost-ceiling={value}"])
     assert stopped.value.code == 2
@@ -285,7 +286,7 @@ def test_all_files_copies_every_file_with_a_warning(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     recorder = Recorder()
-    monkeypatch.setattr(cli, "submit_folder", recorder)
+    monkeypatch.setattr(commands, "submit_folder", recorder)
     assert main(["test", "app", "--model", "fake:s.json", "--all-files"]) == 0
     ((_, _, options),) = recorder.calls
     assert options["all_files"] is True
@@ -299,7 +300,7 @@ def test_all_files_copies_every_file_with_a_warning(
 
 def test_untracked_copies_untracked_files_too(monkeypatch: pytest.MonkeyPatch) -> None:
     recorder = Recorder()
-    monkeypatch.setattr(cli, "submit_folder", recorder)
+    monkeypatch.setattr(commands, "submit_folder", recorder)
     assert main(["test", "app", "--model", "fake:s.json", "--untracked"]) == 0
     ((_, _, options),) = recorder.calls
     assert options["untracked"] is True
@@ -310,7 +311,7 @@ def test_untracked_and_all_files_together_are_a_setting_error(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     recorder = Recorder()
-    monkeypatch.setattr(cli, "submit_folder", recorder)
+    monkeypatch.setattr(commands, "submit_folder", recorder)
     with pytest.raises(SystemExit) as stopped:
         main(["test", "app", "--model", "fake:s.json", "--untracked", "--all-files"])
     assert stopped.value.code == 2
@@ -335,7 +336,7 @@ def test_a_real_model_needs_the_api_key(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     recorder = Recorder()
-    monkeypatch.setattr(cli, "submit_folder", recorder)
+    monkeypatch.setattr(commands, "submit_folder", recorder)
     assert main(["test", "app"]) == 2
     assert "ANTHROPIC_API_KEY" in capsys.readouterr().err
     assert recorder.calls == []
@@ -345,7 +346,7 @@ def test_run_needs_the_api_key_for_a_real_model_and_not_for_a_quick_run(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     recorder = Recorder()
-    monkeypatch.setattr(cli, "submit_folder", recorder)
+    monkeypatch.setattr(commands, "submit_folder", recorder)
     assert main(["run", "app"]) == 2
     assert "footfall run: set ANTHROPIC_API_KEY" in capsys.readouterr().err
     assert recorder.calls == []
@@ -357,11 +358,13 @@ def test_run_needs_the_api_key_for_a_real_model_and_not_for_a_quick_run(
 
 def test_the_exit_code_says_whether_a_persona_failed(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
-        cli, "submit_folder", Recorder([report("low-vision"), report("one-handed", "failed")])
+        commands, "submit_folder", Recorder([report("low-vision"), report("one-handed", "failed")])
     )
     assert main(["test", "app", "--model", "fake:s.json"]) == 1
     monkeypatch.setattr(
-        cli, "submit_folder", Recorder([report("low-vision"), report("one-handed", "incomplete")])
+        commands,
+        "submit_folder",
+        Recorder([report("low-vision"), report("one-handed", "incomplete")]),
     )
     assert main(["test", "app", "--model", "fake:s.json"]) == 0
 
@@ -386,7 +389,7 @@ def test_the_exit_code_says_whether_a_persona_failed(monkeypatch: pytest.MonkeyP
 def test_a_run_that_cannot_go_ahead_says_why(
     error: Exception, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setattr(cli, "submit_folder", Recorder(error=error))
+    monkeypatch.setattr(commands, "submit_folder", Recorder(error=error))
     assert main(["test", "app", "--model", "fake:s.json"]) == 1
     printed = capsys.readouterr().err
     first = str(error).splitlines()[0]
@@ -582,7 +585,9 @@ def test_the_apps_last_output_cannot_give_a_github_actions_job_a_command(
         "#\U000e0001#\ufeff[error]tail-marker-tag",
     ]
     tail = "\n".join(lines)
-    monkeypatch.setattr(cli, "submit_folder", Recorder(error=LocalRunError("install failed", tail)))
+    monkeypatch.setattr(
+        commands, "submit_folder", Recorder(error=LocalRunError("install failed", tail))
+    )
     assert main(["test", "app", "--model", "fake:s.json"]) == 1
     printed = strip_invisible(capsys.readouterr().err)
     for line in printed.splitlines():
@@ -604,7 +609,7 @@ def test_a_log_line_cannot_give_a_github_actions_job_a_command(
     monkeypatch.setattr(
         logging, "basicConfig", lambda **options: installed.extend(options["handlers"])
     )
-    monkeypatch.setattr(cli, "submit_folder", Recorder())
+    monkeypatch.setattr(commands, "submit_folder", Recorder())
     assert main(["test", "app", "--model", "fake:s.json"]) == 0
     (handler,) = installed
     stream = io.StringIO()
@@ -683,7 +688,7 @@ def test_a_hang_up_stops_a_command_as_a_terminate_does() -> None:
             cleaned.append("stopped the run")
 
     with pytest.raises(asyncio.CancelledError):
-        cli._until_stopped(work())
+        commands.until_stopped(work())
     assert cleaned == ["stopped the run"]
 
 
@@ -705,7 +710,7 @@ def stub_services(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     monkeypatch.setattr(cli, "run_runner", runner)
     monkeypatch.setattr(cli, "run_proxy", proxy)
     monkeypatch.setattr(cli, "run_orchestrator", orchestrator)
-    monkeypatch.setattr(cli, "submit_folder", Recorder())
+    monkeypatch.setattr(commands, "submit_folder", Recorder())
     return started
 
 
@@ -1323,7 +1328,7 @@ def test_status_prints_the_apps_last_output_inert() -> None:
         cost_usd=0.0,
         personas=[],
     )
-    printed = cli._status_text(status)
+    printed = commands._status_text(status)
     assert "reason  the copy of the app for skims did not answer /healthz within 2 seconds" in (
         printed
     )
