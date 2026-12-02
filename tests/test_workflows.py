@@ -51,3 +51,20 @@ def test_a_slow_browser_install_leaves_the_tests_their_time() -> None:
     assert install_limit, "the browsers' install needs a limit of its own"
     # The suite takes 9 to 12 minutes on CI's runners.
     assert int(job_limit[1]) - int(install_limit[1]) >= 20
+
+
+def test_the_browser_install_fetches_from_archive_ubuntu_com() -> None:
+    """GitHub's runners fetch Ubuntu's packages from a nearby mirror first. When that mirror is
+    slow, apt stays on it (https://github.com/actions/runner-images/issues/14823). The step before
+    the install points apt at archive.ubuntu.com. It fails if the runner's apt sources are not in
+    the form it expects.
+    """
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+    job = ci.split("\n  test:\n", 1)[1].split("\n  security:\n", 1)[0]
+    before = job.split("- name: Install Chromium and WebKit", 1)[0]
+    step = before.rsplit("\n      - name: ", 1)[1]
+    assert "sudo sed -i" in step
+    assert "/etc/apt/sources.list.d/ubuntu.sources" in step
+    assert "http://archive.ubuntu.com/ubuntu/" in step
+    assert "if grep -q 'mirror+file' \"$sources\"; then" in step
+    assert "exit 1" in step
