@@ -665,9 +665,9 @@ def coloured(name: str, number: int, style: str) -> str:
 
 
 # A page 600 CSS pixels wide on a phone 412 wide, as Tiny Tasks was at 200% text on a Pixel 7.
-# Chromium widens the layout viewport to the page, 600 by 1,222 CSS pixels, and a scroll first
-# moves the screen within it, by up to 383 pixels. Rows are 70 pixels tall, so a tap counted
-# from the layout viewport's corner lands five or six rows away, on another colour.
+# Chromium widens the layout viewport to the page, 600 by 1,222 CSS pixels. A scroll first
+# moves the screen within it, by up to 383 pixels. Rows are 70 pixels tall. A tap counted from
+# the layout viewport's corner lands five or six rows away, on another colour.
 WIDE = (
     '<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">'
     "<title>Wide</title><body style='margin:0'><div style='width:600px;height:10px'></div>"
@@ -675,7 +675,7 @@ WIDE = (
     + LOG_CLICKS
 )
 # A page with no viewport tag. A phone lays it out 980 CSS pixels wide and zooms out until it
-# fits, so the screen shows 980 CSS pixels in its 412. A cell at x 600 is on the screen, at 252.
+# fits. The screen then shows 980 CSS pixels in its 412. A cell at x 600 is on the screen, at 252.
 ZOOMED = (
     "<!doctype html><title>Zoomed</title><body style='margin:0'>"
     + "".join(
@@ -729,9 +729,9 @@ async def assert_shows(s: Session, screen: Screen, name: str, number: int) -> No
 async def test_a_tap_after_a_scroll_on_a_page_wider_than_the_screen_lands_where_it_names(
     engine_session: MakeSession, app_server: AppServer, engine: str
 ) -> None:
-    # A run on a Pixel 7 tapped "Mark done: Buy oat milk" after a scroll, and the tap landed
-    # 306 pixels lower, on another task. The list and the screenshot must show each element
-    # where a tap at its centre lands.
+    # A run on a Pixel 7 tapped "Mark done: Buy oat milk" after a scroll. The tap landed 306
+    # pixels lower, on another task. The list and the screenshot must show each element where
+    # a tap at its centre lands.
     app_server.page("/wide", WIDE)
     s = await engine_session("/wide", **PIXEL_7)
     down = await s.executor.run("scroll", {"direction": "down"})
@@ -997,7 +997,7 @@ async def test_a_screen_that_moves_within_a_wide_page_between_snapshot_and_scree
     assert len(reads) == 2
     assert outcome.screen is not None
     rows = [e for e in outcome.screen.elements if e.name.startswith("Row ")]
-    # Rows 380 pixels wide, 150 of them now off the left edge: what shows is 0 to 230.
+    # Each row is 380 pixels wide. With 150 off the left edge, what shows runs from 0 to 230.
     assert {row.centre[0] for row in rows} == {115}
 
 

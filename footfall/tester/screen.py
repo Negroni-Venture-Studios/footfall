@@ -54,6 +54,10 @@ MAX_VIEWPORT: Final = 100_000
 MAX_ENTRIES: Final = 1000  # the most snapshot.js ever sends; anything beyond is a lie
 MAX_STRING: Final = 4096  # snapshot.js cuts every string at 400, so a longer one is tampered with
 MAX_ADDRESS: Final = 65_536  # a page's address, only ever compared, never shown
+# The bounds of a page's zoom. A page laid out 980 CSS pixels wide shows at 0.42 on a phone. A
+# zoom outside these is a page lying about its visual viewport.
+MIN_SCALE: Final = 0.01
+MAX_SCALE: Final = 100.0
 LOG = logging.getLogger(__name__)
 SNAPSHOT_JS: Final = (Path(__file__).parent / "snapshot.js").read_text(encoding="utf-8")
 
@@ -104,6 +108,9 @@ class Screen:
     address: str = ""
     # The path as the trace keeps it, as `Element.traced_name` is kept; "" means `path`.
     traced_path: str = ""
+    # How far the page is zoomed, in the screen's CSS pixels to one of the page's. Every
+    # position in a screen counts in the screen's CSS pixels, as its screenshot does.
+    scale: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -304,6 +311,9 @@ async def capture(
     listed_total = _count(total, 10**9)
     if listed_total is None:
         raise _unexpected("`total` is not a count")
+    scale = _number(data.get("scale"))
+    if scale is None or not MIN_SCALE <= scale <= MAX_SCALE:
+        raise _unexpected("`scale` is not a zoom a screen can have")
 
     size = page.viewport_size
     width = size["width"] if size else _count(data.get("width"), MAX_VIEWPORT)
@@ -382,6 +392,7 @@ async def capture(
         notes=notes,
         address=address,
         traced_path=_path(page.url, fit),
+        scale=scale,
     )
 
 

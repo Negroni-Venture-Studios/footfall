@@ -163,7 +163,7 @@ async def test_centres_in_css_pixels_on_a_dpr_3_device(
     options = dict(driver.devices[load_devices()["iPhone 13"].playwright])
     options.pop("default_browser_type")
     assert options["device_scale_factor"] == 3
-    # With no viewport tag the phone would zoom the page out, and every centre with it.
+    # A viewport tag keeps the page at its own size. Without one the phone zooms it out to fit.
     content = (
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
         '<body style="margin:0"><button style="position:absolute;left:100px;top:200px;'
@@ -302,6 +302,7 @@ def snapshot_of(*entries: object, **changes: Any) -> Callable[[Page], Awaitable[
         "title": "Fake",
         "width": 390,
         "height": 664,
+        "scale": 1,
         "total": len(entries),
         "scanned_all": True,
         "frames": 0,
@@ -366,6 +367,11 @@ async def test_malformed_entries_are_dropped_and_counted(make_page: MakePage) ->
         {"entries": [], "total": "many"},
         {"entries": [], "title": "No address", "total": 0},
         {"entries": [], "title": "Address of the wrong kind", "total": 0, "href": 7},
+        {"entries": [], "title": "No zoom", "total": 0, "href": "http://127.0.0.1:8000/"},
+        *(
+            {"entries": [], "title": "Odd zoom", "total": 0, "href": "/", "scale": scale}
+            for scale in [0, -1, 1e9, "1", True, None]
+        ),
     ],
 )
 async def test_a_snapshot_of_the_wrong_shape_is_an_error(make_page: MakePage, bad: object) -> None:
@@ -407,6 +413,12 @@ async def test_coordinates_are_integers_clamped_to_the_viewport(make_page: MakeP
     assert edge.centre == (385, 659)
     assert len(screen.elements) == 2  # the entry wholly outside the viewport is malformed
     assert any("1 malformed entry" in n for n in screen.notes)
+
+
+async def test_the_screen_keeps_the_pages_zoom(make_page: MakePage) -> None:
+    page = await make_page("<body></body>")
+    screen = await capture(page, evaluate=snapshot_of(good(), scale=0.42))
+    assert screen.scale == 0.42
 
 
 async def test_cap_and_omitted_count_follow_the_pages_total(make_page: MakePage) -> None:

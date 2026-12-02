@@ -86,12 +86,21 @@ STILL_FRAMES: Final = 3  # frames in a row with nothing moving before the page c
 POLL: Final = 0.05  # seconds between looks at whether a navigation has landed
 SCROLL_SHARE: Final = 0.8
 
-# Where the page is: its document, and how far it and every scroller under the middle of the
-# screen have scrolled, where a scroll starts. A screen is read only when none of it moves.
+# Where the page is: its document, how far it has scrolled, where the screen is within it and
+# at what zoom, and how far every scroller under the middle of the screen has scrolled, where a
+# scroll starts. On a page wider than the screen a scroll can move the screen and leave the
+# page where it was. A screen is read only when none of it moves.
 _WHERE = """
 const where = () => {
   const found = [performance.timeOrigin, scrollX, scrollY];
-  let e = document.elementFromPoint(innerWidth / 2, innerHeight / 2);
+  const view = window.visualViewport;
+  let x = innerWidth / 2, y = innerHeight / 2;
+  if (view) {
+    found.push(view.offsetLeft, view.offsetTop, view.scale);
+    x = view.offsetLeft + view.width / 2;
+    y = view.offsetTop + view.height / 2;
+  }
+  let e = document.elementFromPoint(x, y);
   for (; e; e = e.parentElement) {
     if (e.scrollHeight > e.clientHeight || e.scrollWidth > e.clientWidth) {
       found.push(e.scrollTop, e.scrollLeft);
@@ -826,10 +835,11 @@ class Executor:
             )
         action.x, action.y = x, y
         self._attempt = action
+        at_x, at_y = self._point(x, y)
         if self._touch:
-            action.failures = await self._act(self._page.touchscreen.tap(x, y))
+            action.failures = await self._act(self._page.touchscreen.tap(at_x, at_y))
         else:
-            action.failures = await self._act(self._page.mouse.click(x, y))
+            action.failures = await self._act(self._page.mouse.click(at_x, at_y))
         return action
 
     async def _type(self, data: Mapping[str, Any]) -> _Action:
@@ -875,7 +885,8 @@ class Executor:
         sx, sy = _DIRECTIONS[direction]
         dx, dy = sx * width * SCROLL_SHARE, sy * height * SCROLL_SHARE
         action = self._attempt = _Action(f"Scrolled {direction}.")
-        action.failures = await self._act(self._wheel(width / 2, height / 2, dx, dy))
+        x, y = self._point(width / 2, height / 2)
+        action.failures = await self._act(self._wheel(x, y, dx, dy))
         return action
 
     async def _wheel(self, x: float, y: float, dx: float, dy: float) -> None:
@@ -916,6 +927,20 @@ class Executor:
                 return e
         shown = f"element {number}" if -_LARGE < number < _LARGE else "that element"
         raise ToolError(f"{shown} is not on the current screen; look again")
+
+    def _point(self, x: float, y: float) -> tuple[float, float]:
+        """Where to send a touch or a click at the point (x, y) on the latest screen.
+
+        The screen counts in its own CSS pixels, as its screenshot does, and WebKit takes a
+        point in those. Chromium takes it in the page's CSS pixels from the screen's corner.
+        The two differ by the page's zoom: on a page zoomed out to fit a phone, 100 of the
+        screen's pixels are 238 of the page's.
+        """
+        browser = self._page.context.browser
+        if browser is None or browser.browser_type.name != "chromium":
+            return x, y
+        scale = self._current().scale
+        return x / scale, y / scale
 
     def _viewport(self) -> tuple[int, int]:
         size = self._page.viewport_size
