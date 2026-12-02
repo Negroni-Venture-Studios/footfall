@@ -19,6 +19,7 @@ from typing import Any
 import pytest
 from django.db import OperationalError
 
+from footfall import workspace as workspace_module
 from footfall.orchestrator import client as orchestrator_client
 from footfall.orchestrator import server
 from footfall.orchestrator.client import (
@@ -972,6 +973,35 @@ async def test_a_start_that_does_not_go_ahead_keeps_the_copy_only_if_the_run_may
         # A first "no such run" is asked again before the copy goes.
         asked = 2 if isinstance(cancel, OrchestratorRefused) else 1
     assert client.cancelled == [run] * asked
+
+
+async def test_an_interrupted_copy_is_finished_before_the_workspace_is_deleted(
+    tmp_path: Path, workspaces: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    inside = threading.Event()
+    release = threading.Event()
+
+    def slow_copy(folder: Path, workspace: Path, *rest: Any) -> None:
+        # A copy part way: the thread cannot be stopped, and writes after the interrupt.
+        workspace.mkdir(parents=True)
+        (workspace / "early").write_text("written before the interrupt")
+        inside.set()
+        assert release.wait(10)
+        (workspace / "late").write_text("written after the interrupt")
+
+    monkeypatch.setattr(workspace_module, "_copy_folder", slow_copy)
+    client = Answers(OrchestratorError("never sent"), None)
+    task = asyncio.ensure_future(submit(client, tmp_path, workspaces))
+    while not inside.is_set():
+        await asyncio.sleep(0.01)
+    task.cancel()
+    await asyncio.sleep(0.05)
+    assert not task.done()  # it waits for the copy to end
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert client.started == [] and client.cancelled == []  # the orchestrator was never asked
+    assert list(workspaces.iterdir()) == []
 
 
 async def test_a_run_the_orchestrator_finds_on_the_second_cancel_keeps_its_copy(

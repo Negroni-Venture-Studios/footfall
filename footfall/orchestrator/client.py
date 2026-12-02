@@ -328,6 +328,21 @@ async def _remove(workspace: Path) -> None:
     await asyncio.to_thread(shutil.rmtree, workspace, ignore_errors=True)
 
 
+async def _copy(prepared: _Prepared, workspace: Path, out: Path | None) -> None:
+    """Copy the folder into the workspace. Interrupted, the copy is let finish, since its
+    thread cannot be stopped and would go on writing after the workspace was deleted, and then
+    the workspace is deleted."""
+    copying = asyncio.ensure_future(
+        copy_folder(prepared.folder, workspace, prepared.listing, out=out)
+    )
+    try:
+        await asyncio.shield(copying)
+    except asyncio.CancelledError:
+        await asyncio.wait({copying})  # to its end, however it ends
+        await _remove(workspace)
+        raise
+
+
 async def _withdraw(client: OrchestratorClient, run_id: str, workspace: Path) -> None:
     """After an interruption once `start` has been sent: cancel the run if the orchestrator
     has it, whose end or cancel deletes its workspace.
@@ -366,8 +381,10 @@ async def _start(
     the reply is lost, the orchestrator may have the run, so its workspace stays."""
     run_id = new_run_id()
     workspace = workspaces / run_id
+    sent = False
     try:
-        await copy_folder(prepared.folder, workspace, prepared.listing, out=out)
+        await _copy(prepared, workspace, out)
+        sent = True
         return await client.start(
             run_id=run_id,
             # Absolute, as phase 1 walks the tested folder's path, so that it names the same
@@ -386,7 +403,8 @@ async def _start(
     except OrchestratorError:
         raise
     except asyncio.CancelledError:
-        await _withdraw(client, run_id, workspace)
+        if sent:  # until then the orchestrator knows nothing of the run, and `_copy` cleaned up
+            await _withdraw(client, run_id, workspace)
         raise
     except BaseException:
         await _remove(workspace)
