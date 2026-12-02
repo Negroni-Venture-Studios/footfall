@@ -8,15 +8,16 @@
 #   docker compose exec orchestrator footfall run /repo/demo-app --wait
 #   docker compose exec orchestrator footfall results <the run's id>
 #
-# FOOTFALL_REPO defaults to this repository, which holds the demo app that
-# command tests. For another repository, give the app's folder in it instead.
+# FOOTFALL_REPO defaults to this repository, which holds the demo app those
+# commands test. For another repository, give the app's folder in it instead.
 # Without --wait, `footfall run` prints the run's id and its place in the queue
 # and returns, and `footfall status`, `footfall results`, `footfall cancel` and
-# `footfall runs` ask about it afterwards. The commands run as the orchestrator's own user, the only one that
-# may reach its socket. The repository is mounted read-only with its .git, so
-# that footfall run copies only the files git tracks, and an untracked .env
-# stays behind. The run database and each run's results are in
-# /var/lib/footfall on the host: footfall.sqlite3 and results/<the run's id>.
+# `footfall runs` ask about it afterwards. The commands run as the
+# orchestrator's own user, the only one that may reach its socket. The
+# repository is mounted read-only with its .git, so that footfall run copies
+# only the files git tracks, and an untracked .env stays behind. The run
+# database and each run's results are in /var/lib/footfall on the host:
+# footfall.sqlite3 and results/<the run's id>.
 # `footfall results <run> --out <folder>` writes a run's results to a folder.
 #
 # Each run's files are in /var/lib/footfall-runs, which must be root's alone:
