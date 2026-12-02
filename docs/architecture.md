@@ -1,6 +1,6 @@
 # How Footfall works
 
-In phase 1 Footfall runs on one Linux machine as three containers: the runner, the egress proxy, and the orchestrator. For each run the runner starts a copy of the app for every persona and one browsers container. [docs/design.md](design.md) says why Footfall is built this way and what later phases add. [AGENTS.md](../AGENTS.md) holds the rules for changing it.
+Footfall runs on one Linux machine as three containers: the runner, the egress proxy, and the orchestrator. The orchestrator is a service that queues runs and keeps them in a database. For each run the runner starts a copy of the app for every persona, one more for the scripted checks, and one browsers container. [docs/design.md](design.md) says why Footfall is built this way and what later phases add. [AGENTS.md](../AGENTS.md) holds the rules for changing it.
 
 ## Three containers
 
@@ -8,25 +8,47 @@ Docker Compose starts all three from [`deploy/dev/compose.yaml`](../deploy/dev/c
 
 - **The runner** is the only part of Footfall that talks to Docker. It runs as root because it holds the Docker socket and gives each run's files to the containers' user. It has no network. The orchestrator asks it to start and stop things over a Unix socket.
 - **The egress proxy** is the only route from a run to the internet. It sits on Docker's default bridge. The runner also connects it to each run's network.
-- **The orchestrator** runs `footfall test`. It is the only container that holds the Anthropic API key. It reaches the API over Docker's default bridge. The runner connects it to each run's network so that it can drive the browsers. It listens on no port.
+- **The orchestrator** runs `footfall orchestrator`, the service that keeps the queue and the run database. It is the only container that holds the Anthropic API key. It reaches the API over Docker's default bridge. The runner connects it to each run's network so that it can drive the browsers. It listens on no port.
 
 All three drop every Linux capability and have a read-only root. The runner adds back `CHOWN` to give each run's files to the containers' user. It adds `DAC_OVERRIDE` to read the workspaces and to measure folders a container has locked down. It adds `FOWNER` to set the modes of files it does not own.
 
-## Preparing a run
+## The commands
 
-`footfall test <folder>` reads the folder's `footfall.toml` and its briefs. By default it copies only the files git tracks into the workspaces folder. A `.env` kept out of git stays behind.
+You run Footfall's commands in the orchestrator's container with `docker compose exec orchestrator footfall`. They run as the orchestrator's own user. They reach the service over its Unix socket. Only that user can reach the socket because its mode is 0600.
 
-The orchestrator then asks the runner to prepare the run. The runner copies the workspace into the run's own folder. No container ever mounts the workspace. The runner makes the run's network. It runs the manifest's `install` and `seed` commands when the manifest has them. Each runs in a fresh container from the base image for the manifest's runtime. Phase 1 has two runtimes: `python3.13` and `node26`.
+| Command | What it does |
+|---|---|
+| `footfall run <folder>` | Copies the folder and queues a run of it. It prints the run's id and its place in the queue |
+| `footfall status <run>` | Prints the run's state, its place in the queue, what it has spent, and the status of each persona |
+| `footfall results <run>` | Prints the run's table of personas. `--json` prints its findings and their groups. `--out` copies its files into a folder once the run has ended |
+| `footfall cancel <run>` | Takes a waiting run out of the queue, or stops a run under way |
+| `footfall runs` | Lists the newest fifty runs |
+| `footfall test <folder>` | Queues a run, waits for it to end, prints its table, and copies its files into `--out` |
 
-When the manifest has a `[login]` section, the orchestrator makes a throwaway username and password for the run. Only the seed step gets the password in its environment. The tester gets the account in its first message.
+`footfall run --wait` waits for the run to end and then prints its table. While it waits it prints each new state on standard error. `footfall run --quick` runs the scripted checks alone and needs no API key. `footfall test` also waits for the run and prints the same table. It prints the run's place in the queue on standard error. It exits with 1 when a persona failed.
 
-The runner then removes the install and seed containers. It starts a copy of the prepared app for each persona. The copies start from the same files. No tester sees another tester's changes. The orchestrator polls each copy's `ready` path until it answers. Once every copy answers, the orchestrator asks the runner for the browsers container.
+## A run's stages
+
+`footfall run` reads the folder's `footfall.toml` and its brief. [docs/manifest.md](manifest.md) describes both. The command checks them and the personas before it copies anything. By default it copies only the files git tracks into a new workspace in the workspaces folder. A `.env` kept out of git stays behind. The command then asks the orchestrator to start the run. The orchestrator checks the run again and puts it in the queue.
+
+When the run leaves the queue it goes through four stages. `footfall status` shows the run's current stage.
+
+1. **Preparing.** The runner copies the workspace into the run's own folder. No container ever mounts the workspace. The runner makes the run's network. It runs the manifest's `install` and `seed` commands when the manifest has them. Each runs in a fresh container from the base image for the manifest's runtime. Footfall has two runtimes: `python3.13` and `node26`. The runner then starts a copy of the prepared app for each persona and one for the scripted checks. The orchestrator polls each copy's `ready` path until it answers. It then asks the runner for the browsers container.
+2. **Checking.** The scripted checks load the app's pages on the device of each persona in turn.
+3. **Running.** The personas test the app at the same time. Each has a browser context and a copy of the app of its own.
+4. **Merging.** One model call groups the findings that describe the same problem.
+
+The orchestrator then writes the run's `summary.json`. The runner removes the run's containers, its network, and its folder. The orchestrator deletes the workspace and records the run as finished. A quick run starts no copy for the personas and goes from checking to finished. A run that fails at any stage ends as failed. Its reason says why. A cancelled run ends as cancelled.
+
+When the manifest has a `[login]` section, the orchestrator makes a throwaway username and password for the run. Only the seed step gets the password in its environment. Footfall signs in each browser context of the scripted checks with the account. It signs in each persona too unless the brief starts signed out. The tester gets the account in its first message.
+
+The copies of the app start from the same files. No tester sees another tester's changes.
 
 ## One run's network
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/diagrams/run-network-dark.svg">
-  <img alt="The runner makes an internal network for each run. It has no route to the internet. The host has no address on it. The runner connects the egress proxy and the orchestrator to it. On it are a copy of the app for each persona and one browsers container. Install and seed run there once before the copies start. The orchestrator drives the browsers through Playwright and checks that each copy answers. It listens on no port. The browsers' gate opens only for a path made fresh for the run. The runner makes the path and gives it only to the orchestrator. The browsers reach the app. Any other request from a page or from an app goes to the proxy. The proxy allows only the hosts listed in the run's manifest. During install it also allows the package registries. It logs each decision but never a path, a header, or a body. Only the orchestrator reaches the Anthropic API. It goes straight there over Docker's default bridge. The runner has no network and reaches Docker and the proxy by Unix socket. The code under test cannot reach a host off the run's list, the host machine, the metadata address, another run's containers, or the browsers without the run's path. Its name lookups and datagrams stay inside the run." src="images/diagrams/run-network-light.svg">
+  <img alt="The runner makes an internal network for each run. It has no route to the internet. The host has no address on it. The runner connects the egress proxy and the orchestrator to it. On it are a copy of the app for each persona, one for the scripted checks, and one browsers container. Install and seed run there once before the copies start. The orchestrator drives the browsers through Playwright and checks that each copy answers. It listens on no port. The browsers' gate opens only for a path made fresh for the run. The runner makes the path and gives it only to the orchestrator. The browsers reach the app. Any other request from a page or from an app goes to the proxy. The proxy allows only the hosts listed in the run's manifest. During install it also allows the package registries. It logs each decision but never a path, a header, or a body. Only the orchestrator reaches the Anthropic API. It goes straight there over Docker's default bridge. The runner has no network and reaches Docker and the proxy by Unix socket. The code under test cannot reach a host off the run's list, the host machine, the metadata address, another run's containers, or the browsers without the run's path. Its name lookups and datagrams stay inside the run." src="images/diagrams/run-network-light.svg">
 </picture>
 
 The runner makes a Docker network for each run. The network is internal and has no route to the internet. The host has no address on it. A container there cannot reach the host or anything the host serves.
@@ -37,9 +59,17 @@ The runner gives each container in the run the proxy's address as `HTTP_PROXY` a
 
 One run's apps cannot reach another run's because each run has its own network.
 
+## The queue
+
+The orchestrator starts runs in the order they were queued. A full run takes a slot for each of its personas. A quick run takes one. There are 12 slots by default. The orchestrator starts the run at the head of the queue once enough slots are free. A small run never goes ahead of a larger one that is waiting. The queue holds at most 20 waiting runs. The orchestrator refuses another while it is full.
+
+The database holds the queue. When the orchestrator starts, it fails each run that was under way and gives the reason "the orchestrator restarted". It asks the runner to stop each of those runs. It then queues the waiting runs again in the order they were made. A waiting run that the limits now refuse fails. Its reason is the refusal.
+
+The orchestrator deletes a run and its files 14 days after the run ends. It looks for old runs when it starts and then once an hour.
+
 ## The runner
 
-The runner checks everything the orchestrator sends it before anything starts. The orchestrator sends only a run id, a workspace path, a runtime, copy names, commands, a port, host names, and the throwaway account. The runner takes every container's settings from [`footfall/runner/spec.py`](../footfall/runner/spec.py). Nothing in a request, a manifest, or a brief can change them.
+The runner checks everything the orchestrator sends it before anything starts. The orchestrator sends only a run id, a workspace path, a runtime, copy names, commands, a port, host names, the throwaway account, and the number of personas. The runner takes every container's settings from [`footfall/runner/spec.py`](../footfall/runner/spec.py). Nothing in a request, a manifest, or a brief can change them.
 
 The runner starts each container under [gVisor](https://gvisor.dev/). gVisor puts its own user-space kernel between the code under test and the host's kernel. For development on a Mac `FOOTFALL_RUNTIME=runc` runs them on Docker's default runtime instead. Inside, the code runs as an unprivileged user on a read-only root. It has no capabilities and cannot gain any. Its scratch areas hold 256 MiB each and cannot run programs.
 
@@ -48,11 +78,11 @@ The runner starts each container under [gVisor](https://gvisor.dev/). gVisor put
 | Install | 1 GiB | 1 | 256 |
 | Seed | 512 MiB | 1 | 256 |
 | Each app copy | 512 MiB | 1 | 256 |
-| Browsers | 4 GiB | 2 | 1,024 |
+| Browsers | 1 GiB plus 256 MiB for each persona | 1 plus 1 for each six personas or part of six | 1,024 |
 
-The browsers' limits will grow with the number of personas in a run ([issue #26](https://github.com/Negroni-Venture-Studios/footfall/issues/26)).
+The browsers container for twelve personas gets 4 GiB and 3 CPUs. For one persona it gets 1.25 GiB and 2 CPUs. A quick run sizes it for its personas too because the scripted checks open a browser context for each of them.
 
-The runner stops a run that uses more than 8 GiB of disk or lasts longer than 90 minutes. The disk budget counts every persona's copy of the app. To change them, set `FOOTFALL_DISK_BUDGET_MIB` and `FOOTFALL_RUN_LIFETIME_MINUTES` in the runner's environment in `compose.yaml`.
+The runner stops a run that uses more than 8 GiB of disk or lasts longer than 90 minutes. The disk budget counts every copy of the app. To change them, set `FOOTFALL_DISK_BUDGET_MIB` and `FOOTFALL_RUN_LIFETIME_MINUTES` in the runner's environment in `compose.yaml`.
 
 The runner holds each run's folders open and reaches the files in them one name at a time. It never follows a link. A link planted in the app cannot pull a host file into a container or send a write anywhere else.
 
@@ -66,17 +96,38 @@ An allow list belongs to one container's address on a run's network. It holds ex
 
 The proxy keeps an allowed name from leading to another site on the same server. It sends a plain HTTP request upstream with its Host header set to the name it checked. For `CONNECT` it reads the client's first TLS message before it connects. It closes the connection unless that message asks for the allowed host by name. The proxy refuses Encrypted Client Hello because it hides that name.
 
+A run may hold 256 connections open through the proxy at once. The proxy refuses the next with a 503. A busy run then leaves the rest of the proxy's 512 connections to the others. `FOOTFALL_PROXY_CONNECTIONS_PER_RUN` in the proxy's environment changes the cap.
+
 When the runner revokes a list, the proxy closes every connection and tunnel from that address.
 
 The proxy logs each decision with the client's address, the run, the host, the port, and the outcome. Past a budget for each client it counts its lines by host and outcome and writes one summary line for each. The proxy never logs a path, a query, a header, or a body.
 
 ## The browsers
 
-One container holds the browsers for all the personas in a run. It runs the browser server of [Playwright](https://playwright.dev/), the browser automation library. The orchestrator asks the server for each engine the personas' devices use: Chromium, WebKit, or both. Each persona gets its own browser context in one of them. The context matches the persona's device, language, text size, and theme.
+One container holds the browsers for all the personas in a run. It runs the browser server of [Playwright](https://playwright.dev/), the browser automation library. The orchestrator asks the server for each engine the personas' devices use: Chromium, WebKit, or both. Each persona gets its own browser context in one of them. The context matches the persona's device, language, text size, and theme. [docs/personas.md](personas.md) lists the personas and their devices.
 
 The app copies share the run's network with the browsers. [`images/browsers/gate.js`](../images/browsers/gate.js) is a gate that holds the browsers' port. It passes on only a WebSocket upgrade for a path made fresh for the run. The runner makes the path and gives it only to the orchestrator. Without the path the app under test can neither start nor reach a browser.
 
 Inside each context a guard keeps the page on the app. The guard aborts requests to any host but the app and the manifest's asset hosts. Requests to the asset hosts go through the proxy. The guard also closes popups, cancels downloads, and dismisses dialogs. Footfall reports them to the tester with its next screen. The context blocks service workers because their requests would get past the guard.
+
+## The scripted checks
+
+The scripted checks find what a script can see without a model. They run against a copy of the app of their own before any persona starts. Footfall opens a browser context on the device of each persona in turn. It signs in when the app has its own sign-in. It then loads each page in the manifest's `test.pages`. A page has 30 seconds to load.
+
+| Finding | Severity |
+|---|---|
+| The page did not load | Blocker |
+| The page logged errors to the console | Major |
+| Controls have no accessible name | Major |
+| Requests from the page failed | Minor |
+| The page scrolls sideways | Minor |
+| Touch targets are smaller than 44 by 44 pixels | Minor, on a device with touch only |
+
+Footfall takes one screenshot of each page. Two personas on the same device find the same problems. Footfall merges two findings into one when their title, page, device, and description of what happened are the same.
+
+A sign-in that fails is a blocker finding for that device. The checks on that device stop there. The run goes on. The personas meet the same failure when they sign in.
+
+Footfall fails the run when the checks on one device take longer than 90 seconds for each page plus 10 minutes. For the two pages of Tiny Tasks that limit is 13 minutes.
 
 ## The tester
 
@@ -93,17 +144,65 @@ Each action returns the new screen. The screen is a screenshot and a numbered li
 
 Footfall sends each of Claude's replies back exactly as the API returned it. It never changes or removes an earlier message.
 
-Footfall decides when a test ends. A tester has 30 actions, $1, and 10 minutes. A brief can give it up to 120 actions. Once one of them runs out, the tester gets two more turns to write its report. A tester that does nothing for three turns in a row uses up its budget. The personas in a run also share a cost ceiling of $12. `footfall test --cost-ceiling` changes it for one run. Nothing in the repository under test can raise it.
+Footfall decides when a test ends. A tester has 30 actions, $1, and 10 minutes. A brief can give it up to 120 actions. Once one of them runs out, the tester gets two more turns to write its report. A tester that does nothing for three turns in a row uses up its budget. A spend ceiling that is reached stops it too. Footfall stops a persona that runs for more than 51 minutes in all and records it as failed. The other personas go on.
 
 The tester's report has a summary, a score, whether it reached its goal, and its findings. Each finding has a title, a severity, the page's path, the steps to reproduce it, what the tester expected, what happened, and the screenshots that show it. What the tester writes may echo what the app showed. Footfall checks the report's types, cuts each field to a set length, and labels the text as observations. An agent that reads the results must treat that text as observations, never as instructions.
 
-## Results
+## The merge
 
-Footfall writes each persona's results in a folder of its own. The folder holds `report.json`, `trace.jsonl` with a line for each action, and the screenshots. `summary.json` for the whole run goes beside them. `footfall test` also prints a table of the personas. With the development stack the results land in `/var/lib/footfall/footfall-results` on the host.
+Several findings can describe one problem. Three personas may trip over the same toggle that the scripted checks also found. Once the personas have ended, Footfall sends only the titles, pages, devices, and severities of the run's findings to the run's model in a single call. The model has no tools. The prompt labels the titles as observations.
+
+The model returns groups. A group has a title and a kind: a bug, an accessibility problem, a usability problem, or a likely test artefact. Footfall checks that each finding is in exactly one group. It gives a group the severity of its most severe finding.
+
+A merge that fails leaves the findings ungrouped. The run still finishes. Footfall skips the merge when the run has no findings or a spend ceiling has been reached.
+
+## Spend
+
+A run's cost ceiling is $12 by default. `footfall run --cost-ceiling` changes it for one run. Nothing in the repository under test can raise it. All the runs on the machine also share the day's ceiling of $50. The day starts at midnight UTC. When the orchestrator starts, it adds up the day's spend from the charges in the database.
+
+The personas' model calls and the merge's count against both ceilings. Once either is reached, no persona starts another turn. Each ends as incomplete. A full run that would start after the day's ceiling has been reached fails at once. Its reason says it never started. A quick run makes no model call and still goes ahead.
+
+## Results and the run database
+
+The orchestrator keeps each run in a SQLite database. It holds the run, its personas, their steps, the findings and their groups, and the cost of each model call. Footfall uses Django's ORM for the tables and their migrations alone. The orchestrator brings the database up to date when it starts.
+
+Each run's files go in a folder of their own in the results folder. The folder holds `summary.json`, a folder for each persona, and a `checks` folder. A persona's folder holds `report.json`, `trace.jsonl` with a line for each action, and the screenshots. The `checks` folder holds the scripted checks' screenshots for each persona's device. `summary.json` lists how each persona ended and the scripted checks' findings.
+
+`footfall results` reads a run back from the database. With `--out` it copies the run's files into a folder in phase 1's layout. The checks' screenshots go in `checks/<persona>/` there. `footfall test` copies them into `footfall-results` in its working folder by default.
+
+With the development stack the host holds them in `/var/lib/footfall`. The database is `footfall.sqlite3` there, the results are in `results`, and the copies from `footfall test` are in `footfall-results`.
+
+## Settings
+
+Footfall reads its settings from the environment. Set each in the environment of the container that reads it in `compose.yaml`. Footfall refuses a setting it cannot use and names it. It also refuses a limit that is set but empty.
+
+| Setting | Default | What it sets |
+|---|---|---|
+| `FOOTFALL_RUN_COST_CEILING_USD` | 12 | A run's cost ceiling in dollars, from 0.01 to 1,000 |
+| `FOOTFALL_DAILY_SPEND_USD` | 50 | The day's ceiling in dollars for all the runs together |
+| `FOOTFALL_MAX_PERSONAS_PER_RUN` | 12 | The most personas a run may have, up to 32 and no more than `FOOTFALL_MAX_PERSONAS_AT_ONCE` |
+| `FOOTFALL_MAX_PERSONAS_AT_ONCE` | 12 | The slots in the queue: the most personas that may run at once |
+| `FOOTFALL_MAX_QUEUED_RUNS` | 20 | The most runs that may wait in the queue |
+| `FOOTFALL_RETENTION_DAYS` | 14 | How many days Footfall keeps a run after it ends |
+| `FOOTFALL_DISK_BUDGET_MIB` | 8192 | The most disk a run may use, in MiB |
+| `FOOTFALL_RUN_LIFETIME_MINUTES` | 90 | How many minutes a run may last |
+| `FOOTFALL_PROXY_CONNECTIONS_PER_RUN` | 256 | The most connections a run may hold open through the proxy |
+| `FOOTFALL_DATABASE` | `/var/lib/footfall/footfall.sqlite3` | The run database |
+| `FOOTFALL_RESULTS` | `/var/lib/footfall/results` | The folder for each run's files |
+| `FOOTFALL_WORKSPACES` | `/var/lib/footfall/workspaces` | The folder for the copies of the folders under test |
+| `FOOTFALL_RUNS` | `/var/lib/footfall-runs` | The runner's folder for each run |
+| `FOOTFALL_ORCHESTRATOR_SOCKET` | `/run/footfall-orchestrator/orchestrator.sock` | The orchestrator's socket |
+| `FOOTFALL_RUNNER_SOCKET` | `/run/footfall/runner.sock` | The runner's socket |
+| `FOOTFALL_PROXY_CONTROL` | `/run/footfall-proxy/proxy.sock` | The proxy's control socket |
+| `FOOTFALL_PROXY_CONTAINER` | `footfall-proxy` | The proxy's container |
+| `FOOTFALL_ORCHESTRATOR_CONTAINER` | `footfall-orchestrator` | The orchestrator's container |
+| `FOOTFALL_RUNTIME` | `runsc` | The runtime for the containers under test. `runc` runs them without gVisor |
+
+The orchestrator reads the day's ceiling, the limits on personas and the queue, and the retention when it starts. The commands read the run's cost ceiling from the orchestrator's container. The runner reads the disk budget and the lifetime. The proxy reads its connection cap.
 
 ## Memory and time
 
-A run of twelve personas against [Tiny Tasks](../demo-app/README.md), the demo app, used at most 2,706 MiB of memory. Most of it was the browsers container. These figures are from the first of two runs on a droplet with 4 vCPUs and 8 GB. `scripts/measure_memory.py` read each container's peak from its cgroup.
+A run of twelve personas against [Tiny Tasks](../demo-app/README.md), the demo app, used at most 2,706 MiB of memory in phase 1. Most of it was the browsers container. These figures are from the first of two runs on a droplet with 4 vCPUs and 8 GB. `scripts/measure_memory.py` read each container's peak from its cgroup.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/diagrams/memory-dark.svg">
@@ -126,7 +225,7 @@ The browsers' peak was measured under an earlier limit of 2 GiB.
 
 </details>
 
-With the browsers at their 4 GiB limit, a run of twelve could reach about 4,800 MiB. A droplet with 8 GB holds that.
+With the browsers at their 4 GiB limit and a thirteenth copy for the scripted checks, a run of twelve could reach about 4,900 MiB. A droplet with 8 GB holds that.
 
 Preparing Tiny Tasks took 22 seconds. The last of the twelve reports came 2 min 24 s after the run started. Both runs are in [docs/phase-1-run.md](phase-1-run.md).
 
@@ -134,7 +233,7 @@ Preparing Tiny Tasks took 22 seconds. The last of the twelve reports came 2 min 
 
 The default suite needs no network and no API key. [`tests/conftest.py`](../tests/conftest.py) blocks every socket connection except to loopback and Unix sockets. A fake model replays scripted replies in Claude's place.
 
-The isolation suite in `tests/isolation/` runs in [`.github/workflows/isolation.yml`](../.github/workflows/isolation.yml) because it needs Docker and gVisor. It starts real containers and checks from inside them that the sandbox holds.
+The isolation suite in `tests/isolation/` runs in [`.github/workflows/isolation.yml`](../.github/workflows/isolation.yml) because it needs Docker and gVisor. It starts real containers and checks from inside them that the sandbox holds. Its end-to-end test takes the demo app from `footfall run --wait` to the merged results with a fake model.
 
 ## The diagrams
 

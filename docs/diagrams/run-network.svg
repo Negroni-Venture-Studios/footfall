@@ -41,7 +41,7 @@ text { font-family: Geist, sans-serif; font-size: 14px; fill: var(--text); }
 </style>
 
 <title id="t">One run's network. The code under test reaches the egress proxy and nothing else outside its run.</title>
-<desc id="d">The runner makes an internal network for each run. It has no route to the internet. The host has no address on it. The runner connects the egress proxy and the orchestrator to it. On it are a copy of the app for each persona and one browsers container. Install and seed run there once before the copies start. The orchestrator drives the browsers through Playwright and checks that each copy answers. It listens on no port. The browsers' gate opens only for a path made fresh for the run. The runner makes the path and gives it only to the orchestrator. The browsers reach the app. Any other request from a page or from an app goes to the proxy. The proxy allows only the hosts listed in the run's manifest. During install it also allows the package registries. It logs each decision but never a path, a header, or a body. Only the orchestrator reaches the Anthropic API. It goes straight there over Docker's default bridge. The runner has no network and reaches Docker and the proxy by Unix socket. The code under test cannot reach a host off the run's list, the host machine, the metadata address, another run's containers, or the browsers without the run's path. Its name lookups and datagrams stay inside the run.</desc>
+<desc id="d">The runner makes an internal network for each run. It has no route to the internet. The host has no address on it. The runner connects the egress proxy and the orchestrator to it. On it are a copy of the app for each persona, one for the scripted checks, and one browsers container. Install and seed run there once before the copies start. The orchestrator drives the browsers through Playwright and checks that each copy answers. It listens on no port. The browsers' gate opens only for a path made fresh for the run. The runner makes the path and gives it only to the orchestrator. The browsers reach the app. Any other request from a page or from an app goes to the proxy. The proxy allows only the hosts listed in the run's manifest. During install it also allows the package registries. It logs each decision but never a path, a header, or a body. Only the orchestrator reaches the Anthropic API. It goes straight there over Docker's default bridge. The runner has no network and reaches Docker and the proxy by Unix socket. The code under test cannot reach a host off the run's list, the host machine, the metadata address, another run's containers, or the browsers without the run's path. Its name lookups and datagrams stay inside the run.</desc>
 <defs>
   <marker id="tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="arrow"/></marker>
   <marker id="tip-accent" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="arrow-accent"/></marker>
@@ -81,8 +81,9 @@ text { font-family: Geist, sans-serif; font-size: 14px; fill: var(--text); }
 <rect class="box" x="338" y="378" width="200" height="96" rx="8"/>
 <rect class="box" x="330" y="386" width="200" height="96" rx="8"/>
 <text class="title" x="346" y="412">App copies</text>
-<text class="label" x="346" y="434">one per persona, each</text>
-<text class="label" x="346" y="452">from the same seed</text>
+<text class="label" x="346" y="434">one per persona and one</text>
+<text class="label" x="346" y="452">for the checks, each from</text>
+<text class="label" x="346" y="470">the same seed</text>
 
 <text class="small" x="290" y="504">Install and seed run here once, before the copies start.</text>
 
