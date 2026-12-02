@@ -235,13 +235,17 @@ def _accessibility_warnings(
     for n, p in items:
         if p.kind == "text" or p.cut:
             continue
-        # The guideline counts CSS pixels, as the scripted checks do. A page zoomed out to fit
-        # a phone draws each control smaller than its CSS size. Dividing the size on the
-        # screen by the zoom gives the CSS size back. Rounding it to a thousandth keeps a whole
-        # size whole. At a zoom of 0.4204 the division alone turns 39 into 38.99999999999999.
-        w, h = (round(side / scale, 3) for side in p.raw_size)
+        # The guideline counts CSS pixels, as the scripted checks do. At zoom 1 the size on
+        # the screen is the CSS size. The check compares it as the page gives it. A page
+        # zoomed out to fit a phone draws each control smaller than its CSS size. Dividing the
+        # size on the screen by the zoom gives the CSS size back. Rounding it to a thousandth
+        # keeps a whole size whole. At a zoom of 0.43 the division alone turns 44 into
+        # 43.99999999999999.
+        w, h = p.raw_size
+        if scale != 1:
+            w, h = (round(side / scale, 3) for side in p.raw_size)
         if w < MIN_TARGET or h < MIN_TARGET:
-            small.append(f"[{n}] {math.floor(w)}x{math.floor(h)}")
+            small.append(f"[{n}] {min(math.floor(w), MAX_SIZE)}x{min(math.floor(h), MAX_SIZE)}")
     warnings = []
     if unnamed:
         has = "has" if len(unnamed) == 1 else "have"
