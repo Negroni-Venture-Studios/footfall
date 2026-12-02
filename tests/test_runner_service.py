@@ -352,9 +352,17 @@ def browsers_path(config: Mapping[str, Any]) -> str:
     return path
 
 
+@pytest.mark.parametrize("personas", [0, 33, True, 2.0, "3"])
+def test_start_browsers_refuses_a_persona_count_it_cannot_size(h: Harness, personas: Any) -> None:
+    prepare(h, egress=[])
+    with pytest.raises(RunnerError, match="personas"):
+        h.service.start_browsers(RUN, [], personas)
+    assert not [n for n in h.engine.names("create") if "browsers" in n]
+
+
 def test_start_browsers_runs_run_server_with_the_assets_hosts(h: Harness) -> None:
     prepare(h, egress=["api.example.com"])
-    endpoint = h.service.start_browsers(RUN, ["fonts.gstatic.com", "Tiles.Example.org"])
+    endpoint = h.service.start_browsers(RUN, ["fonts.gstatic.com", "Tiles.Example.org"], 7)
     name = f"footfall-{RUN}-browsers-browsers"
     config = h.engine.configs[name]
     path = browsers_path(config)
@@ -367,6 +375,9 @@ def test_start_browsers_runs_run_server_with_the_assets_hosts(h: Harness) -> Non
     }
     assert "Binds" not in config["HostConfig"]
     assert "User" not in config
+    # Seven personas: 1 GiB and 7 x 256 MiB, 1 + ceil(7 / 6) CPUs.
+    assert config["HostConfig"]["Memory"] == (1024 + 7 * 256) * 1024**2
+    assert config["HostConfig"]["NanoCpus"] == 3 * 10**9
     assert h.proxy.allowed[h.engine.ips[name]] == (RUN, ("fonts.gstatic.com", "tiles.example.org"))
     # Docker's name service does not answer inside gVisor: the proxy's name is in the hosts
     # file, at its address on the run's network, for every container the run starts.
@@ -374,7 +385,7 @@ def test_start_browsers_runs_run_server_with_the_assets_hosts(h: Harness) -> Non
     for each in h.engine.configs.values():
         assert each["HostConfig"]["ExtraHosts"] == [f"{PROXY}:{proxy_address}"]
     with pytest.raises(RunnerError, match="already"):
-        h.service.start_browsers(RUN, [])
+        h.service.start_browsers(RUN, [], 1)
 
 
 def test_each_run_server_gets_a_fresh_secret_path(h: Harness) -> None:
@@ -383,7 +394,7 @@ def test_each_run_server_gets_a_fresh_secret_path(h: Harness) -> None:
     paths = []
     for run_id in (RUN, OTHER):
         prepare(h, run_id=run_id)
-        endpoint = h.service.start_browsers(run_id, [])
+        endpoint = h.service.start_browsers(run_id, [], 1)
         name = f"footfall-{run_id}-browsers-browsers"
         path = browsers_path(h.engine.configs[name])
         assert re.fullmatch(r"/[A-Za-z0-9_-]{32}", path)
@@ -452,7 +463,7 @@ def test_browsers_that_stop_before_their_address_is_read_say_so(h: Harness) -> N
     prepare(h)
     h.engine.stopped_early.add("browsers")
     with pytest.raises(RunnerError, match="the browsers stopped as soon as they started"):
-        h.service.start_browsers(RUN, [])
+        h.service.start_browsers(RUN, [], 1)
 
 
 def test_a_running_container_with_no_address_is_still_an_engine_fault(h: Harness) -> None:
@@ -474,7 +485,7 @@ def test_ops_need_a_prepared_run(h: Harness) -> None:
     with pytest.raises(RunnerError, match="not been prepared"):
         h.service.start_app(RUN, "anna", "python3 serve.py", 8000, [])
     with pytest.raises(RunnerError, match="not been prepared"):
-        h.service.start_browsers(RUN, [])
+        h.service.start_browsers(RUN, [], 1)
     with pytest.raises(RunnerError, match="not been prepared"):
         h.service.logs(RUN, "anna")
     assert h.engine.calls == []
@@ -505,7 +516,7 @@ def test_stop_removes_everything_and_is_idempotent(h: Harness) -> None:
     prepare(h, egress=["api.example.com"])
     h.service.start_app(RUN, "anna", "python3 serve.py", 8000, ["api.example.com"])
     h.service.start_app(RUN, "malik", "python3 serve.py", 8000, [])
-    h.service.start_browsers(RUN, ["fonts.gstatic.com"])
+    h.service.start_browsers(RUN, ["fonts.gstatic.com"], 1)
     stray = plant_stray(h.engine, RUN, "stray")
     h.proxy.allow(h.engine.ips[stray], RUN, ["api.example.com"])
     assert len(h.proxy.allowed) == 4
@@ -630,7 +641,7 @@ def test_bad_run_id_refused(h: Harness, run_id: str) -> None:
     with pytest.raises(RunnerError, match="run id"):
         h.service.start_app(run_id, "anna", "python3 serve.py", 8000, [])
     with pytest.raises(RunnerError, match="run id"):
-        h.service.start_browsers(run_id, [])
+        h.service.start_browsers(run_id, [], 1)
     with pytest.raises(RunnerError, match="run id"):
         h.service.logs(run_id, "anna")
     with pytest.raises(RunnerError, match="run id"):
@@ -674,7 +685,7 @@ def test_invalid_egress_refused(h: Harness, hosts: Any) -> None:
     with pytest.raises(RunnerError):
         h.service.start_app(RUN, "anna", "python3 serve.py", 8000, hosts)
     with pytest.raises(RunnerError):
-        h.service.start_browsers(RUN, hosts)
+        h.service.start_browsers(RUN, hosts, 1)
     assert h.engine.names("create") == []
 
 
@@ -701,7 +712,7 @@ def test_runc_override_is_passed_to_spec(tmp_path: Path) -> None:
     h = make_harness(tmp_path / "a", runtime="runc")
     prepare(h, install="pip install -r requirements.txt", seed="python3 seed.py")
     h.service.start_app(RUN, "anna", "python3 serve.py", 8000, [])
-    h.service.start_browsers(RUN, [])
+    h.service.start_browsers(RUN, [], 1)
     assert len(h.engine.configs) == 4
     for config in h.engine.configs.values():
         assert config["HostConfig"]["Runtime"] == "runc"
@@ -1091,7 +1102,7 @@ def test_disk_watch_stops_a_run_over_budget(tmp_path: Path) -> None:
     with pytest.raises(RunnerError, match=DISK_REASON):
         h.service.logs(RUN, "anna")
     with pytest.raises(RunnerError, match=DISK_REASON):
-        h.service.start_browsers(RUN, [])
+        h.service.start_browsers(RUN, [], 1)
 
 
 def test_hard_links_count_once_per_name(tmp_path: Path) -> None:
@@ -1189,7 +1200,7 @@ def test_a_run_whose_folder_has_gone_is_left_alone(h: Harness) -> None:
     shutil.rmtree(h.runs / RUN)
     h.service.check_runs()
     assert h.service.status(RUN) is None
-    h.service.start_browsers(RUN, [])
+    h.service.start_browsers(RUN, [], 1)
 
 
 def test_recursion_error_becomes_runner_error(h: Harness) -> None:
@@ -1568,14 +1579,14 @@ def test_relaunch_revokes_an_address_kept_after_a_failed_revoke(h: Harness) -> N
     h.proxy.failures["allow"] = ConnectionRefusedError(61, "Connection refused")
     h.proxy.failures["revoke"] = ConnectionRefusedError(61, "Connection refused")
     with pytest.raises(RunnerError):
-        h.service.start_browsers(RUN, [])
+        h.service.start_browsers(RUN, [], 1)
     old = h.engine.ips[name]
     del h.proxy.failures["allow"]
     with pytest.raises(RunnerError, match="Connection refused"):
-        h.service.start_browsers(RUN, [])  # cannot revoke the old address, so does not start
+        h.service.start_browsers(RUN, [], 1)  # cannot revoke the old address, so does not start
     assert h.engine.names("create").count(name) == 1
     del h.proxy.failures["revoke"]
-    h.service.start_browsers(RUN, [])
+    h.service.start_browsers(RUN, [], 1)
     assert ("revoke", old) in h.proxy.calls
     assert h.engine.names("create").count(name) == 2
 
@@ -1792,7 +1803,7 @@ def test_a_failure_to_start_the_browsers_never_carries_their_path(
 
     monkeypatch.setattr(h.engine, "start", start)
     with pytest.raises(RunnerError) as caught:
-        h.service.start_browsers(RUN, [])
+        h.service.start_browsers(RUN, [], 1)
     path = h.engine.configs[f"footfall-{RUN}-browsers-browsers"]["Cmd"][-1]
     assert path not in str(caught.value)
     assert caught.value.__cause__ is None and caught.value.__context__ is None
@@ -1895,7 +1906,7 @@ def test_a_skip_that_a_re_measure_does_not_repeat_is_not_counted(
         h.service.check_runs()
     assert left == []  # each check measured twice
     assert h.service.status(RUN) is None
-    h.service.start_browsers(RUN, [])
+    h.service.start_browsers(RUN, [], 1)
 
 
 def test_a_steady_measure_between_unsteady_ones_starts_the_count_again(
@@ -1906,7 +1917,7 @@ def test_a_steady_measure_between_unsteady_ones_starts_the_count_again(
     for _ in range(5):
         h.service.check_runs()
     assert h.service.status(RUN) is None
-    h.service.start_browsers(RUN, [])
+    h.service.start_browsers(RUN, [], 1)
 
 
 def test_the_budget_checks_count_towards_the_unsteady_measures(
@@ -1949,7 +1960,7 @@ def test_no_failure_to_start_the_browsers_leads_back_to_their_path(
 
     monkeypatch.setattr(h.engine, "start", start)
     with pytest.raises(RunnerError) as caught:
-        h.service.start_browsers(RUN, [])
+        h.service.start_browsers(RUN, [], 1)
     path = h.engine.configs[f"footfall-{RUN}-browsers-browsers"]["Cmd"][-1]
     shown = "".join(traceback.format_exception(caught.value))
     assert path not in shown
@@ -1966,7 +1977,7 @@ def test_an_interrupt_while_starting_the_browsers_is_not_turned_into_an_error(
 
     monkeypatch.setattr(h.engine, "start", interrupted)
     with pytest.raises(KeyboardInterrupt):
-        h.service.start_browsers(RUN, [])
+        h.service.start_browsers(RUN, [], 1)
 
 
 def test_a_failed_clean_up_after_the_browsers_fail_never_logs_their_path(
@@ -1990,7 +2001,7 @@ def test_a_failed_clean_up_after_the_browsers_fail_never_logs_their_path(
     monkeypatch.setattr(h.engine, "start", start)
     monkeypatch.setattr(h.engine, "remove", remove)
     with caplog.at_level("DEBUG", logger="footfall"), pytest.raises(RunnerError) as caught:
-        h.service.start_browsers(RUN, [])
+        h.service.start_browsers(RUN, [], 1)
     path = h.engine.configs[f"footfall-{RUN}-browsers-browsers"]["Cmd"][-1]
     logged = "".join(
         record.getMessage() + "".join(traceback.format_exception(*record.exc_info))

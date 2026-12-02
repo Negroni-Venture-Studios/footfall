@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, Final
 
 from footfall.runner.service import RunnerError, RunnerService
+from footfall.runner.spec import MAX_PERSONAS, MIN_PERSONAS
 
 logger = logging.getLogger(__name__)
 
@@ -63,11 +64,23 @@ def _is_integer(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def _is_persona_count(value: object) -> bool:
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and MIN_PERSONAS <= value <= MAX_PERSONAS
+    )
+
+
 _TEXT = (_is_text, "must be a string")
 _OPTIONAL_TEXT = (_is_optional_text, "must be a string or null")
 _TEXT_LIST = (_is_text_list, "must be a list of strings")
 _TEXT_MAP = (_is_text_map, "must map strings to strings")
 _INTEGER = (_is_integer, "must be an integer")
+_PERSONAS = (
+    _is_persona_count,
+    f"must be a whole number from {MIN_PERSONAS} to {MAX_PERSONAS}",
+)
 
 _OPS: Final[Mapping[str, Mapping[str, tuple[Callable[[object], bool], str]]]] = {
     "prepare": {
@@ -86,7 +99,7 @@ _OPS: Final[Mapping[str, Mapping[str, tuple[Callable[[object], bool], str]]]] = 
         "port": _INTEGER,
         "egress": _TEXT_LIST,
     },
-    "start_browsers": {"run_id": _TEXT, "assets": _TEXT_LIST},
+    "start_browsers": {"run_id": _TEXT, "assets": _TEXT_LIST, "personas": _PERSONAS},
     "logs": {"run_id": _TEXT, "copy": _TEXT},
     "stop": {"run_id": _TEXT},
     "status": {"run_id": _TEXT},
@@ -144,7 +157,7 @@ def _call(service: RunnerService, op: str, fields: dict[str, Any]) -> object:
                 run_id, fields["copy"], fields["start"], fields["port"], fields["egress"]
             )
         case "start_browsers":
-            return service.start_browsers(run_id, fields["assets"])
+            return service.start_browsers(run_id, fields["assets"], fields["personas"])
         case "logs":
             return service.logs(run_id, fields["copy"])
         case "stop":

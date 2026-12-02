@@ -10,6 +10,7 @@ import base64
 import hashlib
 import mimetypes
 import re
+import socket
 import threading
 import time
 from dataclasses import dataclass, field
@@ -111,11 +112,19 @@ class _Server(ThreadingHTTPServer):
     routes: dict[str, Reply]
 
 
-class AppServer:
-    """A threaded HTTP server on 127.0.0.1 and a free port, for one test."""
+class _Server6(_Server):
+    address_family = socket.AF_INET6
 
-    def __init__(self, root: Path = PAGES) -> None:
-        self._server = _Server(("127.0.0.1", 0), _Handler)
+
+class AppServer:
+    """A threaded HTTP server on a free port for one test: on 127.0.0.1, or on ::1 when `host`
+    is "::1"."""
+
+    def __init__(self, root: Path = PAGES, *, host: str = "127.0.0.1") -> None:
+        if host not in ("127.0.0.1", "::1"):
+            raise ValueError(f"not a loopback address the server listens on: {host!r}")
+        self._host = host
+        self._server = (_Server6 if host == "::1" else _Server)((host, 0), _Handler)
         self._server.root = root
         self._server.lock = threading.Lock()
         self._server.hits = []
@@ -129,7 +138,8 @@ class AppServer:
 
     @property
     def origin(self) -> str:
-        return f"http://127.0.0.1:{self.port}"
+        host = f"[{self._host}]" if ":" in self._host else self._host
+        return f"http://{host}:{self.port}"
 
     def start(self) -> None:
         self._thread.start()

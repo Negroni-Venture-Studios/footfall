@@ -14,6 +14,8 @@ from functools import cache
 from pathlib import Path
 from typing import Any, Literal, get_args
 
+from footfall.checks import CHECKS_COPY
+
 __all__ = [
     "DEVICES",
     "PERSONAS",
@@ -188,6 +190,10 @@ def load_personas(devices: Mapping[str, Device], path: Path = PERSONAS) -> dict[
             raise PersonaError(
                 f"{path}: {label}: id must be lower-case letters, digits, and hyphens, "
                 "starting with a letter, at most 32 characters"
+            )
+        if persona_id == CHECKS_COPY:
+            raise PersonaError(
+                f"{path}: {label}: the id {CHECKS_COPY!r} is the copy the scripted checks use"
             )
         if persona_id in personas:
             raise PersonaError(f"{path}: {label}: duplicate persona id")

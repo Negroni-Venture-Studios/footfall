@@ -26,19 +26,21 @@ The agent asks Footfall over MCP to test its change. Each app's repository holds
   <img alt="Agents and people reach Footfall through Caddy. The web process serves the pages, sign-in, the MCP endpoint and live updates. The orchestrator runs the queue, clones repositories, runs the testers and merges their findings. It alone talks to the Anthropic API and fetches code from GitHub. The web process and the orchestrator share the database and screenshots. Only the runner holds the Docker socket. For each run it starts an app container for every persona and one browser container. All of them run under gVisor and hold no secrets. The orchestrator drives the browsers through Playwright and the browsers reach the app. Anything else either container fetches goes through the egress proxy. The proxy allows only the hosts the run's manifest names." src="docs/images/diagrams/overview-light.svg">
 </picture>
 
-[docs/architecture.md](docs/architecture.md) says how phase 1's runner, egress proxy, and tester work.
+[docs/architecture.md](docs/architecture.md) says how the orchestrator, the runner, the egress proxy, and the testers work.
 
 ## Status
 
-Phase 1 of the [design](docs/design.md) is done. That is the sandbox and the tester. Phase 1 built the runner, the gVisor containers, the egress proxy, the browsers, the tester's tools and loop, and a demo app with planted bugs. All of it is driven from the command line. Phase 2 is next and adds runs: a queue, scripted checks, merged findings, and spend limits. Later phases add deployment, the MCP endpoint, and the live device wall. Nothing here is ready to deploy yet.
+Phases 1 and 2 of the [design](docs/design.md) are done. Phase 1 built the runner, the gVisor containers, the egress proxy, the browsers, the tester's tools and loop, and a demo app with planted bugs. Phase 2 added runs: a queue, scripted checks, merged findings, and spend limits. All of it is driven from the command line. Phase 3 is next and puts Footfall on a droplet with Caddy, the GitHub App, and sign-in. Later phases add the MCP endpoint and the live device wall. Nothing here is ready to deploy yet.
 
-## Trying phase 1
+## Trying it
 
-`footfall test <folder>` sends the testers at an app in a folder on your own machine. You'll need an Anthropic API key and a Linux machine with Docker and gVisor.
+`footfall run <folder>` sends the testers at an app in a folder on your own machine. You'll need an Anthropic API key and a Linux machine with Docker and gVisor.
 
-Build the images as [images/README.md](images/README.md) describes. Then start the development stack in [deploy/dev/compose.yaml](deploy/dev/compose.yaml) with the commands at the top of that file. The demo app [Tiny Tasks](demo-app/README.md) is a small to-do list with twelve bugs planted for the testers to find. `footfall test /repo/demo-app` tests it.
+Build the images as [images/README.md](images/README.md) describes. Then start the development stack in [deploy/dev/compose.yaml](deploy/dev/compose.yaml) with the commands at the top of that file. The demo app [Tiny Tasks](demo-app/README.md) is a small to-do list with twelve bugs planted for the testers to find. `docker compose exec orchestrator footfall run /repo/demo-app --wait` tests it. It prints the run's id first. When the run ends it prints a table of the testers' results. `docker compose exec orchestrator footfall results <run> --json` then gives their findings and any groups of findings that describe the same problem. The scripted checks find console errors, unnamed controls, and small touch targets without a model. `footfall run --quick` runs them alone and needs no API key. With `--wait` it prints how many problems they found.
 
-Twelve testers ran against it twice on a droplet. Their results are in [docs/phase-1-run.md](docs/phase-1-run.md).
+[docs/manifest.md](docs/manifest.md) says how to write the manifest and briefs for your own app. [docs/personas.md](docs/personas.md) describes the twelve personas.
+
+Twelve testers ran against Tiny Tasks twice on a droplet in phase 1. Their results are in [docs/phase-1-run.md](docs/phase-1-run.md). Phase 2's run added the scripted checks and a merged report. Its results are in [docs/phase-2-run.md](docs/phase-2-run.md).
 
 Docker Desktop on a Mac has no gVisor. To develop on a Mac set `FOOTFALL_RUNTIME=runc`. Footfall then runs the containers under test without gVisor and warns you. Never set it on a server.
 

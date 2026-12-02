@@ -10,12 +10,13 @@ Thank you for helping with Footfall. Footfall runs other people's code and lets 
 
 ## Setting up
 
-You need [uv](https://docs.astral.sh/uv/) and git. uv installs the right Python for you.
+You need [uv](https://docs.astral.sh/uv/) and git. uv installs the right Python for you. The tests drive Chromium and WebKit through [Playwright](https://playwright.dev/), the browser automation library. Playwright installs its own builds of both.
 
 ```bash
 git clone https://github.com/Negroni-Venture-Studios/footfall.git
 cd footfall
 uv sync
+uv run playwright install chromium webkit
 uv run pre-commit install
 ```
 

@@ -6,7 +6,14 @@ from typing import Any, get_args
 import pytest
 
 from footfall.runner import spec
-from footfall.runner.spec import APP_UID, LIMITS, Role, container_config, network_config
+from footfall.runner.spec import (
+    APP_UID,
+    LIMITS,
+    Role,
+    browsers_limits,
+    container_config,
+    network_config,
+)
 
 RUN_ID = "r_" + "a" * 26
 PROXY = "http://footfall-proxy:3128"
@@ -26,6 +33,8 @@ def make(role: Role = "app", **overrides: Any) -> dict[str, Any]:
         "proxy_url": PROXY,
         "env": {},
     }
+    if role == "browsers":
+        kwargs["personas"] = 5  # a count no limit's default could be mistaken for
     kwargs.update(overrides)
     return container_config(**kwargs)
 
@@ -41,8 +50,6 @@ def test_limits_table() -> None:
         "install": (gib, 10**9, 256),
         "seed": (gib // 2, 10**9, 256),
         "app": (gib // 2, 10**9, 256),
-        # Twelve personas peaked at 1,985 MiB under the old 2 GiB on a droplet in phase 1.
-        "browsers": (4 * gib, 2 * 10**9, 1024),
     }
     assert APP_UID == 10010
 
@@ -124,7 +131,7 @@ def test_the_tables_cannot_be_changed() -> None:
     with pytest.raises(TypeError):
         spec._HARDENING["LogConfig"]["Type"] = "none"
     with pytest.raises(TypeError):
-        LIMITS["app"] = LIMITS["browsers"]  # type: ignore[index]
+        LIMITS["app"] = LIMITS["install"]  # type: ignore[index]
     with pytest.raises(AttributeError):
         spec._HARDENING["CapDrop"].append("X")
 
@@ -189,7 +196,7 @@ def test_tmpfs_for_browsers_adds_pwuser_home() -> None:
 @pytest.mark.parametrize("role", ROLES)
 def test_resource_limits(role: Role) -> None:
     hc = host(role)
-    limits = LIMITS[role]
+    limits = browsers_limits(5) if role == "browsers" else LIMITS[role]  # make() gives it five
     assert hc["Memory"] == limits.memory_bytes
     assert hc["MemorySwap"] == limits.memory_bytes
     assert hc["NanoCpus"] == limits.nano_cpus
@@ -412,7 +419,7 @@ def test_every_container_has_an_init(role: Role) -> None:
 
 def test_browsers_get_shared_memory_for_chromium() -> None:
     assert host("browsers")["ShmSize"] == 512 * 1024**2
-    assert host("browsers")["ShmSize"] < LIMITS["browsers"].memory_bytes
+    assert host("browsers")["ShmSize"] < browsers_limits(1).memory_bytes
 
 
 @pytest.mark.parametrize("role", APP_ROLES)
@@ -462,3 +469,42 @@ def test_a_runs_network_is_internal_and_the_host_has_no_address_on_it() -> None:
 def test_a_network_for_a_bad_run_id_is_refused(bad: str) -> None:
     with pytest.raises(ValueError, match="run_id"):
         network_config(bad)
+
+
+@pytest.mark.parametrize(
+    ("personas", "gib", "cpus"),
+    [(1, 1.25, 2), (6, 2.5, 2), (7, 2.75, 3), (12, 4, 3)],
+)
+def test_browsers_limits_for_one_six_seven_and_twelve_personas(
+    personas: int, gib: float, cpus: int
+) -> None:
+    limits = browsers_limits(personas)
+    assert limits.memory_bytes == int(gib * 1024**3)
+    assert limits.nano_cpus == cpus * 10**9
+    assert limits.pids == 1024
+
+
+@pytest.mark.parametrize("personas", [0, 33, -1])
+def test_browsers_limits_refuse_zero_and_thirty_three(personas: int) -> None:
+    with pytest.raises(ValueError, match="personas"):
+        browsers_limits(personas)
+
+
+@pytest.mark.parametrize("personas", [True, 2.0, "3"])
+def test_browsers_limits_refuse_what_is_not_a_whole_number(personas: Any) -> None:
+    with pytest.raises(ValueError, match="personas"):
+        browsers_limits(personas)
+
+
+def test_the_browsers_container_takes_its_limits_from_the_persona_count() -> None:
+    hc = host("browsers", personas=12)
+    assert (hc["Memory"], hc["MemorySwap"]) == (4 * 1024**3,) * 2
+    assert (hc["NanoCpus"], hc["PidsLimit"]) == (3 * 10**9, 1024)
+    assert host("browsers", personas=1)["Memory"] == 1280 * 1024**2
+
+
+def test_a_browsers_container_needs_a_persona_count_and_no_other_does() -> None:
+    with pytest.raises(ValueError, match="persona count"):
+        make("browsers", personas=None)
+    with pytest.raises(ValueError, match="only the browsers"):
+        make("app", personas=3)

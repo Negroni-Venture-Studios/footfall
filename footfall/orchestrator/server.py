@@ -1,0 +1,676 @@
+"""The orchestrator's Unix socket, where the command line starts, reads and cancels runs, and
+the service that serves it.
+
+Each connection carries one request and one reply, each a JSON object on one line, as on the
+runner's socket (`footfall.runner.server`). A request is at most 64 KiB and names an op and
+exactly that op's fields, each of the right type; anything else is refused before anything
+runs. The socket's mode is 0600, in a folder of mode 0700 when the orchestrator makes it, so
+only the orchestrator's own user can use it.
+
+    {"op": "start", "run_id": "r_...", "source": "...", "mode": "full", "personas": [...],
+     "brief": "default", "focus": null, "model": "...", "cost_ceiling_usd": 12}
+    {"op": "status", "run_id": "r_..."}
+    {"op": "results", "run_id": "r_..."}
+    {"op": "cancel", "run_id": "r_..."}
+    {"op": "runs"}
+
+    {"ok": true, "result": ...}
+    {"ok": false, "error": "..."}
+
+`start` takes a run whose folder the command line has already copied into its workspace,
+`workspaces / run_id`. The personas are checked against the shipped ones and the limit, the
+model and the cost ceiling as the command line checks them, and the manifest and the brief
+read from the workspace, all before the run's row exists. Then the run waits in the queue.
+"""
+
+import asyncio
+import contextlib
+import functools
+import json
+import logging
+import os
+import socket
+import stat
+import traceback
+from collections import Counter
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from dataclasses import dataclass
+from datetime import UTC, datetime, time, timedelta
+from decimal import Decimal
+from pathlib import Path
+from typing import Any, Final
+
+from asgiref.sync import sync_to_async
+from django.db import Error as DatabaseError
+from django.db import transaction
+from django.utils import timezone
+
+# Importing footfall.db configures Django, which the models need before they are imported.
+from footfall import db
+from footfall.manifest import ManifestError, load_brief, load_manifest
+from footfall.orchestrator.queue import Queue, QueueFull, recover, remove_workspace, sweep
+from footfall.orchestrator.records import end_persona_rows, results_of, when
+from footfall.orchestrator.run import (
+    CANCELLED,
+    FAILED_FIRST,
+    DatabaseOpenError,
+    Runner,
+    execute,
+    log_failure,
+)
+from footfall.orchestrator.settings import Limits, load_limits
+from footfall.personas import PersonaError, load_devices, load_personas, select
+from footfall.runs.models import RUN_ID_PATTERN, Charge, Run, RunPersona
+from footfall.spend import MOST_DOLLARS, DaySpend, is_cost_ceiling
+from footfall.tester.loop import Budget
+from footfall.tester.model import ModelSpecError, model_from_spec
+
+__all__ = [
+    "MAX_REQUEST",
+    "Orchestrator",
+    "Refused",
+    "day_spend",
+    "listening",
+    "run_service",
+    "serve",
+]
+
+LOG = logging.getLogger(__name__)
+
+MAX_REQUEST: Final = 64 * 1024
+MAX_CONNECTIONS: Final = 64
+RUNS_LISTED: Final = 50
+SWEEP_EVERY = 3600.0  # seconds between sweeps; read when used, so that a test can shorten it
+_READ_TIMEOUT: Final = 30.0
+_DISCARD_LIMIT: Final = 1024 * 1024
+_MAX_ERROR: Final = 4000
+_SOCKET_MODE: Final = 0o600
+_FOLDER_MODE: Final = 0o700
+
+
+def _is_run_id(value: object) -> bool:
+    return isinstance(value, str) and RUN_ID_PATTERN.fullmatch(value) is not None
+
+
+def _is_text(value: object) -> bool:
+    return isinstance(value, str)
+
+
+def _is_absolute_path(value: object) -> bool:
+    return isinstance(value, str) and "\0" not in value and Path(value).is_absolute()
+
+
+def _is_optional_text(value: object) -> bool:
+    return value is None or isinstance(value, str)
+
+
+def _is_mode(value: object) -> bool:
+    return value in (Run.Mode.FULL, Run.Mode.QUICK) and isinstance(value, str)
+
+
+def _is_persona_ids(value: object) -> bool:
+    return isinstance(value, list) and bool(value) and all(isinstance(i, str) for i in value)
+
+
+_RUN = (_is_run_id, "must be a run id, r_ and 26 of the letters a to z and digits 2 to 7")
+_TEXT = (_is_text, "must be a string")
+_ABSOLUTE = (_is_absolute_path, "must be the tested folder's absolute path")
+_OPTIONAL_TEXT = (_is_optional_text, "must be a string or null")
+_MODE = (_is_mode, "must be full or quick")
+_PERSONA_IDS = (_is_persona_ids, "must be a list of persona ids, at least one")
+_CEILING = (
+    is_cost_ceiling,
+    f"must be a number of dollars from 0.01 to {MOST_DOLLARS}, with at most two decimal places",
+)
+
+_OPS: Final[Mapping[str, Mapping[str, tuple[Callable[[object], bool], str]]]] = {
+    "start": {
+        "run_id": _RUN,
+        "source": _ABSOLUTE,
+        "mode": _MODE,
+        "personas": _PERSONA_IDS,
+        "brief": _TEXT,
+        "focus": _OPTIONAL_TEXT,
+        "model": _TEXT,
+        "cost_ceiling_usd": _CEILING,
+    },
+    "status": {"run_id": _RUN},
+    "results": {"run_id": _RUN},
+    "cancel": {"run_id": _RUN},
+    "runs": {},
+}
+
+
+class Refused(Exception):
+    """A request the orchestrator will not carry out. Its message says why."""
+
+
+def _show(value: object) -> str:
+    text = repr(value)
+    return text if len(text) <= 40 else f"{text[:37]}..."
+
+
+def _parse(line: bytes) -> tuple[str, dict[str, Any]]:
+    """Return a request's op and fields, or raise Refused saying what is wrong with it."""
+    try:
+        request = json.loads(line)
+    except (ValueError, RecursionError) as error:
+        raise Refused("request is not valid JSON") from error
+    if not isinstance(request, dict):
+        raise Refused("request must be a JSON object")
+    op = request.pop("op", None)
+    if not isinstance(op, str) or op not in _OPS:
+        raise Refused(f"unknown op: {_show(op)}")
+    fields = _OPS[op]
+    for name in request:
+        if name not in fields:
+            raise Refused(f"unexpected field: {name[:40]}")
+    for name, (check, rule) in fields.items():
+        if name not in request:
+            raise Refused(f"missing field: {name}")
+        if not check(request[name]):
+            raise Refused(f"{name} {rule}")
+    return op, request
+
+
+# ---------------------------------------------------------------- the operations
+
+
+type Execute = Callable[[str, asyncio.Event], Awaitable[None]]
+
+
+@dataclass(frozen=True)
+class _Checked:
+    """What `start` read while it checked a request: the app's name, the brief's, and each
+    persona's device, in the run's order."""
+
+    app_name: str
+    brief: str
+    devices: dict[str, str]
+
+
+class Orchestrator:
+    """The five operations, on the queue of runs and the run database.
+
+    `execute` runs one run, given its id and the event that cancels it; the service gives it
+    `footfall.orchestrator.run.execute` with the runner and the day's spend. Each run it has
+    started has its event until the run ends.
+    """
+
+    def __init__(self, limits: Limits, *, workspaces: Path, execute: Execute) -> None:
+        self._limits = limits
+        self._workspaces = workspaces
+        self._execute = execute
+        self._cancels: dict[str, asyncio.Event] = {}
+        self.queue = Queue(limits, self._start)
+
+    def running(self) -> list[str]:
+        """The runs that have an event to stop them, in the order it was made: those started
+        and not yet ended, and one asked to stop a moment before it starts."""
+        return list(self._cancels)
+
+    async def answer(self, op: str, fields: Mapping[str, Any]) -> object:
+        """Carry out one checked request and return its result. Raises Refused, or
+        Run.DoesNotExist for a run that is not there."""
+        match op:
+            case "start":
+                return await self.start(fields)
+            case "status":
+                return await self.status(fields["run_id"])
+            case "results":
+                return await sync_to_async(results_of)(fields["run_id"])
+            case "cancel":
+                return await self.cancel(fields["run_id"])
+            case _:
+                return await sync_to_async(_newest)()
+
+    async def start(self, fields: Mapping[str, Any]) -> dict[str, Any]:
+        """Make the run's row, and a row for each persona of a full run, and queue it. Every
+        check comes first; a queue that refuses the run leaves no row."""
+        run_id = fields["run_id"]
+        checked = await asyncio.to_thread(self._check, fields)
+        await sync_to_async(_make)(fields, checked)
+        quick = fields["mode"] == Run.Mode.QUICK
+        try:
+            place = self.queue.submit(run_id, 1 if quick else len(fields["personas"]))
+        except (QueueFull, ValueError) as refusal:
+            await sync_to_async(_unmake)(run_id)
+            # A cancel that came while the rows were made has nothing left to cancel.
+            self._cancels.pop(run_id, None)
+            raise Refused(str(refusal)) from None
+        LOG.info("run %s is queued at place %d", run_id, place)
+        return {"run_id": run_id, "place": place}
+
+    def _check(self, fields: Mapping[str, Any]) -> _Checked:
+        """Check what a request names, reading the shipped personas, the model's script when
+        it is fake, and the manifest and the brief in the run's workspace."""
+        ids: list[str] = fields["personas"]
+        most = self._limits.personas_per_run
+        if len(ids) > most:
+            raise Refused(f"a run may have at most {most} personas, not {len(ids)}")
+        twice = sorted(persona for persona, count in Counter(ids).items() if count > 1)
+        if twice:
+            raise Refused(f"{twice[0]} is named twice in personas")
+        model: str = fields["model"]
+        script = model.removeprefix("fake:")
+        if model.startswith("fake:") and script and not _is_absolute_path(script):
+            raise Refused(
+                "model's fake: script must be given as an absolute path, since the orchestrator "
+                "does not run in the command line's folder"
+            )
+        devices = load_devices()
+        try:
+            chosen = select(load_personas(devices), ids)
+            model_from_spec(model)
+        except (PersonaError, ModelSpecError) as error:
+            raise Refused(str(error)) from None
+        workspace = self._workspaces / fields["run_id"]
+        try:
+            info = workspace.lstat()
+        except FileNotFoundError:
+            raise Refused(
+                f"the workspace for {fields['run_id']} is missing; the command line copies the "
+                "folder there before it starts a run"
+            ) from None
+        if not stat.S_ISDIR(info.st_mode):
+            raise Refused(f"the workspace for {fields['run_id']} is not a folder")
+        try:
+            manifest = load_manifest(workspace)
+            brief = load_brief(workspace, manifest, fields["brief"])
+        except ManifestError as error:
+            raise Refused(str(error)) from None
+        return _Checked(
+            app_name=manifest.name,
+            brief=brief.name,
+            devices={persona.id: devices[persona.device].name for persona in chosen},
+        )
+
+    async def status(self, run_id: str) -> dict[str, Any]:
+        """The run's state and why, each persona's status and why, what it has spent, to the
+        cent, its place while it is queued, and whether its findings were merged."""
+        found = await sync_to_async(_status_of)(run_id)
+        if found["state"] == Run.State.QUEUED:
+            found["place"] = self.queue.place(run_id)
+        return found
+
+    async def cancel(self, run_id: str) -> dict[str, Any]:
+        """Take a queued run off the queue and mark it cancelled, or ask a started one to
+        stop, which `execute` records. A run that is over is left as it is. Returns the run's
+        state as it stands."""
+        if self.queue.cancel(run_id):
+            await sync_to_async(_cancel_queued)(run_id)
+            await asyncio.to_thread(remove_workspace, self._workspaces / run_id)
+            LOG.info("run %s was cancelled while it was queued", run_id)
+            return {"run_id": run_id, "state": Run.State.CANCELLED}
+        state = await sync_to_async(_state_of)(run_id)
+        if state not in Run.OVER:
+            # Started, or taken from the queue a moment ago and about to start, when the
+            # event set here is the one the run is given.
+            made = run_id not in self._cancels
+            self._cancels.setdefault(run_id, asyncio.Event()).set()
+            LOG.info("run %s was asked to stop", run_id)
+            if made:
+                # The state read may be older than the event: a run that started and ended in
+                # between has already forgotten its events, and none is left for this one.
+                try:
+                    state = await sync_to_async(_state_of)(run_id)
+                except Run.DoesNotExist:  # a refused start took its row away
+                    state = Run.State.QUEUED
+                    self._cancels.pop(run_id, None)
+                if state in Run.OVER:
+                    self._cancels.pop(run_id, None)
+        return {"run_id": run_id, "state": state}
+
+    async def _start(self, run_id: str) -> None:
+        """Run a run the queue has started. `execute` records its own failures; if it raises
+        anyway, the run is failed with the error's class alone, and the error raised again,
+        so that the queue frees its slots."""
+        cancelled = self._cancels.setdefault(run_id, asyncio.Event())
+        try:
+            await self._execute(run_id, cancelled)
+        except Exception as error:
+            log_failure(run_id, error)
+            await self._fail(run_id, type(error).__name__)
+            raise
+        finally:
+            self._cancels.pop(run_id, None)
+
+    async def _fail(self, run_id: str, why: str) -> None:
+        try:
+            await sync_to_async(_fail_row)(run_id, why)
+        except DatabaseError as error:
+            LOG.error("could not record that run %s failed (%s)", run_id, type(error).__name__)
+        await asyncio.to_thread(remove_workspace, self._workspaces / run_id)
+
+
+def _make(fields: Mapping[str, Any], checked: _Checked) -> None:
+    run_id = fields["run_id"]
+    with transaction.atomic():
+        if Run.objects.filter(id=run_id).exists():
+            raise Refused(f"run {run_id} already exists")
+        row = Run.objects.create(
+            id=run_id,
+            mode=fields["mode"],
+            app_name=checked.app_name,
+            source=fields["source"],
+            brief=checked.brief,
+            focus=fields["focus"],
+            model=fields["model"],
+            persona_ids=list(fields["personas"]),
+            cost_ceiling_usd=Decimal(str(fields["cost_ceiling_usd"])),
+        )
+        if row.mode == Run.Mode.FULL:
+            for persona, device in checked.devices.items():
+                RunPersona.objects.create(run=row, persona=persona, device=device)
+
+
+def _unmake(run_id: str) -> None:
+    Run.objects.filter(id=run_id).delete()  # its personas' rows with it
+
+
+def _status_of(run_id: str) -> dict[str, Any]:
+    with transaction.atomic():
+        run = Run.objects.get(id=run_id)
+        usd = Charge.objects.filter(run=run).values_list("usd", flat=True)
+        spent = sum(usd, Decimal(0))
+        personas = [
+            {"persona": persona.persona, "status": persona.status, "reason": persona.reason}
+            for persona in RunPersona.objects.filter(run=run).order_by("pk")
+        ]
+    return {
+        "run_id": run.id,
+        "state": run.state,
+        "reason": run.reason,
+        "mode": run.mode,
+        "place": None,
+        "merge_status": run.merge_status,
+        "cost_usd": float(spent.quantize(Decimal("0.01"))),
+        "personas": personas,
+    }
+
+
+def _state_of(run_id: str) -> str:
+    return Run.objects.only("state").get(id=run_id).state
+
+
+def _newest() -> list[dict[str, Any]]:
+    rows = Run.objects.order_by("-created_at", "-id")[:RUNS_LISTED]
+    return [
+        {
+            "id": run.id,
+            "state": run.state,
+            "mode": run.mode,
+            "app_name": run.app_name,
+            "created_at": when(run.created_at),
+            "finished_at": when(run.finished_at),
+        }
+        for run in rows
+    ]
+
+
+def _cancel_queued(run_id: str) -> None:
+    with transaction.atomic():
+        Run.objects.filter(id=run_id, state=Run.State.QUEUED).update(
+            state=Run.State.CANCELLED, reason=CANCELLED, finished_at=timezone.now()
+        )
+        end_persona_rows(run_id, CANCELLED)
+
+
+def _fail_row(run_id: str, why: str) -> None:
+    with transaction.atomic():
+        Run.objects.filter(id=run_id).exclude(state__in=Run.OVER).update(
+            state=Run.State.FAILED, reason=why, finished_at=timezone.now()
+        )
+        end_persona_rows(run_id, FAILED_FIRST)
+
+
+# ---------------------------------------------------------------- the socket
+
+
+def _failure(error: str) -> dict[str, Any]:
+    return {"ok": False, "error": error[:_MAX_ERROR]}
+
+
+def _log_unexpected(op: str, error: BaseException) -> None:
+    """Log an error no operation expected: its class and the frames it passed through, never
+    its message, which can quote what a run saved."""
+    LOG.error(
+        "the orchestrator failed unexpectedly during %s with %s\n%s",
+        op,
+        type(error).__name__,
+        "".join(traceback.format_tb(error.__traceback__)),
+    )
+
+
+async def _discard_line(reader: asyncio.StreamReader) -> None:
+    """Read and drop the rest of an over-long request, so that the client can read the reply."""
+    remaining = _DISCARD_LIMIT
+    with contextlib.suppress(TimeoutError, OSError):
+        async with asyncio.timeout(_READ_TIMEOUT):
+            while remaining > 0:
+                chunk = await reader.read(min(remaining, MAX_REQUEST))
+                if not chunk or b"\n" in chunk:
+                    return
+                remaining -= len(chunk)
+
+
+async def _reply(orchestrator: Orchestrator, reader: asyncio.StreamReader) -> dict[str, Any]:
+    try:
+        async with asyncio.timeout(_READ_TIMEOUT):
+            line = await reader.readuntil(b"\n")
+    except asyncio.LimitOverrunError:
+        await _discard_line(reader)
+        return _failure("request is larger than 64 KiB")
+    except asyncio.IncompleteReadError:
+        return _failure("request must end with a newline")
+    except TimeoutError:
+        return _failure("request did not arrive in time")
+    try:
+        op, fields = _parse(line)
+    except Refused as refused:
+        return _failure(str(refused))
+    try:
+        result = await orchestrator.answer(op, fields)
+    except Refused as refused:
+        return _failure(str(refused))
+    except Run.DoesNotExist:
+        return _failure(f"there is no run {fields['run_id']}")
+    except DatabaseError as error:
+        # The class alone: a database's message can quote the row.
+        LOG.error("the run database failed during %s (%s)", op, type(error).__name__)
+        return _failure(f"the run database failed ({type(error).__name__})")
+    except Exception as error:  # noqa: BLE001  # any kind, logged by class and frames
+        _log_unexpected(op, error)
+        return _failure("the orchestrator failed unexpectedly")
+    return {"ok": True, "result": result}
+
+
+async def _handle(
+    orchestrator: Orchestrator,
+    gate: asyncio.Semaphore,
+    handlers: set[asyncio.Task[Any]],
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+) -> None:
+    task = asyncio.current_task()
+    if task is not None:
+        handlers.add(task)
+    try:
+        async with gate:
+            reply = await _reply(orchestrator, reader)
+            writer.write(json.dumps(reply).encode() + b"\n")
+            await writer.drain()
+    except ConnectionError:
+        pass  # the client went away; there is nobody to tell
+    finally:
+        if task is not None:
+            handlers.discard(task)
+        writer.close()
+        with contextlib.suppress(OSError):
+            await writer.wait_closed()
+
+
+def _bind(path: Path) -> socket.socket:
+    """Bind a Unix socket at `path` with mode 0600, replacing a stale socket but nothing else,
+    in a folder of mode 0700 when the folder has to be made."""
+    with contextlib.suppress(FileExistsError):
+        path.parent.mkdir(mode=_FOLDER_MODE)  # private from the moment it exists
+    with contextlib.suppress(FileNotFoundError):
+        if not stat.S_ISSOCK(path.lstat().st_mode):
+            raise FileExistsError(f"{path} exists and is not a socket")
+        path.unlink()  # left by an orchestrator that did not shut down cleanly
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        # The mask sets the socket's mode from the moment it exists, with no window in between.
+        previous = os.umask(0o777 & ~_SOCKET_MODE)
+        try:
+            sock.bind(str(path))
+        finally:
+            os.umask(previous)
+        path.chmod(_SOCKET_MODE)
+    except BaseException:
+        sock.close()
+        raise
+    return sock
+
+
+@contextlib.asynccontextmanager
+async def listening(orchestrator: Orchestrator, socket_path: Path) -> AsyncIterator[asyncio.Server]:
+    """Answer requests on `socket_path` while the context lasts. On the way out it stops
+    accepting, ends the requests still being answered, and removes its socket."""
+    sock = _bind(socket_path)
+    inode = socket_path.lstat().st_ino
+    gate = asyncio.Semaphore(MAX_CONNECTIONS)
+    handlers: set[asyncio.Task[Any]] = set()
+    try:
+        server = await asyncio.start_unix_server(
+            functools.partial(_handle, orchestrator, gate, handlers), sock=sock, limit=MAX_REQUEST
+        )
+        try:
+            yield server
+        finally:
+            server.close()
+            for handler in list(handlers):
+                handler.cancel()
+            await asyncio.gather(*handlers, return_exceptions=True)
+            await server.wait_closed()
+    finally:
+        sock.close()
+        with contextlib.suppress(FileNotFoundError):
+            if socket_path.lstat().st_ino == inode:
+                socket_path.unlink()
+
+
+async def serve(orchestrator: Orchestrator, socket_path: Path) -> None:
+    """Answer requests on `socket_path` until cancelled."""
+    async with listening(orchestrator, socket_path):
+        await asyncio.Event().wait()
+
+
+# ---------------------------------------------------------------- the service
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _spent_on(now: datetime) -> float:
+    start = datetime.combine(now.astimezone(UTC).date(), time.min, tzinfo=UTC)
+    charges = Charge.objects.filter(at__gte=start, at__lt=start + timedelta(days=1))
+    return float(sum(charges.values_list("usd", flat=True), Decimal(0)))
+
+
+async def day_spend(ceiling_usd: float, *, clock: Callable[[], datetime] = _now) -> DaySpend:
+    """The service's spend for the day, starting from what the run database's charges of the
+    clock's UTC date add up to."""
+    now = clock()
+    spent = await sync_to_async(_spent_on)(now)
+    return DaySpend(ceiling_usd, spent, clock=clock)
+
+
+async def _sweep_once(limits: Limits, results: Path) -> None:
+    """Sweep the old runs. A database that fails is logged by its error's class, and the
+    next sweep tries again."""
+    try:
+        deleted = await sweep(limits.retention_days, results, timezone.now())
+    except DatabaseError as error:
+        LOG.warning("the sweep failed (%s); the next one tries again", type(error).__name__)
+        return
+    if deleted:
+        LOG.info("the sweep deleted %d old runs", deleted)
+
+
+async def _sweep_hourly(limits: Limits, results: Path) -> None:
+    """Sweep once an hour, for as long as the service runs. A sweep that fails for any reason
+    is logged by its class and frames, never its message, and tried again next hour: it must
+    not stop the service and the runs under way."""
+    while True:
+        await asyncio.sleep(SWEEP_EVERY)
+        try:
+            await _sweep_once(limits, results)
+        except Exception as error:  # noqa: BLE001  # any kind, logged by class and frames
+            LOG.warning(
+                "the sweep failed (%s); the next one tries again\n%s",
+                type(error).__name__,
+                "".join(traceback.format_tb(error.__traceback__)),
+            )
+
+
+async def run_service(
+    *,
+    socket_path: Path,
+    database: Path,
+    environ: Mapping[str, str],
+    runner: Runner,
+    results: Path,
+    workspaces: Path,
+    proxy_container: str,
+    execute: Callable[..., Awaitable[None]] = execute,
+    budget: Budget | None = None,
+    clock: Callable[[], datetime] = _now,
+) -> None:
+    """Serve runs until cancelled.
+
+    In order: open the run database, read the limits, start the day's spend from today's
+    charges, fail the runs a restart left in progress, queue the queued ones again and delete
+    every other workspace, sweep the old runs, then answer on `socket_path`, start runs as
+    the queue allows, and sweep once an hour. Raises DatabaseOpenError when the database
+    cannot be opened, and LimitsError for a limit it cannot use. Cancelled, it stops
+    accepting, fails the runs under way, each of which stops its containers as it ends, and
+    removes its socket.
+    """
+    try:
+        await sync_to_async(db.setup)(database)
+    except DatabaseError as error:
+        raise DatabaseOpenError("the run database could not be opened") from error
+    limits = load_limits(environ)
+    day = await day_spend(limits.day_ceiling_usd, clock=clock)
+
+    async def go(run_id: str, cancelled: asyncio.Event) -> None:
+        await execute(
+            run_id,
+            runner=runner,
+            day=day,
+            cancelled=cancelled,
+            results=results,
+            workspaces=workspaces,
+            budget=budget or Budget(),
+            proxy_container=proxy_container,
+        )
+
+    orchestrator = Orchestrator(limits, workspaces=workspaces, execute=go)
+    await recover(orchestrator.queue, runner, workspaces)
+    await _sweep_once(limits, results)
+    async with listening(orchestrator, socket_path) as server:
+        LOG.info("the orchestrator is serving %s", socket_path)
+        background = [
+            asyncio.create_task(orchestrator.queue.serve()),
+            asyncio.create_task(_sweep_hourly(limits, results)),
+        ]
+        try:
+            await asyncio.gather(*background)
+        finally:
+            server.close()  # no new requests, then no more runs
+            for task in background:
+                task.cancel()
+            await asyncio.gather(*background, return_exceptions=True)

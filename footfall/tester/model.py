@@ -50,6 +50,7 @@ __all__ = [
     "ScriptError",
     "make_client",
     "model_from_spec",
+    "usage_from",
 ]
 
 DEFAULT_MODEL: Final = "claude-sonnet-5-5"
@@ -168,7 +169,7 @@ class AnthropicModel:
             betas=list(BETAS),
         )
         geo = response.usage.inference_geo
-        usage = _usage(response.usage, geo)
+        usage = usage_from(response.usage, geo)
         return ModelTurn(
             content=[block.to_dict() for block in response.content],
             stop_reason=response.stop_reason or "",
@@ -203,7 +204,7 @@ class AnthropicModel:
         )
         charges: list[tuple[str, Usage]] = []
         for entry in iterations:
-            used = _usage(entry, geo)
+            used = usage_from(entry, geo)
             model = getattr(entry, "model", None)
             if not model:
                 model = _dearer(self.model, answered, used) if fell_back else self.model
@@ -230,7 +231,7 @@ def _count(source: object, name: str) -> int:
     return value if isinstance(value, int) else 0
 
 
-def _usage(source: object, geo: str | None) -> Usage:
+def usage_from(source: object, geo: str | None) -> Usage:
     """The token counts of a response's usage or of one attempt; a count left out is 0.
 
     `cache_creation_input_tokens` is the total of the five-minute and one-hour cache writes

@@ -60,6 +60,7 @@ __all__ = [
     "MAX_INPUT_JSON",
     "MAX_PATH_LENGTH",
     "MAX_TYPE_LENGTH",
+    "QUIET",
     "TOOLS",
     "UNSTEADY",
     "Executor",
@@ -67,6 +68,7 @@ __all__ = [
     "ToolOutcome",
     "screenshot_id",
     "validate_path",
+    "wait_for_stillness",
 ]
 
 MAX_TYPE_LENGTH: Final = 500
@@ -518,17 +520,17 @@ class Redactor:
     that a secret split by one is still found. Where a secret has whitespace, any run of
     whitespace in the text matches it, so that a password is found whether the text keeps
     its spaces, tabs and new lines or has them changed, as making a field one line changes
-    them. Otherwise the match is exact: a secret in another case, or with other characters
-    between its own, is not found. Secrets are tried longest first, so that one holding
-    another is replaced whole. A secret made only of characters that show nothing, or of
-    whitespace, would match nothing sensible, and goes.
+    them. The match ignores case, because a page can change a secret's case, as a URL's host
+    does. A secret with other characters between its own is not found. Secrets are tried
+    longest first, so that one holding another is replaced whole. A secret made only of
+    characters that show nothing, or of whitespace, would match nothing sensible, and goes.
     """
 
     def __init__(self, secrets: Iterable[str] = ()) -> None:
         visible = {strip_invisible(secret) for secret in secrets}
         self.secrets = tuple(sorted((x for x in visible if x.strip()), key=len, reverse=True))
         self._patterns = tuple(
-            re.compile(r"\s+".join(re.escape(part) for part in secret.split()))
+            re.compile(r"\s+".join(re.escape(part) for part in secret.split()), re.IGNORECASE)
             for secret in self.secrets
         )
 
@@ -549,6 +551,18 @@ class Redactor:
         if single_line:
             text = self(clean_text(text, _UNCAPPED, single_line=True))
         return cut_text(text, cap)
+
+
+# ------------------------------------------------------------------ waiting for the page
+
+
+async def wait_for_stillness(page: Page) -> None:
+    """Wait until nothing on `page` has moved for `STILL_FRAMES` frames in a row, for at most
+    `STILL_WAIT` seconds. A page that cannot answer ends the wait."""
+    # The page's own script times the wait; this bound is for a page that never answers.
+    with contextlib.suppress(PlaywrightError, TimeoutError):
+        async with asyncio.timeout(STILL_WAIT + 1):
+            await page.evaluate(STILL_JS, STILL_WAIT * 1000)
 
 
 # ------------------------------------------------------------------ the executor
@@ -1009,7 +1023,7 @@ class Executor:
         await self._wait_for_navigation()
         with contextlib.suppress(PlaywrightError):
             await self._page.wait_for_load_state("domcontentloaded", timeout=LOAD_WAIT_MS)
-        await self._wait_for_stillness()
+        await wait_for_stillness(self._page)
         await asyncio.sleep(QUIET)
 
     async def _wait_for_navigation(self) -> None:
@@ -1017,12 +1031,6 @@ class Executor:
         deadline = loop.time() + NAVIGATION_WAIT
         while self._requested > self._landed and loop.time() < deadline:
             await asyncio.sleep(POLL)
-
-    async def _wait_for_stillness(self) -> None:
-        # The page's own script times the wait; this bound is for a page that never answers.
-        with contextlib.suppress(PlaywrightError, TimeoutError):
-            async with asyncio.timeout(STILL_WAIT + 1):
-                await self._page.evaluate(STILL_JS, STILL_WAIT * 1000)
 
     async def _where(self) -> object:
         """Where the page is, as `WHERE_JS` says, or None if it cannot say."""

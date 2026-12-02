@@ -15,7 +15,7 @@ from urllib.parse import quote, urlencode
 
 import pytest
 
-from footfall.local import new_run_id
+from footfall.orchestrator.run import new_run_id
 from footfall.runner.engine import DEFAULT_SOCKET, DockerEngine
 from footfall.runner.spec import container_config, network_config
 

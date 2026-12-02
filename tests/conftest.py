@@ -3,21 +3,33 @@
 import ipaddress
 import os
 import socket
+import tempfile
 from collections.abc import AsyncIterator, Callable, Iterator
+from pathlib import Path
 from typing import Any
 
 import pytest
-from playwright.async_api import Browser, async_playwright
+from asgiref.sync import sync_to_async
+from playwright.async_api import Browser, ProxySettings, async_playwright
 
-from tests.app_server import AppServer
-from tests.fake_api import Api
+# Before footfall.db is imported: the run database's settings read this when they load, and no
+# test may be left to reach the default under /var/lib, where a real database may be.
+UNUSED_DATABASE = Path(tempfile.gettempdir()) / "footfall-tests-unused.sqlite3"
+os.environ["FOOTFALL_DATABASE"] = str(UNUSED_DATABASE)
+
+from django.db import connections  # noqa: E402
+
+from footfall import db  # noqa: E402
+from tests.app_server import AppServer  # noqa: E402
+from tests.fake_api import Api  # noqa: E402
 
 LOOPBACK = {"127.0.0.1", "::1"}
 # The names a test may look up, which the system answers from its hosts file.
 LOOPBACK_NAMES = {"", "localhost"}
-# Host names the browser tests use for "somewhere else". The browser resolves them to the
-# second server, and every other name to nothing, so a browser test reaches no network
-# even when the code under test lets a request through.
+# Host names the browser tests use for "somewhere else". Chromium resolves them to the
+# second server and every other name to nothing. WebKit sends every host but this machine to
+# the second server as its proxy. Either way a browser test reaches no network even when the
+# code under test lets a request through.
 OTHER_HOSTS = ("evil.test", "assets.test")
 
 
@@ -107,18 +119,35 @@ def other_server() -> Iterator[AppServer]:
 
 
 @pytest.fixture
-async def loopback_browser(other_server: AppServer) -> AsyncIterator[Browser]:
-    """A local Chromium whose name lookups never leave this machine.
+async def loopback_browser(
+    request: pytest.FixtureRequest, other_server: AppServer
+) -> AsyncIterator[Browser]:
+    """A local browser whose requests never leave this machine: Chromium, or WebKit for a
+    test that passes this fixture "webkit" with `indirect=True`.
 
-    The names in OTHER_HOSTS go to `other_server`, 127.0.0.1 and localhost stay as they
-    are, and every other name fails to resolve.
+    Chromium sends the names in OTHER_HOSTS to `other_server` and fails to resolve every
+    other name. WebKit has no such rules. It takes `other_server` as its proxy for every host
+    instead. Both reach 127.0.0.1 and localhost directly. WebKit also reaches ::1 directly.
+    Chromium's rules refuse it.
     """
+    engine = getattr(request, "param", "chromium")
+    if engine not in ("chromium", "webkit"):
+        raise ValueError(f"no such browser engine: {engine!r}")
     rules = [f"MAP {host} 127.0.0.1:{other_server.port}" for host in OTHER_HOSTS]
     rules += ["MAP * ~NOTFOUND", "EXCLUDE 127.0.0.1", "EXCLUDE localhost"]
     async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch(
-            args=[f"--host-resolver-rules={', '.join(rules)}"]
-        )
+        if engine == "webkit":
+            proxy: ProxySettings = {
+                "server": f"http://127.0.0.1:{other_server.port}",
+                # WebKit on macOS reads [::1]. On Linux Playwright passes each entry to WebKit
+                # as an ignored host, which writes the address without brackets.
+                "bypass": "127.0.0.1,localhost,[::1],::1",
+            }
+            browser = await playwright.webkit.launch(proxy=proxy)
+        else:
+            browser = await playwright.chromium.launch(
+                args=[f"--host-resolver-rules={', '.join(rules)}"]
+            )
         try:
             yield browser
         finally:
@@ -135,43 +164,6 @@ async def api() -> AsyncIterator[Api]:
         await fake.close()
 
 
-class MaskOutput:
-    """Stands in for a GitHub Actions job's output: a pipe that `footfall.actions` writes its
-    mask commands to, as it writes them to the pipe a job gives a step."""
-
-    def __init__(self) -> None:
-        self.reader, self.writer = os.pipe()
-        os.set_blocking(self.reader, False)
-
-    def read(self) -> str:
-        data = b""
-        while True:
-            try:
-                chunk = os.read(self.reader, 65536)
-            except BlockingIOError:
-                break
-            if not chunk:
-                break
-            data += chunk
-        return data.decode()
-
-    def close(self) -> None:
-        os.close(self.reader)
-        os.close(self.writer)
-
-
-@pytest.fixture
-def mask_output(monkeypatch: pytest.MonkeyPatch) -> Iterator[MaskOutput]:
-    """Mask commands go to a pipe of the test's own, as in a job, and GITHUB_ACTIONS is set."""
-    output = MaskOutput()
-    monkeypatch.setenv("GITHUB_ACTIONS", "true")
-    monkeypatch.setattr("footfall.actions._STREAMS", (output.writer,))
-    try:
-        yield output
-    finally:
-        output.close()
-
-
 @pytest.fixture
 def no_umask() -> Iterator[None]:
     """A umask of 0 for the test, so that a file's mode is the one Footfall asked for."""
@@ -180,3 +172,32 @@ def no_umask() -> Iterator[None]:
         yield
     finally:
         os.umask(old)
+
+
+@pytest.fixture
+def database(tmp_path: Path) -> Iterator[Path]:
+    """A fresh, migrated run database in a file of the test's own, closed afterwards."""
+    file = tmp_path / "footfall.sqlite3"
+    db.setup(file)
+    try:
+        yield file
+    finally:
+        connections.close_all()
+        # A stray ORM call after this test must not reconnect to this test's file.
+        connections["default"].settings_dict["NAME"] = str(UNUSED_DATABASE)
+
+
+@pytest.fixture
+async def async_database(database: Path) -> AsyncIterator[Path]:
+    """`database`, for a test that uses the async ORM.
+
+    The async ORM runs every query in one long-lived thread of asgiref's, which keeps its
+    connection to whichever database file it first opened. A test that does not close it
+    would read an earlier test's file. So that connection is closed before the test, which
+    opens the test's own file, and after it.
+    """
+    await sync_to_async(connections.close_all)()
+    try:
+        yield database
+    finally:
+        await sync_to_async(connections.close_all)()

@@ -17,9 +17,9 @@ from typing import Any, Final
 
 import pytest
 
-from footfall.local import new_run_id
+from footfall.orchestrator.run import new_run_id
 from footfall.runner.engine import DockerEngine
-from footfall.runner.spec import LIMITS
+from footfall.runner.spec import LIMITS, browsers_limits
 
 pytestmark = pytest.mark.isolation
 
@@ -47,7 +47,7 @@ async def main(op, run_id):
         if op == "start":
             return {"address": await client.start_app(run_id, "anna", "sleep 300", 8000, [])}
         if op == "browsers":
-            await client.start_browsers(run_id, [])  # its endpoint holds a secret: never shown
+            await client.start_browsers(run_id, [], 1)  # its endpoint holds a secret: never shown
             return {"ok": True}
         if op == "echo":
             start = "python3 probes/probe.py echo 8053"
@@ -361,7 +361,7 @@ def test_the_daemon_holds_what_the_spec_gives_containers_the_runner_started(
         ):
             inspected = _inspect(engine, f"/containers/{name}/json")
             host = inspected["HostConfig"]
-            limits = LIMITS[role]  # type: ignore[index]
+            limits = browsers_limits(1) if role == "browsers" else LIMITS[role]  # type: ignore[index]
             held[role] = {
                 key: host.get(key)
                 for key in (

@@ -19,7 +19,6 @@ import pytest
 from footfall.runner.client import RunnerClient
 from footfall.runner.server import MAX_REQUEST, serve
 from footfall.runner.service import DISK_REASON, RunnerError
-from tests.conftest import MaskOutput
 from tests.runner_fakes import Harness, make_harness
 
 RUN = "r_abcdefghijklmnopqrstuvwxyz"
@@ -75,7 +74,8 @@ async def exchange(path: Path, data: bytes) -> dict[str, Any]:
     return reply
 
 
-async def test_round_trip_prepare(live: Live, mask_output: MaskOutput) -> None:
+async def test_round_trip_prepare(live: Live, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")  # as in a job, where nothing is masked
     h, client = live.harness, live.client
     workspace = h.workspace()
     runtime = await client.prepare(
@@ -97,12 +97,10 @@ async def test_round_trip_prepare(live: Live, mask_output: MaskOutput) -> None:
 
     address = await client.start_app(RUN, "anna", "python3 serve.py", 8000, ["api.example.com"])
     assert address == f"{h.engine.ips[f'footfall-{RUN}-app-anna']}:8000"
-    endpoint = await client.start_browsers(RUN, ["fonts.gstatic.com"])
+    endpoint = await client.start_browsers(RUN, ["fonts.gstatic.com"], 3)
     browsers = h.engine.configs[f"footfall-{RUN}-browsers-browsers"]
     address = h.engine.ips[f"footfall-{RUN}-browsers-browsers"]
     assert endpoint == f"ws://{address}:3000{browsers['Cmd'][-1]}"
-    # The orchestrator's output is what a GitHub Actions job reads, so it masks the path there.
-    assert f"\n::add-mask::{browsers['Cmd'][-1].lstrip('/')}\n" in mask_output.read()
     assert len(browsers["Cmd"][-1]) == 33
     assert browsers["Cmd"][:2] == ["node", "/opt/footfall/gate.js"]
     h.engine.output["app"] = "listening on 8000\n"
@@ -176,6 +174,10 @@ async def test_unknown_op_refused(live: Live) -> None:
             "assets must be a list of strings",
         ),
         (b'{"op": "status", "run_id": "r_abcdefghijklmnopqrstuvwxyz"', "request must end"),
+        (
+            b'{"op": "start_browsers", "run_id": "r_abcdefghijklmnopqrstuvwxyz", "assets": []}\n',
+            "missing field: personas",
+        ),
     ],
 )
 async def test_malformed_request_refused(live: Live, data: bytes, error: str) -> None:
@@ -190,6 +192,17 @@ async def test_malformed_request_refused(live: Live, data: bytes, error: str) ->
         reply = await exchange(live.socket, data)
     assert reply["ok"] is False
     assert reply["error"].startswith(error)
+    assert live.harness.engine.calls == []
+
+
+@pytest.mark.parametrize("personas", ["3", True, 2.0, None, 0, 33, -1, [3]])
+async def test_start_browsers_refuses_a_persona_count_that_is_not_a_whole_number(
+    live: Live, personas: Any
+) -> None:
+    request = {"op": "start_browsers", "run_id": RUN, "assets": [], "personas": personas}
+    reply = await exchange(live.socket, json.dumps(request).encode() + b"\n")
+    assert reply["ok"] is False
+    assert reply["error"].startswith("personas must be a whole number from 1 to 32")
     assert live.harness.engine.calls == []
 
 

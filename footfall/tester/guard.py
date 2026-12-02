@@ -152,7 +152,8 @@ async def _quietly(action: Awaitable[object], what: str) -> None:
     try:
         await action
     except PlaywrightError as error:
-        LOG.debug("could not %s: %s", what, error)
+        # The class alone, here and below: the message can quote what the page chose.
+        LOG.debug("could not %s: %s", what, type(error).__name__)
 
 
 class Guard:
@@ -219,7 +220,7 @@ class Guard:
             else:
                 self._distinct += 1
         if key not in self._events:
-            LOG.info("guard: %s", _loggable(*key))
+            LOG.info("guard: %s", self._redact(_loggable(*key)))
         self._events[key] = self._events.get(key, 0) + 1
 
     def drain(self) -> list[GuardEvent]:
@@ -227,7 +228,7 @@ class Guard:
         events = [GuardEvent(kind, detail, count) for (kind, detail), count in self._events.items()]
         for event in events:
             if event.count > 1:
-                what = _loggable(event.kind, event.detail)
+                what = self._redact(_loggable(event.kind, event.detail))
                 LOG.info("guard: %s, %d times in all", what, event.count)
         self._events = {}
         self._distinct = 0
@@ -258,7 +259,7 @@ class Guard:
         try:
             permitted = self._permitted(request)
         except PlaywrightError as error:
-            LOG.debug("could not check a request, so it is refused: %s", error)
+            LOG.debug("could not check a request, so it is refused: %s", type(error).__name__)
             permitted = False
         if permitted:
             await _quietly(route.fallback(), "let a request through")
@@ -287,7 +288,7 @@ class Guard:
             try:
                 socket.connect_to_server()
             except PlaywrightError as error:
-                LOG.debug("could not connect a WebSocket: %s", error)
+                LOG.debug("could not connect a WebSocket: %s", type(error).__name__)
             return
         self.record("blocked_request", f"blocked a WebSocket to {_where(socket.url)}")
         await _quietly(socket.close(code=_CLOSE_POLICY), "close a WebSocket")
@@ -371,5 +372,6 @@ def _in_main_frame(request: Request) -> bool:
 
 
 def _loggable(kind: Kind, detail: str) -> str:
-    # The host of a blocked request is worth a log line; page text from a dialog is not.
+    # The host of a blocked request is worth a log line, and the caller redacts it. Page text
+    # from a dialog is not.
     return detail if kind == "blocked_request" else kind

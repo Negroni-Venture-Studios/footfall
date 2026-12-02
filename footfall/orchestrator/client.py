@@ -1,0 +1,677 @@
+"""The command line's side of the orchestrator's socket.
+
+`OrchestratorClient` sends one request per connection and awaits its reply, as the runner's
+client does. Every failure is raised as OrchestratorError: OrchestratorUnreachable when
+nothing answers on the socket, and OrchestratorRefused, with the orchestrator's own message,
+when it refused the request.
+
+The rest is what `footfall run` and `footfall test` do around a request. The command line
+checks the folder as phase 1 did, resolves the personas, makes the run's id, copies the
+folder into the run's workspace, and only then asks the orchestrator to start the run. A
+refusal deletes the copy. While it waits for the run to end, an interruption asks the
+orchestrator to cancel it.
+"""
+
+import asyncio
+import contextlib
+import functools
+import json
+import logging
+import math
+import shutil
+import sys
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Final, TextIO
+
+from footfall.manifest import load_brief, load_manifest, require_listed
+from footfall.orchestrator.export import (
+    export_run,
+    format_table,
+    prepare_results,
+    reports_from,
+)
+from footfall.orchestrator.run import APP_OUTPUT
+from footfall.personas import Persona, load_devices, load_personas, select
+from footfall.runs.models import Run, new_run_id
+from footfall.spend import is_amount
+from footfall.tester.model import model_from_spec
+from footfall.tester.report import PersonaReport
+from footfall.workspace import (
+    Listing,
+    LocalRunError,
+    copy_folder,
+    list_files,
+    name_untracked,
+    refuse_a_link_into,
+    shown,
+    worktree_top,
+)
+
+__all__ = [
+    "OVER",
+    "OrchestratorClient",
+    "OrchestratorError",
+    "OrchestratorRefused",
+    "OrchestratorUnreachable",
+    "PersonaStatus",
+    "RunLine",
+    "RunStatus",
+    "Started",
+    "checks_line",
+    "export_results",
+    "failure_of",
+    "results_table",
+    "results_text",
+    "submit_folder",
+    "table_of",
+    "wait_for",
+]
+
+LOG = logging.getLogger(__name__)
+
+# A run's results are its largest reply: every finding of up to 32 personas, each field cut to
+# its cap, which JSON's escapes can make several times longer.
+_REPLY_LIMIT: Final = 64 * 1024 * 1024
+_GARBLED: Final = "the orchestrator sent a reply this client does not understand"
+OVER: Final = frozenset(Run.OVER)
+POLL_SECONDS = 2.0  # between two looks at a run being waited for; read when used
+RETRY_SECONDS = 1.0  # between two cancels of a run the orchestrator did not know; read when used
+CANCEL_TIMEOUT = 10.0  # the most an interrupted command waits for its run to be cancelled
+
+
+class OrchestratorError(Exception):
+    """A request the orchestrator refused or did not answer."""
+
+
+class OrchestratorUnreachable(OrchestratorError):
+    """Nothing answers on the orchestrator's socket."""
+
+
+class OrchestratorRefused(OrchestratorError):
+    """The orchestrator refused the request; the message is its own."""
+
+
+@dataclass(frozen=True)
+class Started:
+    run_id: str
+    place: int
+
+
+@dataclass(frozen=True)
+class PersonaStatus:
+    persona: str
+    status: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class RunStatus:
+    run_id: str
+    state: str
+    reason: str
+    mode: str
+    place: int | None
+    merge_status: str
+    cost_usd: float
+    personas: list[PersonaStatus]
+
+
+@dataclass(frozen=True)
+class RunLine:
+    run_id: str
+    state: str
+    mode: str
+    app_name: str
+    created_at: str
+    finished_at: str | None
+
+
+def _object(value: object) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise OrchestratorError(_GARBLED)
+    return value
+
+
+def _list(value: object) -> list[Any]:
+    if not isinstance(value, list):
+        raise OrchestratorError(_GARBLED)
+    return value
+
+
+def _text(data: Mapping[str, Any], name: str) -> str:
+    value = data.get(name)
+    if not isinstance(value, str):
+        raise OrchestratorError(_GARBLED)
+    return value
+
+
+def _optional_text(data: Mapping[str, Any], name: str) -> str | None:
+    value = data.get(name)
+    return None if value is None else _text(data, name)
+
+
+def _whole(data: Mapping[str, Any], name: str) -> int:
+    value = data.get(name)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise OrchestratorError(_GARBLED)
+    return value
+
+
+def _number(data: Mapping[str, Any], name: str) -> float:
+    value = data.get(name)
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise OrchestratorError(_GARBLED)
+    return float(value)
+
+
+def _decode(line: bytes) -> object:
+    try:
+        reply = json.loads(line)
+    except (ValueError, RecursionError) as error:
+        raise OrchestratorError(_GARBLED) from error
+    if not isinstance(reply, dict) or not isinstance(reply.get("ok"), bool):
+        raise OrchestratorError(_GARBLED)
+    if not reply["ok"]:
+        message = reply.get("error")
+        raise OrchestratorRefused(message if isinstance(message, str) else _GARBLED)
+    return reply.get("result")
+
+
+class OrchestratorClient:
+    """Asks the orchestrator, over its Unix socket, to start, report on and cancel runs."""
+
+    def __init__(self, socket_path: Path) -> None:
+        self.socket_path = socket_path
+
+    async def _call(self, op: str, **fields: Any) -> object:
+        path = self.socket_path
+        try:
+            reader, writer = await asyncio.open_unix_connection(str(path), limit=_REPLY_LIMIT)
+        except (FileNotFoundError, ConnectionRefusedError) as error:
+            raise OrchestratorUnreachable(
+                f"the orchestrator is not running: nothing answers at {path}"
+            ) from error
+        except OSError as error:
+            why = error.strerror or type(error).__name__
+            raise OrchestratorUnreachable(
+                f"cannot reach the orchestrator at {path} ({why})"
+            ) from error
+        try:
+            writer.write(json.dumps({"op": op, **fields}).encode() + b"\n")
+            await writer.drain()
+            line = await reader.readuntil(b"\n")
+        except (OSError, asyncio.IncompleteReadError, asyncio.LimitOverrunError) as error:
+            raise OrchestratorError(
+                "the orchestrator closed the connection without a reply"
+            ) from error
+        finally:
+            writer.close()
+            with contextlib.suppress(OSError):
+                await writer.wait_closed()
+        return _decode(line)
+
+    async def start(
+        self,
+        *,
+        run_id: str,
+        source: str,
+        mode: str,
+        personas: Sequence[str],
+        brief: str,
+        focus: str | None,
+        model: str,
+        cost_ceiling_usd: float,
+    ) -> Started:
+        """Ask for the run whose folder is already in its workspace, and return its place."""
+        result = _object(
+            await self._call(
+                "start",
+                run_id=run_id,
+                source=source,
+                mode=mode,
+                personas=list(personas),
+                brief=brief,
+                focus=focus,
+                model=model,
+                cost_ceiling_usd=cost_ceiling_usd,
+            )
+        )
+        return Started(_text(result, "run_id"), _whole(result, "place"))
+
+    async def status(self, run_id: str) -> RunStatus:
+        result = _object(await self._call("status", run_id=run_id))
+        place = result.get("place")
+        return RunStatus(
+            run_id=_text(result, "run_id"),
+            state=_text(result, "state"),
+            reason=_text(result, "reason"),
+            mode=_text(result, "mode"),
+            place=None if place is None else _whole(result, "place"),
+            merge_status=_text(result, "merge_status"),
+            cost_usd=_number(result, "cost_usd"),
+            personas=[
+                PersonaStatus(_text(p, "persona"), _text(p, "status"), _text(p, "reason"))
+                for p in map(_object, _list(result.get("personas")))
+            ],
+        )
+
+    async def results(self, run_id: str) -> dict[str, Any]:
+        """The run's results, as `footfall.orchestrator.records.results_of` gives them."""
+        return _object(await self._call("results", run_id=run_id))
+
+    async def cancel(self, run_id: str) -> str:
+        """Cancel the run, and return its state as it stands."""
+        return _text(_object(await self._call("cancel", run_id=run_id)), "state")
+
+    async def runs(self) -> list[RunLine]:
+        """The newest runs, newest first."""
+        return [
+            RunLine(
+                run_id=_text(line, "id"),
+                state=_text(line, "state"),
+                mode=_text(line, "mode"),
+                app_name=_text(line, "app_name"),
+                created_at=_text(line, "created_at"),
+                finished_at=_optional_text(line, "finished_at"),
+            )
+            for line in map(_object, _list(await self._call("runs")))
+        ]
+
+
+# ---------------------------------------------------------------- around a request
+
+
+@dataclass(frozen=True)
+class _Prepared:
+    """A folder checked for a run: its personas, its brief's name, and the files git lists
+    to copy, or None to copy every file."""
+
+    folder: Path
+    personas: list[Persona]
+    brief: str
+    model: str
+    listing: Listing | None
+
+
+async def _prepare(
+    folder: Path,
+    *,
+    persona_ids: Sequence[str],
+    brief_name: str,
+    model_spec: str,
+    all_files: bool,
+    untracked: bool,
+) -> _Prepared:
+    """Check the folder as phase 1 did, before anything is copied: no link into a checkout on
+    the way there, the manifest and the brief, the personas, `--personas` or else the
+    manifest's, the model, and, unless every file is copied, what git lists."""
+    refuse_a_link_into(folder)
+    manifest = load_manifest(folder)
+    brief = load_brief(folder, manifest, brief_name)
+    personas = select(
+        load_personas(load_devices()), list(persona_ids) or list(manifest.test.personas)
+    )
+    # A fake script's path is made absolute here, once, so that the orchestrator, which runs
+    # in another folder, opens the file this command checked.
+    if model_spec.startswith("fake:") and model_spec != "fake:":
+        model_spec = "fake:" + str(Path(model_spec.removeprefix("fake:")).absolute())
+    model_from_spec(model_spec)  # a spec that names nothing runnable stops the run here
+    listing = None
+    if not all_files:
+        listing = await asyncio.to_thread(
+            functools.partial(list_files, folder, untracked=untracked)
+        )
+        # Both were read from the folder, never through a link; neither is used unless the
+        # run would copy it too.
+        require_listed(manifest, brief, listing.names)
+        name_untracked(listing.untracked)
+    return _Prepared(folder, personas, brief.name, model_spec, listing)
+
+
+async def _remove(workspace: Path) -> None:
+    await asyncio.to_thread(shutil.rmtree, workspace, ignore_errors=True)
+
+
+async def _to_the_end(work: asyncio.Future[Any]) -> None:
+    """Wait until `work` is done, however often this task is interrupted meanwhile: what it
+    does cannot be stopped, so a second interrupt must not leave it running unwatched."""
+    while not work.done():
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.wait({work})
+
+
+async def _copy(prepared: _Prepared, workspace: Path, out: Path | None) -> None:
+    """Copy the folder into the workspace. Interrupted, the copy is let finish, since its
+    thread cannot be stopped and would go on writing after the workspace was deleted, and then
+    the workspace is deleted, even if the copy failed or the interrupt came again."""
+    copying = asyncio.ensure_future(
+        copy_folder(prepared.folder, workspace, prepared.listing, out=out)
+    )
+    try:
+        await asyncio.shield(copying)
+    except asyncio.CancelledError:
+        await _to_the_end(copying)
+        if not copying.cancelled() and (failure := copying.exception()) is not None:
+            # Retrieved, so that it is not logged later; its message can quote a path.
+            LOG.warning("the copy failed as it was interrupted (%s)", type(failure).__name__)
+        await _to_the_end(asyncio.ensure_future(_remove(workspace)))
+        raise
+
+
+async def _withdraw(client: OrchestratorClient, run_id: str, workspace: Path) -> None:
+    """After an interruption once `start` has been sent: cancel the run if the orchestrator
+    has it, whose end or cancel deletes its workspace.
+
+    The orchestrator may still be handling the `start` that was sent, so a first answer that
+    there is no such run proves nothing. It is asked again after `RETRY_SECONDS`, and the
+    workspace is deleted only when it says so a second time, or cannot be reached.
+    """
+    for attempt in (1, 2):
+        try:
+            async with asyncio.timeout(CANCEL_TIMEOUT):
+                await client.cancel(run_id)
+            return
+        except OrchestratorUnreachable:
+            break  # the orchestrator never took the run
+        except OrchestratorRefused:
+            if attempt == 1:
+                await asyncio.sleep(RETRY_SECONDS)
+        except (OrchestratorError, TimeoutError):
+            return  # it may have the run; if so, the run's end deletes the workspace
+    await _remove(workspace)
+
+
+async def _start(
+    client: OrchestratorClient,
+    prepared: _Prepared,
+    *,
+    mode: str,
+    focus: str | None,
+    cost_ceiling_usd: float,
+    workspaces: Path,
+    out: Path | None,
+) -> Started:
+    """Copy the folder into a new run's workspace and ask the orchestrator to start the run.
+    A copy that fails, or a run the orchestrator refuses, leaves no workspace behind. When
+    the reply is lost, the orchestrator may have the run, so its workspace stays."""
+    run_id = new_run_id()
+    workspace = workspaces / run_id
+    sent = False
+    try:
+        await _copy(prepared, workspace, out)
+        sent = True
+        return await client.start(
+            run_id=run_id,
+            # Absolute, as phase 1 walks the tested folder's path, so that it names the same
+            # folder whatever the working folder of a later command.
+            source=str(prepared.folder.absolute()),
+            mode=mode,
+            personas=[persona.id for persona in prepared.personas],
+            brief=prepared.brief,
+            focus=focus,
+            model=prepared.model,
+            cost_ceiling_usd=cost_ceiling_usd,
+        )
+    except (OrchestratorRefused, OrchestratorUnreachable):
+        await _remove(workspace)
+        raise
+    except OrchestratorError:
+        raise
+    except asyncio.CancelledError:
+        if sent:  # until then the orchestrator knows nothing of the run, and `_copy` cleaned up
+            await _withdraw(client, run_id, workspace)
+        raise
+    except BaseException:
+        await _remove(workspace)
+        raise
+
+
+async def wait_for(
+    client: OrchestratorClient,
+    run_id: str,
+    *,
+    said: Callable[[RunStatus], None] | None = None,
+) -> RunStatus:
+    """Look at the run every `POLL_SECONDS` until it is over, and return how it ended. `said`
+    hears each state the run is seen in. Interrupted, it asks the orchestrator to cancel the
+    run first."""
+    seen = None
+    try:
+        while True:
+            status = await client.status(run_id)
+            if said is not None and status.state != seen:
+                said(status)
+            seen = status.state
+            if status.state in OVER:
+                return status
+            await asyncio.sleep(POLL_SECONDS)
+    except asyncio.CancelledError:
+        with contextlib.suppress(OrchestratorError, TimeoutError):
+            async with asyncio.timeout(CANCEL_TIMEOUT):
+                await client.cancel(run_id)
+        raise
+
+
+def failure_of(reason: str) -> LocalRunError:
+    """The error that tells the operator why a run failed, with the app's last output apart
+    from the message, as the command line prints it."""
+    message, _, tail = reason.partition(f"\n\n{APP_OUTPUT}\n")
+    return LocalRunError(message, tail)
+
+
+def table_of(
+    results: Mapping[str, Any], checks: str | None = None
+) -> tuple[str, list[PersonaReport]]:
+    """Phase 1's table of a run's results, with the merge's cost and the line `checks` when
+    there is one, and the reports it was made from. Raises OrchestratorError when the results
+    are not shaped as `results_of` makes them."""
+    try:
+        reports = reports_from(results)
+    except (KeyError, TypeError, ValueError, AttributeError) as error:
+        raise OrchestratorError(_GARBLED) from error
+    merge_usd = _number(_run_of(results), "merge_cost_usd")
+    if not math.isfinite(merge_usd) or merge_usd < 0:
+        raise OrchestratorError(_GARBLED)
+    return format_table(reports, merge_usd, checks), reports
+
+
+def checks_line(results: Mapping[str, Any], run_id: str) -> str:
+    """How many findings the scripted checks made in the run `run_id`, whose `results` these
+    are, and the command that lists them."""
+    findings = [_object(finding) for finding in _list(results.get("findings"))]
+    count = sum(1 for finding in findings if finding.get("source") == "scripted")
+    if not count:
+        return "The scripted checks found no problems."
+    problems, them = ("problem", "it") if count == 1 else ("problems", "them")
+    return (
+        f"The scripted checks found {count} {problems}. footfall results {run_id} --json lists "
+        f"{them}."
+    )
+
+
+def results_table(results: Mapping[str, Any], run_id: str) -> tuple[str, list[PersonaReport]]:
+    """What `footfall run --wait` and `footfall results` print of the finished run `run_id`:
+    the table with the line on the scripted checks before its note, or that line alone for a
+    quick run, which has no personas. Returns it with the reports the table was made from.
+
+    Raises LocalRunError for a run that has not finished, which says how the run stands in
+    place of a line that would say the checks found no problems."""
+    unfinished = _unfinished(results, run_id)
+    if unfinished is not None:
+        raise unfinished
+    line = checks_line(results, run_id)
+    if _run_of(results).get("mode") == Run.Mode.QUICK:
+        return line, []
+    return table_of(results, line)
+
+
+def _unfinished(results: Mapping[str, Any], run_id: str) -> LocalRunError | None:
+    """Why the run `run_id` has no results to show yet, or for good, or None once it has
+    finished. A failed run's reason keeps the app's last output apart, as `failure_of` does."""
+    run = _run_of(results)
+    state = _text(run, "state")
+    if state == Run.State.FINISHED:
+        return None
+    if state not in OVER:
+        return LocalRunError(
+            f"run {run_id} is still {state}; its results are ready once it has finished"
+        )
+    count = len(_list(results.get("findings")))
+    findings = "finding" if count == 1 else "findings"
+    listed = f"; footfall results {run_id} --json lists its {count} {findings}" if count else ""
+    if state == Run.State.CANCELLED:
+        return LocalRunError(f"run {run_id} was cancelled{listed}")
+    failure = failure_of(_text(run, "reason"))
+    return LocalRunError(f"run {run_id} failed: {failure}{listed}", failure.log_tail)
+
+
+def _run_of(results: Mapping[str, Any]) -> dict[str, Any]:
+    return _object(results.get("run"))
+
+
+async def submit_folder(
+    client: OrchestratorClient,
+    folder: Path,
+    *,
+    persona_ids: Sequence[str],
+    brief_name: str,
+    focus: str | None,
+    model_spec: str,
+    cost_ceiling_usd: float,
+    workspaces: Path,
+    results: Path,
+    quick: bool = False,
+    all_files: bool = False,
+    untracked: bool = False,
+    wait: bool = True,
+    out: Path | None = None,
+    stdout: TextIO | None = None,
+    queued: Callable[[str], None] | None = None,
+    said: Callable[[RunStatus], None] | None = None,
+    checks: Callable[[str], None] | None = None,
+) -> list[PersonaReport] | None:
+    """Start a run of a local folder and print its id and its place in the queue.
+
+    With `wait`, wait until the run is over, then write its results into `out`, when there is
+    one, in phase 1's layout, from the run's own folder, `results / run_id`, and print phase
+    1's table, then a line on the scripted checks' findings. A quick run prints that line in
+    place of the table. Returns each persona's report, or None without `wait`. The line about
+    the run's place is printed, unless `queued` is given, which is handed it instead. The
+    line on the checks is handed to `checks` in the same way.
+
+    Only the files git tracks are copied, unless `untracked` adds the untracked files git
+    does not ignore or `all_files` copies every file; the two cannot be asked for together,
+    and ValueError says so. Raises ManifestError, PersonaError, ModelSpecError or OutputError
+    when the run cannot go ahead, OrchestratorError when the orchestrator refuses it or
+    cannot be reached, and LocalRunError, with the app's last output when there is some,
+    when the folder cannot be copied or the run does not finish.
+    """
+    if all_files and untracked:
+        raise ValueError("untracked and all_files cannot both be asked for")
+    if not is_amount(cost_ceiling_usd):
+        raise ValueError("a run's cost ceiling must be a finite, positive number of dollars")
+    if out is not None and not wait:
+        raise ValueError("results can be written to a folder only once the run is waited for")
+    printed = stdout or sys.stdout
+    prepared = await _prepare(
+        folder,
+        persona_ids=persona_ids,
+        brief_name=brief_name,
+        model_spec=model_spec,
+        all_files=all_files,
+        untracked=untracked,
+    )
+    exported = None
+    if out is not None:
+        # The branch decides its whole checkout, not only the folder tested in it.
+        checkout = await asyncio.to_thread(worktree_top, folder)
+        exported = prepare_results(out, [p.id for p in prepared.personas], checkout)
+    try:
+        started = await _start(
+            client,
+            prepared,
+            mode="quick" if quick else "full",
+            focus=focus,
+            cost_ceiling_usd=cost_ceiling_usd,
+            workspaces=workspaces,
+            out=out,
+        )
+        place = f"Run {started.run_id} is queued at place {started.place}."
+        if queued is None:
+            print(place, file=printed)
+        else:
+            queued(place)
+        if not wait:
+            return None
+        await wait_for(client, started.run_id, said=said)
+        found = await client.results(started.run_id)
+        if exported is not None:
+            export_run(results / started.run_id, exported)
+        run = _run_of(found)
+        if run.get("state") != "finished":
+            raise failure_of(_text(run, "reason"))
+        if checks is None:
+            shown, reports = results_table(found, started.run_id)
+            print(shown, file=printed)
+        else:
+            table, reports = table_of(found)
+            print(table, file=printed)
+            checks(checks_line(found, started.run_id))
+    except BaseException:
+        if exported is not None:
+            exported.tidy()
+        raise
+    finally:
+        if exported is not None:
+            exported.close()
+    return reports
+
+
+async def export_results(found: Mapping[str, Any], out: Path, results: Path) -> None:
+    """Write a run's results into `out`, in phase 1's layout, from its own folder in
+    `results`, following no link inside the tested folder's checkout on the way, as
+    `footfall test` does.
+
+    Raises LocalRunError for a run that is not over yet, which has not written all its
+    results, and for one whose tested folder is not an absolute path or is no longer there,
+    since then Footfall cannot tell which links are the tested branch's."""
+    run = _run_of(found)
+    run_id = _text(run, "id")
+    state = _text(run, "state")
+    if state not in OVER:
+        raise LocalRunError(
+            f"run {run_id} is still {state}; its results can be written once it is over"
+        )
+    personas = [_text(p, "persona") for p in map(_object, _list(found.get("personas")))]
+    source = Path(_text(run, "source"))
+    if not source.is_absolute():
+        raise LocalRunError(
+            f"run {run_id} names its tested folder as {shown(source)}, not an absolute "
+            "path, so Footfall cannot tell which links on the way to the results are the "
+            "tested branch's; it writes no results for this run"
+        )
+    if not await asyncio.to_thread(source.is_dir):
+        raise LocalRunError(
+            f"the folder run {run_id} tested, {shown(source)}, is no longer there, so "
+            "Footfall cannot tell which links on the way to the results are the tested "
+            "branch's; put the checkout back there to write them"
+        )
+    tested = await asyncio.to_thread(worktree_top, source)
+    exported = prepare_results(out, personas, tested)
+    try:
+        export_run(results / run_id, exported)
+    except BaseException:
+        exported.tidy()
+        raise
+    finally:
+        exported.close()
+
+
+def results_text(found: Mapping[str, Any]) -> str:
+    """The results as JSON, as they came. Every `##[` is written with its bracket escaped,
+    which JSON reads the same, so that no tester's text can be read as a command by a GitHub
+    Actions job."""
+    text = json.dumps(found, indent=2)
+    return text.replace("##[", "##\\u005b")

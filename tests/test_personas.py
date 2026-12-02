@@ -128,6 +128,13 @@ def test_ids_are_copy_names() -> None:
     assert all(COPY_NAME.fullmatch(pid) for pid in load_personas(load_devices()))
 
 
+def test_no_persona_may_be_called_checks(tmp_path: Path) -> None:
+    """The scripted checks load the app from a copy of that name, so no persona may share it."""
+    with pytest.raises(PersonaError, match="checks"):
+        _load(tmp_path, _persona_block(id="checks"))
+    assert "checks" not in load_personas(load_devices())
+
+
 def test_default_paths_exist() -> None:
     assert DEVICES.is_file()
     assert PERSONAS.is_file()

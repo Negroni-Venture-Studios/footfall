@@ -1,33 +1,60 @@
-"""The command line: `footfall test`, `footfall runner` and `footfall proxy`, and their settings."""
+"""The command line: the commands that ask the orchestrator for runs, `footfall test`,
+`footfall orchestrator`, `footfall runner` and `footfall proxy`, and their settings."""
 
 import asyncio
 import contextlib
 import io
+import json
 import logging
 import os
 import re
+import shutil
 import signal
 import socket
 import stat
 import tempfile
+import threading
+import time
+from collections.abc import Iterator
+from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 import pytest
+from django.db import DatabaseError, OperationalError
 
 import footfall.__main__ as cli
+import footfall.commands as commands
 from footfall.__main__ import ALL_FILES_WARNING, RUNC_WARNING, Settings, main
-from footfall.actions import MaskError
-from footfall.local import NotReadyError
 from footfall.manifest import ManifestError
+from footfall.orchestrator import client as orchestrator_client
+from footfall.orchestrator.client import OrchestratorClient, OrchestratorRefused, RunStatus
+from footfall.orchestrator.run import DatabaseOpenError
+from footfall.orchestrator.settings import Limits, LimitsError
 from footfall.proxy.control import ProxyControlClient
+from footfall.proxy.policy import Policy
+from footfall.proxy.server import ProxyServer
 from footfall.runner.client import RunnerClient
-from footfall.runner.service import RunnerError, RunnerService
-from footfall.tester.loop import Budget
+from footfall.runner.service import RunnerService
+from footfall.runs.models import Charge, Run, RunPersona
+from footfall.runs.models import Finding as FindingRow
 from footfall.tester.model import DEFAULT_MODEL
-from footfall.tester.report import PersonaReport, clean_text, strip_invisible
+from footfall.tester.report import OBSERVATIONS, PersonaReport, clean_text, strip_invisible
+from footfall.workspace import LocalRunError
+from tests.folders import two_pages
+from tests.orchestrator_fakes import (
+    FINISHES,
+    LIMITS,
+    SCRIPTS,
+    FakeExecute,
+    ServedInThread,
+    served_in_thread,
+)
 
 ENV_NAMES = (
+    "FOOTFALL_ORCHESTRATOR_SOCKET",
+    "FOOTFALL_RESULTS",
     "FOOTFALL_RUNNER_SOCKET",
     "FOOTFALL_PROXY_CONTROL",
     "FOOTFALL_WORKSPACES",
@@ -50,15 +77,15 @@ def report(persona: str, status: Any = "finished") -> PersonaReport:
 
 
 class Recorder:
-    """Stands in for `test_folder`, recording what it was asked to do."""
+    """Stands in for `submit_folder`, recording what it was asked to do."""
 
     def __init__(self, result: Any = None, error: Exception | None = None) -> None:
-        self.calls: list[tuple[Path, dict[str, Any]]] = []
+        self.calls: list[tuple[OrchestratorClient, Path, dict[str, Any]]] = []
         self.result = result if result is not None else [report("low-vision")]
         self.error = error
 
-    async def __call__(self, folder: Path, **options: Any) -> Any:
-        self.calls.append((folder, options))
+    async def __call__(self, client: OrchestratorClient, folder: Path, **options: Any) -> Any:
+        self.calls.append((client, folder, options))
         if self.error is not None:
             raise self.error
         return self.result
@@ -67,6 +94,8 @@ class Recorder:
 def test_settings_have_the_documented_defaults() -> None:
     settings = Settings.from_env({})
     assert settings == Settings(
+        # In a folder of its own, which only the orchestrator mounts.
+        orchestrator_socket=Path("/run/footfall-orchestrator/orchestrator.sock"),
         runner_socket=Path("/run/footfall/runner.sock"),
         # In a folder of its own, which only the proxy and the runner mount.
         proxy_control=Path("/run/footfall-proxy/proxy.sock"),
@@ -78,12 +107,16 @@ def test_settings_have_the_documented_defaults() -> None:
         disk_budget=8 * 1024**3,
         run_lifetime=90 * 60,
         run_cost_ceiling=12.0,
+        proxy_connections_per_run=256,
+        database=Path("/var/lib/footfall/footfall.sqlite3"),
+        results=Path("/var/lib/footfall/results"),
     )
 
 
 def test_settings_come_from_the_environment() -> None:
     settings = Settings.from_env(
         {
+            "FOOTFALL_ORCHESTRATOR_SOCKET": "/srv/ff/o.sock",
             "FOOTFALL_RUNNER_SOCKET": "/srv/ff/r.sock",
             "FOOTFALL_PROXY_CONTROL": "/srv/ff/p.sock",
             "FOOTFALL_WORKSPACES": "/data/w",
@@ -94,9 +127,13 @@ def test_settings_come_from_the_environment() -> None:
             "FOOTFALL_DISK_BUDGET_MIB": "96",
             "FOOTFALL_RUN_LIFETIME_MINUTES": "45",
             "FOOTFALL_RUN_COST_CEILING_USD": "7.50",
+            "FOOTFALL_PROXY_CONNECTIONS_PER_RUN": "40",
+            "FOOTFALL_DATABASE": "/data/runs.sqlite3",
+            "FOOTFALL_RESULTS": "/data/results",
         }
     )
     assert settings == Settings(
+        orchestrator_socket=Path("/srv/ff/o.sock"),
         runner_socket=Path("/srv/ff/r.sock"),
         proxy_control=Path("/srv/ff/p.sock"),
         workspaces=Path("/data/w"),
@@ -107,6 +144,9 @@ def test_settings_come_from_the_environment() -> None:
         disk_budget=96 * 1024**2,
         run_lifetime=45 * 60,
         run_cost_ceiling=7.5,
+        proxy_connections_per_run=40,
+        database=Path("/data/runs.sqlite3"),
+        results=Path("/data/results"),
     )
 
 
@@ -117,6 +157,8 @@ def test_settings_come_from_the_environment() -> None:
         ("FOOTFALL_PROXY_CONTAINER", "proxy:8080"),
         ("FOOTFALL_ORCHESTRATOR_CONTAINER", "-orchestrator"),
         ("FOOTFALL_WORKSPACES", "relative/path"),
+        ("FOOTFALL_ORCHESTRATOR_SOCKET", "orchestrator.sock"),
+        ("FOOTFALL_RESULTS", "results"),
         ("FOOTFALL_DISK_BUDGET_MIB", "0"),
         ("FOOTFALL_DISK_BUDGET_MIB", "-5"),
         ("FOOTFALL_DISK_BUDGET_MIB", "1.5"),
@@ -135,6 +177,12 @@ def test_settings_come_from_the_environment() -> None:
         ("FOOTFALL_RUN_COST_CEILING_USD", "\uff11\uff12"),  # full-width digits
         ("FOOTFALL_RUN_COST_CEILING_USD", ""),
         ("FOOTFALL_RUN_COST_CEILING_USD", "$12"),
+        ("FOOTFALL_PROXY_CONNECTIONS_PER_RUN", "0"),
+        ("FOOTFALL_PROXY_CONNECTIONS_PER_RUN", "-3"),
+        ("FOOTFALL_PROXY_CONNECTIONS_PER_RUN", "2.5"),
+        ("FOOTFALL_PROXY_CONNECTIONS_PER_RUN", "many"),
+        ("FOOTFALL_PROXY_CONNECTIONS_PER_RUN", ""),
+        ("FOOTFALL_PROXY_CONNECTIONS_PER_RUN", "99999999999"),
     ],
 )
 def test_bad_settings_are_refused(
@@ -142,18 +190,18 @@ def test_bad_settings_are_refused(
 ) -> None:
     monkeypatch.setenv(name, value)
     recorder = Recorder()
-    monkeypatch.setattr(cli, "test_folder", recorder)
+    monkeypatch.setattr(commands, "submit_folder", recorder)
     assert main(["test", "app", "--model", "fake:script.json"]) == 2
     assert name in capsys.readouterr().err
     assert recorder.calls == []
 
 
 def test_cli_test_arguments(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    monkeypatch.setenv("FOOTFALL_RUNNER_SOCKET", str(tmp_path / "runner.sock"))
+    monkeypatch.setenv("FOOTFALL_ORCHESTRATOR_SOCKET", str(tmp_path / "o.sock"))
     monkeypatch.setenv("FOOTFALL_WORKSPACES", str(tmp_path / "workspaces"))
-    monkeypatch.setenv("FOOTFALL_PROXY_CONTAINER", "dev-proxy")
+    monkeypatch.setenv("FOOTFALL_RESULTS", str(tmp_path / "results"))
     recorder = Recorder()
-    monkeypatch.setattr(cli, "test_folder", recorder)
+    monkeypatch.setattr(commands, "submit_folder", recorder)
     code = main(
         [
             "test",
@@ -171,39 +219,42 @@ def test_cli_test_arguments(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 
         ]
     )
     assert code == 0
-    ((folder, options),) = recorder.calls
+    ((client, folder, options),) = recorder.calls
     assert folder == Path("demo-app")
-    runner = options.pop("runner")
-    assert isinstance(runner, RunnerClient)
-    assert runner._socket_path == tmp_path / "runner.sock"
+    assert client.socket_path == tmp_path / "o.sock"
+    assert callable(options.pop("said"))
+    assert callable(options.pop("queued"))  # `footfall test`'s place goes to standard error
+    assert callable(options.pop("checks"))  # and so does its line on the scripted checks
     assert options == {
         "persona_ids": ["low-vision", "one-handed"],
         "brief_name": "smoke",
         "focus": "the search box",
         "model_spec": "fake:script.json",
         "out": Path("results"),
-        "budget": Budget(),
         "cost_ceiling_usd": 12.0,
         "workspaces": tmp_path / "workspaces",
-        "proxy_container": "dev-proxy",
+        "results": tmp_path / "results",
+        "quick": False,
         "all_files": False,
         "untracked": False,
+        "wait": True,
     }
 
 
 def test_cli_test_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test-not-a-real-key")  # gitleaks:allow
     recorder = Recorder()
-    monkeypatch.setattr(cli, "test_folder", recorder)
+    monkeypatch.setattr(commands, "submit_folder", recorder)
     assert main(["test", "app"]) == 0
-    ((_, options),) = recorder.calls
+    ((client, _, options),) = recorder.calls
+    assert client.socket_path == Path("/run/footfall-orchestrator/orchestrator.sock")
     assert options["persona_ids"] == []
     assert options["brief_name"] == "default"
     assert options["focus"] is None
     assert options["model_spec"] == DEFAULT_MODEL
     assert options["out"] == Path("footfall-results")
     assert options["workspaces"] == Path("/var/lib/footfall/workspaces")
-    assert options["proxy_container"] == "footfall-proxy"
+    assert options["results"] == Path("/var/lib/footfall/results")
 
 
 def test_the_runs_cost_ceiling_comes_from_the_flag_then_the_environment(
@@ -212,11 +263,11 @@ def test_the_runs_cost_ceiling_comes_from_the_flag_then_the_environment(
     """Ruling R74: the operator sets the run's cost ceiling, by flag or environment; the
     tested repository has no say in it."""
     recorder = Recorder()
-    monkeypatch.setattr(cli, "test_folder", recorder)
+    monkeypatch.setattr(commands, "submit_folder", recorder)
     monkeypatch.setenv("FOOTFALL_RUN_COST_CEILING_USD", "20")
     assert main(["test", "app", "--model", "fake:s.json"]) == 0
     assert main(["test", "app", "--model", "fake:s.json", "--cost-ceiling", "3.5"]) == 0
-    assert [options["cost_ceiling_usd"] for _, options in recorder.calls] == [20.0, 3.5]
+    assert [options["cost_ceiling_usd"] for _, _, options in recorder.calls] == [20.0, 3.5]
 
 
 @pytest.mark.parametrize("value", ["0", "-3", "lots", "1001", "2.999", "nan"])
@@ -224,7 +275,7 @@ def test_a_bad_cost_ceiling_flag_is_a_setting_error(
     value: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     recorder = Recorder()
-    monkeypatch.setattr(cli, "test_folder", recorder)
+    monkeypatch.setattr(commands, "submit_folder", recorder)
     with pytest.raises(SystemExit) as stopped:
         main(["test", "app", "--model", "fake:s.json", f"--cost-ceiling={value}"])
     assert stopped.value.code == 2
@@ -237,23 +288,23 @@ def test_all_files_copies_every_file_with_a_warning(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     recorder = Recorder()
-    monkeypatch.setattr(cli, "test_folder", recorder)
+    monkeypatch.setattr(commands, "submit_folder", recorder)
     assert main(["test", "app", "--model", "fake:s.json", "--all-files"]) == 0
-    ((_, options),) = recorder.calls
+    ((_, _, options),) = recorder.calls
     assert options["all_files"] is True
     printed = capsys.readouterr()
     assert ALL_FILES_WARNING in printed.err
     assert ".env" in ALL_FILES_WARNING
     assert main(["test", "app", "--model", "fake:s.json"]) == 0
-    assert recorder.calls[1][1]["all_files"] is False
+    assert recorder.calls[1][2]["all_files"] is False
     assert ALL_FILES_WARNING not in capsys.readouterr().err
 
 
 def test_untracked_copies_untracked_files_too(monkeypatch: pytest.MonkeyPatch) -> None:
     recorder = Recorder()
-    monkeypatch.setattr(cli, "test_folder", recorder)
+    monkeypatch.setattr(commands, "submit_folder", recorder)
     assert main(["test", "app", "--model", "fake:s.json", "--untracked"]) == 0
-    ((_, options),) = recorder.calls
+    ((_, _, options),) = recorder.calls
     assert options["untracked"] is True
     assert options["all_files"] is False
 
@@ -262,7 +313,7 @@ def test_untracked_and_all_files_together_are_a_setting_error(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     recorder = Recorder()
-    monkeypatch.setattr(cli, "test_folder", recorder)
+    monkeypatch.setattr(commands, "submit_folder", recorder)
     with pytest.raises(SystemExit) as stopped:
         main(["test", "app", "--model", "fake:s.json", "--untracked", "--all-files"])
     assert stopped.value.code == 2
@@ -287,19 +338,35 @@ def test_a_real_model_needs_the_api_key(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     recorder = Recorder()
-    monkeypatch.setattr(cli, "test_folder", recorder)
+    monkeypatch.setattr(commands, "submit_folder", recorder)
     assert main(["test", "app"]) == 2
     assert "ANTHROPIC_API_KEY" in capsys.readouterr().err
     assert recorder.calls == []
 
 
+def test_run_needs_the_api_key_for_a_real_model_and_not_for_a_quick_run(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    recorder = Recorder()
+    monkeypatch.setattr(commands, "submit_folder", recorder)
+    assert main(["run", "app"]) == 2
+    assert "footfall run: set ANTHROPIC_API_KEY" in capsys.readouterr().err
+    assert recorder.calls == []
+    assert main(["run", "app", "--quick", "--all-files"]) == 0
+    ((_, _, options),) = recorder.calls
+    assert (options["quick"], options["wait"], options["out"]) == (True, False, None)
+    assert "footfall run: warning: --all-files" in capsys.readouterr().err
+
+
 def test_the_exit_code_says_whether_a_persona_failed(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
-        cli, "test_folder", Recorder([report("low-vision"), report("one-handed", "failed")])
+        commands, "submit_folder", Recorder([report("low-vision"), report("one-handed", "failed")])
     )
     assert main(["test", "app", "--model", "fake:s.json"]) == 1
     monkeypatch.setattr(
-        cli, "test_folder", Recorder([report("low-vision"), report("one-handed", "incomplete")])
+        commands,
+        "submit_folder",
+        Recorder([report("low-vision"), report("one-handed", "incomplete")]),
     )
     assert main(["test", "app", "--model", "fake:s.json"]) == 0
 
@@ -315,15 +382,16 @@ def test_the_exit_code_says_whether_a_persona_failed(monkeypatch: pytest.MonkeyP
                 "app.x##[add-mask]legacy-marker: unknown field",
             ]
         ),
-        RunnerError("seed failed with exit code 1", "Traceback\n\x1b[2JValueError: bad seed"),
-        NotReadyError("the copy of the app for grace did not answer /", "Listening\nCrashed"),
-        MaskError("the mask \x1b]0;title\x07could not be written\nfootfall test: forged-marker"),
+        # A run that failed, as the command line raises its reason, with the app's output.
+        LocalRunError("seed failed with exit code 1", "Traceback\n\x1b[2JValueError: bad seed"),
+        LocalRunError("the copy of the app for grace did not answer /", "Listening\nCrashed"),
+        OrchestratorRefused("the run \x1b]0;title\x07was refused\nfootfall test: forged-marker"),
     ],
 )
 def test_a_run_that_cannot_go_ahead_says_why(
     error: Exception, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setattr(cli, "test_folder", Recorder(error=error))
+    monkeypatch.setattr(commands, "submit_folder", Recorder(error=error))
     assert main(["test", "app", "--model", "fake:s.json"]) == 1
     printed = capsys.readouterr().err
     first = str(error).splitlines()[0]
@@ -339,6 +407,151 @@ def test_a_run_that_cannot_go_ahead_says_why(
     if isinstance(error, ManifestError):  # a line for each problem, as written
         assert len(lines) == 1 + len(error.problems)
         assert lines[1] == "  - app.port: is required"
+
+
+class FailingService:
+    """Stands in for `run_service`, failing as it starts."""
+
+    def __init__(self, error: Exception) -> None:
+        self.error = error
+
+    async def __call__(self, **options: Any) -> None:
+        raise self.error
+
+
+def test_a_run_database_that_cannot_be_opened_is_one_line_naming_the_variable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Outside the stack the database may be unopenable. The orchestrator says so in one line,
+    with the class of the cause and no traceback, and not the message, which can quote a
+    path."""
+    error = DatabaseOpenError("the run database could not be opened")
+    error.__cause__ = OperationalError("unable to open " + "/var/lib/footfall/hidden.db")
+    monkeypatch.setattr(cli, "run_service", FailingService(error))
+    assert main(["orchestrator"]) == 1
+    printed = capsys.readouterr().err
+    assert printed.splitlines() == [
+        "footfall orchestrator: could not open the run database, which FOOTFALL_DATABASE "
+        "names (OperationalError)"
+    ]
+    assert "hidden.db" not in printed
+    assert "Traceback" not in printed
+
+
+def test_the_orchestrator_opens_the_database_its_setting_names(
+    tmp_path: Path,
+    database: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    folder = short_dir()
+    try:
+        monkeypatch.setenv("FOOTFALL_ORCHESTRATOR_SOCKET", str(folder / "o.sock"))
+        monkeypatch.setenv("FOOTFALL_DATABASE", str(tmp_path / "missing-4471" / "f.sqlite3"))
+        assert main(["orchestrator"]) == 1
+        assert capsys.readouterr().err.splitlines() == [
+            "footfall orchestrator: could not open the run database, which FOOTFALL_DATABASE "
+            "names (OperationalError)"
+        ]
+        assert list(folder.iterdir()) == []  # it never served
+    finally:
+        folder.rmdir()
+
+
+def test_a_database_error_in_the_middle_of_the_service_does_not_say_it_could_not_open(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    error = DatabaseError("database disk image is " + "malformed at /var/lib/footfall/x.db")
+    monkeypatch.setattr(cli, "run_service", FailingService(error))
+    assert main(["orchestrator"]) == 1
+    printed = capsys.readouterr().err
+    assert printed.splitlines() == [
+        "footfall orchestrator: the run database, which FOOTFALL_DATABASE names, failed "
+        "(DatabaseError)"
+    ]
+    assert "malformed" not in printed
+    assert "Traceback" not in printed
+
+
+@pytest.mark.parametrize(
+    ("error", "code", "said"),
+    [
+        (
+            LimitsError("FOOTFALL_MAX_QUEUED_RUNS must be a whole number, not 'lots'"),
+            2,
+            "footfall orchestrator: FOOTFALL_MAX_QUEUED_RUNS must be a whole number, not 'lots'",
+        ),
+        (
+            FileExistsError("/run/footfall-orchestrator/o.sock exists and is not a socket"),
+            1,
+            "footfall orchestrator: /run/footfall-orchestrator/o.sock exists and is not a socket",
+        ),
+    ],
+)
+def test_a_service_that_cannot_start_says_why_in_a_line(
+    error: Exception,
+    code: int,
+    said: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(cli, "run_service", FailingService(error))
+    assert main(["orchestrator"]) == code
+    assert capsys.readouterr().err.splitlines() == [said]
+
+
+async def test_the_orchestrator_serves_with_its_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    given: list[dict[str, Any]] = []
+
+    async def service(**options: Any) -> None:
+        given.append(options)
+
+    monkeypatch.setattr(cli, "run_service", service)
+    settings = Settings.from_env(
+        {
+            "FOOTFALL_ORCHESTRATOR_SOCKET": "/srv/ff/o-3318.sock",
+            "FOOTFALL_RUNNER_SOCKET": "/srv/ff/r-3318.sock",
+            "FOOTFALL_DATABASE": "/data/db-3318.sqlite3",
+            "FOOTFALL_RESULTS": "/data/results-3318",
+            "FOOTFALL_WORKSPACES": "/data/workspaces-3318",
+            "FOOTFALL_PROXY_CONTAINER": "proxy-3318",
+        }
+    )
+    await cli.run_orchestrator(settings)
+    (options,) = given
+    runner = options.pop("runner")
+    assert isinstance(runner, RunnerClient)
+    assert runner._socket_path == Path("/srv/ff/r-3318.sock")
+    assert options["environ"] is os.environ
+    del options["environ"]
+    assert options == {
+        "socket_path": Path("/srv/ff/o-3318.sock"),
+        "database": Path("/data/db-3318.sqlite3"),
+        "results": Path("/data/results-3318"),
+        "workspaces": Path("/data/workspaces-3318"),
+        "proxy_container": "proxy-3318",
+    }
+
+
+def test_the_docstring_lists_every_setting() -> None:
+    doc = cli.__doc__ or ""
+    assert "| `FOOTFALL_DATABASE` | `/var/lib/footfall/footfall.sqlite3` |" in doc
+    assert "| `FOOTFALL_RESULTS` | `/var/lib/footfall/results` |" in doc
+    assert (
+        "| `FOOTFALL_ORCHESTRATOR_SOCKET` | `/run/footfall-orchestrator/orchestrator.sock` |" in doc
+    )
+    for name, default in [
+        ("FOOTFALL_MAX_PERSONAS_PER_RUN", "12"),
+        ("FOOTFALL_MAX_PERSONAS_AT_ONCE", "12"),
+        ("FOOTFALL_MAX_QUEUED_RUNS", "20"),
+        ("FOOTFALL_DAILY_SPEND_USD", "50"),
+        ("FOOTFALL_RETENTION_DAYS", "14"),
+    ]:
+        assert f"| `{name}` | `{default}` |" in doc
+    for command in ("run", "status", "results", "cancel", "runs", "test", "orchestrator"):
+        assert f"    footfall {command}" in doc
 
 
 # Unicode's default-ignorable code points (DerivedCoreProperties.txt), which a comparison
@@ -374,7 +587,9 @@ def test_the_apps_last_output_cannot_give_a_github_actions_job_a_command(
         "#\U000e0001#\ufeff[error]tail-marker-tag",
     ]
     tail = "\n".join(lines)
-    monkeypatch.setattr(cli, "test_folder", Recorder(error=RunnerError("install failed", tail)))
+    monkeypatch.setattr(
+        commands, "submit_folder", Recorder(error=LocalRunError("install failed", tail))
+    )
     assert main(["test", "app", "--model", "fake:s.json"]) == 1
     printed = strip_invisible(capsys.readouterr().err)
     for line in printed.splitlines():
@@ -390,22 +605,22 @@ def test_a_log_line_cannot_give_a_github_actions_job_a_command(
     """Part B, Minor 3: a log line can name a folder of the tested branch's choosing, such as
     a git-shaped folder left out of the copy, so the handler on standard error strips what
     shows nothing and breaks every `##[`, as the app's output is treated."""
-    from footfall import local
+    from footfall import workspace
 
     installed: list[logging.Handler] = []
     monkeypatch.setattr(
         logging, "basicConfig", lambda **options: installed.extend(options["handlers"])
     )
-    monkeypatch.setattr(cli, "test_folder", Recorder())
+    monkeypatch.setattr(commands, "submit_folder", Recorder())
     assert main(["test", "app", "--model", "fake:s.json"]) == 0
     (handler,) = installed
     stream = io.StringIO()
     assert isinstance(handler, logging.StreamHandler)
     handler.setStream(stream)
-    logger = logging.getLogger("footfall.local")
+    logger = logging.getLogger("footfall.workspace")
     logger.addHandler(handler)
     try:
-        local._warn_left_out(PurePosixPath("x##[error]y\u200b#\u180b#[warning]z"))
+        workspace._warn_left_out(PurePosixPath("x##[error]y\u200b#\u180b#[warning]z"))
     finally:
         logger.removeHandler(handler)
     said = stream.getvalue()
@@ -475,7 +690,7 @@ def test_a_hang_up_stops_a_command_as_a_terminate_does() -> None:
             cleaned.append("stopped the run")
 
     with pytest.raises(asyncio.CancelledError):
-        cli._until_stopped(work())
+        commands.until_stopped(work())
     assert cleaned == ["stopped the run"]
 
 
@@ -491,13 +706,20 @@ def stub_services(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     async def proxy(settings: Settings) -> None:
         started.append("proxy")
 
+    async def orchestrator(settings: Settings) -> None:
+        started.append("orchestrator")
+
     monkeypatch.setattr(cli, "run_runner", runner)
     monkeypatch.setattr(cli, "run_proxy", proxy)
-    monkeypatch.setattr(cli, "test_folder", Recorder())
+    monkeypatch.setattr(cli, "run_orchestrator", orchestrator)
+    monkeypatch.setattr(commands, "submit_folder", Recorder())
     return started
 
 
-@pytest.mark.parametrize("argv", [["runner"], ["proxy"], ["test", "app", "--model", "fake:s.json"]])
+@pytest.mark.parametrize(
+    "argv",
+    [["runner"], ["proxy"], ["orchestrator"], ["test", "app", "--model", "fake:s.json"]],
+)
 def test_runc_warning_printed(
     argv: list[str], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -528,7 +750,8 @@ def test_no_warning_with_gvisor(
         monkeypatch.setenv("FOOTFALL_RUNTIME", runtime)
     assert main(["runner"]) == 0
     assert main(["proxy"]) == 0
-    assert started == ["runner", "proxy"]
+    assert main(["orchestrator"]) == 0
+    assert started == ["runner", "proxy", "orchestrator"]
     assert RUNC_WARNING not in capsys.readouterr().err
 
 
@@ -637,6 +860,25 @@ async def test_the_runner_socket_is_for_the_runner_and_its_group(
     }
 
 
+async def test_the_proxy_takes_its_cap_per_run_from_the_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    made: list[dict[str, Any]] = []
+    real = ProxyServer
+
+    def proxy(policy: Policy, **options: Any) -> ProxyServer:
+        made.append(options)
+        return real(policy, **options)
+
+    async def serve_control(*args: Any, **options: Any) -> None:
+        return None
+
+    monkeypatch.setattr(cli, "ProxyServer", proxy)
+    monkeypatch.setattr(cli, "serve_control", serve_control)
+    await cli.run_proxy(Settings.from_env({"FOOTFALL_PROXY_CONNECTIONS_PER_RUN": "37"}))
+    assert [options["max_per_run"] for options in made] == [37]
+
+
 async def refused(port: int) -> bool:
     """Whether a connection to 127.0.0.1 at `port` is refused, so that nothing listens there."""
     try:
@@ -684,3 +926,686 @@ async def test_the_proxy_listens_only_where_the_runner_tells_it() -> None:
         for leftover in folder.iterdir():
             leftover.unlink()
         folder.rmdir()
+
+
+# ---------------------------------------------------------------- runs, through the orchestrator
+
+TABLE_PERSONAS = {
+    "right-to-left": ("finished", "the tester called finish", 7, "0.1234", 2),
+    "skims": ("failed", "RuntimeError", 0, "0", 0),
+    "one-handed": ("incomplete", "the persona ran out of actions", 12, "1.4567", 3),
+}
+
+
+async def phase_1_rows(run: str) -> None:
+    """The rows `tests/fixtures/phase-1-table.txt` was printed from, by phase 1's footfall
+    test: three personas, one failed, five findings of theirs and two of the checks'."""
+    order = 0
+    for persona, (status, reason, actions, cost, found) in TABLE_PERSONAS.items():
+        await RunPersona.objects.filter(run_id=run, persona=persona).aupdate(
+            status=status, reason=reason, actions=actions, cost_usd=Decimal(cost)
+        )
+        for n in range(found):
+            await FindingRow.objects.acreate(
+                run_id=run,
+                source=persona,
+                device="d",
+                title=f"t{n}",
+                severity="minor",
+                page="/",
+                order=order,
+            )
+            order += 1
+    for n in range(2):
+        await FindingRow.objects.acreate(
+            run_id=run,
+            source="scripted",
+            device="d",
+            title=f"s{n}",
+            severity="major",
+            page="/",
+            order=order,
+        )
+        order += 1
+
+
+async def personas_finish(run: str) -> None:
+    await RunPersona.objects.filter(run_id=run).aupdate(
+        status="finished", actions=3, cost_usd=Decimal("0.25")
+    )
+    await FindingRow.objects.acreate(
+        run_id=run,
+        source="low-vision",
+        device="Pixel 7",
+        title="The ##[error]basket total is wrong",
+        severity="major",
+        page="/basket",
+        order=0,
+    )
+
+
+@contextlib.contextmanager
+def orchestrator_for(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    execute: FakeExecute,
+    *,
+    limits: Limits = LIMITS,
+) -> Iterator[ServedInThread]:
+    """An orchestrator in a thread of its own, and the settings that lead the command line to
+    it, with a run waited for looked at every hundredth of a second."""
+    workspaces = tmp_path / "workspaces"
+    workspaces.mkdir(exist_ok=True)
+    monkeypatch.setenv("FOOTFALL_WORKSPACES", str(workspaces))
+    monkeypatch.setenv("FOOTFALL_RESULTS", str(tmp_path / "results"))
+    monkeypatch.setattr(orchestrator_client, "POLL_SECONDS", 0.01)
+    with served_in_thread(workspaces, execute, limits=limits) as served:
+        monkeypatch.setenv("FOOTFALL_ORCHESTRATOR_SOCKET", str(served.socket))
+        yield served
+
+
+def queued_line(printed: str) -> str:
+    """The run's id, from the line `footfall run` prints first."""
+    found = re.fullmatch(r"Run (r_[a-z2-7]{26}) is queued at place 1\.", printed.splitlines()[0])
+    assert found is not None, printed
+    return found.group(1)
+
+
+def a_row(served: ServedInThread, run: str) -> Run:
+    async def read() -> Run:
+        return await Run.objects.aget(id=run)
+
+    row: Run = served.call(read)
+    return row
+
+
+def wait_until(served: ServedInThread, run: str, state: str) -> None:
+    for _ in range(1000):
+        if a_row(served, run).state == state:
+            return
+        time.sleep(0.01)
+    raise AssertionError(f"run {run} never became {state}")
+
+
+@pytest.mark.usefixtures("database")
+def test_run_prints_the_id_and_the_place_and_wait_prints_the_results(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    execute = FakeExecute(write=personas_finish)
+    execute.release.set()  # each run ends as soon as it starts
+    folder = two_pages(tmp_path)
+    asked = [str(folder), "--model", FINISHES, "--personas", "low-vision,skims", "--all-files"]
+    with orchestrator_for(tmp_path, monkeypatch, execute) as served:
+        assert main(["run", *asked, "--wait"]) == 0
+        printed = capsys.readouterr()
+        run = queued_line(printed.out)
+        lines = printed.out.splitlines()
+        assert re.split(r"\s{2,}", lines[2]) == ["low-vision", "finished", "1", "3", "$0.25"]
+        assert re.split(r"\s{2,}", lines[3]) == ["skims", "finished", "0", "3", "$0.25"]
+        # The observations note labels the testers' text, so it stays the last line.
+        assert lines[-3:] == ["The scripted checks found no problems.", "", OBSERVATIONS]
+        assert f"footfall run: run {run} is finished" in printed.err
+        assert a_row(served, run).state == "finished"
+        # Without --wait it says where the run is and goes.
+        assert main(["run", *asked]) == 0
+        printed = capsys.readouterr()
+        later = queued_line(printed.out)
+        assert printed.out.splitlines() == [f"Run {later} is queued at place 1."]
+        assert later != run
+    # The orchestrator's run deleted neither workspace; the fake leaves them, as it was told.
+    assert sorted(p.name for p in (tmp_path / "workspaces").iterdir()) == sorted([run, later])
+
+
+@pytest.mark.usefixtures("database")
+def test_results_json_is_labelled_as_observations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    execute = FakeExecute(write=personas_finish)
+    execute.release.set()
+    folder = two_pages(tmp_path)
+    with orchestrator_for(tmp_path, monkeypatch, execute):
+        assert main(["run", str(folder), "--model", FINISHES, "--all-files", "--wait"]) == 0
+        run = queued_line(capsys.readouterr().out)
+        assert main(["results", run, "--json"]) == 0
+        printed = capsys.readouterr().out
+    found = json.loads(printed)
+    assert next(iter(found.items())) == ("note", OBSERVATIONS)
+    assert found["run"]["id"] == run
+    (finding,) = found["findings"]
+    assert finding["title"] == "The ##[error]basket total is wrong"
+    # A GitHub Actions job reads no command from a tester's text, yet the JSON is the same.
+    assert "##[" not in printed
+
+
+@pytest.mark.usefixtures("database")
+def test_results_prints_the_table_without_a_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    execute = FakeExecute(write=personas_finish)
+    execute.release.set()
+    with orchestrator_for(tmp_path, monkeypatch, execute):
+        argv = ["run", str(two_pages(tmp_path)), "--model", FINISHES, "--all-files", "--wait"]
+        assert main(argv) == 0
+        printed = capsys.readouterr().out
+        run = queued_line(printed)
+        assert main(["results", run]) == 0
+        assert capsys.readouterr().out == "\n".join(printed.splitlines()[1:]) + "\n"
+
+
+async def checks_find(run: str, count: int) -> None:
+    for n in range(count):
+        await FindingRow.objects.acreate(
+            run_id=run,
+            source="scripted",
+            device="d",
+            title=f"s{n}",
+            severity="major",
+            page="/",
+            order=n,
+        )
+
+
+async def checks_find_two(run: str) -> None:
+    await checks_find(run, 2)
+
+
+@pytest.mark.usefixtures("database")
+@pytest.mark.parametrize(
+    ("count", "said"),
+    [
+        (1, "1 problem. footfall results {run} --json lists it."),
+        (2, "2 problems. footfall results {run} --json lists them."),
+    ],
+)
+def test_a_quick_run_waited_for_says_what_the_checks_found_in_place_of_a_table(
+    count: int,
+    said: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    async def write(run: str) -> None:
+        await checks_find(run, count)
+
+    execute = FakeExecute(write=write)
+    execute.release.set()
+    with orchestrator_for(tmp_path, monkeypatch, execute):
+        argv = ["run", str(two_pages(tmp_path)), "--quick", "--all-files", "--wait"]
+        assert main(argv) == 0
+        printed = capsys.readouterr().out
+        run = queued_line(printed)
+        checks = "The scripted checks found " + said.format(run=run)
+        assert printed.splitlines()[1:] == [checks]
+        assert main(["results", run]) == 0
+        assert capsys.readouterr().out == f"{checks}\n"
+
+
+@pytest.mark.usefixtures("database")
+@pytest.mark.parametrize(
+    ("state", "mode", "reason", "found", "said"),
+    [
+        ("queued", "quick", "", 0, "is still queued; its results are ready once it has finished"),
+        (
+            "checking",
+            "quick",
+            "",
+            0,
+            "is still checking; its results are ready once it has finished",
+        ),
+        ("running", "full", "", 1, "is still running; its results are ready once it has finished"),
+        (
+            "failed",
+            "quick",
+            "the app's install step exited with 3",
+            0,
+            "failed: the app's install step exited with 3",
+        ),
+        (
+            "failed",
+            "full",
+            "the day's spend ceiling of $50 was reached",
+            2,
+            "failed: the day's spend ceiling of $50 was reached; footfall results {run} --json "
+            "lists its 2 findings",
+        ),
+        (
+            "cancelled",
+            "quick",
+            "the run was cancelled",
+            1,
+            "was cancelled; footfall results {run} --json lists its 1 finding",
+        ),
+        ("cancelled", "full", "the run was cancelled", 0, "was cancelled"),
+    ],
+)
+def test_results_says_how_a_run_that_has_not_finished_stands(
+    state: str,
+    mode: str,
+    reason: str,
+    found: int,
+    said: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Such a run has no line on the scripted checks, which would say they found no problems,
+    and the command exits with 1 because it has no results to show."""
+    with orchestrator_for(tmp_path, monkeypatch, FakeExecute()) as served:
+
+        async def made() -> str:
+            row = await Run.objects.acreate(
+                state=state,
+                mode=mode,
+                app_name="a",
+                source=str(tmp_path),
+                brief="default",
+                model=FINISHES,
+                cost_ceiling_usd=Decimal(1),
+                reason=reason,
+            )
+            await checks_find(row.id, found)
+            return row.id
+
+        run = served.call(made)
+        assert main(["results", run]) == 1
+    printed = capsys.readouterr()
+    assert printed.out == ""
+    assert printed.err.splitlines() == [f"footfall results: run {run} {said.format(run=run)}"]
+
+
+async def merge_costs(run: str) -> None:
+    await personas_finish(run)
+    await Charge.objects.acreate(
+        run_id=run,
+        spender="merge",
+        model="claude-opus-5-5",
+        usd=Decimal("0.0712"),
+        input_tokens=1,
+        output_tokens=1,
+        cache_read_tokens=0,
+        cache_write_tokens=0,
+        at=datetime.now(UTC),
+    )
+
+
+@pytest.mark.usefixtures("database")
+def test_the_table_counts_the_merges_cost_in_its_total(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    execute = FakeExecute(write=merge_costs)
+    execute.release.set()
+    folder = two_pages(tmp_path)
+    asked = [str(folder), "--model", FINISHES, "--personas", "low-vision,skims", "--all-files"]
+    with orchestrator_for(tmp_path, monkeypatch, execute):
+        assert main(["run", *asked, "--wait"]) == 0
+        lines = capsys.readouterr().out.splitlines()
+    assert re.split(r"\s{2,}", lines[4].strip()) == ["merge", "$0.07"]
+    assert re.split(r"\s{2,}", lines[5].strip()) == ["total", "1", "6", "$0.57"]
+
+
+@pytest.mark.usefixtures("database")
+def test_footfall_test_prints_the_same_table_as_before(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The table phase 1 printed for these rows, saved from its own code before `footfall
+    test` went through the orchestrator, is the table it prints now."""
+    expected = (Path(__file__).parent / "fixtures" / "phase-1-table.txt").read_text()
+    execute = FakeExecute(write=phase_1_rows)
+    execute.release.set()
+    out = tmp_path / "out"
+    with orchestrator_for(tmp_path, monkeypatch, execute):
+        code = main(
+            [
+                "test",
+                str(two_pages(tmp_path)),
+                "--model",
+                FINISHES,
+                "--personas",
+                ",".join(TABLE_PERSONAS),
+                "--all-files",
+                "--out",
+                str(out),
+            ]
+        )
+    assert code == 1  # a persona failed, as in phase 1
+    printed = capsys.readouterr()
+    # Standard output is phase 1's exactly: the table, then where the results are. The place
+    # in the queue, which phase 1 had no queue to give, goes to standard error.
+    assert printed.out == f"{expected}The results are in {out}.\n"
+    queued = r"^footfall test: Run (r_[a-z2-7]{26}) is queued at place 1\.$"
+    (run,) = re.findall(queued, printed.err, re.M)
+    checks = (
+        f"footfall test: The scripted checks found 2 problems. footfall results {run} --json "
+        "lists them."
+    )
+    assert printed.err.splitlines().count(checks) == 1
+    assert sorted(p.name for p in out.iterdir()) == sorted(TABLE_PERSONAS)
+
+
+@pytest.mark.usefixtures("database")
+def test_footfall_test_writes_the_runs_own_results_to_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    async def write(run: str) -> None:
+        await personas_finish(run)
+        folder = tmp_path / "results" / run / "low-vision"
+        folder.mkdir(parents=True)
+        (folder / "report.json").write_text('{"note": "n"}')
+        (tmp_path / "results" / run / "summary.json").write_text('{"run_id": "r"}')
+
+    execute = FakeExecute(write=write)
+    execute.release.set()
+    out = tmp_path / "out"
+    folder = two_pages(tmp_path)
+    with orchestrator_for(tmp_path, monkeypatch, execute):
+        assert (
+            main(["test", str(folder), "--model", FINISHES, "--all-files", "--out", str(out)]) == 0
+        )
+    assert (out / "summary.json").read_text() == '{"run_id": "r"}'
+    assert (out / "low-vision" / "report.json").read_text() == '{"note": "n"}'
+
+
+@pytest.mark.usefixtures("database")
+def test_a_failed_run_says_why_with_the_apps_last_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    async def fail(run: str) -> None:
+        reason = "seed failed with exit code 1\n\nThe app's last output:\nOSError: port in use"
+        await Run.objects.filter(id=run).aupdate(state="failed", reason=reason)
+
+    class Failing(FakeExecute):
+        async def __call__(self, run: str, cancelled: asyncio.Event) -> None:
+            await fail(run)
+
+    out = tmp_path / "out"
+    with orchestrator_for(tmp_path, monkeypatch, Failing()):
+        argv = ["test", str(two_pages(tmp_path)), "--model", FINISHES, "--all-files"]
+        assert main([*argv, "--out", str(out)]) == 1
+    printed = capsys.readouterr()
+    assert printed.err.splitlines()[-3:] == [
+        "footfall test: seed failed with exit code 1",
+        "The app's last output:",
+        "| OSError: port in use",
+    ]
+    assert "Traceback" not in printed.err
+    assert printed.out == ""  # no table, and its place went to standard error
+    assert list(out.iterdir()) == []  # nothing was written, so a run can follow
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["status", "r_" + "a" * 26],
+        ["results", "r_" + "a" * 26],
+        ["cancel", "r_" + "a" * 26],
+        ["runs"],
+        ["run", "{folder}", "--model", FINISHES, "--all-files"],
+        ["test", "{folder}", "--model", FINISHES, "--all-files", "--out", "{out}"],
+    ],
+)
+def test_a_missing_orchestrator_is_one_line_naming_its_socket(
+    argv: list[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    folder = short_dir()
+    try:
+        socket_path = folder / "o.sock"
+        monkeypatch.setenv("FOOTFALL_ORCHESTRATOR_SOCKET", str(socket_path))
+        monkeypatch.setenv("FOOTFALL_WORKSPACES", str(tmp_path / "workspaces"))
+        app = two_pages(tmp_path)
+        argv = [a.format(folder=app, out=tmp_path / "out") for a in argv]
+        assert main(argv) == 1
+        printed = capsys.readouterr().err
+        lines = [line for line in printed.splitlines() if not line.startswith("footfall test: w")]
+        assert lines[-1] == (
+            f"footfall {argv[0]}: the orchestrator is not running: nothing answers at {socket_path}"
+        )
+        assert "Traceback" not in printed
+    finally:
+        folder.rmdir()
+    # A run it could not ask for leaves no copy of the folder behind.
+    workspaces = tmp_path / "workspaces"
+    assert not workspaces.exists() or list(workspaces.iterdir()) == []
+
+
+@pytest.mark.usefixtures("database")
+def test_a_refused_start_says_why_and_leaves_no_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    limits = Limits(1, 12, 20, 50.0, 14)
+    folder = two_pages(tmp_path)
+    with orchestrator_for(tmp_path, monkeypatch, FakeExecute(), limits=limits) as served:
+        argv = ["run", str(folder), "--model", FINISHES, "--personas", "low-vision,skims"]
+        assert main([*argv, "--all-files"]) == 1
+
+        async def none() -> bool:
+            return not await Run.objects.aexists()
+
+        assert served.call(none)
+    printed = capsys.readouterr()
+    assert printed.err.splitlines()[-1] == (
+        "footfall run: a run may have at most 1 personas, not 2"
+    )
+    assert printed.out == ""
+    assert list((tmp_path / "workspaces").iterdir()) == []
+
+
+@pytest.mark.usefixtures("database")
+def test_run_sends_the_tested_folders_absolute_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    two_pages(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    with orchestrator_for(tmp_path, monkeypatch, FakeExecute()) as served:
+        assert main(["run", "app", "--model", FINISHES, "--all-files", "--quick"]) == 0
+        run = queued_line(capsys.readouterr().out)
+        source = a_row(served, run).source
+    assert source == str(Path.cwd() / "app")
+    assert Path(source).is_absolute()
+
+
+@pytest.mark.usefixtures("database")
+def test_run_sends_a_relative_fake_script_as_an_absolute_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    two_pages(tmp_path)
+    shutil.copy(SCRIPTS / "finishes.json", tmp_path / "mine-4.json")
+    monkeypatch.chdir(tmp_path)
+    with orchestrator_for(tmp_path, monkeypatch, FakeExecute()) as served:
+        assert main(["run", "app", "--model", "fake:mine-4.json", "--all-files", "--quick"]) == 0
+        run = queued_line(capsys.readouterr().out)
+        model = a_row(served, run).model
+    assert model == f"fake:{Path.cwd() / 'mine-4.json'}"
+
+
+@pytest.mark.usefixtures("database")
+def test_status_cancel_and_runs_say_how_runs_stand(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    execute = FakeExecute()
+    folder = two_pages(tmp_path)
+    with orchestrator_for(tmp_path, monkeypatch, execute) as served:
+        assert main(["runs"]) == 0
+        assert capsys.readouterr().out == "There are no runs yet.\n"
+        argv = ["run", str(folder), "--model", FINISHES, "--personas", "low-vision,skims"]
+        assert main([*argv, "--all-files"]) == 0
+        run = queued_line(capsys.readouterr().out)
+        wait_until(served, run, "running")
+
+        async def fail_skims() -> None:
+            await RunPersona.objects.filter(run_id=run, persona="skims").aupdate(
+                status="failed", reason="Runtime\x1b[2JError"
+            )
+
+        served.call(fail_skims)
+        assert main(["status", run]) == 0
+        printed = capsys.readouterr().out
+        assert [re.split(r"\s{2,}", line) for line in printed.splitlines()[:5]] == [
+            ["run", run],
+            ["state", "running"],
+            ["mode", "full"],
+            ["spent", "$0.00"],
+            ["merge", "not run"],
+        ]
+        # A reason is cleaned of control characters before it is printed.
+        assert re.split(r"\s{2,}", printed.splitlines()[-1]) == [
+            "skims",
+            "failed",
+            "Runtime[2JError",
+        ]
+        assert "\x1b" not in printed
+        assert main(["cancel", run]) == 0
+        assert capsys.readouterr().out == (
+            f"Run {run} is stopping; footfall status {run} says when it has.\n"
+        )
+        wait_until(served, run, "cancelled")
+        assert main(["cancel", run]) == 0
+        assert capsys.readouterr().out == f"Run {run} is cancelled.\n"
+        assert main(["runs"]) == 0
+        header, line = capsys.readouterr().out.splitlines()
+        assert re.split(r"\s{2,}", header) == ["run", "state", "mode", "app", "created", "finished"]
+        assert re.split(r"\s{2,}", line)[:4] == [run, "cancelled", "full", "Two pages"]
+        assert main(["status", "r_" + "b" * 26]) == 1
+        assert capsys.readouterr().err.splitlines() == [
+            f"footfall status: there is no run r_{'b' * 26}"
+        ]
+
+
+def test_status_prints_the_apps_last_output_inert() -> None:
+    status = RunStatus(
+        run_id="r_" + "c" * 26,
+        state="failed",
+        reason=(
+            "the copy of the app for skims did not answer /healthz within 2 seconds\n\n"
+            "The app's last output:\nListening\n::warning::tail-marker\n##[error]legacy"
+        ),
+        mode="full",
+        place=None,
+        merge_status="not run",
+        cost_usd=0.0,
+        personas=[],
+    )
+    printed = commands._status_text(status)
+    assert "reason  the copy of the app for skims did not answer /healthz within 2 seconds" in (
+        printed
+    )
+    assert printed.splitlines()[-4:] == [
+        "The app's last output:",
+        "| Listening",
+        "| ::warning::tail-marker",
+        "| ## [error]legacy",
+    ]
+    assert not any(line.startswith("::") for line in printed.splitlines())
+
+
+def test_a_run_id_that_is_not_one_is_a_setting_error(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as stopped:
+        main(["status", "../../etc/passwd"])
+    assert stopped.value.code == 2
+    assert "is not a run id" in capsys.readouterr().err
+
+
+@pytest.mark.usefixtures("database")
+def test_stopping_footfall_test_while_it_waits_cancels_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    execute = FakeExecute()
+    folder = two_pages(tmp_path)
+    with orchestrator_for(tmp_path, monkeypatch, execute) as served:
+
+        async def running() -> bool:
+            return await Run.objects.filter(state="running").aexists()
+
+        def stop_once_running() -> None:
+            for _ in range(1000):
+                if served.call(running):
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    return
+                time.sleep(0.01)
+
+        stopper = threading.Thread(target=stop_once_running)
+        stopper.start()
+        try:
+            argv = ["test", str(folder), "--model", FINISHES, "--all-files"]
+            assert main([*argv, "--out", str(tmp_path / "out")]) == 130
+        finally:
+            stopper.join()
+        printed = capsys.readouterr()
+        assert printed.out == ""  # `footfall test`'s standard output is only phase 1's
+        found = re.search(r"^footfall test: Run (r_[a-z2-7]{26}) is queued", printed.err, re.M)
+        assert found is not None
+        run = found[1]
+        wait_until(served, run, "cancelled")
+    assert execute.events[run].is_set()
+
+
+@pytest.mark.usefixtures("database")
+def test_results_out_writes_the_export_of_a_run_that_is_over(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    async def write(run: str) -> None:
+        await personas_finish(run)
+        (tmp_path / "results" / run).mkdir(parents=True)
+        (tmp_path / "results" / run / "summary.json").write_text('{"run_id": "r-8812"}')
+
+    execute = FakeExecute(write=write)
+    folder = two_pages(tmp_path)
+    out = tmp_path / "exported"
+    with orchestrator_for(tmp_path, monkeypatch, execute) as served:
+        assert main(["run", str(folder), "--model", FINISHES, "--all-files"]) == 0
+        run = queued_line(capsys.readouterr().out)
+        wait_until(served, run, "running")
+        # Not over yet, so not all its results are there to write.
+        assert main(["results", run, "--out", str(out)]) == 1
+        assert capsys.readouterr().err.splitlines() == [
+            f"footfall results: run {run} is still running; its results can be written once "
+            "it is over"
+        ]
+        assert not out.exists()
+        served.soon(execute.release.set)
+        wait_until(served, run, "finished")
+        assert main(["results", run, "--out", str(out)]) == 0
+        assert capsys.readouterr().out == f"The results are in {out}.\n"
+    assert (out / "summary.json").read_text() == '{"run_id": "r-8812"}'
+
+
+@pytest.mark.usefixtures("database")
+@pytest.mark.parametrize("source", ["gone", "relative"])
+def test_results_out_refuses_a_run_whose_tested_folder_it_cannot_find(
+    source: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    gone = tmp_path / "checkout-5521"
+    recorded = "checkouts/app-5521" if source == "relative" else str(gone)
+    out = tmp_path / "exported"
+    with orchestrator_for(tmp_path, monkeypatch, FakeExecute()) as served:
+
+        async def made() -> str:
+            row = await Run.objects.acreate(
+                state="finished",
+                mode="quick",
+                app_name="a",
+                source=recorded,
+                brief="default",
+                model=FINISHES,
+                cost_ceiling_usd=Decimal(1),
+            )
+            return row.id
+
+        run = served.call(made)
+        assert main(["results", run, "--out", str(out)]) == 1
+    printed = capsys.readouterr().err
+    (line,) = printed.splitlines()
+    assert line.startswith("footfall results: ")
+    if source == "relative":
+        assert '"checkouts/app-5521", not an absolute path' in line
+    else:
+        # The folder is named, cut short as every name from the disk is.
+        assert f'tested, "{str(gone)[:60]}' in line
+        assert "is no longer there" in line
+    assert "Traceback" not in printed
+    assert not out.exists()

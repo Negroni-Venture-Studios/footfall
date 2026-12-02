@@ -1,0 +1,237 @@
+"""The queue of runs, what it does after a restart, and the sweep of old runs.
+
+A run waits in the queue until the head of it fits: the personas running at once, summed over
+the runs now going, may not pass the limit. Only the head is ever started, so a large run is
+never starved by small ones that would fit beside what is running. A full run takes a slot for
+each persona and a quick run takes one.
+
+The queue holds no state the database does not. A restart loses it, and `recover` rebuilds it
+from the rows, failing the runs that were under way, which nothing is left to carry on. It
+deletes every workspace but those of the runs it queues again.
+"""
+
+import asyncio
+import logging
+import shutil
+import stat
+from collections import deque
+from collections.abc import Awaitable, Callable
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Final
+
+from asgiref.sync import sync_to_async
+from django.db import transaction
+from django.utils import timezone
+
+# Importing footfall.db configures Django, which the models need before they are imported.
+from footfall import db  # noqa: F401
+from footfall.orchestrator.records import end_persona_rows
+from footfall.orchestrator.run import FAILED_FIRST, Runner
+from footfall.orchestrator.settings import Limits
+from footfall.runs.models import RUN_ID_PATTERN, Run
+
+__all__ = ["RESTARTED", "Queue", "QueueFull", "recover", "remove_workspace", "sweep"]
+
+LOG = logging.getLogger(__name__)
+
+_IN_PROGRESS: Final = (
+    Run.State.PREPARING,
+    Run.State.CHECKING,
+    Run.State.RUNNING,
+    Run.State.MERGING,
+)
+RESTARTED: Final = "the orchestrator restarted"
+
+
+class QueueFull(Exception):
+    """The queue holds as many runs as it may."""
+
+
+class Queue:
+    """Runs in the order they were submitted, started by `serve` as their slots come free."""
+
+    def __init__(self, limits: Limits, start: Callable[[str], Awaitable[None]]) -> None:
+        self._limits = limits
+        self._start = start
+        self._waiting: deque[tuple[str, int]] = deque()
+        self._free = limits.personas_at_once
+        self._changed = asyncio.Event()
+
+    def submit(self, run_id: str, slots: int) -> int:
+        """Add a run that needs `slots` and return its place, from 1. Raises `QueueFull` when
+        the queue is full, and `ValueError` when `slots` is below 1, above the personas a run
+        may have, or above the personas that may run at once, which would never start."""
+        if slots < 1:
+            raise ValueError(f"a run needs at least 1 slot, not {slots}")
+        if slots > self._limits.personas_per_run:
+            raise ValueError(
+                f"a run may have at most {self._limits.personas_per_run} personas, not {slots}"
+            )
+        if slots > self._limits.personas_at_once:
+            raise ValueError(
+                f"at most {self._limits.personas_at_once} personas may run at once, "
+                f"so a run of {slots} could never start"
+            )
+        if len(self._waiting) >= self._limits.queued_runs:
+            raise QueueFull(f"the queue already holds {self._limits.queued_runs} runs")
+        self._waiting.append((run_id, slots))
+        self._changed.set()
+        return len(self._waiting)
+
+    def place(self, run_id: str) -> int | None:
+        """The run's place in the queue, from 1, or None when it is not waiting."""
+        for place, (waiting, _) in enumerate(self._waiting, start=1):
+            if waiting == run_id:
+                return place
+        return None
+
+    def cancel(self, run_id: str) -> bool:
+        """Take a run out of the queue; true if it was still waiting. A run that has started,
+        or that is unknown, is left alone and gives false."""
+        for entry in self._waiting:
+            if entry[0] == run_id:
+                self._waiting.remove(entry)
+                self._changed.set()
+                return True
+        return False
+
+    async def serve(self) -> None:
+        """Start the head run whenever its slots are free, until cancelled. The slots come
+        back when the run's `start` returns, however it ends. If `serve` is cancelled, the runs
+        it started are cancelled with it."""
+        running: set[asyncio.Task[None]] = set()
+        try:
+            while True:
+                self._changed.clear()
+                while self._waiting and self._waiting[0][1] <= self._free:
+                    run_id, slots = self._waiting.popleft()
+                    self._free -= slots
+                    task = asyncio.create_task(self._run(run_id, slots))
+                    running.add(task)
+                    task.add_done_callback(running.discard)
+                await self._changed.wait()
+        finally:
+            for task in running:
+                task.cancel()
+            await asyncio.gather(*running, return_exceptions=True)
+
+    async def _run(self, run_id: str, slots: int) -> None:
+        try:
+            await self._start(run_id)
+        except Exception as error:  # noqa: BLE001  # any kind, logged by class only
+            # `start` records its own failures. If one escapes, the queue carries on, and
+            # its message, which may quote anything, stays out of the log.
+            LOG.error("a run's start raised %s", type(error).__name__)
+        finally:
+            self._free += slots
+            self._changed.set()
+
+
+def _slots(run: Run) -> int:
+    return max(1, len(run.persona_ids)) if run.mode == Run.Mode.FULL else 1
+
+
+def _fail_in_progress() -> list[str]:
+    with transaction.atomic():
+        found = list(
+            Run.objects.filter(state__in=_IN_PROGRESS)
+            .order_by("created_at")
+            .values_list("id", flat=True)
+        )
+        Run.objects.filter(id__in=found).update(
+            state=Run.State.FAILED, reason=RESTARTED, finished_at=timezone.now()
+        )
+        for run_id in found:
+            end_persona_rows(run_id, FAILED_FIRST)
+    return found
+
+
+def _queued() -> list[tuple[str, int]]:
+    rows = Run.objects.filter(state=Run.State.QUEUED).order_by("created_at", "id")
+    return [(run.id, _slots(run)) for run in rows]
+
+
+def _refuse(run_id: str, why: str) -> None:
+    with transaction.atomic():
+        Run.objects.filter(id=run_id, state=Run.State.QUEUED).update(
+            state=Run.State.FAILED, reason=why, finished_at=timezone.now()
+        )
+        end_persona_rows(run_id, FAILED_FIRST)
+
+
+def remove_workspace(workspace: Path) -> None:
+    """Delete a run's workspace, a real folder directly under the workspaces' own, if it is
+    there. A link in its place is never followed."""
+    try:
+        info = workspace.lstat()
+    except FileNotFoundError:
+        return
+    if stat.S_ISDIR(info.st_mode):
+        shutil.rmtree(workspace, ignore_errors=True)
+
+
+def _remove_workspaces(workspaces: Path, kept: set[str]) -> None:
+    """Delete each workspace in `workspaces` that is named as a run is and not in `kept`."""
+    try:
+        found = list(workspaces.iterdir())
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        LOG.warning("could not read the workspaces folder: %s", type(error).__name__)
+        return
+    for workspace in found:
+        if RUN_ID_PATTERN.fullmatch(workspace.name) and workspace.name not in kept:
+            remove_workspace(workspace)
+
+
+async def recover(queue: Queue, runner: Runner, workspaces: Path) -> None:
+    """Called once at start. Fail every run left in progress, with each of its personas that
+    had not ended, ask the runner to stop each, and submit the queued runs again in the order
+    they were made. A queued run the limits no longer take is failed, with the refusal as its
+    reason. A run the runner cannot stop is logged by the error's class, and the others are
+    still dealt with. Then delete every workspace in `workspaces` but those of the runs
+    submitted again. That takes the copies of the runs failed here, and a copy whose command
+    was killed before it started its run."""
+    for run_id in await sync_to_async(_fail_in_progress)():
+        try:
+            await runner.stop(run_id)
+        except Exception as error:  # noqa: BLE001  # any kind, logged by class only
+            LOG.warning(
+                "could not stop a run left over from before the restart: %s", type(error).__name__
+            )
+    kept: set[str] = set()
+    for run_id, slots in await sync_to_async(_queued)():
+        try:
+            queue.submit(run_id, slots)
+        except (QueueFull, ValueError) as refusal:
+            await sync_to_async(_refuse)(run_id, str(refusal))
+        else:
+            kept.add(run_id)
+    await asyncio.to_thread(_remove_workspaces, workspaces, kept)
+
+
+def _sweep(retention_days: int, results: Path, now: datetime) -> int:
+    cutoff = now - timedelta(days=retention_days)
+    old = Run.objects.filter(state__in=Run.OVER, finished_at__lt=cutoff)
+    deleted = 0
+    for run_id in list(old.values_list("id", flat=True)):
+        folder = results / run_id
+        # Only a real folder directly under `results`, named as a run is: never a link, which
+        # could lead anywhere, and never a name that could climb out.
+        if RUN_ID_PATTERN.fullmatch(run_id) and folder.is_dir() and not folder.is_symlink():
+            try:
+                shutil.rmtree(folder)
+            except OSError as error:
+                LOG.warning("could not delete a run's results: %s", type(error).__name__)
+                continue  # Its row stays, so that the next sweep tries again.
+        Run.objects.filter(id=run_id).delete()
+        deleted += 1
+    return deleted
+
+
+async def sweep(retention_days: int, results: Path, now: datetime) -> int:
+    """Delete the finished, failed and cancelled runs that ended more than `retention_days`
+    before `now`, each with its results folder, and return how many. A run with no finish time
+    is kept. A folder already gone does no harm; one that cannot be deleted keeps its run."""
+    return await sync_to_async(_sweep)(retention_days, results, now)

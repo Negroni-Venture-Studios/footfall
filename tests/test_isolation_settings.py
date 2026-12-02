@@ -76,34 +76,53 @@ def test_a_refusal_can_be_matched_by_its_reason() -> None:
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def test_the_masks_reach_the_log_before_anything_else() -> None:
-    """Footfall writes ::add-mask:: to file descriptor 1, which pytest's default capture
-    would hold until after a failure's traceback; the isolation run captures at the sys
-    level only, and the end-to-end run's footfall test writes straight to the job's output."""
+def test_the_isolation_run_captures_at_the_sys_level_only() -> None:
+    """A test that writes straight to file descriptor 2, as the forged-annotation test does,
+    must reach the job's log at once, which pytest's default capture would hold until after a
+    failure's traceback. No test relies on a mask any more, and none of them passes a run's
+    output on in a way that could hide a secret."""
     workflow = (ROOT / ".github" / "workflows" / "isolation.yml").read_text()
     pytest_line = re.search(r"^\s+PYTEST: (.+)$", workflow, re.MULTILINE)
     assert pytest_line is not None
     assert "--capture=sys" in pytest_line.group(1).split()
+    assert "--tb=short" in pytest_line.group(1).split()
     end_to_end = (ROOT / "tests" / "isolation" / "test_end_to_end.py").read_text()
-    assert "capture_output" not in end_to_end
-    assert "stdout=" not in end_to_end
+    assert "add-mask" in end_to_end  # it asserts that no such line is written
+    live = (ROOT / "tests" / "isolation" / "live.py").read_text()
+    assert "capture_output=True" in live  # the commands' output is checked, never passed on
+    assert "footfall(" in end_to_end
 
 
-def test_a_job_fails_the_run_unless_the_isolation_log_shows_the_mask_check_masked() -> None:
-    """A person reading the log is no check: a job reads it through the API, counts the
-    masked and unmasked check lines, and fails unless only the masked one is there."""
+def test_a_job_fails_the_run_when_the_isolation_log_shows_a_secret_or_a_forged_command() -> None:
+    """A person reading the log is no check: a job reads it through the API, counts what
+    it must not find, and fails if it does."""
     workflow = (ROOT / ".github" / "workflows" / "isolation.yml").read_text()
     job = workflow.split("\n  masks:\n", 1)[1]
     assert "needs: isolation" in job
     assert "if: ${{ !cancelled() }}" in job
     assert re.search(r"permissions:\n\s+actions: read\n", job)
-    assert "grep -c 'FOOTFALL-MASK-CHECK \\*\\*\\*'" in job
-    assert "grep -c 'FOOTFALL-MASK-CHECK footfall-mask-check-'" in job
+    # No mask command is written any more, so the log holds none, masked or in clear.
+    assert "FOOTFALL-MASK-CHECK" not in workflow
+    assert "grep -c '::add-mask::'" in job
+    assert "grep -cE 'ws://" in job
     # It waits for a log that is the job's own, and says which way it failed.
     assert "Complete job name: isolation" in job
     # The log holds colour codes, which gh refuses to write without this.
     assert "gh api --allow-escape-sequences" in job
-    for failure in ("Could not read the isolation job's log", "did not run", "in clear"):
+    for failure in ("Could not read the isolation job's log", "in clear", "forged"):
         assert failure in job
     # Counts only: no line of the log is ever printed.
     assert not re.search(r"\bcat\b|grep (?!-c|-q)", job)
+
+
+def test_the_workflow_waits_for_the_orchestrator_to_serve_before_it_runs_a_test() -> None:
+    workflow = (ROOT / ".github" / "workflows" / "isolation.yml").read_text()
+    wait = workflow.index("Wait for the orchestrator to answer")
+    step = workflow[wait : workflow.index("      - name: The sandbox")]
+    assert "$COMPOSE exec -T orchestrator footfall runs" in step
+    assert "timeout-minutes: 5" in step
+    assert (
+        workflow.index("$COMPOSE up -d")
+        < wait
+        < workflow.index("$COMPOSE exec -T orchestrator $PYTEST")
+    )

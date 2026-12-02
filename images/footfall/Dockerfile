@@ -43,15 +43,17 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/* \
  && git config --system --add safe.directory /repo
 
-# The two socket folders are mount points for volumes, which take their owner
+# The three socket folders are mount points for volumes, which take their owner
 # and mode from here: the runner's socket, which the orchestrator's group may
-# reach, and the proxy's control socket, which only the proxy's user and root
-# may reach.
+# reach, the proxy's control socket, which only the proxy's user and root may
+# reach, and the orchestrator's own, which only its user and root may reach. The
+# commands that `docker compose exec` runs are that user too.
 RUN groupadd --system --gid 10001 footfall \
  && useradd --system --uid 10001 --gid footfall --home-dir /var/lib/footfall --shell /usr/sbin/nologin footfall \
  && install --directory --owner footfall --group footfall --mode 0700 /var/lib/footfall \
  && install --directory --owner root --group footfall --mode 0750 /run/footfall \
- && install --directory --owner footfall --group footfall --mode 0700 /run/footfall-proxy
+ && install --directory --owner footfall --group footfall --mode 0700 /run/footfall-proxy \
+ && install --directory --owner footfall --group footfall --mode 0700 /run/footfall-orchestrator
 
 COPY --from=build --chown=root:root /app /app
 # The base image ships Python's standard library without compiled files, and
@@ -68,14 +70,14 @@ ENV PATH=/app/.venv/bin:$PATH \
 USER footfall
 WORKDIR /var/lib/footfall
 
-# `footfall test`, `footfall runner` or `footfall proxy`; deploy/dev/compose.yaml
-# runs all three.
+# `footfall orchestrator`, `footfall runner` or `footfall proxy`, which
+# deploy/dev/compose.yaml runs, or a command such as `footfall run`.
 ENTRYPOINT ["footfall"]
 
 # ---------------------------------------------------------------- test
 # The isolation tests' orchestrator: the image above with the development
 # dependencies and tests/, so that pytest runs in a container on each run's
-# network, as footfall test does. Built only with `--target test`, in the
+# network, as the commands do. Built only with `--target test`, in the
 # isolation workflow; deploy/dev/compose.test.yaml uses it.
 FROM runtime AS test
 

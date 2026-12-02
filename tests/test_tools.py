@@ -30,9 +30,11 @@ from footfall.tester.tools import (
     EVENTS_HEADING,
     MAX_PATH_LENGTH,
     MAX_TYPE_LENGTH,
+    REDACTED,
     TOOLS,
     UNSTEADY,
     Executor,
+    Redactor,
     ToolOutcome,
     screenshot_id,
     validate_path,
@@ -280,6 +282,13 @@ def test_finish_schema_matches_parse_finish() -> None:
                 device="d",
                 screenshots={"01"},
             )
+
+
+@pytest.mark.parametrize("form", [str.lower, str.upper, str.swapcase])
+def test_the_redactor_finds_a_secret_in_any_case(form: Callable[[str], str]) -> None:
+    """A page can change a password's case, as a URL's host does."""
+    secret = "Kp7q-vN3x-Rz4w-Lm8T"  # gitleaks:allow
+    assert Redactor({secret})(f"at {form(secret)}.") == f"at {REDACTED}."
 
 
 def test_limits() -> None:

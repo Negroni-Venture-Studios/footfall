@@ -30,9 +30,14 @@ jobs:
       COMPOSE: docker compose -f compose.yaml -f compose.test.yaml
       # Short tracebacks: a long one prints each frame's arguments, which can hold a
       # run's throwaway password or the browsers' secret path. Capturing at the sys
-      # level only leaves file descriptor 1 as the job's own output, so the ::add-mask::
-      # that Footfall writes there for each secret it makes reaches the log at once,
-      # and not after a failure's traceback, as captured output would.
+      # level only leaves the file descriptors as the job's own output, so what a test
+      # writes straight to one, such as an app's forged workflow commands, which the
+      # masks job then looks for, reaches the log at once, and not after a failure's
+      # traceback, as captured output would. No secret is masked in the log because
+      # none of them is written to the job's output. The masks job checks the log for
+      # a mask command and for a browsers address with its path in clear. A later step
+      # checks every service's log for a seed's password. In the step that prints the
+      # stack's logs, sed replaces whatever follows the password's label.
       PYTEST: pytest -m isolation -p no:cacheprovider -v --tb=short --capture=sys
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -118,6 +123,22 @@ jobs:
         run: |
           $COMPOSE up -d
           $COMPOSE ps
+      - name: Wait for the orchestrator to answer
+        # The orchestrator opens and migrates its database, recovers, and then answers on its
+        # socket. The step asks it, with `footfall runs`, every two seconds for up to two
+        # minutes, and the step is stopped after five.
+        timeout-minutes: 5
+        working-directory: deploy/dev
+        run: |
+          for attempt in $(seq 1 60); do
+            if $COMPOSE exec -T orchestrator footfall runs; then
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::The orchestrator did not answer in two minutes."
+          $COMPOSE logs --no-color orchestrator || true
+          exit 1
       - name: The sandbox, the proxy, the runner and the browsers
         working-directory: deploy/dev
         run: |
@@ -125,7 +146,7 @@ jobs:
             --ignore=tests/isolation/test_end_to_end.py \
             --ignore=tests/isolation/test_docker_host.py \
             --ignore=tests/isolation/test_runner_host.py
-      - name: footfall test end to end, with each container's memory measured
+      - name: footfall run end to end, with each container's memory measured
         if: success() || failure()
         working-directory: deploy/dev
         run: |
@@ -154,20 +175,39 @@ jobs:
           sudo cp -r /var/lib/footfall/test-results "$FOOTFALL_TEST_RESULTS" || mkdir -p "$FOOTFALL_TEST_RESULTS"
           sudo chown -R "$(id -u):$(id -g)" "$FOOTFALL_TEST_RESULTS"
           uv run $PYTEST tests/isolation/test_runner_host.py tests/isolation/test_docker_host.py
+      - name: No service's log holds a seed's password
+        # test_seed_password.py's seed prints the password after FOOTFALL-PW:, which the runner
+        # and the orchestrator redact. Whatever follows the label in the proxy's, the runner's,
+        # and the orchestrator's logs must be a marker. The step prints only the count.
+        if: success() || failure()
+        working-directory: deploy/dev
+        run: |
+          $COMPOSE logs --no-color proxy runner orchestrator > "$RUNNER_TEMP/services.log" || true
+          leaked=$(grep -o 'FOOTFALL-PW:[^[:space:]"\\]*' "$RUNNER_TEMP/services.log" \
+            | grep -vcE '^FOOTFALL-PW:(\[redacted\]|\[password\])$' || true)
+          echo "In the services' logs: $leaked seed passwords not redacted."
+          if [ "$leaked" -gt 0 ]; then
+            echo "::error::A service's log shows a seed's password. Delete this run's logs."
+            exit 1
+          fi
       - name: The stack's logs
+        # A leaked password must not reach the job's log. Here sed replaces whatever follows
+        # the password's label with [cut].
         if: always()
         working-directory: deploy/dev
         run: |
-          $COMPOSE logs --no-color --timestamps || true
-          sudo cat /var/lib/footfall/test-logs/proxy.log || true
+          hide='s/FOOTFALL-PW:[^[:space:]"\\]*/FOOTFALL-PW:[cut]/g'
+          { $COMPOSE logs --no-color --timestamps || true; } | sed -E "$hide"
+          { sudo cat /var/lib/footfall/test-logs/proxy.log || true; } | sed -E "$hide"
       - name: Stop the dev stack
         if: always()
         working-directory: deploy/dev
         run: $COMPOSE down --volumes || true
 
-  # Reads the isolation job's log through the API and fails unless the mask check's line is
-  # there masked, and never in clear, so a mask that stops working turns the run red rather
-  # than waiting for someone to read the log. It counts lines and prints none of them.
+  # Reads the isolation job's log and annotations through the API and fails if an app's
+  # output was read as a workflow command, or if the log shows a mask command or a browsers
+  # address with its path in clear, so that a secret in the job's output turns the run red
+  # rather than waiting for someone to read the log. It counts lines and prints none of them.
   masks:
     name: masks
     needs: isolation
@@ -177,7 +217,7 @@ jobs:
     permissions:
       actions: read
     steps:
-      - name: The isolation log shows the mask check masked, and never in clear
+      - name: The isolation job forged no annotation, and its log shows no secret
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -207,22 +247,6 @@ jobs:
           done
           if [ "$read" != yes ]; then
             echo "::error::Could not read the isolation job's log in 10 minutes. The API last said: $(tail -n 1 "$said" | cut -c1-200)"
-            exit 1
-          fi
-          ran=$(grep -c 'test_actions_live.py::test_a_masked_value_is_hidden_in_the_actions_log' "$log" || true)
-          masked=$(grep -c 'FOOTFALL-MASK-CHECK \*\*\*' "$log" || true)
-          clear=$(grep -c 'FOOTFALL-MASK-CHECK footfall-mask-check-' "$log" || true)
-          echo "In the isolation log: the mask check ran $ran times; its line masked $masked times, in clear $clear times."
-          if [ "$ran" -lt 1 ]; then
-            echo "::error::The mask check did not run, so the log shows nothing either way."
-            exit 1
-          fi
-          if [ "$clear" -gt 0 ]; then
-            echo "::error::The mask check's value is in the isolation log in clear."
-            exit 1
-          fi
-          if [ "$masked" -lt 1 ]; then
-            echo "::error::The mask check ran, but its line is not in the log masked."
             exit 1
           fi
           # Audit F-03: an app's output, printed by footfall test, forged no annotation,

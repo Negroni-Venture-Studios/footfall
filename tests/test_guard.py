@@ -642,3 +642,71 @@ async def test_a_dialog_or_download_is_redacted_before_it_is_cut() -> None:
     details = [event.detail for event in guard.drain()]
     assert len(details) == 2
     assert not any(PAGE_SECRET[:7] in detail for detail in details), details
+
+
+# ---------------------------------------------------------------- what the guard logs
+
+
+class _Request:
+    url = "http://evil.test/x"
+
+    def is_navigation_request(self) -> bool:
+        return False
+
+
+class _Route:
+    request = _Request()
+
+    async def abort(self, reason: str) -> None:
+        raise PlaywrightError(LOGGED_MARKER)
+
+
+class _Socket:
+    url = "ws://127.0.0.1:8000/live"
+
+    def connect_to_server(self) -> None:
+        raise PlaywrightError(LOGGED_MARKER)
+
+
+LOGGED_MARKER = "PW-" + "inAPlaywrightError"  # not whole in any source line
+
+
+async def test_the_guard_logs_a_browser_errors_class_never_its_message(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Playwright error's message can quote an address or a name the page chose."""
+    guard = Guard(ORIGIN, frozenset())
+
+    def unreadable(request: object) -> bool:
+        raise PlaywrightError(LOGGED_MARKER)
+
+    monkeypatch.setattr(guard, "_permitted", unreadable)
+    with caplog.at_level(logging.DEBUG, logger="footfall.tester.guard"):
+        await guard._route(_Route())  # type: ignore[arg-type]
+        await guard._route_socket(_Socket())  # type: ignore[arg-type]
+    lines = [r.getMessage() for r in caplog.records if r.name == "footfall.tester.guard"]
+    assert lines == [
+        "could not check a request, so it is refused: Error",
+        'guard: blocked a request to "evil.test"',
+        "could not abort a request: Error",
+        "could not connect a WebSocket: Error",
+    ]
+    assert LOGGED_MARKER not in caplog.text
+
+
+def test_a_blocked_host_is_redacted_before_it_is_logged(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A host reaches the guard in lower case. The password has capitals, as a run's always
+    may, and the redactor still finds its lower-case form."""
+    from footfall.tester.tools import Redactor
+
+    host = PAGE_SECRET.lower()
+    assert host != PAGE_SECRET
+    guard = Guard(ORIGIN, frozenset(), redact=Redactor({PAGE_SECRET}))
+    with caplog.at_level(logging.INFO, logger="footfall.tester.guard"):
+        guard.record("blocked_request", f'blocked a request to "{host}.test"')
+        guard.record("blocked_request", f'blocked a request to "{host}.test"')
+        guard.drain()
+    assert host not in caplog.text
+    assert caplog.text.count('blocked a request to "[password].test"') == 2

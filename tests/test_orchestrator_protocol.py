@@ -1,0 +1,1229 @@
+"""The orchestrator's Unix socket: its five operations, through `serve` and
+`OrchestratorClient`, and the service that serves them, `run_service`."""
+
+import asyncio
+import contextlib
+import gc
+import json
+import logging
+import os
+import socket
+import stat
+import tempfile
+import threading
+from collections.abc import AsyncIterator, Iterator
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import pytest
+from django.db import OperationalError
+
+from footfall import workspace as workspace_module
+from footfall.orchestrator import client as orchestrator_client
+from footfall.orchestrator import server
+from footfall.orchestrator.client import (
+    OrchestratorClient,
+    OrchestratorError,
+    OrchestratorRefused,
+    OrchestratorUnreachable,
+    submit_folder,
+    wait_for,
+)
+from footfall.orchestrator.queue import RESTARTED
+from footfall.orchestrator.run import CANCELLED, FAILED_FIRST, DatabaseOpenError
+from footfall.orchestrator.server import MAX_REQUEST, day_spend, run_service
+from footfall.orchestrator.settings import Limits, LimitsError
+from footfall.runs.models import Charge, Run, RunPersona
+from footfall.tester.report import OBSERVATIONS
+from tests.folders import two_pages
+from tests.orchestrator_fakes import (
+    FINISHES,
+    LIMITS,
+    FakeExecute,
+    Live,
+    run_id,
+    serving,
+    start_fields,
+    wait_for_socket,
+    workspace_for,
+)
+
+pytestmark = pytest.mark.usefixtures("async_database")
+
+
+async def exchange(path: Path, data: bytes) -> dict[str, Any]:
+    """Send raw bytes and return the decoded reply."""
+    reader, writer = await asyncio.open_unix_connection(str(path))
+    try:
+        writer.write(data)
+        writer.write_eof()
+        await writer.drain()
+        line = await reader.readline()
+    finally:
+        writer.close()
+        await writer.wait_closed()
+    reply: dict[str, Any] = json.loads(line)
+    return reply
+
+
+async def request(path: Path, op: str, **fields: Any) -> dict[str, Any]:
+    return await exchange(path, json.dumps({"op": op, **fields}).encode() + b"\n")
+
+
+async def settle() -> None:
+    for _ in range(50):
+        await asyncio.sleep(0)
+
+
+async def eventually(check: Any, seconds: float = 5.0) -> None:
+    for _ in range(int(seconds / 0.01)):
+        if await check():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("never became true")
+
+
+async def row(run: str) -> Run:
+    return await Run.objects.aget(id=run)
+
+
+async def personas_of(run: str) -> dict[str, RunPersona]:
+    return {p.persona: p async for p in RunPersona.objects.filter(run_id=run).order_by("pk")}
+
+
+@pytest.fixture
+def workspaces(tmp_path: Path) -> Path:
+    folder = tmp_path / "workspaces"
+    folder.mkdir()
+    return folder
+
+
+@pytest.fixture
+async def live(workspaces: Path) -> AsyncIterator[Live]:
+    async with serving(workspaces, FakeExecute(), serve_queue=False) as value:
+        yield value
+
+
+# ---------------------------------------------------------------- requests
+
+
+async def test_a_request_with_an_unknown_field_is_refused_before_anything_runs(
+    live: Live, workspaces: Path, tmp_path: Path
+) -> None:
+    run = run_id(1)
+    workspace_for(workspaces, run, tmp_path)
+    reply = await request(live.socket, "start", **start_fields(run), owner="someone")
+    assert reply == {"ok": False, "error": "unexpected field: owner"}
+    assert not await Run.objects.aexists()
+    assert live.orchestrator.queue.place(run) is None
+
+
+@pytest.mark.parametrize(
+    ("data", "error"),
+    [
+        (b"not json\n", "request is not valid JSON"),
+        (b"[1, 2]\n", "request must be a JSON object"),
+        (b'{"op": "drop_tables"}\n', "unknown op: 'drop_tables'"),
+        (b'{"op": "status"}\n', "missing field: run_id"),
+        (b'{"op": "status", "run_id": 7}\n', "run_id must be a run id"),
+        (b'{"op": "status", "run_id": "r_../../etc"}\n', "run_id must be a run id"),
+        (b'{"op": "runs", "limit": 5}\n', "unexpected field: limit"),
+        (b'{"op": "status", "run_id": "r_abc"}', "request must end with a newline"),
+    ],
+)
+async def test_a_malformed_request_is_refused(live: Live, data: bytes, error: str) -> None:
+    reply = await exchange(live.socket, data)
+    assert reply["ok"] is False
+    assert reply["error"].startswith(error)
+
+
+async def test_a_request_over_64_kib_is_refused(live: Live) -> None:
+    padding = "x" * MAX_REQUEST
+    reply = await exchange(
+        live.socket, json.dumps({"op": "status", "run_id": padding}).encode() + b"\n"
+    )
+    assert reply == {"ok": False, "error": "request is larger than 64 KiB"}
+    # The server is still there for the next.
+    assert (await request(live.socket, "runs")) == {"ok": True, "result": []}
+
+
+async def test_a_request_of_exactly_the_limit_is_read(live: Live) -> None:
+    body = json.dumps({"op": "status", "run_id": ""}).encode()
+    line = json.dumps({"op": "status", "run_id": "x" * (MAX_REQUEST - len(body))}).encode()
+    assert len(line) == MAX_REQUEST
+    reply = await exchange(live.socket, line + b"\n")
+    # The line is read in full and refused for its run id, not for its size.
+    assert reply["error"].startswith("run_id must be a run id")
+
+
+# ---------------------------------------------------------------- start
+
+
+async def test_start_makes_the_run_and_its_personas_and_queues_it(
+    live: Live, workspaces: Path, tmp_path: Path
+) -> None:
+    first, second = run_id(2), run_id(3)
+    workspace_for(workspaces, first, tmp_path)
+    workspace_for(workspaces, second, tmp_path)
+    started = await live.client.start(**start_fields(first))
+    assert (started.run_id, started.place) == (first, 1)
+    later = await live.client.start(**start_fields(second, personas=["one-handed"]))
+    assert (later.run_id, later.place) == (second, 2)
+    made = await row(first)
+    assert (made.state, made.mode, made.app_name, made.source) == (
+        "queued",
+        "full",
+        "Two pages",
+        "/checkouts/two-pages",
+    )
+    assert (made.brief, made.focus, made.model) == ("default", "the second page", FINISHES)
+    assert made.persona_ids == ["low-vision", "skims"]
+    assert made.cost_ceiling_usd == Decimal("7.5")
+    personas = await personas_of(first)
+    assert {p: (r.device, r.status) for p, r in personas.items()} == {
+        "low-vision": ("Pixel 7", "waiting"),
+        "skims": ("Pixel 7", "waiting"),
+    }
+    assert live.orchestrator.queue.place(first) == 1
+    assert live.orchestrator.queue.place(second) == 2
+
+
+async def test_a_full_run_takes_a_slot_for_each_persona_and_a_quick_run_one(
+    live: Live, workspaces: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    slots: dict[str, int] = {}
+    real = live.orchestrator.queue.submit
+
+    def submit(run: str, needed: int) -> int:
+        slots[run] = needed
+        return real(run, needed)
+
+    monkeypatch.setattr(live.orchestrator.queue, "submit", submit)
+    full, quick = run_id(4), run_id(5)
+    three = ["low-vision", "skims", "one-handed"]
+    for run in (full, quick):
+        workspace_for(workspaces, run, tmp_path)
+    await live.client.start(**start_fields(full, personas=three))
+    await live.client.start(**start_fields(quick, personas=three, mode="quick"))
+    assert slots == {full: 3, quick: 1}
+    # A quick run runs no persona, so it has no persona rows.
+    assert await personas_of(quick) == {}
+    assert (await row(quick)).persona_ids == three
+
+
+@pytest.mark.parametrize(
+    ("changes", "error"),
+    [
+        ({"mode": "slow"}, "mode must be full or quick"),
+        ({"personas": []}, "personas must be a list of persona ids, at least one"),
+        ({"personas": "low-vision"}, "personas must be a list of persona ids"),
+        ({"personas": ["low-vision", 3]}, "personas must be a list of persona ids"),
+        ({"personas": ["low-vision", "no-such-persona-7"]}, "'no-such-persona-7'"),
+        ({"personas": ["skims", "skims"]}, "skims is named twice"),
+        ({"model": "gpt-elsewhere"}, "cannot run model 'gpt-elsewhere'"),
+        ({"model": "fake:/no/such/script-6.json"}, "cannot read the script"),
+        ({"model": "fake:script.json"}, "model's fake: script must be given as an absolute path"),
+        ({"model": "fake:./finishes.json"}, "must be given as an absolute path"),
+        ({"cost_ceiling_usd": 0}, "cost_ceiling_usd must be a number of dollars"),
+        ({"cost_ceiling_usd": 1000.01}, "cost_ceiling_usd must be a number of dollars"),
+        ({"cost_ceiling_usd": 12.345}, "cost_ceiling_usd must be a number of dollars"),
+        ({"cost_ceiling_usd": True}, "cost_ceiling_usd must be a number of dollars"),
+        ({"cost_ceiling_usd": "12"}, "cost_ceiling_usd must be a number of dollars"),
+        ({"cost_ceiling_usd": -3}, "cost_ceiling_usd must be a number of dollars"),
+        ({"focus": 5}, "focus must be a string or null"),
+        ({"source": None}, "source must be the tested folder's absolute path"),
+        ({"source": "checkouts/app"}, "source must be the tested folder's absolute path"),
+        ({"source": "/checkouts/a\u0000pp"}, "source must be the tested folder's absolute path"),
+        ({"brief": "no-such-brief"}, "no-such-brief.md"),
+        ({"brief": "../escape"}, "brief name '../escape'"),
+    ],
+)
+async def test_start_checks_every_field_before_any_row_exists(
+    live: Live, workspaces: Path, tmp_path: Path, changes: dict[str, Any], error: str
+) -> None:
+    run = run_id(6)
+    workspace = workspace_for(workspaces, run, tmp_path)
+    reply = await request(live.socket, "start", **start_fields(run, **changes))
+    assert reply["ok"] is False
+    assert error in reply["error"]
+    assert not await Run.objects.aexists()
+    assert live.orchestrator.queue.place(run) is None
+    assert workspace.is_dir()  # the command line's to delete, not the orchestrator's
+
+
+async def test_start_refuses_more_personas_than_a_run_may_have(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    limits = Limits(2, 12, 20, 50.0, 14)
+    async with serving(workspaces, FakeExecute(), limits=limits, serve_queue=False) as live:
+        run = run_id(7)
+        workspace_for(workspaces, run, tmp_path)
+        three = ["low-vision", "skims", "one-handed"]
+        for mode in ("full", "quick"):
+            with pytest.raises(OrchestratorRefused, match="at most 2 personas, not 3"):
+                await live.client.start(**start_fields(run, personas=three, mode=mode))
+        assert not await Run.objects.aexists()
+
+
+async def test_the_limit_is_checked_before_the_duplicates_are_looked_for(
+    workspaces: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A request of 64 KiB holds thousands of ids; none is compared with another once there
+    # are more than a run may have.
+    limits = Limits(2, 12, 20, 50.0, 14)
+    async with serving(workspaces, FakeExecute(), limits=limits, serve_queue=False) as live:
+        run = run_id(11)
+        workspace_for(workspaces, run, tmp_path)
+        same = ["skims"] * 3
+        with pytest.raises(OrchestratorRefused, match="at most 2 personas, not 3"):
+            await live.client.start(**start_fields(run, personas=same))
+        # Within the limit, a repeat is still named.
+        with pytest.raises(OrchestratorRefused, match="skims is named twice"):
+            await live.client.start(**start_fields(run, personas=["skims", "skims"]))
+        # The check is linear, not quadratic, in the list's length.
+        many = [f"p{n}" for n in range(5_000)]
+        reply = await request(live.socket, "start", **start_fields(run, personas=many))
+        assert reply["error"] == "a run may have at most 2 personas, not 5000"
+
+
+async def test_start_refuses_a_run_id_whose_workspace_is_missing(live: Live) -> None:
+    run = run_id(8)
+    with pytest.raises(OrchestratorRefused, match=f"the workspace for {run}"):
+        await live.client.start(**start_fields(run))
+    assert not await Run.objects.aexists()
+    assert live.orchestrator.queue.place(run) is None
+
+
+@pytest.mark.parametrize("kind", ["link", "file"])
+async def test_start_refuses_a_workspace_that_is_not_a_real_folder(
+    live: Live, workspaces: Path, tmp_path: Path, kind: str
+) -> None:
+    run = run_id(9)
+    real = workspace_for(workspaces, run_id(10), tmp_path)
+    if kind == "link":
+        (workspaces / run).symlink_to(real)
+    else:
+        (workspaces / run).write_text("not a folder")
+    with pytest.raises(OrchestratorRefused, match="is not a folder"):
+        await live.client.start(**start_fields(run))
+    assert not await Run.objects.aexists()
+
+
+async def test_start_refuses_a_run_id_that_already_has_a_row(
+    live: Live, workspaces: Path, tmp_path: Path
+) -> None:
+    run = run_id(11)
+    workspace_for(workspaces, run, tmp_path)
+    await live.client.start(**start_fields(run))
+    with pytest.raises(OrchestratorRefused, match=f"{run} already exists"):
+        await live.client.start(**start_fields(run, personas=["one-handed"]))
+    assert (await row(run)).persona_ids == ["low-vision", "skims"]
+    assert live.orchestrator.queue.place(run) == 1
+
+
+async def test_a_full_queue_refuses_and_leaves_no_row(workspaces: Path, tmp_path: Path) -> None:
+    limits = Limits(12, 12, 1, 50.0, 14)
+    async with serving(workspaces, FakeExecute(), limits=limits, serve_queue=False) as live:
+        first, second = run_id(12), run_id(13)
+        for run in (first, second):
+            workspace_for(workspaces, run, tmp_path)
+        await live.client.start(**start_fields(first))
+        with pytest.raises(OrchestratorRefused, match="the queue already holds 1 runs"):
+            await live.client.start(**start_fields(second))
+        assert [r.id async for r in Run.objects.all()] == [first]
+        assert not await RunPersona.objects.filter(run_id=second).aexists()
+
+
+async def test_a_cancel_while_a_refused_run_is_made_leaves_nothing_behind(
+    workspaces: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cancel can arrive while `start` is still making the run's rows, before the queue has
+    the run. If the queue then refuses it, neither the run nor the cancel's event is left."""
+    made = threading.Event()
+    go_on = threading.Event()
+    real = server._make
+
+    def slow_make(fields: Any, checked: Any) -> None:
+        real(fields, checked)
+        made.set()
+        go_on.wait(timeout=10)
+
+    monkeypatch.setattr(server, "_make", slow_make)
+    limits = Limits(12, 12, 0, 50.0, 14)  # a queue that takes nothing
+    async with serving(workspaces, FakeExecute(), limits=limits, serve_queue=False) as live:
+        run = run_id(30)
+        workspace_for(workspaces, run, tmp_path)
+        asked = asyncio.Event()
+        real_cancel = live.orchestrator.queue.cancel
+
+        def cancel(run: str) -> bool:
+            # The cancel hands its read of the row to the async ORM's one thread in the same
+            # step as this, so once this is called the read waits behind the rows being made.
+            asked.set()
+            return real_cancel(run)
+
+        monkeypatch.setattr(live.orchestrator.queue, "cancel", cancel)
+        starting = asyncio.create_task(live.client.start(**start_fields(run)))
+        await asyncio.to_thread(made.wait, 10)
+        cancelling = asyncio.create_task(live.client.cancel(run))
+        await asked.wait()
+        go_on.set()
+        assert await cancelling == "queued"
+        with pytest.raises(OrchestratorRefused, match="the queue already holds 0 runs"):
+            await starting
+        assert not await Run.objects.aexists()
+        assert live.orchestrator.running() == []
+
+
+# ---------------------------------------------------------------- status, results, runs
+
+
+async def test_status_says_the_state_the_personas_the_spend_and_the_place(
+    live: Live, workspaces: Path, tmp_path: Path
+) -> None:
+    first, second = run_id(14), run_id(15)
+    for run in (first, second):
+        workspace_for(workspaces, run, tmp_path)
+    await live.client.start(**start_fields(first))
+    await live.client.start(**start_fields(second))
+    await RunPersona.objects.filter(run_id=second, persona="skims").aupdate(
+        status="failed", reason="RuntimeError"
+    )
+    at = datetime.now(UTC)
+    for usd in ("0.104", "0.2"):
+        await Charge.objects.acreate(
+            run_id=second,
+            spender="skims",
+            model="m",
+            usd=Decimal(usd),
+            input_tokens=1,
+            output_tokens=1,
+            cache_read_tokens=0,
+            cache_write_tokens=0,
+            at=at,
+        )
+    status = await live.client.status(second)
+    assert (status.run_id, status.state, status.reason, status.mode) == (
+        second,
+        "queued",
+        "",
+        "full",
+    )
+    assert status.place == 2
+    assert status.merge_status == "not run"
+    assert status.cost_usd == 0.30  # 0.304, to the cent
+    assert [(p.persona, p.status, p.reason) for p in status.personas] == [
+        ("low-vision", "waiting", ""),
+        ("skims", "failed", "RuntimeError"),
+    ]
+    live.orchestrator.queue.cancel(first)
+    await Run.objects.filter(id=second).aupdate(state="running", merge_status="merged")
+    status = await live.client.status(second)
+    assert (status.state, status.place, status.merge_status) == ("running", None, "merged")
+
+
+async def test_an_unknown_run_is_refused_by_name(live: Live) -> None:
+    run = run_id(16)
+    for op in ("status", "results", "cancel"):
+        reply = await request(live.socket, op, run_id=run)
+        assert reply == {"ok": False, "error": f"there is no run {run}"}
+
+
+async def test_results_are_the_runs_results_labelled_as_observations(
+    live: Live, workspaces: Path, tmp_path: Path
+) -> None:
+    run = run_id(17)
+    workspace_for(workspaces, run, tmp_path)
+    await live.client.start(**start_fields(run))
+    results = await live.client.results(run)
+    assert next(iter(results.items())) == ("note", OBSERVATIONS)
+    assert results["run"]["id"] == run
+    assert [p["persona"] for p in results["personas"]] == ["low-vision", "skims"]
+
+
+async def test_runs_lists_the_50_newest_newest_first(live: Live) -> None:
+    made = []
+    base = datetime(2026, 11, 1, tzinfo=UTC)
+    for n in range(52):
+        made.append(
+            await Run.objects.acreate(
+                mode="quick" if n % 2 else "full",
+                app_name=f"App {n}",
+                source="/s",
+                brief="default",
+                model=FINISHES,
+                cost_ceiling_usd=Decimal(1),
+            )
+        )
+        await Run.objects.filter(id=made[-1].id).aupdate(created_at=base + timedelta(hours=n))
+    await Run.objects.filter(id=made[51].id).aupdate(
+        state="finished", finished_at=base + timedelta(days=5)
+    )
+    listed = await live.client.runs()
+    assert len(listed) == 50
+    assert [line.run_id for line in listed] == [r.id for r in reversed(made[2:])]
+    newest = listed[0]
+    assert (newest.state, newest.mode, newest.app_name) == ("finished", "quick", "App 51")
+    assert newest.created_at == (base + timedelta(hours=51)).isoformat()
+    assert newest.finished_at == (base + timedelta(days=5)).isoformat()
+    assert listed[1].finished_at is None
+
+
+# ---------------------------------------------------------------- cancel
+
+
+async def test_cancel_takes_a_queued_run_off_the_queue(
+    live: Live, workspaces: Path, tmp_path: Path
+) -> None:
+    run = run_id(18)
+    workspace = workspace_for(workspaces, run, tmp_path)
+    await live.client.start(**start_fields(run))
+    assert await live.client.cancel(run) == "cancelled"
+    assert live.orchestrator.queue.place(run) is None
+    cancelled = await row(run)
+    assert (cancelled.state, cancelled.reason) == ("cancelled", CANCELLED)
+    assert cancelled.finished_at is not None
+    assert {p: (r.status, r.reason) for p, r in (await personas_of(run)).items()} == {
+        "low-vision": ("failed", CANCELLED),
+        "skims": ("failed", CANCELLED),
+    }
+    # Nothing will run it, so its workspace goes now.
+    assert not workspace.exists()
+
+
+async def test_cancel_sets_a_started_runs_event(workspaces: Path, tmp_path: Path) -> None:
+    execute = FakeExecute()
+    async with serving(workspaces, execute) as live:
+        run = run_id(19)
+        workspace_for(workspaces, run, tmp_path)
+        await live.client.start(**start_fields(run))
+
+        async def running() -> bool:
+            return (await row(run)).state == "running"
+
+        await eventually(running)
+        assert not execute.events[run].is_set()
+        assert await live.client.cancel(run) == "running"
+        assert execute.events[run].is_set()
+
+        async def ended() -> bool:
+            return execute.ended == [run]
+
+        await eventually(ended)
+        assert (await row(run)).state == "cancelled"
+        await settle()
+        # The run has ended, so its event is forgotten.
+        assert live.orchestrator.running() == []
+
+
+async def test_a_cancel_that_read_queued_leaves_no_event_for_a_run_that_ended_meanwhile(
+    workspaces: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    execute = FakeExecute()
+    async with serving(workspaces, execute) as live:
+        run = run_id(31)
+        workspace_for(workspaces, run, tmp_path)
+        await live.client.start(**start_fields(run))
+        execute.release.set()
+
+        async def ended() -> bool:
+            return execute.ended == [run] and live.orchestrator.running() == []
+
+        await eventually(ended)
+        real = server._state_of
+        reads: list[str] = []
+
+        def stale(run_id: str) -> str:
+            # The cancel's first read is of the row as it was while the run was still queued;
+            # by the time the cancel acts on it, the run has started and ended.
+            reads.append(run_id)
+            return "queued" if len(reads) == 1 else real(run_id)
+
+        monkeypatch.setattr(server, "_state_of", stale)
+        answer = await live.orchestrator.cancel(run)
+        assert answer["state"] == "finished"  # as it read the row again
+        await settle()
+        assert live.orchestrator.running() == []
+        assert (await row(run)).state == "finished"
+
+
+async def test_cancel_changes_nothing_for_a_run_that_is_over(
+    live: Live, workspaces: Path, tmp_path: Path
+) -> None:
+    for n, state in enumerate(("finished", "failed", "cancelled"), start=20):
+        run = run_id(n)
+        workspace_for(workspaces, run, tmp_path)
+        await live.client.start(**start_fields(run))
+        live.orchestrator.queue.cancel(run)
+        await Run.objects.filter(id=run).aupdate(state=state, reason="as it was")
+        assert await live.client.cancel(run) == state
+        assert ((await row(run)).state, (await row(run)).reason) == (state, "as it was")
+
+
+async def test_a_run_whose_execute_raises_is_failed_by_class_and_the_queue_goes_on(
+    workspaces: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    execute = FakeExecute(fail=RuntimeError("secret-marker-in-a-message"))
+    async with serving(workspaces, execute) as live:
+        first, second = run_id(23), run_id(24)
+        workspace = workspace_for(workspaces, first, tmp_path)
+        workspace_for(workspaces, second, tmp_path)
+        with caplog.at_level(logging.ERROR):
+            await live.client.start(**start_fields(first, personas=list(_twelve())))
+
+            async def failed() -> bool:
+                return (await row(first)).state == "failed"
+
+            await eventually(failed)
+        failed_row = await row(first)
+        assert failed_row.reason == "RuntimeError"
+        assert failed_row.finished_at is not None
+        assert {r.reason for r in (await personas_of(first)).values()} == {FAILED_FIRST}
+        assert not workspace.exists()
+        assert "RuntimeError" in caplog.text
+        assert "secret-marker-in-a-message" not in caplog.text
+        # Its twelve slots are free again, so the next run starts.
+        execute.fail = None
+        await live.client.start(**start_fields(second, personas=list(_twelve())))
+
+        async def started() -> bool:
+            return second in execute.started
+
+        await eventually(started)
+        assert live.orchestrator.running() == [second]
+
+
+def _twelve() -> list[str]:
+    return [
+        "largest-text",
+        "low-vision",
+        "edge-cases",
+        "right-to-left",
+        "in-a-hurry",
+        "first-visit",
+        "one-handed",
+        "tablet-layout",
+        "skims",
+        "less-motion",
+        "long-labels",
+        "unusual-text",
+    ]
+
+
+# ---------------------------------------------------------------- the socket
+
+
+async def test_the_socket_is_the_orchestrators_alone(workspaces: Path) -> None:
+    with tempfile.TemporaryDirectory(prefix="ff") as directory:
+        folder = Path(directory) / "orchestrator"
+        path = folder / "o.sock"
+        orchestrator = server.Orchestrator(LIMITS, workspaces=workspaces, execute=FakeExecute())
+        task = asyncio.create_task(server.serve(orchestrator, path))
+        try:
+            await wait_for_socket(path, task)
+            assert stat.S_IMODE(folder.lstat().st_mode) == 0o700
+            info = path.lstat()
+            assert stat.S_ISSOCK(info.st_mode)
+            assert stat.S_IMODE(info.st_mode) == 0o600
+        finally:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        assert not path.exists()
+
+
+@pytest.mark.usefixtures("no_umask")
+def test_the_socket_folder_is_made_private_from_the_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    made: list[int] = []
+    real = os.mkdir
+
+    def mkdir(path: Any, mode: int = 0o777, **options: Any) -> None:
+        if Path(path).name == "orchestrator":
+            made.append(mode)
+        real(path, mode, **options)
+
+    monkeypatch.setattr(os, "mkdir", mkdir)
+    with tempfile.TemporaryDirectory(prefix="ff") as directory:
+        folder = Path(directory) / "orchestrator"
+        sock = server._bind(folder / "o.sock")
+        sock.close()
+        assert stat.S_IMODE(folder.lstat().st_mode) == 0o700
+    assert made == [0o700]  # never wider, even for a moment
+
+
+async def test_serve_replaces_a_stale_socket_but_not_a_file(workspaces: Path) -> None:
+    orchestrator = server.Orchestrator(LIMITS, workspaces=workspaces, execute=FakeExecute())
+    with tempfile.TemporaryDirectory(prefix="ff") as directory:
+        path = Path(directory) / "o.sock"
+        path.write_text("someone's file")
+        with pytest.raises(FileExistsError):
+            await server.serve(orchestrator, path)
+        assert path.read_text() == "someone's file"
+        path.unlink()
+        stale = socket.socket(socket.AF_UNIX)
+        stale.bind(str(path))
+        stale.close()
+        task = asyncio.create_task(server.serve(orchestrator, path))
+        try:
+            await settle()
+            client = OrchestratorClient(path)
+            assert await client.runs() == []
+        finally:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+
+async def test_the_client_says_the_orchestrator_is_not_running() -> None:
+    with tempfile.TemporaryDirectory(prefix="ff") as directory:
+        path = Path(directory) / "nobody.sock"
+        with pytest.raises(OrchestratorUnreachable) as caught:
+            await OrchestratorClient(path).runs()
+        assert str(caught.value) == f"the orchestrator is not running: nothing answers at {path}"
+
+
+@pytest.mark.parametrize(
+    "data",
+    [b"not json\n", b"[]\n", b'{"ok": "yes"}\n', b'{"ok": true, "result": {"place": 1}}\n'],
+)
+async def test_the_client_refuses_a_reply_it_does_not_understand(data: bytes) -> None:
+    async def answer(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        await reader.readline()
+        writer.write(data)
+        await writer.drain()
+        writer.close()
+
+    with tempfile.TemporaryDirectory(prefix="ff") as directory:
+        path = Path(directory) / "o.sock"
+        listening = await asyncio.start_unix_server(answer, str(path))
+        async with listening:
+            with pytest.raises(OrchestratorError, match="reply"):
+                await OrchestratorClient(path).start(**start_fields(run_id(25)))
+
+
+# ---------------------------------------------------------------- the day's spend
+
+
+async def test_the_day_starts_from_todays_charges() -> None:
+    now = datetime(2026, 12, 2, 9, 30, tzinfo=UTC)
+    run = await Run.objects.acreate(
+        mode="full",
+        app_name="a",
+        source="/s",
+        brief="default",
+        model=FINISHES,
+        cost_ceiling_usd=Decimal(1),
+    )
+    for usd, at in (
+        ("1.25", datetime(2026, 12, 2, 0, 0, tzinfo=UTC)),  # today, at midnight
+        ("2.5", datetime(2026, 12, 2, 9, 0, tzinfo=UTC)),
+        ("40", datetime(2026, 12, 1, 23, 59, 59, tzinfo=UTC)),  # yesterday
+    ):
+        await Charge.objects.acreate(
+            run=run,
+            spender="p",
+            model="m",
+            usd=Decimal(usd),
+            input_tokens=1,
+            output_tokens=1,
+            cache_read_tokens=0,
+            cache_write_tokens=0,
+            at=at,
+        )
+    day = await day_spend(5.0, clock=lambda: now)
+    assert day.ceiling_usd == 5.0
+    assert day.spent_usd == 3.75
+    assert not day.reached()
+    day.add(1.25)
+    assert day.reached()
+
+
+# ---------------------------------------------------------------- the service
+
+
+class StopRecorder:
+    """A runner that records each run it is asked to stop, and whether the orchestrator's
+    socket was there yet."""
+
+    def __init__(self, address: Path) -> None:
+        self.address = address
+        self.stopped: list[tuple[str, bool]] = []
+
+    async def stop(self, run: str) -> None:
+        self.stopped.append((run, self.address.exists()))
+
+
+@pytest.fixture
+def short() -> Iterator[Path]:
+    """A folder with a short path, since a Unix socket's path has a small limit."""
+    with tempfile.TemporaryDirectory(prefix="ff") as directory:
+        yield Path(directory)
+
+
+def service_options(tmp_path: Path, address: Path, **changes: Any) -> dict[str, Any]:
+    options: dict[str, Any] = {
+        "socket_path": address,
+        "database": tmp_path / "service.sqlite3",
+        "environ": {},
+        "runner": StopRecorder(address),
+        "results": tmp_path / "results",
+        "workspaces": tmp_path / "workspaces",
+        "proxy_container": "proxy-7731",
+    }
+    options.update(changes)
+    return options
+
+
+@contextlib.asynccontextmanager
+async def service(
+    tmp_path: Path, address: Path, **changes: Any
+) -> AsyncIterator[asyncio.Task[None]]:
+    task = asyncio.create_task(run_service(**service_options(tmp_path, address, **changes)))
+    try:
+        await wait_for_socket(address, task)
+        yield task
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_the_service_opens_its_database_and_recovers_before_it_answers(
+    tmp_path: Path, async_database: Path, short: Path
+) -> None:
+    left, queued = run_id(26), run_id(27)
+    for run, state in ((left, "running"), (queued, "queued")):
+        await Run.objects.acreate(
+            id=run,
+            state=state,
+            mode="quick",
+            app_name="a",
+            source="/s",
+            brief="default",
+            model=FINISHES,
+            cost_ceiling_usd=Decimal(1),
+        )
+    address = short / "o.sock"
+    runner = StopRecorder(address)
+    calls: list[dict[str, Any]] = []
+    left_behind = tmp_path / "workspaces" / left
+    left_behind.mkdir(parents=True)
+
+    async def execute(run: str, **options: Any) -> None:
+        calls.append({"run": run, **options})
+        await Run.objects.filter(id=run).aupdate(state="finished", finished_at=datetime.now(UTC))
+
+    async with service(tmp_path, address, database=async_database, runner=runner, execute=execute):
+
+        async def ran() -> bool:
+            return len(calls) == 1
+
+        await eventually(ran)
+    # The run left in progress was stopped before the socket answered anything.
+    assert runner.stopped == [(left, False)]
+    assert ((await row(left)).state, (await row(left)).reason) == ("failed", RESTARTED)
+    assert not left_behind.exists()
+    (call,) = calls
+    assert call["run"] == queued
+    assert call["runner"] is runner
+    assert call["results"] == tmp_path / "results"
+    assert call["workspaces"] == tmp_path / "workspaces"
+    assert call["proxy_container"] == "proxy-7731"
+    assert call["day"].ceiling_usd == 50.0
+    assert isinstance(call["cancelled"], asyncio.Event)
+
+
+async def test_a_database_that_cannot_be_opened_stops_the_service(
+    tmp_path: Path, short: Path
+) -> None:
+    path = short / "o.sock"
+    options = service_options(tmp_path, path, database=tmp_path / "no-such" / "f.sqlite3")
+    with pytest.raises(DatabaseOpenError) as caught:
+        await run_service(**options)
+    assert isinstance(caught.value.__cause__, OperationalError)
+    assert not path.exists()
+
+
+async def test_a_limit_that_cannot_be_used_stops_the_service(
+    tmp_path: Path, async_database: Path, short: Path
+) -> None:
+    path = short / "o.sock"
+    options = service_options(
+        tmp_path, path, database=async_database, environ={"FOOTFALL_MAX_QUEUED_RUNS": "lots"}
+    )
+    with pytest.raises(LimitsError, match="FOOTFALL_MAX_QUEUED_RUNS"):
+        await run_service(**options)
+    assert not path.exists()
+
+
+async def test_the_service_sweeps_at_start_and_every_hour_and_a_failed_sweep_waits(
+    tmp_path: Path,
+    async_database: Path,
+    short: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    address = short / "o.sock"
+    swept: list[Path] = []
+    answering: list[bool] = []
+
+    async def sweep(retention_days: int, results: Path, now: datetime) -> int:
+        assert retention_days == 9
+        swept.append(results)
+        answering.append(address.exists())
+        if len(swept) == 2:
+            raise OperationalError("database is locked at /var/lib/secret-path-marker")
+        return 0
+
+    monkeypatch.setattr(server, "sweep", sweep)
+    monkeypatch.setattr(server, "SWEEP_EVERY", 0.05)
+    environ = {"FOOTFALL_RETENTION_DAYS": "9"}
+    with caplog.at_level(logging.WARNING):
+        async with service(tmp_path, address, database=async_database, environ=environ):
+
+            async def thrice() -> bool:
+                return len(swept) >= 3
+
+            await eventually(thrice)
+    assert swept[:3] == [tmp_path / "results"] * 3
+    # Once before the socket answers, then every hour, the one that failed included.
+    assert answering[:3] == [False, True, True]
+    assert "the sweep failed (OperationalError)" in caplog.text
+    assert "secret-path-marker" not in caplog.text
+
+
+async def test_an_hourly_sweep_that_fails_for_any_reason_leaves_the_service_serving(
+    tmp_path: Path,
+    async_database: Path,
+    short: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    address = short / "o.sock"
+    calls: list[int] = []
+    message = "denied at /var/lib/secret-" + "path-marker"  # not whole in any source line
+
+    async def sweep(retention_days: int, results: Path, now: datetime) -> int:
+        calls.append(1)
+        if len(calls) == 2:
+            raise PermissionError(13, message)
+        return 0
+
+    monkeypatch.setattr(server, "sweep", sweep)
+    monkeypatch.setattr(server, "SWEEP_EVERY", 0.05)
+    with caplog.at_level(logging.WARNING):
+        async with service(tmp_path, address, database=async_database):
+
+            async def thrice() -> bool:
+                return len(calls) >= 3
+
+            await eventually(thrice)
+            assert await OrchestratorClient(address).runs() == []
+    assert "the sweep failed (PermissionError)" in caplog.text
+    assert "sweep" in caplog.text and "_sweep_hourly" in caplog.text  # the frames
+    assert "secret-path-marker" not in caplog.text
+
+
+async def test_the_service_stops_cleanly(tmp_path: Path, async_database: Path, short: Path) -> None:
+    execute = FakeExecute()
+
+    async def go(run: str, **options: Any) -> None:
+        await execute(run, options["cancelled"])
+
+    path = short / "o.sock"
+    workspaces = tmp_path / "workspaces"
+    workspaces.mkdir()
+    async with service(tmp_path, path, database=async_database, execute=go) as task:
+        run = run_id(28)
+        queued = run_id(29)
+        workspace_for(workspaces, run, tmp_path)
+        workspace_for(workspaces, queued, tmp_path)
+        await OrchestratorClient(path).start(**start_fields(run, personas=_twelve()))
+        await OrchestratorClient(path).start(**start_fields(queued))
+
+        async def running() -> bool:
+            return (await row(run)).state == "running"
+
+        await eventually(running)
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        # The run under way was stopped with the service, the queued one keeps its place
+        # for the next start, the socket is gone, and nothing answers.
+        assert execute.stopped == [run]
+        assert (await row(queued)).state == "queued"
+        assert not os.path.lexists(path)
+        with pytest.raises(OrchestratorUnreachable):
+            await OrchestratorClient(path).runs()
+
+
+async def test_the_service_answers_on_the_socket_path_it_is_given(
+    tmp_path: Path, async_database: Path, short: Path
+) -> None:
+    path = short / "o.sock"
+    async with service(tmp_path, path, database=async_database):
+        assert stat.S_IMODE(path.lstat().st_mode) == 0o600
+        assert await OrchestratorClient(path).runs() == []
+    assert not os.path.lexists(path)
+
+
+# ---------------------------------------------------------------- the command line's side
+
+
+class Answers(OrchestratorClient):
+    """A client whose `start` fails as the test says, and which records each cancel."""
+
+    def __init__(
+        self, start: BaseException, cancel: BaseException | None, *later: BaseException | None
+    ) -> None:
+        super().__init__(Path("/nowhere/o.sock"))
+        self.failure = start
+        # What each cancel in turn does; the last one's answer is every later cancel's.
+        self.cancel_failures = [cancel, *later]
+        self.cancelled: list[str] = []
+        self.started: list[str] = []
+
+    async def start(self, **fields: Any) -> Any:
+        self.started.append(fields["run_id"])
+        raise self.failure
+
+    async def cancel(self, run_id: str) -> str:
+        self.cancelled.append(run_id)
+        failure = self.cancel_failures[min(len(self.cancelled), len(self.cancel_failures)) - 1]
+        if failure is not None:
+            raise failure
+        return "cancelled"
+
+
+async def submit(client: OrchestratorClient, tmp_path: Path, workspaces: Path) -> None:
+    await submit_folder(
+        client,
+        two_pages(tmp_path),
+        persona_ids=["low-vision"],
+        brief_name="default",
+        focus=None,
+        model_spec=FINISHES,
+        cost_ceiling_usd=12.0,
+        workspaces=workspaces,
+        results=tmp_path / "results",
+        all_files=True,
+    )
+
+
+@pytest.fixture(autouse=True)
+def _no_wait_between_cancels(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(orchestrator_client, "RETRY_SECONDS", 0.0)
+
+
+@pytest.mark.parametrize(
+    ("start", "cancel", "kept"),
+    [
+        # Interrupted while it waited for the reply: the orchestrator says it has no such run,
+        # so the copy goes; or it cancels the run it has, whose end deletes the copy.
+        (asyncio.CancelledError(), OrchestratorRefused("there is no run"), False),
+        (asyncio.CancelledError(), None, True),
+        (asyncio.CancelledError(), OrchestratorUnreachable("not running"), False),
+        # The reply was lost: the orchestrator may have the run, so its copy stays for it.
+        (OrchestratorError("the orchestrator closed the connection without a reply"), None, True),
+        # Refused, or nobody there: the copy goes.
+        (OrchestratorRefused("the queue already holds 20 runs"), None, False),
+        (OrchestratorUnreachable("the orchestrator is not running"), None, False),
+    ],
+)
+async def test_a_start_that_does_not_go_ahead_keeps_the_copy_only_if_the_run_may_exist(
+    tmp_path: Path,
+    workspaces: Path,
+    start: BaseException,
+    cancel: BaseException | None,
+    kept: bool,
+) -> None:
+    client = Answers(start, cancel)
+    with pytest.raises(type(start)):
+        await submit(client, tmp_path, workspaces)
+    (run,) = client.started
+    assert (workspaces / run).is_dir() is kept
+    asked = 0
+    if isinstance(start, asyncio.CancelledError):
+        # A first "no such run" is asked again before the copy goes.
+        asked = 2 if isinstance(cancel, OrchestratorRefused) else 1
+    assert client.cancelled == [run] * asked
+
+
+async def test_an_interrupted_copy_is_finished_before_the_workspace_is_deleted(
+    tmp_path: Path, workspaces: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    inside = threading.Event()
+    release = threading.Event()
+
+    def slow_copy(folder: Path, workspace: Path, *rest: Any) -> None:
+        # A copy part way: the thread cannot be stopped, and writes after the interrupt.
+        workspace.mkdir(parents=True)
+        (workspace / "early").write_text("written before the interrupt")
+        inside.set()
+        assert release.wait(10)
+        (workspace / "late").write_text("written after the interrupt")
+
+    monkeypatch.setattr(workspace_module, "_copy_folder", slow_copy)
+    client = Answers(OrchestratorError("never sent"), None)
+    task = asyncio.ensure_future(submit(client, tmp_path, workspaces))
+    while not inside.is_set():
+        await asyncio.sleep(0.01)
+    task.cancel()
+    await asyncio.sleep(0.05)
+    assert not task.done()  # it waits for the copy to end
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert client.started == [] and client.cancelled == []  # the orchestrator was never asked
+    assert list(workspaces.iterdir()) == []
+
+
+async def test_a_copy_that_fails_as_it_is_interrupted_leaves_nothing_and_no_warning(
+    tmp_path: Path,
+    workspaces: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    inside = threading.Event()
+    release = threading.Event()
+
+    def failing_copy(folder: Path, workspace: Path, *rest: Any) -> None:
+        workspace.mkdir(parents=True)
+        (workspace / "early").write_text("part of a copy")
+        inside.set()
+        assert release.wait(10)
+        raise OSError("disk full at /var/lib/secret-" + "path-marker")
+
+    unretrieved: list[dict[str, Any]] = []
+    asyncio.get_running_loop().set_exception_handler(
+        lambda loop, context: unretrieved.append(context)
+    )
+    monkeypatch.setattr(workspace_module, "_copy_folder", failing_copy)
+    client = Answers(OrchestratorError("never sent"), None)
+    task = asyncio.ensure_future(submit(client, tmp_path, workspaces))
+    while not inside.is_set():
+        await asyncio.sleep(0.01)
+    task.cancel()
+    release.set()
+    with caplog.at_level(logging.WARNING), pytest.raises(asyncio.CancelledError):
+        await task
+    assert list(workspaces.iterdir()) == []
+    assert "the copy failed as it was interrupted (OSError)" in caplog.text
+    assert "secret-path-marker" not in caplog.text
+    del task
+    gc.collect()
+    assert unretrieved == []  # no "Task exception was never retrieved"
+
+
+async def test_a_second_interrupt_while_the_copy_ends_still_removes_the_workspace(
+    tmp_path: Path, workspaces: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    inside = threading.Event()
+    release = threading.Event()
+
+    def slow_copy(folder: Path, workspace: Path, *rest: Any) -> None:
+        workspace.mkdir(parents=True)
+        inside.set()
+        assert release.wait(10)
+        (workspace / "late").write_text("written after both interrupts")
+
+    monkeypatch.setattr(workspace_module, "_copy_folder", slow_copy)
+    client = Answers(OrchestratorError("never sent"), None)
+    task = asyncio.ensure_future(submit(client, tmp_path, workspaces))
+    while not inside.is_set():
+        await asyncio.sleep(0.01)
+    task.cancel()
+    await asyncio.sleep(0.05)
+    task.cancel()  # again, while the copy is being waited for
+    await asyncio.sleep(0.05)
+    assert not task.done()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert list(workspaces.iterdir()) == []
+
+
+async def test_a_run_the_orchestrator_finds_on_the_second_cancel_keeps_its_copy(
+    tmp_path: Path, workspaces: Path
+) -> None:
+    # The server was still handling the start the first time it was asked.
+    client = Answers(asyncio.CancelledError(), OrchestratorRefused("there is no run r_x"), None)
+    with pytest.raises(asyncio.CancelledError):
+        await submit(client, tmp_path, workspaces)
+    (run,) = client.started
+    assert client.cancelled == [run, run]
+    assert (workspaces / run).is_dir()  # the run's cancel deletes it, not the command line
+
+
+async def test_the_second_no_such_run_deletes_the_copy_after_a_wait(
+    tmp_path: Path, workspaces: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    waits: list[float] = []
+    real = asyncio.sleep
+
+    async def sleep(seconds: float) -> None:
+        waits.append(seconds)
+        await real(0)
+
+    monkeypatch.setattr(orchestrator_client, "RETRY_SECONDS", 1.0)
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    refused = OrchestratorRefused("there is no run")
+    client = Answers(asyncio.CancelledError(), refused, refused)
+    with pytest.raises(asyncio.CancelledError):
+        await submit(client, tmp_path, workspaces)
+    (run,) = client.started
+    assert client.cancelled == [run, run]
+    assert waits == [1.0]
+    assert not (workspaces / run).exists()
+
+
+async def test_results_go_to_a_folder_only_for_a_run_waited_for(
+    tmp_path: Path, workspaces: Path
+) -> None:
+    with pytest.raises(ValueError, match="once the run is waited for"):
+        await submit_folder(
+            Answers(OrchestratorError("unused"), None),
+            two_pages(tmp_path),
+            persona_ids=[],
+            brief_name="default",
+            focus=None,
+            model_spec=FINISHES,
+            cost_ceiling_usd=12.0,
+            workspaces=workspaces,
+            results=tmp_path / "results",
+            wait=False,
+            out=tmp_path / "out",
+        )
+    assert list(workspaces.iterdir()) == []
+
+
+async def test_waiting_for_a_run_that_is_interrupted_cancels_it(
+    workspaces: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(orchestrator_client, "POLL_SECONDS", 0.01)
+    execute = FakeExecute()
+    async with serving(workspaces, execute) as live:
+        run = run_id(31)
+        workspace_for(workspaces, run, tmp_path)
+        await live.client.start(**start_fields(run))
+        seen: list[str] = []
+        waiting = asyncio.create_task(
+            wait_for(live.client, run, said=lambda status: seen.append(status.state))
+        )
+
+        async def running() -> bool:
+            return "running" in seen
+
+        await eventually(running)
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+
+        async def cancelled() -> bool:
+            return (await row(run)).state == "cancelled"
+
+        await eventually(cancelled)
+        assert execute.events[run].is_set()

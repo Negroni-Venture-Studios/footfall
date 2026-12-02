@@ -85,7 +85,7 @@ class Browsers:
 @pytest.fixture
 async def browsers(run: LiveRun) -> AsyncIterator[Browsers]:
     pages, _ = await run.serve("pages", "pages", 8000)
-    endpoint = await run.client.start_browsers(run.run_id, list(ASSETS))
+    endpoint = await run.client.start_browsers(run.run_id, list(ASSETS), 1)
     async with async_playwright() as playwright:
         yield Browsers(run, f"http://{pages}", endpoint, address_of(endpoint), playwright)
 

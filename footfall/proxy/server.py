@@ -707,6 +707,17 @@ class ProxyServer:
     both, so that they stay on loopback. `port` is the port each run's listener opens, on the
     address `listen` is given.
 
+    The connection bounds: `max_connections` in all, `max_per_client` for one address, and
+    `max_per_run` open at once for one run, so that a run cannot starve the others. The clients
+    the proxy cannot place in a run, which have no allow list, share one pool of `unknown_pool`.
+    The runner starts a container before it allows the container's address, so a container's
+    first connections can land in the pool and wait there, up to `unknown_wait`, for its list;
+    the pool's size bounds every connection waiting for a list, across all runs at once. A
+    connection keeps the place it took when it arrived: one placed in the pool whose client
+    then gets a list is served under its run but counted against the pool until it closes.
+    A connection takes its place when it arrives and gives it back when it closes, however it
+    ends. Over a bound it is refused with the routine 503.
+
     The lookup bounds: a client may have `max_lookups_per_client` names being looked up at
     once, and all of a run's clients `max_lookups_per_run`. An allow list names a few hosts,
     and requests for a name already being looked up join that lookup, so 8 is well above what
@@ -726,6 +737,8 @@ class ProxyServer:
         unknown_poll: float = 0.1,
         max_connections: int = 512,
         max_per_client: int = 128,
+        max_per_run: int = 256,
+        unknown_pool: int = 16,
         max_lookups_per_client: int = 8,
         max_lookups_per_run: int = 16,
         routine_refusal_lines: int = 20,
@@ -740,8 +753,10 @@ class ProxyServer:
             raise ValueError(
                 "idle_timeout and unknown_poll must be positive, unknown_wait not less"
             )
-        if max_connections < 1 or max_per_client < 1:
-            raise ValueError("max_connections and max_per_client must be at least 1")
+        if max_connections < 1 or max_per_client < 1 or max_per_run < 1 or unknown_pool < 1:
+            raise ValueError(
+                "max_connections, max_per_client, max_per_run and unknown_pool must be at least 1"
+            )
         if max_lookups_per_client < 1 or max_lookups_per_run < 1 or lookup_threads < 1:
             raise ValueError("the lookup bounds and lookup_threads must be at least 1")
         budgets: dict[Kind, int] = {
@@ -775,9 +790,16 @@ class ProxyServer:
         self._unknown_poll = unknown_poll
         self._max_connections = max_connections
         self._max_per_client = max_per_client
+        self._max_per_run = max_per_run
+        # The runner starts a container before it allows its address, so a container's first
+        # connections can land in this pool before its list exists. The pool bounds all of them,
+        # for every run together.
+        self._unknown_pool = unknown_pool
         self._open_upstream = open_upstream
         self._open = 0
         self._per_client: dict[str, int] = {}
+        # Connections open by run; those of clients with no allow list are counted under None.
+        self._per_run: dict[str | None, int] = {}
         # The task serving each connection, with its client's address in canonical form.
         self._serving: dict[asyncio.Task[None], str] = {}
 
@@ -884,21 +906,28 @@ class ProxyServer:
 
     # ------------------------------------------------------------ connections
 
-    def _admit(self, client: str) -> bool:
+    def _admit(self, client: str, run_id: str | None) -> bool:
         count = self._per_client.get(client, 0)
-        if self._open >= self._max_connections or count >= self._max_per_client:
+        cap = self._max_per_run if run_id is not None else self._unknown_pool
+        if (
+            self._open >= self._max_connections
+            or count >= self._max_per_client
+            or self._per_run.get(run_id, 0) >= cap
+        ):
             return False
         self._open += 1
         self._per_client[client] = count + 1
+        _add(self._per_run, run_id, 1)
         return True
 
-    def _release(self, client: str) -> None:
+    def _release(self, client: str, run_id: str | None) -> None:
         self._open -= 1
         count = self._per_client[client] - 1
         if count:
             self._per_client[client] = count
         else:
             del self._per_client[client]
+        _add(self._per_run, run_id, -1)
 
     def drop(self, ip: str) -> int:
         """Close every connection from the client at `ip`, as its allow list is revoked, and
@@ -914,14 +943,23 @@ class ProxyServer:
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         peer = writer.get_extra_info("peername")
         client = str(peer[0]) if isinstance(peer, tuple) and peer else ""
-        if not self._admit(client):
+        # The run is the one the client's allow list belongs to when the connection arrives, and
+        # the connection keeps its place there, or in the pool of clients with no list, until
+        # it closes, whatever the policy says by then.
+        placed = self._policy.run_of(client)
+        if not self._admit(client, placed):
             # Closed without reading or lingering, so that a flood holds nothing open.
+            where = (
+                f"run {placed} (cap of {self._max_per_run})"
+                if placed is not None
+                else f"clients with no allow list (cap of {self._unknown_pool})"
+            )
             self._decisions.write(
                 client,
-                None,
+                placed,
                 "-",
                 None,
-                "refused (503): too many connections",
+                f"refused (503): too many connections for {where}",
                 kind="routine refusals",
             )
             writer.write(_response(503, "too many connections"))
@@ -943,7 +981,7 @@ class ProxyServer:
                     await _linger(reader, writer)
             finally:
                 writer.close()
-                self._release(client)
+                self._release(client, placed)
                 if task is not None:
                     self._serving.pop(task, None)
 

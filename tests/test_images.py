@@ -234,7 +234,8 @@ def test_footfall_image_installs_git_from_its_own_release() -> None:
     assert re.search(r"&& git config --system --add safe\.directory /repo\b", runtime)
     assert re.findall(r"safe\.directory\s+(\S+)", text) == ["/repo"]
     assert "safe.directory=" not in text
-    assert "safe.directory" not in (ROOT / "footfall" / "local.py").read_text()
+    for source in (ROOT / "footfall").rglob("*.py"):
+        assert "safe.directory" not in source.read_text(), source
     assert re.search(r"^FROM python:[^ ]+-trixie@sha256:", runtime, re.MULTILINE)
 
 
@@ -382,8 +383,8 @@ def test_no_secret_a_developer_keeps_beside_the_code_enters_an_image(secret: str
     """Audit N-12: the build context takes footfall/ and tests/ whole."""
     ignore = (ROOT / ".dockerignore").read_text()
     assert not admitted(secret, ignore)
-    assert admitted("footfall/local.py", ignore)  # the control
-    assert admitted("tests/test_local.py", ignore)
+    assert admitted("footfall/orchestrator/run.py", ignore)  # the control
+    assert admitted("tests/test_orchestrator_run.py", ignore)
 
 
 def test_the_check_would_have_caught_the_missing_gate() -> None:
@@ -396,6 +397,6 @@ def test_the_check_would_have_caught_the_missing_gate() -> None:
 **/__pycache__
 """
     assert not admitted("images/browsers/gate.js", old)
-    assert admitted("footfall/local.py", old)
-    assert not admitted("footfall/__pycache__/local.cpython-312.pyc", old)
-    assert not admitted("tests/test_local.py", old)
+    assert admitted("footfall/orchestrator/run.py", old)
+    assert not admitted("footfall/orchestrator/__pycache__/run.cpython-312.pyc", old)
+    assert not admitted("tests/test_orchestrator_run.py", old)

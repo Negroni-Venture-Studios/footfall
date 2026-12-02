@@ -1,6 +1,6 @@
 """The isolation tests' view of the real stack: runs, probes and the proxy's log.
 
-A test runs in the dev stack's orchestrator container, as `footfall test` does, and reaches
+A test runs in the dev stack's orchestrator container, where the commands run, and reaches
 the runner by its socket. It never talks to Docker. A probe is `probes/probe.py` started by
 the runner as an app copy, so it has exactly an app's settings, and the test reads what it
 found from the copy's logs.
@@ -15,6 +15,8 @@ import re
 import secrets
 import shutil
 import socket
+import subprocess
+import sys
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -22,8 +24,7 @@ from pathlib import Path
 from typing import Any, Final
 from urllib.parse import urlsplit
 
-from footfall.actions import mask
-from footfall.local import new_run_id
+from footfall.orchestrator.run import new_run_id
 from footfall.runner.client import RunnerClient
 
 HERE: Final = Path(__file__).resolve().parent
@@ -48,6 +49,22 @@ WORKSPACES: Final = Path(setting("FOOTFALL_WORKSPACES", "/var/lib/footfall/works
 DEMO_APP: Final = Path(setting("FOOTFALL_DEMO_APP", "/repo/demo-app"))
 PROXY_LOG: Final = Path(setting("FOOTFALL_TEST_PROXY_LOG", "/var/lib/footfall/test-logs/proxy.log"))
 RESULTS: Final = Path(setting("FOOTFALL_TEST_RESULTS", "/var/lib/footfall/test-results"))
+
+
+QUEUED: Final = re.compile(r"^Run (r_[a-z2-7]{26}) is queued at place \d+\.$", re.MULTILINE)
+
+
+def footfall(*args: str, timeout: int) -> subprocess.CompletedProcess[str]:
+    """One of Footfall's commands, as a person runs it in the orchestrator container, whose
+    service answers it. Its output is captured and checked, never passed on to the job."""
+    return subprocess.run(
+        [sys.executable, "-m", "footfall", *args],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+        env={**os.environ, "ANTHROPIC_API_KEY": ""},
+    )
 
 
 def lines(text: str, tag: str) -> list[dict[str, Any]]:
@@ -158,10 +175,9 @@ def make_workspace(run_id: str, *, app: Path = DEMO_APP) -> Path:
 
 
 def throwaway_account() -> tuple[str, str]:
-    """An account for a run's seed step, made as `footfall test` makes one, its password
-    masked in a GitHub Actions log before anything can print it."""
+    """An account for a run's seed step, made as the orchestrator makes one. No test prints
+    its password, and a failure's short traceback shows no arguments."""
     password = secrets.token_urlsafe(24)
-    mask(password)
     return "tester-" + secrets.token_hex(4), password
 
 

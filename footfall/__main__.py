@@ -1,21 +1,37 @@
 """Footfall's command line.
 
+    footfall run <folder> [--personas ids] [--brief name] [--focus text] [--model spec]
+                          [--quick] [--cost-ceiling dollars] [--untracked | --all-files]
+                          [--wait]
+    footfall status <run>
+    footfall results <run> [--json] [--out dir]
+    footfall cancel <run>
+    footfall runs
     footfall test <folder> [--personas ids] [--brief name] [--focus text] [--model spec]
                            [--out dir] [--cost-ceiling dollars] [--untracked | --all-files]
+    footfall orchestrator
     footfall runner
     footfall proxy
 
-`footfall test` runs the testers against a local folder and writes their results. It copies
-only the files git tracks, unless `--untracked` adds the untracked files git does not ignore
-or `--all-files` copies every file. `footfall runner` serves the runner, the one process that
-holds the Docker socket, on its Unix socket. `footfall proxy` serves the egress proxy and its
-control socket. The development compose file, `deploy/dev/compose.yaml`, runs the three
-together.
+`footfall orchestrator` serves runs: it keeps the run database, the queue and the day's
+spend, and answers the commands above on its Unix socket. `footfall run` copies a local
+folder into a new run's workspace and asks the orchestrator to queue the run, then prints
+the run's id and its place in the queue; with `--wait` it waits for the run to end and
+prints its table. It copies only the files git tracks, unless `--untracked` adds the
+untracked files git does not ignore or `--all-files` copies every file. `--quick` runs the
+scripted checks alone. `footfall status`, `footfall results`, `footfall cancel` and
+`footfall runs` ask the orchestrator about a run, or the newest fifty. `footfall test` is
+`footfall run --wait` with phase 1's table, and the results written to `--out`; its standard
+output is phase 1's, with the run's place in the queue on standard error.
+`footfall runner` serves the runner, the one process that holds the Docker socket, on its
+Unix socket. `footfall proxy` serves the egress proxy and its control socket. The
+development compose file, `deploy/dev/compose.yaml`, runs them together.
 
 Settings come from the environment:
 
 | Variable | Default |
 |---|---|
+| `FOOTFALL_ORCHESTRATOR_SOCKET` | `/run/footfall-orchestrator/orchestrator.sock` |
 | `FOOTFALL_RUNNER_SOCKET` | `/run/footfall/runner.sock` |
 | `FOOTFALL_PROXY_CONTROL` | `/run/footfall-proxy/proxy.sock` |
 | `FOOTFALL_WORKSPACES` | `/var/lib/footfall/workspaces` |
@@ -26,17 +42,39 @@ Settings come from the environment:
 | `FOOTFALL_DISK_BUDGET_MIB` | `8192` |
 | `FOOTFALL_RUN_LIFETIME_MINUTES` | `90` |
 | `FOOTFALL_RUN_COST_CEILING_USD` | `12` |
+| `FOOTFALL_DATABASE` | `/var/lib/footfall/footfall.sqlite3` |
+| `FOOTFALL_RESULTS` | `/var/lib/footfall/results` |
+| `FOOTFALL_PROXY_CONNECTIONS_PER_RUN` | `256` |
+| `FOOTFALL_MAX_PERSONAS_PER_RUN` | `12` |
+| `FOOTFALL_MAX_PERSONAS_AT_ONCE` | `12` |
+| `FOOTFALL_MAX_QUEUED_RUNS` | `20` |
+| `FOOTFALL_DAILY_SPEND_USD` | `50` |
+| `FOOTFALL_RETENTION_DAYS` | `14` |
 
-`FOOTFALL_RUNTIME=runc` starts containers without gVisor, for development on a machine that
-lacks it, and every command then prints a warning. `FOOTFALL_DISK_BUDGET_MIB` is the most
-disk, in MiB, that the runner lets one run use, counting every copy of its app.
-`FOOTFALL_RUN_LIFETIME_MINUTES` is the longest a run may last before the runner stops it,
-whether or not its caller is still there. `FOOTFALL_RUN_COST_CEILING_USD`, which
-`--cost-ceiling` overrides, is the most a `footfall test` run may spend on model calls, in
-dollars from 0.01 to 1000: once its personas together reach it, none starts another turn. The
-tested repository cannot raise it. `FOOTFALL_RUNS` must belong to root and be writable
-by root alone, as must every folder above it, or the runner will not start. The runner sees
-the folders above it only as its own container shows them, so on the host, where Docker finds
+`FOOTFALL_ORCHESTRATOR_SOCKET` is where the orchestrator answers, mode 0600, so that only its
+own user can ask it anything; the commands above find it there. `FOOTFALL_RUNTIME=runc`
+starts containers without gVisor, for development on a machine that lacks it, and every
+command then prints a warning. `FOOTFALL_DISK_BUDGET_MIB` is the most disk, in MiB, that the
+runner lets one run use, counting every copy of its app. `FOOTFALL_RUN_LIFETIME_MINUTES` is
+the longest a run may last before the runner stops it, whether or not its caller is still
+there. `FOOTFALL_RUN_COST_CEILING_USD`, which `--cost-ceiling` overrides, is the most a run
+may spend on model calls, in dollars from 0.01 to 1000: once its personas together reach it,
+none starts another turn. The tested repository cannot raise it. `FOOTFALL_DATABASE` is the
+run database, which the orchestrator opens and migrates, and `FOOTFALL_RESULTS` the folder
+each run's screenshots and exports are written to, which `--out` copies from.
+`FOOTFALL_PROXY_CONNECTIONS_PER_RUN` is the most connections one run may hold open through
+the egress proxy at once; the proxy refuses the next with a 503, so that one run cannot
+starve the others. The orchestrator reads the next five when it starts.
+`FOOTFALL_MAX_PERSONAS_PER_RUN` is the most personas one run may have, at most 32, the most
+the browsers are sized for, and `FOOTFALL_MAX_PERSONAS_AT_ONCE` the most that may run at
+once across every run; a full run takes one of those for each persona and a quick run one.
+`FOOTFALL_MAX_QUEUED_RUNS` is the most runs that may wait in the queue.
+`FOOTFALL_DAILY_SPEND_USD` is the most every run together may spend on model calls in a UTC
+day: once it is reached, every persona stops at its next turn, and a full run fails at its
+start, while quick runs still go. `FOOTFALL_RETENTION_DAYS` is how long a run is kept, with
+its results, after it ends. `FOOTFALL_RUNS` must belong to root and be writable by root
+alone, as must every folder above it, or the runner will not start. The runner sees the
+folders above it only as its own container shows them, so on the host, where Docker finds
 the folder, each folder above it must be root's alone too.
 """
 
@@ -45,35 +83,48 @@ import asyncio
 import logging
 import os
 import re
-import signal
 import sys
-from collections.abc import Coroutine, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Final, TextIO
+from typing import Final, TextIO
 
-from footfall.actions import MaskError, no_legacy_commands
-from footfall.browsers import BrowserConnectError
-from footfall.local import PROXY_PORT, RUNC_WARNING, LocalRunError, test_folder
-from footfall.manifest import ManifestError
-from footfall.personas import PersonaError
+from django.db import Error as DatabaseError
+
+from footfall.actions import no_legacy_commands
+from footfall.commands import (
+    ALL_FILES_WARNING,
+    COMMANDS,
+    ids,
+    printable,
+    say,
+    until_stopped,
+)
+from footfall.orchestrator.run import PROXY_PORT, RUNC_WARNING, DatabaseOpenError
+from footfall.orchestrator.server import run_service
+from footfall.orchestrator.settings import LimitsError
 from footfall.proxy.control import ProxyControlClient, serve_control
 from footfall.proxy.policy import Policy
 from footfall.proxy.server import ProxyServer
 from footfall.runner.client import RunnerClient
 from footfall.runner.engine import DockerEngine
 from footfall.runner.server import serve
-from footfall.runner.service import RunnerError, RunnerService, RunnerSetupError
-from footfall.tester.loop import Budget
-from footfall.tester.model import DEFAULT_MODEL, ModelSpecError
-from footfall.tester.report import clean_text, strip_invisible
+from footfall.runner.service import RunnerService, RunnerSetupError
+from footfall.runs.models import RUN_ID_PATTERN
+from footfall.spend import MOST_DOLLARS, is_cost_ceiling
+from footfall.tester.model import DEFAULT_MODEL
+from footfall.tester.report import strip_invisible
 
-__all__ = ["ALL_FILES_WARNING", "RUNC_WARNING", "Settings", "main", "run_proxy", "run_runner"]
+__all__ = [
+    "ALL_FILES_WARNING",
+    "RUNC_WARNING",
+    "Settings",
+    "main",
+    "run_orchestrator",
+    "run_proxy",
+    "run_runner",
+]
 
-ALL_FILES_WARNING: Final = (
-    "footfall test: warning: --all-files copies every file in the folder into the app's "
-    "containers, including files git would ignore, such as a .env with real keys in it."
-)
 RUNTIMES: Final = ("runsc", "runc")
 # The images the runner starts, as `docker build` tags them for development.
 RUNTIME_IMAGES: Final = {"python3.13": "footfall-python3.13:dev", "node26": "footfall-node26:dev"}
@@ -83,17 +134,13 @@ _CONTAINER_NAME: Final = re.compile(r"[a-z0-9][a-z0-9.-]{0,62}")
 _MIB: Final = 1024**2
 _MOST_MIB: Final = 16 * 1024**2  # 16 TiB, far beyond any disk a run could have
 _MOST_MINUTES: Final = 7 * 24 * 60  # a week, far beyond any run's own limits
-_MOST_DOLLARS: Final = 1000  # far beyond the default personas' worst case, $12
+_MOST_CONNECTIONS: Final = 65_536  # far beyond the proxy's own limit on all runs together
 _DOLLARS: Final = re.compile(r"[0-9]{1,4}(\.[0-9]{1,2})?")
-_LOG_TAIL_CAP: Final = 20_000
-# What each line of the app's output is printed behind: not white space, which the GitHub
-# Actions runner trims before it looks for a command, and not a character it can skip.
-_QUOTED: Final = "| "
-_LINE_CAP: Final = 1_000  # the most characters printed of an error message, or of a problem
-_PROBLEMS_CAP: Final = 20_000  # the most characters printed of a manifest's problems
 _STOPPED: Final = 130  # the exit code when a command is stopped by a signal
 
 _DEFAULTS: Final = {
+    # A folder of its own, which only the orchestrator mounts.
+    "FOOTFALL_ORCHESTRATOR_SOCKET": "/run/footfall-orchestrator/orchestrator.sock",
     "FOOTFALL_RUNNER_SOCKET": "/run/footfall/runner.sock",
     # A folder of its own, which only the proxy and the runner mount.
     "FOOTFALL_PROXY_CONTROL": "/run/footfall-proxy/proxy.sock",
@@ -108,6 +155,9 @@ _DEFAULTS: Final = {
     "FOOTFALL_RUN_LIFETIME_MINUTES": "90",
     # The design's worst case for a run of the default personas: twelve at $1 each.
     "FOOTFALL_RUN_COST_CEILING_USD": "12",
+    "FOOTFALL_PROXY_CONNECTIONS_PER_RUN": "256",
+    "FOOTFALL_DATABASE": "/var/lib/footfall/footfall.sqlite3",
+    "FOOTFALL_RESULTS": "/var/lib/footfall/results",
 }
 
 
@@ -116,11 +166,11 @@ class SettingsError(ValueError):
 
 
 def dollars(text: str, name: str) -> float:
-    """A cost ceiling in dollars, from 0.01 to `_MOST_DOLLARS`, with at most two decimal
+    """A cost ceiling in dollars, from 0.01 to `MOST_DOLLARS`, with at most two decimal
     places. Raises SettingsError, naming `name`, for anything else."""
-    if not _DOLLARS.fullmatch(text) or not 0 < float(text) <= _MOST_DOLLARS:
+    if not _DOLLARS.fullmatch(text) or not is_cost_ceiling(float(text)):
         raise SettingsError(
-            f"{name} must be a number of dollars from 0.01 to {_MOST_DOLLARS}, such as 12 or "
+            f"{name} must be a number of dollars from 0.01 to {MOST_DOLLARS}, such as 12 or "
             f"7.50, not {text!r}"
         )
     return float(text)
@@ -130,6 +180,7 @@ def dollars(text: str, name: str) -> float:
 class Settings:
     """Footfall's settings, from the environment."""
 
+    orchestrator_socket: Path
     runner_socket: Path
     proxy_control: Path
     workspaces: Path
@@ -140,6 +191,9 @@ class Settings:
     disk_budget: int  # bytes
     run_lifetime: int  # seconds
     run_cost_ceiling: float  # dollars, for every model call of a footfall test run
+    proxy_connections_per_run: int  # open at once, through the egress proxy
+    database: Path
+    results: Path
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> "Settings":
@@ -174,6 +228,7 @@ class Settings:
         if runtime not in RUNTIMES:
             raise SettingsError(f"FOOTFALL_RUNTIME must be runsc or runc, not {runtime!r}")
         return cls(
+            orchestrator_socket=path("FOOTFALL_ORCHESTRATOR_SOCKET"),
             runner_socket=path("FOOTFALL_RUNNER_SOCKET"),
             proxy_control=path("FOOTFALL_PROXY_CONTROL"),
             workspaces=path("FOOTFALL_WORKSPACES"),
@@ -190,6 +245,11 @@ class Settings:
                 ),
                 "FOOTFALL_RUN_COST_CEILING_USD",
             ),
+            proxy_connections_per_run=whole(
+                "FOOTFALL_PROXY_CONNECTIONS_PER_RUN", "connections", _MOST_CONNECTIONS
+            ),
+            database=path("FOOTFALL_DATABASE"),
+            results=path("FOOTFALL_RESULTS"),
         )
 
 
@@ -224,6 +284,21 @@ async def run_runner(settings: Settings) -> None:
     await serve(service, settings.runner_socket, group=group)
 
 
+async def run_orchestrator(settings: Settings) -> None:
+    """Serve runs on the orchestrator's socket until stopped: the run database, the queue,
+    the limits and the day's spend, which `footfall.orchestrator.server.run_service` starts in
+    their order. Each run's containers are the runner's to start and stop."""
+    await run_service(
+        socket_path=settings.orchestrator_socket,
+        database=settings.database,
+        environ=os.environ,
+        runner=RunnerClient(settings.runner_socket),
+        results=settings.results,
+        workspaces=settings.workspaces,
+        proxy_container=settings.proxy_container,
+    )
+
+
 async def run_proxy(settings: Settings, *, port: int = PROXY_PORT, allowed_uid: int = 0) -> None:
     """Serve the egress proxy's control socket until stopped.
 
@@ -231,116 +306,32 @@ async def run_proxy(settings: Settings, *, port: int = PROXY_PORT, allowed_uid: 
     socket, its address on each run's network, and it listens there on `port` for that run.
     The control socket answers only `allowed_uid`, root, which is the runner's user.
     """
-    proxy = ProxyServer(Policy(), port=port)
+    proxy = ProxyServer(Policy(), port=port, max_per_run=settings.proxy_connections_per_run)
     try:
         await serve_control(proxy, settings.proxy_control, allowed_uid=allowed_uid)
     finally:
         await proxy.close()
 
 
-def _until_stopped[T](work: Coroutine[Any, Any, T]) -> T:
-    """Run `work`, cancelling it on SIGTERM or SIGHUP as asyncio already does on Ctrl-C, so
-    that its cleanup, such as stopping a run, still happens when it is stopped or its terminal
-    goes."""
-
-    async def guarded() -> T:
-        task = asyncio.current_task()
-        assert task is not None  # noqa: S101  # always inside asyncio.run
-        loop = asyncio.get_running_loop()
-        for stop in (signal.SIGTERM, signal.SIGHUP):
-            loop.add_signal_handler(stop, task.cancel)
-        return await work
-
-    return asyncio.run(guarded())
-
-
-# ---------------------------------------------------------------- footfall test
-
-
-def _ids(text: str) -> list[str]:
-    return [part.strip() for part in text.split(",") if part.strip()]
-
-
-def _inert_tail(text: str) -> str:
-    """The app's last output, cleaned, made inert for a GitHub Actions job's log.
-
-    `footfall test` can run in a job, where the runner reads a step's output for workflow
-    commands: a line that starts with `::` once leading white space is trimmed, and `##[`
-    anywhere in a line, in a comparison that can skip characters that show nothing. The
-    output is written by the code under test, so each line is put behind a bar and every
-    `##[` is broken, and only Footfall's own writes, such as its masks, are read as commands.
-
-    This comes after the tail is cleaned and its invisible characters are stripped, since
-    those steps remove characters, a zero-width space or a carriage return, say, that could
-    otherwise stand in front of a `::` and move it to the start of a line.
-    """
-    return "\n".join(_QUOTED + no_legacy_commands(line) for line in text.splitlines())
-
-
-def _printable(error: Exception) -> str:
-    """An error's message, made safe to print on standard error.
-
-    A message can quote what the tested repository wrote, such as a key in its manifest, or
-    a name from its folder. So it is cleaned of control and invisible characters, made one
-    line, cut short and has every `##[` broken, so that it can neither write to the terminal
-    nor forge a line of Footfall's own output or a command for a GitHub Actions job. A
-    ManifestError keeps one line for each problem, each cleaned the same way.
-    """
-    if isinstance(error, ManifestError):
-        problems = [clean_text(p, _LINE_CAP, single_line=True) for p in error.problems]
-        text = clean_text(str(ManifestError(problems)), _PROBLEMS_CAP)
-    else:
-        text = clean_text(str(error), _LINE_CAP, single_line=True)
-    return no_legacy_commands(strip_invisible(text))
-
-
-def _test(args: argparse.Namespace, settings: Settings) -> int:
-    def say(message: str) -> None:
-        print(f"footfall test: {message}", file=sys.stderr)
-
-    if not args.model.startswith("fake:") and not os.environ.get("ANTHROPIC_API_KEY"):
-        say("set ANTHROPIC_API_KEY, or try Footfall without one with --model fake:<script>")
-        return 2
-    if args.all_files:
-        print(ALL_FILES_WARNING, file=sys.stderr)
+def _orchestrator(settings: Settings) -> int:
+    tell = say("orchestrator")
     try:
-        reports = _until_stopped(
-            test_folder(
-                Path(args.folder),
-                persona_ids=args.personas,
-                brief_name=args.brief,
-                focus=args.focus,
-                model_spec=args.model,
-                out=args.out,
-                runner=RunnerClient(settings.runner_socket),
-                budget=Budget(),
-                cost_ceiling_usd=(
-                    settings.run_cost_ceiling if args.cost_ceiling is None else args.cost_ceiling
-                ),
-                workspaces=settings.workspaces,
-                proxy_container=settings.proxy_container,
-                all_files=args.all_files,
-                untracked=args.untracked,
-            )
-        )
-    except (RunnerError, LocalRunError) as error:
-        say(_printable(error))
-        if error.log_tail:
-            tail = _inert_tail(strip_invisible(clean_text(error.log_tail, _LOG_TAIL_CAP)))
-            print(f"The app's last output:\n{tail}", file=sys.stderr)
+        until_stopped(run_orchestrator(settings))
+    except DatabaseOpenError as error:
+        # The class alone: the database's message can quote a path.
+        cause = type(error.__cause__).__name__
+        tell(f"could not open the run database, which FOOTFALL_DATABASE names ({cause})")
         return 1
-    except (
-        ManifestError,
-        PersonaError,
-        ModelSpecError,
-        BrowserConnectError,
-        MaskError,
-        OSError,
-    ) as error:
-        say(_printable(error))
+    except DatabaseError as error:
+        tell(f"the run database, which FOOTFALL_DATABASE names, failed ({type(error).__name__})")
         return 1
-    print(f"The results are in {args.out}.")
-    return 1 if any(report.status == "failed" for report in reports) else 0
+    except LimitsError as error:
+        tell(printable(error))
+        return 2
+    except OSError as error:
+        tell(printable(error))
+        return 1
+    return 0
 
 
 # ---------------------------------------------------------------- the command line
@@ -369,43 +360,32 @@ def _cost_ceiling(text: str) -> float:
         raise argparse.ArgumentTypeError(str(error)) from None
 
 
-def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="footfall", description="Test web apps the way strangers would use them."
-    )
-    commands = parser.add_subparsers(dest="command", required=True)
-    test = commands.add_parser(
-        "test",
-        help="test a local folder with AI personas",
-        description=(
-            "Test the app in a local folder. Copies only the files git tracks, unless "
-            "--untracked or --all-files says otherwise, and refuses a sparse checkout "
-            "without --all-files. Exits with 0 when every persona ran, "
-            "1 when one failed or the run could not go ahead, and 2 for a setting that is "
-            "wrong."
-        ),
-    )
-    test.add_argument("folder", help="the folder to test, with footfall.toml at its root")
-    test.add_argument(
+def _run_id(text: str) -> str:
+    if not RUN_ID_PATTERN.fullmatch(text):
+        raise argparse.ArgumentTypeError(
+            f"{text[:40]!r} is not a run id, which is r_ and 26 letters and digits, as "
+            "footfall run printed it"
+        )
+    return text
+
+
+def _run_flags(command: argparse.ArgumentParser) -> None:
+    """The flags `footfall run` and `footfall test` share, for the folder and its run."""
+    command.add_argument("folder", help="the folder to test, with footfall.toml at its root")
+    command.add_argument(
         "--personas",
-        type=_ids,
+        type=ids,
         default=[],
         help="persona ids, separated by commas (default: the manifest's)",
     )
-    test.add_argument("--brief", default="default", help="the brief to use (default: default)")
-    test.add_argument("--focus", default=None, help="what the testers should pay attention to")
-    test.add_argument(
+    command.add_argument("--brief", default="default", help="the brief to use (default: default)")
+    command.add_argument("--focus", default=None, help="what the testers should pay attention to")
+    command.add_argument(
         "--model",
         default=DEFAULT_MODEL,
         help=f"the model, or fake:<script> for a scripted one (default: {DEFAULT_MODEL})",
     )
-    test.add_argument(
-        "--out",
-        type=Path,
-        default=DEFAULT_OUT,
-        help=f"the folder for the results (default: {DEFAULT_OUT})",
-    )
-    test.add_argument(
+    command.add_argument(
         "--cost-ceiling",
         type=_cost_ceiling,
         default=None,
@@ -416,7 +396,7 @@ def _parser() -> argparse.ArgumentParser:
         ),
     )
     # --all-files already copies every untracked file, so the two together are refused.
-    copied = test.add_mutually_exclusive_group()
+    copied = command.add_mutually_exclusive_group()
     copied.add_argument(
         "--untracked",
         action="store_true",
@@ -432,6 +412,73 @@ def _parser() -> argparse.ArgumentParser:
             "copy every file in the folder, ignored ones included; needed outside git, which "
             "otherwise decides what is copied"
         ),
+    )
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="footfall", description="Test web apps the way strangers would use them."
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+    run = commands.add_parser(
+        "run",
+        help="queue a run of a local folder",
+        description=(
+            "Copy the app in a local folder for a new run and ask the orchestrator to queue "
+            "it, then print the run's id and its place in the queue. Copies only the files "
+            "git tracks, unless --untracked or --all-files says otherwise, and refuses a "
+            "sparse checkout without --all-files. With --wait, exits as footfall test does."
+        ),
+    )
+    _run_flags(run)
+    run.add_argument(
+        "--quick",
+        action="store_true",
+        help="run the scripted checks alone, with no persona and no model call",
+    )
+    run.add_argument(
+        "--wait", action="store_true", help="wait for the run to end and print its table"
+    )
+    status = commands.add_parser("status", help="say how a run is going")
+    status.add_argument("run", type=_run_id, help="the run's id")
+    results = commands.add_parser(
+        "results",
+        help="print a run's results, or write them to a folder",
+        description="Print a run's table, its results as JSON, or write them to a folder.",
+    )
+    results.add_argument("run", type=_run_id, help="the run's id")
+    results.add_argument(
+        "--json", action="store_true", help="print the results as JSON instead of the table"
+    )
+    results.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="write the results to this folder, in footfall test's layout",
+    )
+    cancel = commands.add_parser("cancel", help="cancel a queued run, or stop a running one")
+    cancel.add_argument("run", type=_run_id, help="the run's id")
+    commands.add_parser("runs", help="list the newest fifty runs")
+    test = commands.add_parser(
+        "test",
+        help="test a local folder with AI personas",
+        description=(
+            "Test the app in a local folder. Copies only the files git tracks, unless "
+            "--untracked or --all-files says otherwise, and refuses a sparse checkout "
+            "without --all-files. Exits with 0 when every persona ran, "
+            "1 when one failed or the run could not go ahead, and 2 for a setting that is "
+            "wrong."
+        ),
+    )
+    _run_flags(test)
+    test.add_argument(
+        "--out",
+        type=Path,
+        default=DEFAULT_OUT,
+        help=f"the folder for the results (default: {DEFAULT_OUT})",
+    )
+    commands.add_parser(
+        "orchestrator", help="serve runs: the run database, the queue and their socket"
     )
     commands.add_parser("runner", help="serve the runner, which alone holds the Docker socket")
     commands.add_parser("proxy", help="serve the egress proxy")
@@ -450,9 +497,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     logging.basicConfig(level=logging.INFO, handlers=[_stderr_handler(sys.stderr)])
     try:
-        if args.command == "test":
-            return _test(args, settings)
-        _until_stopped(run_runner(settings) if args.command == "runner" else run_proxy(settings))
+        if args.command in COMMANDS:
+            return COMMANDS[args.command](args, settings)
+        if args.command == "orchestrator":
+            return _orchestrator(settings)
+        until_stopped(run_runner(settings) if args.command == "runner" else run_proxy(settings))
     except (KeyboardInterrupt, asyncio.CancelledError):
         return _STOPPED
     except RunnerSetupError as error:

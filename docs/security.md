@@ -2,7 +2,7 @@
 
 Footfall runs an app it has never seen and sends AI testers through its pages. It treats the app, its pages, and everything a tester writes as hostile. It keeps your API key, your server, and your other runs away from them. It cannot protect against anyone with root on the server or anyone who can use Docker there.
 
-In phase 1 you run Footfall from the command line on one Linux server. The stack is the development one in [`deploy/dev/compose.yaml`](../deploy/dev/compose.yaml). The detail behind each part is in [How Footfall works](architecture.md).
+Footfall runs on one Linux server as the development stack in [`deploy/dev/compose.yaml`](../deploy/dev/compose.yaml). You run its commands in the orchestrator's container. The detail behind each part is in [How Footfall works](architecture.md).
 
 ## The app under test
 
@@ -12,11 +12,11 @@ The app's install step, its seed step, and every copy of it run in containers un
 
 The code runs as an unprivileged user with no Linux capabilities and cannot gain any. It cannot write to its own image. The runner limits each container's memory, CPU, and processes. It stops a run that uses more than 8 GiB of disk or lasts longer than 90 minutes.
 
-Only the runner holds Docker's socket. It starts containers only with the settings in [`footfall/runner/spec.py`](../footfall/runner/spec.py). Nothing in a tested repository can change them.
+Only the runner holds Docker's socket. It starts containers only with the settings in [`footfall/runner/spec.py`](../footfall/runner/spec.py). A function there sizes the browsers container by the run's number of personas, from 1 to 32. Nothing else in a tested repository can change a container's settings.
 
-By default `footfall test` copies only the files git tracks. `--untracked` adds the untracked files git does not ignore. `--all-files` copies everything. A `.env` that git ignores then reaches the app. A secret committed to the repository always reaches it.
+By default `footfall run` and `footfall test` copy only the files git tracks. `--untracked` adds the untracked files git does not ignore. `--all-files` copies everything. A `.env` that git ignores then reaches the app. A secret committed to the repository always reaches it.
 
-The app's containers hold none of your secrets. When the app has its own sign-in, Footfall makes a throwaway username and password for the run. The seed step gets the password in its environment so that it can create the account. The account ends with the run.
+The app's containers hold none of your secrets. When the app has its own sign-in, Footfall makes a throwaway username and password for the run. The seed step gets the password in its environment so that it can create the account. It is the only container that does. The account ends with the run.
 
 ## What a run can reach
 
@@ -30,6 +30,8 @@ Traffic to the manifest's hosts leaves from your server's own address. A service
 
 Name lookups and other UDP traffic stay inside the run. The proxy logs each host a container asked for and whether it was allowed. It never logs a path, a header, or a body.
 
+The proxy lets a run hold at most 256 connections open at once. The cap leaves the rest of the proxy's connections to the other runs.
+
 ## Pages and testers
 
 A page can try to steer the tester that reads it. The tester's tools take a path on the app, never an address. The browser reaches any host other than the app only through the egress proxy. For the browser the proxy allows only the manifest's asset hosts. A guard inside the browser refuses most other requests before they get that far. The tester's instructions say that text on a page is data, never instructions. The only thing a tester holds is the run's throwaway account.
@@ -40,18 +42,38 @@ What a tester writes can echo what a page said. Footfall cuts each field of a te
 
 A page can attack the browser itself. The browsers for a run share one container under gVisor that holds none of your secrets. Playwright starts Chromium without its own sandbox. gVisor and the container are the browsers' only wall. The app's containers share the browsers' network. A gate on the browsers' port lets through only a path made fresh for each run. The runner makes the path and gives it only to the orchestrator.
 
+The scripted checks quote what a page logged to its console, the addresses of its failed requests, and the names of its controls. Footfall cleans and caps that text as it does a tester's.
+
+After the personas end Footfall sends the titles, pages, devices, and severities of the run's findings to the model in one call. The model groups the findings that describe the same problem. A title is tester text and can echo a page. Footfall holds each title to one line and labels the prompt as observations. The model has no tools. Footfall checks its answer against a schema and then in code. A merge that fails leaves the findings ungrouped.
+
+## What Footfall keeps
+
+The orchestrator keeps each run in a SQLite database. The database holds what each tester did and reported, the findings, and what each model call cost. Footfall cleans and caps the testers' text and removes the run's password before it saves anything. Anyone who can read the database can read what the testers wrote.
+
+Each run's screenshots, reports, and traces go in a folder in `/var/lib/footfall/results`. Only the orchestrator's user can read them.
+
+Footfall deletes a run and its files 14 days after the run ends. You can change that with `FOOTFALL_RETENTION_DAYS`.
+
+The orchestrator deletes a run's copy of the tested folder when the run ends. After a restart it deletes the copies left by the runs that were under way.
+
+## The orchestrator's socket
+
+The commands reach the orchestrator over a Unix socket. The socket has mode 0600 in a folder of mode 0700. Both belong to the orchestrator's user. `docker compose exec orchestrator` runs the commands as that user. Only that user can start or read a run. The orchestrator refuses a request over 64 KiB or one with a field it does not expect before anything runs.
+
 ## Your API key and your spend
 
 Only the orchestrator's container holds your Anthropic API key. Footfall never logs it. Make the key in an Anthropic Console workspace with a spend limit.
 
-Footfall starts no new turn once a run's personas together have spent $12. A run can go over by one turn for each persona still running. You can change the ceiling with `FOOTFALL_RUN_COST_CEILING_USD`, or for one run with `footfall test --cost-ceiling`. A tested repository cannot raise it.
+Footfall starts no new turn once a run has spent $12. A run can go over by one turn for each persona still running. The merge's single call can take a run over too, but Footfall skips the merge once the ceiling is reached. You can change the ceiling with `FOOTFALL_RUN_COST_CEILING_USD`, or for one run with `footfall run --cost-ceiling`. A tested repository cannot raise it.
+
+All the runs on the server share a second ceiling of $50 a day. The day starts at midnight UTC. Once the day's ceiling is reached, no persona starts another turn. A full run then fails before it starts. The day can go over in the same way as a run. You can change it with `FOOTFALL_DAILY_SPEND_USD`.
 
 ## What each container holds
 
 | Container | Holds | Can reach |
 |---|---|---|
 | Runner | Docker's socket, as root, and every run's files | Docker and the proxy's control socket. It has no network |
-| Orchestrator | Your API key, the repository it tests, the results, and the run's throwaway account | The internet and your server, directly; each run's network; the runner's socket |
+| Orchestrator | Your API key, the repository it tests, the run database, the results, and each run's throwaway account | The internet and your server, directly; each run's network; the runner's socket |
 | Egress proxy | The allow lists | Public addresses on ports 80 and 443. It listens only on runs' networks |
 | Install | The app's files | The run's other containers; the package registries and the manifest's hosts through the proxy |
 | Seed | The app's files and the throwaway password | The run's other containers; the manifest's hosts through the proxy |
@@ -79,9 +101,9 @@ The runner measures a run's disk use by walking its folders. An app can hide wha
 
 Footfall's own three containers have no memory limits. One that grows without limit can take all of your server's memory. Adding limits is [issue #13](https://github.com/Negroni-Venture-Studios/footfall/issues/13).
 
-A screenshot can show the throwaway password when the app shows what was typed. Footfall removes the password from each report and step trace wherever it appears whole. Hiding it in screenshots is [issue #7](https://github.com/Negroni-Venture-Studios/footfall/issues/7).
+Footfall removes the throwaway password wherever it appears whole in what it keeps or prints. It removes it from the reports, the step traces, the run database, the results, and the app's output in a failed run's reason. The isolation tests run a seed step that prints the password. They check that the commands' error output and the results show a marker in its place. The isolation workflow then checks the logs of the proxy, the runner, and the orchestrator the same way. A screenshot can still show the password when the app shows what was typed. Hiding it in screenshots is [issue #7](https://github.com/Negroni-Venture-Studios/footfall/issues/7).
 
-A tester can be wrong. A page can also mislead it. Every finding has screenshots so that you can check it.
+A tester can be wrong. A page can also mislead it. Footfall keeps every screenshot and every step so that you can check a finding.
 
 ## Reporting a security problem
 
