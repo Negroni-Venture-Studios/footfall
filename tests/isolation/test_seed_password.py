@@ -61,12 +61,12 @@ def test_the_seeds_password_is_redacted_in_every_output(tmp_path: Path) -> None:
         timeout=600,
     )
     code = done.returncode
-    assert code == 1, cut(done.stderr[-2000:])
+    assert code == 1, cut(done.stderr)[-2000:]
     queued = QUEUED.search(done.stdout)
-    assert queued is not None, cut(done.stdout[-2000:])
+    assert queued is not None, cut(done.stdout)[-2000:]
     shown = footfall("results", queued.group(1), "--json", timeout=120)
     code = shown.returncode
-    assert code == 0, cut(shown.stderr[-2000:])
+    assert code == 0, cut(shown.stderr)[-2000:]
     has_reason = "reason" in json.loads(shown.stdout)["run"]
     assert has_reason
     for name, output in (
@@ -77,6 +77,6 @@ def test_the_seeds_password_is_redacted_in_every_output(tmp_path: Path) -> None:
         after = shown_after_the_label(output)
         if name != "stdout":  # the queue line and the table do not hold the seed's output
             seen = len(after)
-            assert seen > 0, f"{name} does not show the seed's output: {cut(output[-1500:])}"
+            assert seen > 0, f"{name} does not show the seed's output: {cut(output)[-1500:]}"
         leaked = sum(1 for value in after if value not in MARKERS)
         assert leaked == 0, f"{name} shows {leaked} values after the label that are not a marker"
