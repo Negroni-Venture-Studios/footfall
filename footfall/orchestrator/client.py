@@ -284,6 +284,7 @@ class _Prepared:
     folder: Path
     personas: list[Persona]
     brief: str
+    model: str
     listing: Listing | None
 
 
@@ -305,6 +306,10 @@ async def _prepare(
     personas = select(
         load_personas(load_devices()), list(persona_ids) or list(manifest.test.personas)
     )
+    # A fake script's path is made absolute here, once, so that the orchestrator, which runs
+    # in another folder, opens the file this command checked.
+    if model_spec.startswith("fake:") and model_spec != "fake:":
+        model_spec = "fake:" + str(Path(model_spec.removeprefix("fake:")).absolute())
     model_from_spec(model_spec)  # a spec that names nothing runnable stops the run here
     listing = None
     if not all_files:
@@ -315,7 +320,7 @@ async def _prepare(
         # run would copy it too.
         require_listed(manifest, brief, listing.names)
         name_untracked(listing.untracked)
-    return _Prepared(folder, personas, brief.name, listing)
+    return _Prepared(folder, personas, brief.name, model_spec, listing)
 
 
 async def _remove(workspace: Path) -> None:
@@ -340,7 +345,6 @@ async def _start(
     *,
     mode: str,
     focus: str | None,
-    model_spec: str,
     cost_ceiling_usd: float,
     workspaces: Path,
     out: Path | None,
@@ -361,7 +365,7 @@ async def _start(
             personas=[persona.id for persona in prepared.personas],
             brief=prepared.brief,
             focus=focus,
-            model=model_spec,
+            model=prepared.model,
             cost_ceiling_usd=cost_ceiling_usd,
         )
     except (OrchestratorRefused, OrchestratorUnreachable):
@@ -482,7 +486,6 @@ async def submit_folder(
             prepared,
             mode="quick" if quick else "full",
             focus=focus,
-            model_spec=model_spec,
             cost_ceiling_usd=cost_ceiling_usd,
             workspaces=workspaces,
             out=out,

@@ -264,10 +264,17 @@ class Orchestrator:
         most = self._limits.personas_per_run
         if len(ids) > most:
             raise Refused(f"a run may have at most {most} personas, not {len(ids)}")
+        model: str = fields["model"]
+        script = model.removeprefix("fake:")
+        if model.startswith("fake:") and script and not _is_absolute_path(script):
+            raise Refused(
+                "model's fake: script must be given as an absolute path, since the orchestrator "
+                "does not run in the command line's folder"
+            )
         devices = load_devices()
         try:
             chosen = select(load_personas(devices), ids)
-            model_from_spec(fields["model"])
+            model_from_spec(model)
         except (PersonaError, ModelSpecError) as error:
             raise Refused(str(error)) from None
         workspace = self._workspaces / fields["run_id"]

@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import signal
 import socket
 import stat
@@ -43,6 +44,7 @@ from tests.folders import two_pages
 from tests.orchestrator_fakes import (
     FINISHES,
     LIMITS,
+    SCRIPTS,
     FakeExecute,
     ServedInThread,
     served_in_thread,
@@ -1234,6 +1236,20 @@ def test_run_sends_the_tested_folders_absolute_path(
         source = a_row(served, run).source
     assert source == str(Path.cwd() / "app")
     assert Path(source).is_absolute()
+
+
+@pytest.mark.usefixtures("database")
+def test_run_sends_a_relative_fake_script_as_an_absolute_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    two_pages(tmp_path)
+    shutil.copy(SCRIPTS / "finishes.json", tmp_path / "mine-4.json")
+    monkeypatch.chdir(tmp_path)
+    with orchestrator_for(tmp_path, monkeypatch, FakeExecute()) as served:
+        assert main(["run", "app", "--model", "fake:mine-4.json", "--all-files", "--quick"]) == 0
+        run = queued_line(capsys.readouterr().out)
+        model = a_row(served, run).model
+    assert model == f"fake:{Path.cwd() / 'mine-4.json'}"
 
 
 @pytest.mark.usefixtures("database")

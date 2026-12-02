@@ -222,6 +222,8 @@ async def test_a_full_run_takes_a_slot_for_each_persona_and_a_quick_run_one(
         ({"personas": ["skims", "skims"]}, "skims is named twice"),
         ({"model": "gpt-elsewhere"}, "cannot run model 'gpt-elsewhere'"),
         ({"model": "fake:/no/such/script-6.json"}, "cannot read the script"),
+        ({"model": "fake:script.json"}, "model's fake: script must be given as an absolute path"),
+        ({"model": "fake:./finishes.json"}, "must be given as an absolute path"),
         ({"cost_ceiling_usd": 0}, "cost_ceiling_usd must be a number of dollars"),
         ({"cost_ceiling_usd": 1000.01}, "cost_ceiling_usd must be a number of dollars"),
         ({"cost_ceiling_usd": 12.345}, "cost_ceiling_usd must be a number of dollars"),
