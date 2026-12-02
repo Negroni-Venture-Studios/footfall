@@ -444,7 +444,7 @@ def _progress(command: str) -> Callable[[RunStatus], None]:
 
     def said(status: RunStatus) -> None:
         if seen:
-            _say(command)(f"run {status.run_id} is {_line(status.state)}")
+            _say(command)(f"run {_line(status.run_id)} is {_line(status.state)}")
         seen.append(status.state)
 
     return said
@@ -508,7 +508,7 @@ def _status_text(status: RunStatus) -> str:
     if status.place is not None:
         state += f", at place {status.place} in the queue"
     rows = [
-        ("run", status.run_id),
+        ("run", _line(status.run_id)),
         ("state", state),
         ("mode", _line(status.mode)),
         ("spent", f"${status.cost_usd:.2f}"),

@@ -248,6 +248,8 @@ class Orchestrator:
             place = self.queue.submit(run_id, 1 if quick else len(fields["personas"]))
         except (QueueFull, ValueError) as refusal:
             await sync_to_async(_unmake)(run_id)
+            # A cancel that came while the rows were made has nothing left to cancel.
+            self._cancels.pop(run_id, None)
             raise Refused(str(refusal)) from None
         LOG.info("run %s is queued at place %d", run_id, place)
         return {"run_id": run_id, "place": place}

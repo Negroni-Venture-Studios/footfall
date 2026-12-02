@@ -26,7 +26,7 @@ import footfall.__main__ as cli
 from footfall.__main__ import ALL_FILES_WARNING, RUNC_WARNING, Settings, main
 from footfall.manifest import ManifestError
 from footfall.orchestrator import client as orchestrator_client
-from footfall.orchestrator.client import OrchestratorClient, OrchestratorRefused
+from footfall.orchestrator.client import OrchestratorClient, OrchestratorRefused, RunStatus
 from footfall.orchestrator.run import DatabaseOpenError
 from footfall.orchestrator.settings import Limits, LimitsError
 from footfall.proxy.control import ProxyControlClient
@@ -338,6 +338,20 @@ def test_a_real_model_needs_the_api_key(
     assert recorder.calls == []
 
 
+def test_run_needs_the_api_key_for_a_real_model_and_not_for_a_quick_run(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    recorder = Recorder()
+    monkeypatch.setattr(cli, "submit_folder", recorder)
+    assert main(["run", "app"]) == 2
+    assert "footfall run: set ANTHROPIC_API_KEY" in capsys.readouterr().err
+    assert recorder.calls == []
+    assert main(["run", "app", "--quick", "--all-files"]) == 0
+    ((_, _, options),) = recorder.calls
+    assert (options["quick"], options["wait"], options["out"]) == (True, False, None)
+    assert "footfall run: warning: --all-files" in capsys.readouterr().err
+
+
 def test_the_exit_code_says_whether_a_persona_failed(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         cli, "submit_folder", Recorder([report("low-vision"), report("one-handed", "failed")])
@@ -498,7 +512,7 @@ async def test_the_orchestrator_serves_with_its_settings(
         }
     )
     await cli.run_orchestrator(settings)
-    ((options),) = given
+    (options,) = given
     runner = options.pop("runner")
     assert isinstance(runner, RunnerClient)
     assert runner._socket_path == Path("/srv/ff/r-3318.sock")
@@ -1273,6 +1287,33 @@ def test_status_cancel_and_runs_say_how_runs_stand(
         assert capsys.readouterr().err.splitlines() == [
             f"footfall status: there is no run r_{'b' * 26}"
         ]
+
+
+def test_status_prints_the_apps_last_output_inert() -> None:
+    status = RunStatus(
+        run_id="r_" + "c" * 26,
+        state="failed",
+        reason=(
+            "the copy of the app for skims did not answer /healthz within 2 seconds\n\n"
+            "The app's last output:\nListening\n::warning::tail-marker\n##[error]legacy"
+        ),
+        mode="full",
+        place=None,
+        merge_status="not run",
+        cost_usd=0.0,
+        personas=[],
+    )
+    printed = cli._status_text(status)
+    assert "reason  the copy of the app for skims did not answer /healthz within 2 seconds" in (
+        printed
+    )
+    assert printed.splitlines()[-4:] == [
+        "The app's last output:",
+        "| Listening",
+        "| ::warning::tail-marker",
+        "| ## [error]legacy",
+    ]
+    assert not any(line.startswith("::") for line in printed.splitlines())
 
 
 def test_a_run_id_that_is_not_one_is_a_setting_error(capsys: pytest.CaptureFixture[str]) -> None:

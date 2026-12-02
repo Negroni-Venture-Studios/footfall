@@ -1,5 +1,5 @@
-"""A run: `execute`, from a run's row in the database to its results, and `test_folder`, which
-makes one from a local folder, with fakes.
+"""A run: `execute`, from a run's row in the database to its results, and `footfall test`,
+which makes one from a local folder and waits for it through the orchestrator, with fakes.
 
 The runner is a fake that records each request. Most tests start every app copy as the same
 `tests/app_server.py`; the sign-in tests run the demo app itself, seeded and served on
@@ -7,9 +7,10 @@ The runner is a fake that records each request. Most tests start every app copy 
 lookups switched off, and the model is a `FakeModel` or a scripted tester. Each test has a
 run database of its own.
 
-The tests of the run itself make its rows and its workspace, as `footfall test` does, and
+The tests of the run itself make its rows and its workspace, as the orchestrator does, and
 call `execute`. The tests of what `footfall test` copies, and of the folder it writes the
-results to, call `test_folder`.
+results to, call `submit_folder`, as `footfall test` does, with an orchestrator served in the
+test's own process that runs `execute`.
 """
 
 import asyncio
@@ -33,7 +34,7 @@ from typing import Any
 
 import pytest
 from asgiref.sync import sync_to_async
-from django.db import DatabaseError, OperationalError, connection
+from django.db import DatabaseError, connection
 from playwright.async_api import Browser, async_playwright
 from playwright.async_api import Error as PlaywrightError
 
@@ -44,16 +45,16 @@ from footfall.checks import CHECKS_COPY
 from footfall.checks.scripted import check_pages
 from footfall.manifest import ManifestError, load_manifest
 from footfall.merge import FakeMergeClient, MergeReply, merge
+from footfall.orchestrator import client as orchestrator_client
 from footfall.orchestrator import export, run
+from footfall.orchestrator.client import submit_folder
 from footfall.orchestrator.export import format_table
 from footfall.orchestrator.records import results_of
 from footfall.orchestrator.run import (
     CANCELLED,
     RUNC_WARNING,
-    DatabaseOpenError,
     execute,
     new_run_id,
-    test_folder,
     wait_ready,
 )
 from footfall.personas import load_devices, load_personas, select
@@ -95,6 +96,7 @@ from tests.folders import (
     tracked_two_pages,
     two_pages,
 )
+from tests.orchestrator_fakes import serving
 
 ROOT = Path(__file__).resolve().parent.parent
 DEMO = ROOT / "demo-app"
@@ -117,13 +119,11 @@ CONSOLE_ERRORS = "The page logged errors to the console"
 async def rows(
     async_database: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> AsyncIterator[Path]:
-    """The test's own run database, and its own folder for each run's results.
-
-    `test_folder` finds the database through FOOTFALL_DATABASE, and the results folder in
-    `run.RESULTS`.
-    """
+    """The test's own run database, and its own folder for each run's results, with a run
+    waited for looked at every hundredth of a second."""
     monkeypatch.setenv("FOOTFALL_DATABASE", str(async_database))
     monkeypatch.setattr(run, "RESULTS", tmp_path / "results")
+    monkeypatch.setattr(orchestrator_client, "POLL_SECONDS", 0.01)
     yield async_database
 
 
@@ -330,22 +330,43 @@ async def run_folder(
     all_files: bool = True,
     untracked: bool = False,
     budget: Budget | None = None,
+    cost_ceiling_usd: float = 12.0,
     out: Path | None = None,
 ) -> list[Any]:
-    return await test_folder(
-        folder,
-        persona_ids=personas,
-        brief_name=brief,
-        focus=None,
-        model_spec=model,
-        out=out or tmp_path / "out",
-        runner=runner,
-        budget=budget or Budget(max_actions=8, max_seconds=120),
-        connect_browser=connect_browser,
-        workspaces=tmp_path / "workspaces",
-        all_files=all_files,
-        untracked=untracked,
-    )
+    """`footfall test` of the folder, through an orchestrator served in this process, which
+    executes the run with `runner` and `connect_browser`, and return each persona's report."""
+    workspaces = tmp_path / "workspaces"
+    results = tmp_path / "results"
+
+    async def go(run_id: str, cancelled: asyncio.Event) -> None:
+        await execute(
+            run_id,
+            runner=runner,
+            day=DaySpend(100.0, 0.0),
+            cancelled=cancelled,
+            connect=connect_browser,
+            results=results,
+            workspaces=workspaces,
+            budget=budget or Budget(max_actions=8, max_seconds=120),
+        )
+
+    async with serving(workspaces, go) as live:
+        reports = await submit_folder(
+            live.client,
+            folder,
+            persona_ids=personas,
+            brief_name=brief,
+            focus=None,
+            model_spec=model,
+            cost_ceiling_usd=cost_ceiling_usd,
+            workspaces=workspaces,
+            results=results,
+            all_files=all_files,
+            untracked=untracked,
+            out=out or tmp_path / "out",
+        )
+    assert reports is not None
+    return reports
 
 
 # ---------------------------------------------------------------- small parts
@@ -355,10 +376,6 @@ def test_new_run_id_matches_the_runners_rule() -> None:
     ids = {new_run_id() for _ in range(200)}
     assert len(ids) == 200
     assert all(re.fullmatch(r"r_[a-z2-7]{26}", run_id) for run_id in ids)
-
-
-def test_test_folder_is_not_collected_as_a_test() -> None:
-    assert test_folder.__test__ is False  # type: ignore[attr-defined]
 
 
 async def test_wait_ready_returns_once_the_app_answers(app_server: AppServer) -> None:
@@ -407,7 +424,7 @@ def test_the_table_has_a_line_for_each_persona_and_a_total() -> None:
 # ---------------------------------------------------------------- whole runs
 
 
-async def test_test_folder_writes_results(
+async def test_footfall_test_writes_results(
     tmp_path: Path,
     app_server: AppServer,
     connect: tuple[Connect, list[tuple[str, str]]],
@@ -470,7 +487,7 @@ async def test_test_folder_writes_results(
     assert not workspace.exists()
     assert app_server.paths().count("/healthz") >= 3
 
-    # The run is in the database as well, made by test_folder and executed.
+    # The run is in the database as well, made by the orchestrator and executed.
     row = await Run.objects.aget(id=run_id)
     assert (row.state, row.mode, row.brief, row.model) == ("finished", "full", "default", FINISHES)
     assert row.app_name == "Two pages"
@@ -487,14 +504,15 @@ async def test_test_folder_writes_results(
     ]
 
     printed = capsys.readouterr().out
-    assert re.split(r"\s{2,}", printed.splitlines()[0]) == [
+    assert printed.splitlines()[0] == f"Run {run_id} is queued at place 1."
+    assert re.split(r"\s{2,}", printed.splitlines()[1]) == [
         "persona",
         "status",
         "findings",
         "actions",
         "cost",
     ]
-    assert re.split(r"\s{2,}", printed.splitlines()[1]) == [
+    assert re.split(r"\s{2,}", printed.splitlines()[2]) == [
         "low-vision",
         "finished",
         "1",
@@ -536,7 +554,7 @@ async def test_footfall_test_exports_the_scripted_findings_and_their_screenshots
         "summary.json",
     ]
     printed = capsys.readouterr().out
-    total = printed.splitlines()[len(SAME_DEVICE) + 1].split()
+    total = printed.splitlines()[len(SAME_DEVICE) + 2].split()  # after its place and the header
     assert total[:2] == ["total", str(sum(len(r.findings) for r in reports))]
 
 
@@ -720,7 +738,7 @@ async def test_a_persona_that_fails_leaves_the_others_running(
     assert "broke" not in json.dumps(failed)
     assert runner.ops()[-1] == "stop"
     printed = capsys.readouterr().out
-    assert re.split(r"\s{2,}", printed.splitlines()[2]) == [
+    assert re.split(r"\s{2,}", printed.splitlines()[3]) == [
         "one-handed",
         "failed",
         "0",
@@ -901,19 +919,14 @@ async def test_footfall_test_gives_the_run_its_cost_ceiling(
         raise CaptureError("no page here")
 
     monkeypatch.setattr(run, "run_persona", records)
-    await test_folder(
+    await run_folder(
         two_pages(tmp_path),
-        persona_ids=CHROMIUM_PERSONAS,
-        brief_name="default",
-        focus=None,
-        model_spec=FINISHES,
-        out=tmp_path / "out",
-        runner=FakeRunner(lambda copy: f"127.0.0.1:{app_server.port}"),
+        FakeRunner(lambda copy: f"127.0.0.1:{app_server.port}"),
+        connect_browser,
+        tmp_path,
+        personas=CHROMIUM_PERSONAS,
         budget=Budget(),
         cost_ceiling_usd=4.25,
-        connect_browser=connect_browser,
-        workspaces=tmp_path / "workspaces",
-        all_files=True,
     )
     assert (await Run.objects.aget()).cost_ceiling_usd == Decimal("4.25")
     assert spends[0].ceiling_usd == 4.25
@@ -1637,20 +1650,6 @@ async def test_a_charge_that_cannot_be_saved_fails_the_run(
     assert "malformed" not in caplog.text
 
 
-async def test_footfall_test_raises_the_databases_own_error_when_it_cannot_be_opened(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, connect: tuple[Connect, list[tuple[str, str]]]
-) -> None:
-    """`__main__` catches this one, so the test names what it is: a DatabaseOpenError, which
-    keeps the database's own error as its cause."""
-    monkeypatch.setenv("FOOTFALL_DATABASE", str(tmp_path / "no-such-folder" / "run.sqlite3"))
-    runner = FakeRunner(lambda copy: "127.0.0.1:9")
-    with pytest.raises(DatabaseOpenError) as caught:
-        await run_folder(two_pages(tmp_path), runner, connect[0], tmp_path)
-    assert isinstance(caught.value.__cause__, OperationalError)
-    assert runner.calls == []
-    assert list((tmp_path / "out").iterdir()) == []  # no folder left to block a later run
-
-
 def exported_checks(tmp_path: Path, files: bool) -> Path:
     """Export a run's folder holding the checks of one persona, empty or with a screenshot,
     into a prepared results folder, and tidy it as a failed run does. Returns the folder."""
@@ -1866,17 +1865,8 @@ async def test_a_link_the_branch_commits_outside_the_tested_folder_is_refused_to
 
     runner = FakeRunner(lambda copy: "127.0.0.1:9")
     with pytest.raises(OutputError, match="is a link"):
-        await test_folder(
-            top / "app",
-            persona_ids=["low-vision"],
-            brief_name="default",
-            focus=None,
-            model_spec=FINISHES,
-            out=Path("x") / "results",
-            runner=runner,
-            budget=Budget(),
-            connect_browser=no_browsers,
-            workspaces=tmp_path / "workspaces",
+        await run_folder(
+            top / "app", runner, no_browsers, tmp_path, all_files=False, out=Path("x") / "results"
         )
     assert runner.calls == []
     assert list(elsewhere.iterdir()) == []
@@ -1939,19 +1929,7 @@ async def test_a_tested_folder_reached_through_a_link_in_its_checkout_is_refused
 
     runner = FakeRunner(lambda copy: "127.0.0.1:9")
     with pytest.raises(LocalRunError, match="link") as refused:
-        await test_folder(
-            top / "app",
-            persona_ids=["low-vision"],
-            brief_name="default",
-            focus=None,
-            model_spec=FINISHES,
-            out=Path("x") / "results",
-            runner=runner,
-            budget=Budget(),
-            connect_browser=no_browsers,
-            workspaces=tmp_path / "workspaces",
-            all_files=True,
-        )
+        await run_folder(top / "app", runner, no_browsers, tmp_path, out=Path("x") / "results")
     assert '"app"' in str(refused.value)
     assert runner.calls == []
     assert list(elsewhere.iterdir()) == []
@@ -2145,19 +2123,7 @@ async def test_the_results_folder_is_left_out_of_the_copy(
     (folder / "results" / "old" / "report.json").write_text("{}")
     (folder / "link").symlink_to("/etc/hosts")
     runner = FakeRunner(lambda copy: f"127.0.0.1:{app_server.port}")
-    await test_folder(
-        folder,
-        persona_ids=["low-vision"],
-        brief_name="default",
-        focus=None,
-        model_spec=FINISHES,
-        out=folder / "results",
-        runner=runner,
-        budget=Budget(max_actions=8, max_seconds=120),
-        connect_browser=connect[0],
-        workspaces=tmp_path / "workspaces",
-        all_files=True,
-    )
+    await run_folder(folder, runner, connect[0], tmp_path, out=folder / "results")
     # A link is copied as a link, never as the host file it points at.
     assert runner.workspace_files == [
         "footfall.toml",
@@ -2390,18 +2356,8 @@ async def test_footfall_signs_the_persona_in_when_the_brief_starts_signed_in(
             ]
         )
     )
-    reports = await test_folder(
-        demo_folder,
-        persona_ids=["low-vision"],
-        brief_name="default",
-        focus=None,
-        model_spec=f"fake:{script}",
-        out=tmp_path / "out",
-        runner=local_runner,
-        budget=Budget(max_actions=8, max_seconds=120),
-        connect_browser=connect[0],
-        workspaces=tmp_path / "workspaces",
-        all_files=True,
+    reports = await run_folder(
+        demo_folder, local_runner, connect[0], tmp_path, model=f"fake:{script}"
     )
     (report,) = reports
     assert report.status == "finished", report.reason
@@ -2570,18 +2526,15 @@ async def test_results_inside_a_repository_are_not_copied(
     (folder / "results" / "old").mkdir(parents=True)
     (folder / "results" / "old" / "report.json").write_text("{}")
     runner = FakeRunner(lambda copy: f"127.0.0.1:{app_server.port}")
-    await test_folder(
+    # The results are untracked and not ignored, so git lists them.
+    await run_folder(
         folder,
-        persona_ids=["low-vision"],
-        brief_name="default",
-        focus=None,
-        model_spec=FINISHES,
+        runner,
+        connect[0],
+        tmp_path,
+        all_files=False,
+        untracked=True,
         out=folder / "results",
-        runner=runner,
-        budget=Budget(max_actions=8, max_seconds=120),
-        connect_browser=connect[0],
-        workspaces=tmp_path / "workspaces",
-        untracked=True,  # the results are untracked and not ignored, so git lists them
     )
     assert runner.workspace_files == ["footfall.toml", "footfall/briefs/default.md", "serve.py"]
 
@@ -2647,21 +2600,14 @@ async def test_an_untracked_file_is_copied_and_named_only_with_untracked(
 
 async def test_untracked_and_all_files_cannot_both_be_asked_for(tmp_path: Path) -> None:
     runner = FakeRunner(lambda copy: "127.0.0.1:9")
+
+    async def no_browsers(engine: str, endpoint: str) -> Browser:
+        raise BrowserConnectError("not reached in this test")
+
     with pytest.raises(ValueError, match="untracked and all_files"):
-        await test_folder(
-            two_pages(tmp_path),
-            persona_ids=["low-vision"],
-            brief_name="default",
-            focus=None,
-            model_spec=FINISHES,
-            out=tmp_path / "out",
-            runner=runner,
-            budget=Budget(max_actions=8, max_seconds=120),
-            workspaces=tmp_path / "workspaces",
-            all_files=True,
-            untracked=True,
-        )
+        await run_folder(two_pages(tmp_path), runner, no_browsers, tmp_path, untracked=True)
     assert runner.calls == []
+    assert not (tmp_path / "workspaces").exists()
 
 
 async def test_untracked_names_are_printed_cleaned(
@@ -2974,13 +2920,8 @@ async def test_a_link_in_place_of_a_tracked_folder_is_never_followed(
         await run_folder(folder, runner, connect[0], tmp_path, all_files=False)
     assert "prepare" not in runner.ops()
     assert list((tmp_path / "workspaces").iterdir()) == []
-    # The run was made before the copy, and the copy that failed failed it.
-    row = await Run.objects.aget()
-    assert row.state == "failed"
-    assert "keys" in row.reason
-    # Its personas never started, so they fail with it, as `execute` fails them.
-    records = [p async for p in RunPersona.objects.filter(run=row)]
-    assert [(p.status, p.reason) for p in records] == [("failed", run.FAILED_FIRST)]
+    # The copy comes before the run is asked for, so a copy that fails makes no run.
+    assert not await Run.objects.aexists()
 
 
 async def test_a_crafted_index_cannot_reach_through_a_link(

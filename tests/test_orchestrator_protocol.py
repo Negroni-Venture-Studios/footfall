@@ -6,8 +6,10 @@ import contextlib
 import json
 import logging
 import os
+import socket
 import stat
 import tempfile
+import threading
 from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -17,12 +19,15 @@ from typing import Any
 import pytest
 from django.db import OperationalError
 
+from footfall.orchestrator import client as orchestrator_client
 from footfall.orchestrator import server
 from footfall.orchestrator.client import (
     OrchestratorClient,
     OrchestratorError,
     OrchestratorRefused,
     OrchestratorUnreachable,
+    submit_folder,
+    wait_for,
 )
 from footfall.orchestrator.queue import RESTARTED
 from footfall.orchestrator.run import CANCELLED, FAILED_FIRST, DatabaseOpenError
@@ -30,6 +35,7 @@ from footfall.orchestrator.server import MAX_REQUEST, day_spend, run_service
 from footfall.orchestrator.settings import Limits, LimitsError
 from footfall.runs.models import Charge, Run, RunPersona
 from footfall.tester.report import OBSERVATIONS
+from tests.folders import two_pages
 from tests.orchestrator_fakes import (
     FINISHES,
     LIMITS,
@@ -305,6 +311,47 @@ async def test_a_full_queue_refuses_and_leaves_no_row(workspaces: Path, tmp_path
         assert not await RunPersona.objects.filter(run_id=second).aexists()
 
 
+async def test_a_cancel_while_a_refused_run_is_made_leaves_nothing_behind(
+    workspaces: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cancel can arrive while `start` is still making the run's rows, before the queue has
+    the run. If the queue then refuses it, neither the run nor the cancel's event is left."""
+    made = threading.Event()
+    go_on = threading.Event()
+    real = server._make
+
+    def slow_make(fields: Any, checked: Any) -> None:
+        real(fields, checked)
+        made.set()
+        go_on.wait(timeout=10)
+
+    monkeypatch.setattr(server, "_make", slow_make)
+    limits = Limits(12, 12, 0, 50.0, 14)  # a queue that takes nothing
+    async with serving(workspaces, FakeExecute(), limits=limits, serve_queue=False) as live:
+        run = run_id(30)
+        workspace_for(workspaces, run, tmp_path)
+        asked = asyncio.Event()
+        real_cancel = live.orchestrator.queue.cancel
+
+        def cancel(run: str) -> bool:
+            # The cancel hands its read of the row to the async ORM's one thread in the same
+            # step as this, so once this is called the read waits behind the rows being made.
+            asked.set()
+            return real_cancel(run)
+
+        monkeypatch.setattr(live.orchestrator.queue, "cancel", cancel)
+        starting = asyncio.create_task(live.client.start(**start_fields(run)))
+        await asyncio.to_thread(made.wait, 10)
+        cancelling = asyncio.create_task(live.client.cancel(run))
+        await asked.wait()
+        go_on.set()
+        assert await cancelling == "queued"
+        with pytest.raises(OrchestratorRefused, match="the queue already holds 0 runs"):
+            await starting
+        assert not await Run.objects.aexists()
+        assert live.orchestrator.running() == []
+
+
 # ---------------------------------------------------------------- status, results, runs
 
 
@@ -540,9 +587,7 @@ async def test_serve_replaces_a_stale_socket_but_not_a_file(workspaces: Path) ->
             await server.serve(orchestrator, path)
         assert path.read_text() == "someone's file"
         path.unlink()
-        import socket as sockets
-
-        stale = sockets.socket(sockets.AF_UNIX)
+        stale = socket.socket(socket.AF_UNIX)
         stale.bind(str(path))
         stale.close()
         task = asyncio.create_task(server.serve(orchestrator, path))
@@ -627,12 +672,12 @@ class StopRecorder:
     """A runner that records each run it is asked to stop, and whether the orchestrator's
     socket was there yet."""
 
-    def __init__(self, socket: Path) -> None:
-        self.socket = socket
+    def __init__(self, address: Path) -> None:
+        self.address = address
         self.stopped: list[tuple[str, bool]] = []
 
     async def stop(self, run: str) -> None:
-        self.stopped.append((run, self.socket.exists()))
+        self.stopped.append((run, self.address.exists()))
 
 
 @pytest.fixture
@@ -642,12 +687,12 @@ def short() -> Iterator[Path]:
         yield Path(directory)
 
 
-def service_options(tmp_path: Path, socket: Path, **changes: Any) -> dict[str, Any]:
+def service_options(tmp_path: Path, address: Path, **changes: Any) -> dict[str, Any]:
     options: dict[str, Any] = {
-        "socket_path": socket,
+        "socket_path": address,
         "database": tmp_path / "service.sqlite3",
         "environ": {},
-        "runner": StopRecorder(socket),
+        "runner": StopRecorder(address),
         "results": tmp_path / "results",
         "workspaces": tmp_path / "workspaces",
         "proxy_container": "proxy-7731",
@@ -658,11 +703,11 @@ def service_options(tmp_path: Path, socket: Path, **changes: Any) -> dict[str, A
 
 @contextlib.asynccontextmanager
 async def service(
-    tmp_path: Path, socket: Path, **changes: Any
+    tmp_path: Path, address: Path, **changes: Any
 ) -> AsyncIterator[asyncio.Task[None]]:
-    task = asyncio.create_task(run_service(**service_options(tmp_path, socket, **changes)))
+    task = asyncio.create_task(run_service(**service_options(tmp_path, address, **changes)))
     try:
-        await wait_for_socket(socket, task)
+        await wait_for_socket(address, task)
         yield task
     finally:
         task.cancel()
@@ -684,15 +729,15 @@ async def test_the_service_opens_its_database_and_recovers_before_it_answers(
             model=FINISHES,
             cost_ceiling_usd=Decimal(1),
         )
-    socket = short / "o.sock"
-    runner = StopRecorder(socket)
+    address = short / "o.sock"
+    runner = StopRecorder(address)
     calls: list[dict[str, Any]] = []
 
     async def execute(run: str, **options: Any) -> None:
         calls.append({"run": run, **options})
         await Run.objects.filter(id=run).aupdate(state="finished", finished_at=datetime.now(UTC))
 
-    async with service(tmp_path, socket, database=async_database, runner=runner, execute=execute):
+    async with service(tmp_path, address, database=async_database, runner=runner, execute=execute):
 
         async def ran() -> bool:
             return len(calls) == 1
@@ -701,7 +746,7 @@ async def test_the_service_opens_its_database_and_recovers_before_it_answers(
     # The run left in progress was stopped before the socket answered anything.
     assert runner.stopped == [(left, False)]
     assert ((await row(left)).state, (await row(left)).reason) == ("failed", RESTARTED)
-    ((call),) = calls
+    (call,) = calls
     assert call["run"] == queued
     assert call["runner"] is runner
     assert call["results"] == tmp_path / "results"
@@ -741,14 +786,14 @@ async def test_the_service_sweeps_at_start_and_every_hour_and_a_failed_sweep_wai
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    socket = short / "o.sock"
+    address = short / "o.sock"
     swept: list[Path] = []
     answering: list[bool] = []
 
     async def sweep(retention_days: int, results: Path, now: datetime) -> int:
         assert retention_days == 9
         swept.append(results)
-        answering.append(socket.exists())
+        answering.append(address.exists())
         if len(swept) == 2:
             raise OperationalError("database is locked at /var/lib/secret-path-marker")
         return 0
@@ -757,7 +802,7 @@ async def test_the_service_sweeps_at_start_and_every_hour_and_a_failed_sweep_wai
     monkeypatch.setattr(server, "SWEEP_EVERY", 0.05)
     environ = {"FOOTFALL_RETENTION_DAYS": "9"}
     with caplog.at_level(logging.WARNING):
-        async with service(tmp_path, socket, database=async_database, environ=environ):
+        async with service(tmp_path, address, database=async_database, environ=environ):
 
             async def thrice() -> bool:
                 return len(swept) >= 3
@@ -811,3 +856,121 @@ async def test_the_service_answers_on_the_socket_path_it_is_given(
         assert stat.S_IMODE(path.lstat().st_mode) == 0o600
         assert await OrchestratorClient(path).runs() == []
     assert not os.path.lexists(path)
+
+
+# ---------------------------------------------------------------- the command line's side
+
+
+class Answers(OrchestratorClient):
+    """A client whose `start` fails as the test says, and which records each cancel."""
+
+    def __init__(self, start: BaseException, cancel: BaseException | None) -> None:
+        super().__init__(Path("/nowhere/o.sock"))
+        self.failure = start
+        self.cancel_failure = cancel
+        self.cancelled: list[str] = []
+        self.started: list[str] = []
+
+    async def start(self, **fields: Any) -> Any:
+        self.started.append(fields["run_id"])
+        raise self.failure
+
+    async def cancel(self, run_id: str) -> str:
+        self.cancelled.append(run_id)
+        if self.cancel_failure is not None:
+            raise self.cancel_failure
+        return "cancelled"
+
+
+async def submit(client: OrchestratorClient, tmp_path: Path, workspaces: Path) -> None:
+    await submit_folder(
+        client,
+        two_pages(tmp_path),
+        persona_ids=["low-vision"],
+        brief_name="default",
+        focus=None,
+        model_spec=FINISHES,
+        cost_ceiling_usd=12.0,
+        workspaces=workspaces,
+        results=tmp_path / "results",
+        all_files=True,
+    )
+
+
+@pytest.mark.parametrize(
+    ("start", "cancel", "kept"),
+    [
+        # Interrupted while it waited for the reply: the orchestrator says it has no such run,
+        # so the copy goes; or it cancels the run it has, whose end deletes the copy.
+        (asyncio.CancelledError(), OrchestratorRefused("there is no run"), False),
+        (asyncio.CancelledError(), None, True),
+        (asyncio.CancelledError(), OrchestratorUnreachable("not running"), False),
+        # The reply was lost: the orchestrator may have the run, so its copy stays for it.
+        (OrchestratorError("the orchestrator closed the connection without a reply"), None, True),
+        # Refused, or nobody there: the copy goes.
+        (OrchestratorRefused("the queue already holds 20 runs"), None, False),
+        (OrchestratorUnreachable("the orchestrator is not running"), None, False),
+    ],
+)
+async def test_a_start_that_does_not_go_ahead_keeps_the_copy_only_if_the_run_may_exist(
+    tmp_path: Path,
+    workspaces: Path,
+    start: BaseException,
+    cancel: BaseException | None,
+    kept: bool,
+) -> None:
+    client = Answers(start, cancel)
+    with pytest.raises(type(start)):
+        await submit(client, tmp_path, workspaces)
+    (run,) = client.started
+    assert (workspaces / run).is_dir() is kept
+    assert client.cancelled == ([run] if isinstance(start, asyncio.CancelledError) else [])
+
+
+async def test_results_go_to_a_folder_only_for_a_run_waited_for(
+    tmp_path: Path, workspaces: Path
+) -> None:
+    with pytest.raises(ValueError, match="once the run is waited for"):
+        await submit_folder(
+            Answers(OrchestratorError("unused"), None),
+            two_pages(tmp_path),
+            persona_ids=[],
+            brief_name="default",
+            focus=None,
+            model_spec=FINISHES,
+            cost_ceiling_usd=12.0,
+            workspaces=workspaces,
+            results=tmp_path / "results",
+            wait=False,
+            out=tmp_path / "out",
+        )
+    assert list(workspaces.iterdir()) == []
+
+
+async def test_waiting_for_a_run_that_is_interrupted_cancels_it(
+    workspaces: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(orchestrator_client, "POLL_SECONDS", 0.01)
+    execute = FakeExecute()
+    async with serving(workspaces, execute) as live:
+        run = run_id(31)
+        workspace_for(workspaces, run, tmp_path)
+        await live.client.start(**start_fields(run))
+        seen: list[str] = []
+        waiting = asyncio.create_task(
+            wait_for(live.client, run, said=lambda status: seen.append(status.state))
+        )
+
+        async def running() -> bool:
+            return "running" in seen
+
+        await eventually(running)
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+
+        async def cancelled() -> bool:
+            return (await row(run)).state == "cancelled"
+
+        await eventually(cancelled)
+        assert execute.events[run].is_set()

@@ -2,7 +2,7 @@
 it copies.
 
 These tests call `footfall.workspace` directly. The tests of a whole run, which copy the folder
-through `test_folder`, are in `test_orchestrator_run.py`.
+as `footfall test` does, are in `test_orchestrator_run.py`.
 """
 
 import contextlib

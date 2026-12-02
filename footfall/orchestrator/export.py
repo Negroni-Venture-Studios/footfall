@@ -16,8 +16,6 @@ from pathlib import Path
 from typing import Any, Final, cast
 
 from footfall.checks import CHECKS_COPY
-from footfall.runs.models import Finding as FindingRow
-from footfall.runs.models import Run, RunPersona
 from footfall.tester.folder import FOLDER_MODE, Folder
 from footfall.tester.report import (
     OBSERVATIONS,
@@ -36,7 +34,6 @@ __all__ = [
     "open_results",
     "prepare_results",
     "reports_from",
-    "reports_of",
 ]
 
 
@@ -255,44 +252,6 @@ def export_run(source: Path, results: Results) -> None:
                 _copy(shot, copied, shot.name)
 
 
-def reports_of(run_id: str) -> list[PersonaReport]:
-    """Each persona's report as its row and its findings' rows keep them, in the run's order."""
-    run = Run.objects.get(id=run_id)
-    records = {record.persona: record for record in RunPersona.objects.filter(run=run)}
-    found: dict[str, list[Finding]] = {}
-    for row in FindingRow.objects.filter(run=run).order_by("order", "pk"):
-        found.setdefault(row.source, []).append(
-            Finding(
-                title=row.title,
-                severity=cast(Severity, row.severity),
-                page=row.page,
-                steps=tuple(row.steps),
-                expected=row.expected,
-                actual=row.actual,
-                screenshots=tuple(row.screenshots),
-                source=row.source,
-                device=row.device,
-            )
-        )
-    return [
-        PersonaReport(
-            persona=record.persona,
-            device=record.device,
-            status=cast(Status, record.status),
-            reason=record.reason,
-            score=record.score,
-            goal_reached=cast(GoalReached | None, record.goal_reached),
-            summary=record.summary,
-            findings=found.get(record.persona, []),
-            actions=record.actions,
-            cost_usd=float(record.cost_usd),
-            seconds=record.seconds,
-        )
-        for persona in run.persona_ids
-        if (record := records.get(persona)) is not None
-    ]
-
-
 def _finding(data: Mapping[str, Any]) -> Finding:
     return Finding(
         title=str(data["title"]),
@@ -308,10 +267,9 @@ def _finding(data: Mapping[str, Any]) -> Finding:
 
 
 def reports_from(results: Mapping[str, Any]) -> list[PersonaReport]:
-    """Each persona's report as `results_of` gives the run, in the run's order, as
-    `reports_of` makes them from its rows: the persona's findings are those it made, which
-    leaves the scripted checks' out. Raises KeyError, TypeError or ValueError for results
-    shaped otherwise."""
+    """Each persona's report as `results_of` gives the run, in the run's order, for phase 1's
+    table: the persona's findings are those it made, which leaves the scripted checks' out.
+    Raises KeyError, TypeError or ValueError for results shaped otherwise."""
     found: dict[str, list[Finding]] = {}
     for data in results["findings"]:
         finding = _finding(data)

@@ -1,4 +1,4 @@
-"""A run, from its row in the run database to its results, and `footfall test`, which makes one.
+"""A run, from its row in the run database to its results.
 
 The orchestrator holds the Anthropic key and drives the browsers; the runner, over its socket,
 holds Docker. Nothing here starts a container or opens the Docker socket (AGENTS.md rule 1).
@@ -48,17 +48,16 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Final, Protocol, TextIO
+from typing import Any, Final, Protocol
 from urllib.parse import quote as url_quote
 
 from asgiref.sync import sync_to_async
-from django.db import Error as DatabaseError
 from django.utils import timezone
 from playwright.async_api import Browser, BrowserContext, Page, async_playwright
 from playwright.async_api import Error as PlaywrightError
 
 # Importing footfall.db configures Django, which the models need before they are imported.
-from footfall import db
+from footfall import db  # noqa: F401
 from footfall.actions import MaskError, mask
 from footfall.browsers import (
     BrowserConnectError,
@@ -69,21 +68,8 @@ from footfall.browsers import (
 )
 from footfall.checks import CHECKS_COPY
 from footfall.checks.scripted import PAGE_TIMEOUT, check_pages, merge_identical
-from footfall.manifest import (
-    Brief,
-    Manifest,
-    ManifestError,
-    load_brief,
-    load_manifest,
-    require_listed,
-)
+from footfall.manifest import Brief, Manifest, ManifestError, load_brief, load_manifest
 from footfall.merge import AnthropicMergeClient, FakeMergeClient, MergeClient, Merged, merge
-from footfall.orchestrator.export import (
-    export_run,
-    format_table,
-    prepare_results,
-    reports_of,
-)
 from footfall.orchestrator.records import (
     Group,
     SaveError,
@@ -100,7 +86,7 @@ from footfall.orchestrator.records import (
 from footfall.personas import Device, Persona, PersonaError, load_devices, load_personas, select
 from footfall.runner.service import RunnerError
 from footfall.runs.models import Run, RunPersona, new_run_id
-from footfall.spend import DaySpend, ModelCharge, RunSpend, is_amount
+from footfall.spend import DaySpend, ModelCharge, RunSpend
 from footfall.tester import loop as tester_loop
 from footfall.tester.folder import FOLDER_MODE, Folder
 from footfall.tester.guard import Guard
@@ -117,14 +103,7 @@ from footfall.tester.report import (
 )
 from footfall.tester.tools import REDACTED, Executor, Redactor
 from footfall.tester.trace import Step
-from footfall.workspace import (
-    LocalRunError,
-    copy_folder,
-    list_files,
-    name_untracked,
-    refuse_a_link_into,
-    worktree_top,
-)
+from footfall.workspace import LocalRunError
 
 __all__ = [
     "APP_OUTPUT",
@@ -142,7 +121,6 @@ __all__ = [
     "execute",
     "log_failure",
     "new_run_id",
-    "test_folder",
     "wait_ready",
 ]
 
@@ -150,7 +128,6 @@ LOG = logging.getLogger(__name__)
 
 # Each run's screenshots and exports are in RESULTS / run_id.
 RESULTS: Final = Path(os.environ.get("FOOTFALL_RESULTS") or "/var/lib/footfall/results")
-DEFAULT_DATABASE: Final = Path("/var/lib/footfall/footfall.sqlite3")
 DEFAULT_WORKSPACES: Final = Path("/var/lib/footfall/workspaces")
 DEFAULT_PROXY_CONTAINER: Final = "footfall-proxy"
 PROXY_PORT: Final = 3128
@@ -162,9 +139,6 @@ LOG_TAIL_CAP: Final = 20_000
 # on the run's browser container is bounded here too. Read when used, so that a test can
 # shorten them.
 CLOSE_TIMEOUT = 10.0  # seconds for a persona's context to close, after which it is abandoned
-# The most a run may spend on model calls unless the operator says otherwise: the design's
-# worst case for the default personas, twelve at the default ceiling of $1 each.
-RUN_COST_CEILING_USD: Final = 12.0
 # Seconds a persona may take beyond what its model calls may: setting up its context and
 # signing in, which take at most about two and a quarter minutes by their own timeouts, and
 # the browser's part of the turns that run past the time limit, about a minute each.
@@ -1056,130 +1030,3 @@ async def _finish(runner: Runner, run_id: str, workspace: Path, *, quiet: bool) 
         LOG.error("could not stop run %s (%s)", run_id, type(error).__name__)
     finally:
         await asyncio.to_thread(shutil.rmtree, workspace, ignore_errors=True)
-
-
-def _failure(reason: str) -> LocalRunError:
-    """The error that tells the operator why a run failed, with the app's last output apart
-    from the message, as the command line prints it."""
-    message, _, tail = reason.partition(f"\n\n{APP_OUTPUT}\n")
-    return LocalRunError(message, tail)
-
-
-async def test_folder(
-    folder: Path,
-    *,
-    persona_ids: Sequence[str],
-    brief_name: str,
-    focus: str | None,
-    model_spec: str,
-    out: Path,
-    runner: Runner,
-    budget: Budget,
-    cost_ceiling_usd: float = RUN_COST_CEILING_USD,
-    connect_browser: ConnectBrowser | None = None,
-    workspaces: Path = DEFAULT_WORKSPACES,
-    proxy_container: str = DEFAULT_PROXY_CONTAINER,
-    stdout: TextIO | None = None,
-    all_files: bool = False,
-    untracked: bool = False,
-) -> list[PersonaReport]:
-    """Test a local folder with the named personas (the manifest's, when none are named).
-
-    Only the files git tracks are copied. With `untracked`, so are the untracked files git
-    does not ignore, each named on standard error first. With `all_files`, which a folder
-    outside git needs, every file is copied; the two cannot be asked for together, and
-    ValueError says so.
-
-    `budget` is each persona's; `cost_ceiling_usd` is the most the whole run may spend on
-    model calls, after which no persona starts another turn.
-
-    The run is made in the run database, FOOTFALL_DATABASE, with its folder copied into
-    `workspaces`, and executed as the orchestrator executes one, its own results in
-    `RESULTS`. `connect_browser` takes an engine and the run's Playwright endpoint and
-    returns a browser; by default it connects to the run's browser container. Writes the
-    results into `out` in phase 1's layout and prints a table of them. Once the run is
-    executed, the runner is asked to stop it however it ends. Raises ManifestError,
-    PersonaError, ModelSpecError or OutputError when the run cannot go ahead, and
-    LocalRunError, with the app's last output when there is some, when the folder cannot be
-    copied or the run fails.
-    """
-    if all_files and untracked:
-        raise ValueError("untracked and all_files cannot both be asked for")
-    if not is_amount(cost_ceiling_usd):
-        raise ValueError("a run's cost ceiling must be a finite, positive number of dollars")
-    refuse_a_link_into(folder)
-    manifest = load_manifest(folder)
-    brief = load_brief(folder, manifest, brief_name)
-    devices = load_devices()
-    personas = select(load_personas(devices), list(persona_ids) or list(manifest.test.personas))
-    model_from_spec(model_spec)  # a spec that names nothing runnable stops the run here
-    listing = None
-    if not all_files:
-        listing = await asyncio.to_thread(
-            functools.partial(list_files, folder, untracked=untracked)
-        )
-        # Both were read from the folder, never through a link; neither is used unless the
-        # run would copy it too.
-        require_listed(manifest, brief, listing.names)
-        name_untracked(listing.untracked)
-
-    # The branch decides its whole checkout, not only the folder tested in it.
-    checkout = await asyncio.to_thread(worktree_top, folder)
-    results = prepare_results(out, [persona.id for persona in personas], checkout)
-    try:
-        database = Path(os.environ.get("FOOTFALL_DATABASE") or DEFAULT_DATABASE)
-        try:
-            await sync_to_async(db.setup)(database)
-        except DatabaseError as error:
-            raise DatabaseOpenError("the run database could not be opened") from error
-        row = await Run.objects.acreate(
-            mode=Run.Mode.FULL,
-            app_name=manifest.name,
-            source=str(folder),
-            brief=brief.name,
-            focus=focus,
-            model=model_spec,
-            persona_ids=[persona.id for persona in personas],
-            cost_ceiling_usd=Decimal(str(cost_ceiling_usd)),
-        )
-        for persona in personas:
-            await RunPersona.objects.acreate(
-                run=row, persona=persona.id, device=devices[persona.device].name
-            )
-        workspace = workspaces / row.id
-        try:
-            await copy_folder(folder, workspace, listing, out=out)
-        except Exception as error:
-            await asyncio.to_thread(shutil.rmtree, workspace, ignore_errors=True)
-            row.state, row.reason = Run.State.FAILED, _reason(error, None)
-            row.finished_at = timezone.now()
-            await row.asave(update_fields=["state", "reason", "finished_at"])
-            await end_personas(row, FAILED_FIRST)
-            raise
-        await execute(
-            row.id,
-            runner=runner,
-            # The day's ceiling is the service's, which a footfall test run has none of yet.
-            day=DaySpend(cost_ceiling_usd, 0.0),
-            cancelled=asyncio.Event(),
-            connect=connect_browser,
-            results=RESULTS,
-            workspaces=workspaces,
-            budget=budget,
-            proxy_container=proxy_container,
-        )
-        row = await Run.objects.aget(id=row.id)
-        export_run(RESULTS / row.id, results)
-        if row.state != Run.State.FINISHED:
-            raise _failure(row.reason)
-        reports = await sync_to_async(reports_of)(row.id)
-        print(format_table(reports), file=stdout or sys.stdout)
-    except BaseException:
-        results.tidy()
-        raise
-    finally:
-        results.close()
-    return reports
-
-
-test_folder.__test__ = False  # type: ignore[attr-defined]  # not a pytest test, despite its name
