@@ -30,7 +30,7 @@ Traffic to the manifest's hosts leaves from your server's own address. A service
 
 Name lookups and other UDP traffic stay inside the run. The proxy logs each host a container asked for and whether it was allowed. It never logs a path, a header, or a body.
 
-The proxy lets a run hold at most 256 connections open at once. A busy run then leaves the rest of the proxy's connections to the other runs.
+The proxy lets a run hold at most 256 connections open at once. The cap leaves the rest of the proxy's connections to the other runs.
 
 ## Pages and testers
 
@@ -62,7 +62,7 @@ The commands reach the orchestrator over a Unix socket. The socket has mode 0600
 
 Only the orchestrator's container holds your Anthropic API key. Footfall never logs it. Make the key in an Anthropic Console workspace with a spend limit.
 
-Footfall starts no new turn once a run has spent $12. A run can go over by one turn for each persona still running. The merge's single call can take a run over too, but it makes none once the ceiling is reached. You can change the ceiling with `FOOTFALL_RUN_COST_CEILING_USD`, or for one run with `footfall run --cost-ceiling`. A tested repository cannot raise it.
+Footfall starts no new turn once a run has spent $12. A run can go over by one turn for each persona still running. The merge's single call can take a run over too, but Footfall skips the merge once the ceiling is reached. You can change the ceiling with `FOOTFALL_RUN_COST_CEILING_USD`, or for one run with `footfall run --cost-ceiling`. A tested repository cannot raise it.
 
 All the runs on the server share a second ceiling of $50 a day. The day starts at midnight UTC. Once the day's ceiling is reached, no persona starts another turn. A full run then fails before it starts. The day can go over in the same way as a run. You can change it with `FOOTFALL_DAILY_SPEND_USD`.
 
@@ -99,7 +99,7 @@ The runner measures a run's disk use by walking its folders. An app can hide wha
 
 Footfall's own three containers have no memory limits. One that grows without limit can take all of your server's memory. Adding limits is [issue #13](https://github.com/Negroni-Venture-Studios/footfall/issues/13).
 
-Footfall removes the throwaway password wherever it appears whole in what it keeps or prints. It removes it from the reports, the step traces, the run database, the results, and the app's output in a failed run's reason. The isolation tests run a seed step that prints the password. They check that the commands' output, the results, and the orchestrator's log show a marker in its place. A screenshot can still show the password when the app shows what was typed. Hiding it in screenshots is [issue #7](https://github.com/Negroni-Venture-Studios/footfall/issues/7).
+Footfall removes the throwaway password wherever it appears whole in what it keeps or prints. It removes it from the reports, the step traces, the run database, the results, and the app's output in a failed run's reason. The isolation tests run a seed step that prints the password. They check that the commands' error output and the results show a marker in its place. They also check that the orchestrator's log never shows the password. A screenshot can still show the password when the app shows what was typed. Hiding it in screenshots is [issue #7](https://github.com/Negroni-Venture-Studios/footfall/issues/7).
 
 A tester can be wrong. A page can also mislead it. Footfall keeps every screenshot and every step so that you can check a finding.
 

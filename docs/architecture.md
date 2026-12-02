@@ -38,7 +38,7 @@ When the run leaves the queue it goes through four stages. `footfall status` sho
 3. **Running.** The personas test the app at the same time. Each has a browser context and a copy of the app of its own.
 4. **Merging.** One model call groups the findings that describe the same problem.
 
-The orchestrator then writes the run's `summary.json`. The runner removes the run's containers, its network, and its folder. The orchestrator deletes the workspace and records the run as finished. A quick run starts no copy for the personas and goes from checking to finished. A run that fails at any stage ends as failed. Its reason says why. A cancelled run ends as cancelled.
+The orchestrator then writes the run's `summary.json`. The runner removes the run's containers, its network, and its folder. The orchestrator deletes the workspace and records the run as finished. A quick run starts no copy for the personas and goes from checking to finished. A run that fails at any stage ends as failed. Its reason says why. `footfall cancel` ends a run as cancelled.
 
 When the manifest has a `[login]` section, the orchestrator makes a throwaway username and password for the run. Only the seed step gets the password in its environment. Footfall signs in each browser context of the scripted checks with the account. It signs in each persona too unless the brief starts signed out. The tester gets the account in its first message.
 
@@ -80,7 +80,7 @@ The runner starts each container under [gVisor](https://gvisor.dev/). gVisor put
 | Each app copy | 512 MiB | 1 | 256 |
 | Browsers | 1 GiB plus 256 MiB for each persona | 1 plus 1 for each six personas or part of six | 1,024 |
 
-The browsers container for twelve personas gets 4 GiB and 3 CPUs. For one persona it gets 1.25 GiB and 2 CPUs. A quick run sizes it for its personas too because the scripted checks open a browser context for each of them.
+The browsers container for twelve personas gets 4 GiB and 3 CPUs. For one persona it gets 1.25 GiB and 2 CPUs. The runner sizes it for a quick run's personas too because the scripted checks open a browser context for each of them.
 
 The runner stops a run that uses more than 8 GiB of disk or lasts longer than 90 minutes. The disk budget counts every copy of the app. To change them, set `FOOTFALL_DISK_BUDGET_MIB` and `FOOTFALL_RUN_LIFETIME_MINUTES` in the runner's environment in `compose.yaml`.
 
@@ -96,7 +96,7 @@ An allow list belongs to one container's address on a run's network. It holds ex
 
 The proxy keeps an allowed name from leading to another site on the same server. It sends a plain HTTP request upstream with its Host header set to the name it checked. For `CONNECT` it reads the client's first TLS message before it connects. It closes the connection unless that message asks for the allowed host by name. The proxy refuses Encrypted Client Hello because it hides that name.
 
-A run may hold 256 connections open through the proxy at once. The proxy refuses the next with a 503. A busy run then leaves the rest of the proxy's 512 connections to the others. `FOOTFALL_PROXY_CONNECTIONS_PER_RUN` in the proxy's environment changes the cap.
+A run may hold 256 connections open through the proxy at once. The proxy refuses the next with a 503. The cap leaves the rest of the proxy's 512 connections to the other runs. `FOOTFALL_PROXY_CONNECTIONS_PER_RUN` in the proxy's environment changes the cap.
 
 When the runner revokes a list, the proxy closes every connection and tunnel from that address.
 
@@ -123,11 +123,11 @@ The scripted checks find what a script can see without a model. They run against
 | The page scrolls sideways | Minor |
 | Touch targets are smaller than 44 by 44 pixels | Minor, on a device with touch only |
 
-Footfall takes one screenshot of each page. Two personas on the same device find the same problems. Footfall merges two findings into one when their title, page, device, and description of what happened are the same.
+Footfall takes one screenshot of each page. Personas on the same device often find the same problems. Footfall merges two findings into one when their title, page, device, and description of what happened are the same.
 
-A sign-in that fails is a blocker finding for that device. The checks on that device stop there. The run goes on. The personas meet the same failure when they sign in.
+A sign-in that fails is a blocker finding for that persona's device. The checks for that persona stop there. The run goes on. The personas meet the same failure when they sign in.
 
-Footfall fails the run when the checks on one device take longer than 90 seconds for each page plus 10 minutes. For the two pages of Tiny Tasks that limit is 13 minutes.
+Footfall fails the run when the checks for one persona take longer than 90 seconds for each page plus 10 minutes. For the two pages of Tiny Tasks that limit is 13 minutes.
 
 ## The tester
 
@@ -150,7 +150,7 @@ The tester's report has a summary, a score, whether it reached its goal, and its
 
 ## The merge
 
-Several findings can describe one problem. Three personas may trip over the same toggle that the scripted checks also found. Once the personas have ended, Footfall sends only the titles, pages, devices, and severities of the run's findings to the run's model in a single call. The model has no tools. The prompt labels the titles as observations.
+Several findings can describe one problem. Three personas may trip over the same toggle that the scripted checks also found. Once the personas have ended, Footfall sends only the titles, pages, devices, and severities of the run's findings to the run's model in a single call. The model has no tools. Footfall labels the titles in the prompt as observations.
 
 The model returns groups. A group has a title and a kind: a bug, an accessibility problem, a usability problem, or a likely test artefact. Footfall checks that each finding is in exactly one group. It gives a group the severity of its most severe finding.
 
@@ -164,9 +164,9 @@ The personas' model calls and the merge's count against both ceilings. Once eith
 
 ## Results and the run database
 
-The orchestrator keeps each run in a SQLite database. It holds the run, its personas, their steps, the findings and their groups, and the cost of each model call. Footfall uses Django's ORM for the tables and their migrations alone. The orchestrator brings the database up to date when it starts.
+The orchestrator keeps each run in a SQLite database. It holds the run, its personas, their steps, the findings and their groups, and the cost of each model call. [Django](https://www.djangoproject.com/) is a Python web framework. Footfall uses its ORM for the tables and their migrations alone. The orchestrator brings the database up to date when it starts.
 
-Each run's files go in a folder of their own in the results folder. The folder holds `summary.json`, a folder for each persona, and a `checks` folder. A persona's folder holds `report.json`, `trace.jsonl` with a line for each action, and the screenshots. The `checks` folder holds the scripted checks' screenshots for each persona's device. `summary.json` lists how each persona ended and the scripted checks' findings.
+Each run's files go in a folder of their own in the results folder. The folder holds `summary.json`, a folder for each persona, and a `checks` folder. A persona's folder holds `report.json`, `trace.jsonl` with a line for each action, and the screenshots. The `checks` folder holds a folder of the scripted checks' screenshots for each persona. `summary.json` lists how each persona ended and the scripted checks' findings.
 
 `footfall results` reads a run back from the database. With `--out` it copies the run's files into a folder in phase 1's layout. The checks' screenshots go in `checks/<persona>/` there. `footfall test` copies them into `footfall-results` in its working folder by default.
 
@@ -225,7 +225,7 @@ The browsers' peak was measured under an earlier limit of 2 GiB.
 
 </details>
 
-With the browsers at their 4 GiB limit and a thirteenth copy for the scripted checks, a run of twelve could reach about 4,900 MiB. A droplet with 8 GB holds that.
+With the browsers at their 4 GiB limit a run of twelve would need about 4,900 MiB at its busiest moment. That is phase 1's 2,706 MiB less the browsers' 1,985 MiB, plus 4,096 MiB for the browsers and 47 MiB for the scripted checks' copy of the app. A droplet with 8 GB holds that.
 
 Preparing Tiny Tasks took 22 seconds. The last of the twelve reports came 2 min 24 s after the run started. Both runs are in [docs/phase-1-run.md](phase-1-run.md).
 

@@ -64,19 +64,19 @@ In the Python image a plain `pip install` installs into `/workspace/.local`. An 
 
 Footfall then copies the prepared files once for each persona and once for the scripted checks. It runs `start` in each copy with `PORT` set to `app.port`. Because the browsers reach the app from another container, the app must listen on every interface. Tiny Tasks passes `--host 0.0.0.0` for that.
 
-Footfall asks each copy for `app.ready` until the copy answers with a status in the 200s or 300s. It does not follow a redirect. If a copy has not answered after `app.ready_timeout` seconds the run fails. Its reason ends with that copy's last output.
+Footfall asks each copy for `app.ready` until the copy answers with a status in the 200s or 300s. A redirect counts as an answer. If a copy has not answered after `app.ready_timeout` seconds the run fails. Its reason ends with that copy's last output.
 
 Every container Footfall starts has `FOOTFALL=1` in its environment. An app can use it to turn on a way in that is meant only for testing, such as skipping an emailed code.
 
 ## Signing in
 
-Add a `[login]` section when the app has its own sign-in. Footfall makes a throwaway account for each run. It passes the username and password to `seed` as `FOOTFALL_USERNAME` and `FOOTFALL_PASSWORD`. Your seed step creates the account with them. No other container gets the password in its environment.
+Add a `[login]` section when the app has its own sign-in. Footfall makes a throwaway account for each run. It passes the username and password to `seed` as `FOOTFALL_USERNAME` and `FOOTFALL_PASSWORD`. Your seed step creates the account with them. Only the seed step gets the password in its environment.
 
 The username is `tester-` and eight more characters. The password has 32 characters. Both use only letters, digits, hyphens, and underscores.
 
 To sign in, Footfall opens `login.page` and fills the two fields whose labels match `username_label` and `password_label` exactly. It then presses the button whose name matches `submit` exactly. The app must then take the browser to another of its pages. A sign-in that leaves the browser on the sign-in page has failed.
 
-The scripted checks sign in before they load the pages. If that sign-in fails on a device, Footfall records a blocker finding for the device. The run goes on and the personas meet the same failure.
+The scripted checks sign in for each persona before they load the pages. If a sign-in fails, Footfall records a blocker finding for that persona's device. The run goes on and the personas meet the same failure.
 
 Each persona starts signed in unless the brief says otherwise. A persona that starts signed out gets the account in its first message and signs in itself.
 

@@ -2,11 +2,11 @@
 
 A persona is the person one of Footfall's testers plays. It has a device, a language, a text size, and a way of using an app. Footfall ships twelve personas in [`footfall/data/personas.toml`](../footfall/data/personas.toml) and the devices they use in [`footfall/data/devices.toml`](../footfall/data/devices.toml). You can edit both files or replace them. Because they are part of the `footfall` image, a change reaches a run once you build the image again.
 
-An app's manifest lists its personas by id in `test.personas`. `footfall run --personas` replaces that list for one run. The scripted checks run on the same personas' devices.
+An app's manifest lists its personas by id in `test.personas`. `footfall run --personas` replaces that list for one run. The scripted checks run for the same personas on their devices.
 
 ## The devices
 
-A device has four fields.
+A persona uses one of the nine devices in `footfall/data/devices.toml`.
 
 | Field | What it holds |
 |---|---|
@@ -15,7 +15,7 @@ A device has four fields.
 | `engine` | `chromium` or `webkit`. It must be the descriptor's own browser |
 | `kind` | `phone`, `tablet`, or `laptop` |
 
-Footfall ships nine devices. WebKit stands in for Safari and Chromium for Chrome.
+WebKit stands in for Safari and Chromium for Chrome.
 
 | Device | Descriptor | Engine | Kind | Width in CSS pixels | Touch |
 |---|---|---|---|---|---|
@@ -55,7 +55,7 @@ The browsers reach each copy of the app over plain HTTP. A browser offers no loc
 
 No persona may have the id `checks` because the scripted checks use a copy of the app by that name.
 
-A run has at most 12 personas unless `FOOTFALL_MAX_PERSONAS_PER_RUN` allows more, up to 32. A run whose manifest and command name no personas uses every persona in the file. Footfall refuses that run when the file holds more personas than the limit.
+A run has at most 12 personas. `FOOTFALL_MAX_PERSONAS_PER_RUN` allows up to 32 when `FOOTFALL_MAX_PERSONAS_AT_ONCE` is at least as high. A run whose manifest and command name no personas uses every persona in the file. Footfall refuses that run when the file holds more personas than the limit.
 
 Footfall reads both files each time it starts a run. It refuses a missing or unknown field, a duplicate id or name, and a value out of range. Its message gives the file, the entry, and the problem.
 
@@ -94,7 +94,7 @@ Footfall reads both files each time it starts a run. It refuses a missing or unk
 - `largest-text` and `skims` should find the dark task text in dark mode and the tiny delete button on a phone.
 - `right-to-left` expects the day before the month in a date. So do `long-labels` and `edge-cases`.
 - `skims` and `unusual-text` should find that an empty task can be added.
-- `edge-cases` and `unusual-text` are the only personas whose profiles set out to break things or try odd input. A tester meets bug 1 by mistyping on purpose.
+- `edge-cases` and `unusual-text` are the only personas who set out to break things or try odd input. A tester meets bug 1 by mistyping on purpose.
 - `less-motion` may notice the settings button that has no name.
 
 [`tests/test_demo_app.py`](../tests/test_demo_app.py) checks that the personas in BUGS.md and in the demo's manifest are real. It also checks that `edge-cases` and `unusual-text` are named under bug 1.
