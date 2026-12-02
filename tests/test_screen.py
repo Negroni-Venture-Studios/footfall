@@ -368,9 +368,10 @@ async def test_malformed_entries_are_dropped_and_counted(make_page: MakePage) ->
         {"entries": [], "title": "No address", "total": 0},
         {"entries": [], "title": "Address of the wrong kind", "total": 0, "href": 7},
         {"entries": [], "title": "No zoom", "total": 0, "href": "http://127.0.0.1:8000/"},
+        {"entries": [], "title": "No size", "total": 0, "href": "/", "scale": 1},
         *(
             {"entries": [], "title": "Odd zoom", "total": 0, "href": "/", "scale": scale}
-            for scale in [0, -1, 1e9, "1", True, None]
+            for scale in [0, 0.009, 100.1, -1, 1e9, "1", True, None]
         ),
     ],
 )
@@ -415,10 +416,47 @@ async def test_coordinates_are_integers_clamped_to_the_viewport(make_page: MakeP
     assert any("1 malformed entry" in n for n in screen.notes)
 
 
-async def test_the_screen_keeps_the_pages_zoom(make_page: MakePage) -> None:
+@pytest.mark.parametrize("scale", [0.01, 0.42, 100])
+async def test_the_screen_keeps_the_pages_zoom(make_page: MakePage, scale: float) -> None:
     page = await make_page("<body></body>")
-    screen = await capture(page, evaluate=snapshot_of(good(), scale=0.42))
-    assert screen.scale == 0.42
+    screen = await capture(page, evaluate=snapshot_of(good(), scale=scale))
+    assert screen.scale == scale
+
+
+@pytest.mark.parametrize(
+    ("reported", "centre"), [((375, 650), (337, 625)), ((5000, 5000), (345, 632))]
+)
+async def test_centres_are_clamped_to_the_screen_the_snapshot_reports(
+    make_page: MakePage, reported: tuple[int, int], centre: tuple[int, int]
+) -> None:
+    # A classic scrollbar leaves the screen narrower than the viewport, 390 by 664 here. The
+    # snapshot hit-tests the centre of what shows on that screen, and the tap must go there
+    # too. A page that says its screen is larger than the viewport is held to the viewport.
+    page = await make_page("<body></body>")
+    width, height = reported
+    evaluate = snapshot_of(good(x=300, y=600, w=200, h=100), width=width, height=height)
+    (element,) = (await capture(page, evaluate=evaluate)).elements
+    assert element.centre == centre
+
+
+async def test_touch_targets_are_measured_in_css_pixels_on_a_zoomed_out_page(
+    make_page: MakePage, driver: Playwright
+) -> None:
+    # With no viewport tag a Pixel 7 lays the page out 980 CSS pixels wide and shows it at
+    # 0.42. A button 44 CSS pixels wide is 18 on the screen and still big enough.
+    options = dict(driver.devices["Pixel 7"])
+    options.pop("default_browser_type")
+    content = (
+        '<body style="margin:0">'
+        '<button style="position:absolute;left:100px;top:100px;width:44px;height:44px">'
+        "Enough</button>"
+        '<button style="position:absolute;left:300px;top:100px;width:30px;height:30px">'
+        "Small</button></body>"
+    )
+    screen = await capture(await make_page(content, **options))
+    assert screen.scale < 0.5
+    assert names(screen) == ["Enough", "Small"]
+    assert screen.warnings == ["1 touch target is under 44x44 CSS pixels: [2] 30x30"]
 
 
 async def test_cap_and_omitted_count_follow_the_pages_total(make_page: MakePage) -> None:

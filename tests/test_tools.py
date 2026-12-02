@@ -1,4 +1,7 @@
-"""The tester's six tools: their definitions, and the executor, against a real local Chromium."""
+"""The tests of the tester's six tools and of the executor, in a real local browser.
+
+Most tests run in Chromium. Those on what the two engines do differently run in WebKit too.
+"""
 
 import asyncio
 import base64
@@ -17,7 +20,7 @@ from playwright.async_api import Browser, BrowserContext, Page, async_playwright
 from playwright.async_api import Error as PlaywrightError
 
 from footfall.manifest import Brief
-from footfall.personas import DEVICES, PERSONAS, load_devices, load_personas
+from footfall.personas import DEVICES, PERSONAS, Engine, load_devices, load_personas
 from footfall.tester import tools
 from footfall.tester.guard import Guard
 from footfall.tester.prompt import system_prompt
@@ -765,6 +768,75 @@ async def test_a_page_zoomed_out_to_fit_the_screen_is_listed_and_tapped_as_shown
     assert await s.page.evaluate("log") == [target, target]
 
 
+# A page zoomed in to twice its size. Its rows are 70 CSS pixels tall and 140 on the screen.
+ZOOMED_IN = (
+    '<!doctype html><meta name="viewport" content="width=device-width, initial-scale=2">'
+    "<title>Zoomed in</title><body style='margin:0'>"
+    + "".join(coloured(f"Row {n}", n, "display:block;width:200px;height:70px") for n in range(40))
+    + LOG_CLICKS
+)
+
+
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+async def test_a_tap_after_a_scroll_on_a_zoomed_in_page_lands_where_it_names(
+    engine_session: MakeSession, app_server: AppServer, engine: str
+) -> None:
+    # Chromium zooms the page in and the scroll moves the screen within it. A tap that left
+    # out the zoom would land about three rows away, and one that left out the offset six.
+    # WebKit on macOS keeps this page at its own size.
+    app_server.page("/zoomed-in", ZOOMED_IN)
+    s = await engine_session("/zoomed-in", **PIXEL_7)
+    down = await s.executor.run("scroll", {"direction": "down"})
+    assert down.screen is not None
+    if engine == "chromium":
+        assert await s.page.evaluate("visualViewport.scale") == 2
+        assert await s.page.evaluate("visualViewport.offsetTop") > 100
+    rows = [e for e in down.screen.elements if e.name.startswith("Row ")]
+    assert rows[0].name != "Row 0"
+    target = rows[len(rows) // 2].name
+    await assert_shows(s, down.screen, target, int(target.split()[1]))
+    await tap_name(s, down, target)
+    assert await s.page.evaluate("log") == [target]
+
+
+async def test_a_click_on_a_zoomed_out_page_lands_where_it_names(
+    session: MakeSession, app_server: AppServer
+) -> None:
+    # A phone without touch clicks with the mouse. Footfall's WebKit devices click only on
+    # laptops, which never zoom, so the test of `_point` covers WebKit's clicks.
+    app_server.page("/zoomed", ZOOMED)
+    s = await session("/zoomed", **{**PIXEL_7, "has_touch": False})
+    assert s.first.screen is not None
+    target = "Cell 4-7"
+    tapped = await tap_name(s, s.first, target)
+    assert tapped.screen is not None
+    x, y = next(e.centre for e in tapped.screen.elements if e.name == target)
+    await s.executor.run("tap", {"element": None, "x": x, "y": y})
+    assert await s.page.evaluate("log") == [target, target]
+
+
+# A page zoomed out to fit, with a scroller under the middle of the screen. On a Pixel 7 the
+# middle, (206, 419), is (490, 998) in the page's CSS pixels. A wheel turned at (206, 419) of
+# the page's would miss the scroller. The page itself has nowhere to scroll.
+SCROLLER = (
+    "<!doctype html><title>Scroller</title><body style='margin:0'>"
+    "<div style='width:900px;height:1800px'></div>"
+    "<div id='box' style='position:absolute;left:400px;top:800px;width:500px;height:500px;"
+    "overflow:auto'><div style='height:3000px'>Inside</div></div>"
+)
+
+
+async def test_a_scroll_on_a_zoomed_out_page_turns_the_wheel_in_the_middle_of_the_screen(
+    session: MakeSession, app_server: AppServer
+) -> None:
+    # Chromium only: Playwright has no mouse wheel for a WebKit phone.
+    app_server.page("/scroller", SCROLLER)
+    s = await session("/scroller", **PIXEL_7)
+    assert await s.page.evaluate("visualViewport.scale") < 0.5
+    await s.executor.run("scroll", {"direction": "down"})
+    assert await s.page.evaluate("document.getElementById('box').scrollTop") > 0
+
+
 # A form that posts and is sent back to the same address, as Tiny Tasks' forms are. Each
 # document numbers itself. The test can then tell the page after the post from the one before.
 POST_BACK = """<!doctype html><title>Form</title>
@@ -1454,6 +1526,41 @@ async def test_screenshots_are_made_for_their_owner_alone(session: MakeSession) 
 def test_touch_must_be_given() -> None:
     with pytest.raises(TypeError, match="touch"):
         Executor(None, None, None, None)  # type: ignore[arg-type,call-arg]
+
+
+def test_the_engine_must_be_given() -> None:
+    with pytest.raises(TypeError, match="engine"):
+        Executor(None, None, None, None, touch=False)  # type: ignore[arg-type,call-arg]
+
+
+def test_an_engine_footfall_does_not_run_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="firefox"):
+        Executor(
+            cast(Page, SimpleNamespace(on=lambda *_: None)),
+            cast(Guard, _NoGuard()),
+            Trace(tmp_path / "trace.jsonl"),
+            tmp_path / "shots",
+            touch=False,
+            engine="firefox",  # type: ignore[arg-type]
+        )
+
+
+@pytest.mark.parametrize(("engine", "sent"), [("chromium", (250.0, 125.0)), ("webkit", (100, 50))])
+def test_a_point_on_the_screen_goes_to_the_engine_in_its_own_pixels(
+    tmp_path: Path, engine: Engine, sent: tuple[float, float]
+) -> None:
+    # Chromium takes a point in the page's CSS pixels and WebKit in the screen's. The engine is
+    # the one the executor was given. Its page here has no browser to ask.
+    executor = Executor(
+        cast(Page, SimpleNamespace(on=lambda *_: None)),
+        cast(Guard, _NoGuard()),
+        Trace(tmp_path / "trace.jsonl"),
+        tmp_path / "shots",
+        touch=False,
+        engine=engine,
+    )
+    executor._screen = cast(Screen, SimpleNamespace(scale=0.4))
+    assert executor._point(100, 50) == sent
 
 
 # ------------------------------------------------------------------ hard pages, failures, secrets
