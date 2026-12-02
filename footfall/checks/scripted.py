@@ -2,12 +2,13 @@
 
 Every path opens in the first page of the browser context it is given, which has the guard
 installed: the guard closes any other page of the context as a popup. The checks collect
-what the page logs and what its requests do, and load `checks.js` into the page for what only
-the page can measure. Then they stop collecting and take one screenshot. What the browser
-logs while it takes the screenshot is Footfall's doing, not the page's. Everything that comes
-back from the page is the app's own text: it is checked for its shape, cleaned and cut to its
-caps with `clean_text` before it reaches a `Finding`, and a malformed answer is ignored, never
-raised.
+what the page logs to its console and which of its requests fail. They let the page come to
+rest after it loads, as the tester does before it reads a screen. They load `checks.js` into
+the page for what only the page can measure. Then they stop collecting both and take one
+screenshot. Anything logged or requested while the browser takes the screenshot is
+Footfall's doing, not the page's. Everything that comes back from the page is the app's own
+text: it is checked for its shape, cleaned and cut to its caps with `clean_text` before it
+reaches a `Finding`, and a malformed answer is ignored, never raised.
 """
 
 import asyncio
@@ -27,7 +28,7 @@ from footfall.checks import CHECKS_COPY
 from footfall.personas import Device
 from footfall.tester.folder import Folder
 from footfall.tester.report import CAPS, PAGE_CAP, Finding, Severity, ToolError, clean_text
-from footfall.tester.tools import validate_path
+from footfall.tester.tools import QUIET, validate_path, wait_for_stillness
 
 LOG = logging.getLogger(__name__)
 
@@ -116,7 +117,8 @@ def _text(entry: dict[str, Any], key: str) -> str | None:
 
 
 class _Watch:
-    """What one page logs and what its requests do, from before it loads until it is measured."""
+    """What one page logs and what its requests do, from before it loads until it has come to
+    rest and been measured."""
 
     def __init__(self, page: Page, origin: str) -> None:
         self._origin = origin
@@ -185,6 +187,15 @@ async def _load(page: Page, url: str) -> str | None:
     if response is not None and response.status >= 400:
         return f"The page answered with status {response.status}."
     return None
+
+
+async def _settle(page: Page) -> None:
+    """Let the page finish what it starts once it has loaded and come to rest. A page that
+    asks the app for its data then has a moment to log what went wrong. A page that never
+    comes to rest is measured all the same."""
+    await asyncio.sleep(QUIET)
+    await wait_for_stillness(page)
+    await asyncio.sleep(QUIET)
 
 
 async def _measure(page: Page, path: str) -> dict[str, Any]:
@@ -293,6 +304,7 @@ async def _check_page(
         why = await _load(page, url)
         if why is not None:
             return blocker(why)
+        await _settle(page)
         answer = await _measure(page, path)
     finally:
         watch.stop()
