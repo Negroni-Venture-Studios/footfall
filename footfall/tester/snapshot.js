@@ -31,8 +31,27 @@
   ]);
   const BUTTON_INPUTS = new Set(["button", "submit", "reset", "image"]);
 
-  const width = window.innerWidth;
-  const height = window.innerHeight;
+  // The screen is the visual viewport. The screenshot shows it. Every position sent back
+  // counts from its top left corner, in the screen's CSS pixels. getBoundingClientRect and
+  // elementFromPoint count from the layout viewport instead. On a phone the two differ in two
+  // ways. Chromium widens the layout viewport to a page wider than the screen. A scroll then
+  // moves the screen within it before the page scrolls. A page with no viewport tag is laid
+  // out 980 CSS pixels wide and zoomed out to fit a screen 412 wide. So each box is moved by
+  // the visual viewport's offset and scaled by its zoom.
+  const view = window.visualViewport;
+  const finite = (n) => typeof n === "number" && Number.isFinite(n);
+  const scale = view && finite(view.scale) && view.scale > 0 ? view.scale : 1;
+  const offsetX = view && finite(view.offsetLeft) ? view.offsetLeft : 0;
+  const offsetY = view && finite(view.offsetTop) ? view.offsetTop : 0;
+  const width = view && finite(view.width) ? Math.round(view.width * scale) : window.innerWidth;
+  const height = view && finite(view.height) ? Math.round(view.height * scale) : window.innerHeight;
+  const onScreen = (r) => {
+    const left = (r.left - offsetX) * scale;
+    const top = (r.top - offsetY) * scale;
+    const w = r.width * scale;
+    const h = r.height * scale;
+    return { left, top, right: left + w, bottom: top + h, width: w, height: h };
+  };
 
   const squash = (text, max) =>
     String(text == null ? "" : text).replace(/\s+/g, " ").trim().slice(0, max);
@@ -191,16 +210,19 @@
 
   // Is the element, or something inside it, what a tap at its centre would hit? A tap on
   // the element's own label reaches it too, as with a check box hidden under a styled label.
-  // The centre is floored, as screen.py floors the centre it taps. Once the hit tests are
-  // spent, no element is called covered.
+  // `r` is the element's box on the screen. Its centre is floored, as screen.py floors the
+  // centre it taps. The hit test moves that point back into the layout viewport. Once the hit
+  // tests are spent, no element is called covered.
   const isCovered = (el, r) => {
     if (hitTests >= MAX_HIT_TESTS) return false;
     const x = Math.min(width - 1, Math.max(0, Math.floor((Math.max(r.left, 0) + Math.min(r.right, width)) / 2)));
     const y = Math.min(height - 1, Math.max(0, Math.floor((Math.max(r.top, 0) + Math.min(r.bottom, height)) / 2)));
-    let hit = hitTest(document, x, y);
+    const layoutX = x / scale + offsetX;
+    const layoutY = y / scale + offsetY;
+    let hit = hitTest(document, layoutX, layoutY);
     while (hit && hit.shadowRoot) {
       if (hitTests >= MAX_HIT_TESTS) return false; // spent part of the way down: not known
-      const inner = hitTest(hit.shadowRoot, x, y);
+      const inner = hitTest(hit.shadowRoot, layoutX, layoutY);
       if (!inner || inner === hit) break;
       hit = inner;
     }
@@ -229,7 +251,8 @@
       const frame = el.localName === "iframe" || el.localName === "frame";
       if (!frame && !isInteractive(el) && !el.matches(TEXT)) continue;
       const r = el.getBoundingClientRect();
-      if (!visible(el, r)) continue;
+      const box = onScreen(r);
+      if (!visible(el, box)) continue;
       if (isInert(el) || clippedAway(el, r)) continue;
       if (frame) {
         frames += 1;
@@ -240,7 +263,7 @@
         const role = interactiveRole(el);
         entry = {
           kind: kindOf(role), role, name: nameOf(el), value: valueOf(el, role),
-          x: r.left, y: r.top, w: r.width, h: r.height,
+          x: box.left, y: box.top, w: box.width, h: box.height,
           disabled: el.matches(":disabled") || el.getAttribute("aria-disabled") === "true",
           readonly: el.readOnly === true || el.getAttribute("aria-readonly") === "true",
         };
@@ -249,12 +272,12 @@
         if (!text) continue;
         entry = {
           kind: "text", role: implicitRole(el), name: text, value: "",
-          x: r.left, y: r.top, w: r.width, h: r.height,
+          x: box.left, y: box.top, w: box.width, h: box.height,
         };
       }
       total += 1;
       if (entries.length < MAX_RAW) {
-        entry.covered = isCovered(el, r);
+        entry.covered = isCovered(el, box);
         entry.disabled = entry.disabled === true;
         entry.readonly = entry.readonly === true;
         entries.push(entry);
@@ -268,6 +291,7 @@
     // The address of the document read, so that Footfall can tell which page this was.
     href: String(location.href),
     title: squash(document.title, MAX_TEXT),
-    width, height, total, scanned_all: scannedAll, frames, entries,
+    // Chromium takes a tap's point in the page's CSS pixels. tools.py divides it by the zoom.
+    width, height, scale, total, scanned_all: scannedAll, frames, entries,
   };
 })()

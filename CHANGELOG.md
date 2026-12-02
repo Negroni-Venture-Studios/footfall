@@ -17,6 +17,10 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 - The isolation workflow runs the whole stack under gVisor on a GitHub-hosted runner for each pull request. It checks what the app and browser containers can and cannot reach.
 - `docs/architecture.md` says how the runner, the egress proxy, the browsers, and the tester work. It has a diagram of one run's network and a chart of the memory each container used.
 
+### Fixed
+
+- A tester's tap on a phone lands where its screenshot shows the element, however the page is scrolled or zoomed.
+
 ### Security
 
 - Each app and its browsers run in their own containers under gVisor. A container has no capabilities, a read-only root, limits on memory, processes, and disk, and a network of its own.
