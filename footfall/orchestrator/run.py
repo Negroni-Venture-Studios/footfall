@@ -58,7 +58,7 @@ from playwright.async_api import Error as PlaywrightError
 
 # Importing footfall.db configures Django, which the models need before they are imported.
 from footfall import db  # noqa: F401
-from footfall.actions import MaskError, mask
+from footfall.actions import MaskError
 from footfall.browsers import (
     BrowserConnectError,
     SignInError,
@@ -281,7 +281,8 @@ def _load(row: Run, workspace: Path) -> _App:
     account = None
     if manifest.login is not None:
         account = ("tester-" + secrets.token_urlsafe(6), secrets.token_urlsafe(24))
-        mask(account[1])  # in a GitHub Actions job, before anything can print it
+        # Never masked here: this process's output reaches a job log only through `docker
+        # compose logs`, which prefixes each line, so a mask command would print the password.
     return _App(manifest, brief, devices, personas, account)
 
 

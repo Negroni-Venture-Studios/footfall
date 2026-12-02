@@ -3266,27 +3266,34 @@ async def test_a_tracked_git_fixture_is_still_copied(
 # ---------------------------------------------------------------- GitHub Actions
 
 
-async def test_in_github_actions_the_password_is_masked_before_it_is_used(
-    tmp_path: Path, mask_output: MaskOutput
+async def test_in_github_actions_the_orchestrator_writes_no_mask_command(
+    tmp_path: Path,
+    mask_output: MaskOutput,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
+    # The orchestrator's output reaches a job log only through `docker compose logs`, which
+    # prefixes each line, so a mask command written there would print the password in clear.
     folder = two_pages(tmp_path, LOGIN_MANIFEST)
-    printed: list[str] = []
 
     class SeedFails(FakeRunner):
         async def prepare(self, run_id: str, workspace: Path, *rest: Any) -> None:
-            # The first use of the password: by now the mask must be in the log already.
-            printed.append(mask_output.read())
             self.envs.append(dict(rest[-1]))
             raise RunnerError("seed failed with exit code 1")
 
     async def unreachable(engine: str, endpoint: str) -> Browser:
         raise BrowserConnectError("never reached")
 
+    caplog.set_level("DEBUG")
     runner = SeedFails(lambda copy: "127.0.0.1:9")
     row = await run_row(folder, runner, unreachable, tmp_path)
     assert (row.state, row.reason) == ("failed", "seed failed with exit code 1")
-    password = runner.envs[0]["FOOTFALL_PASSWORD"]
-    assert f"::add-mask::{password}\n" in printed[0]
+    password = runner.envs[0]["FOOTFALL_PASSWORD"]  # the seed step did get it
+    captured = capsys.readouterr()
+    assert mask_output.read() == ""
+    for text in (captured.out, captured.err, caplog.text):
+        assert "::add-mask::" not in text
+        assert password not in text
 
 
 async def test_outside_github_actions_nothing_is_masked(
