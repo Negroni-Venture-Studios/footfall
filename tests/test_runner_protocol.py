@@ -101,8 +101,9 @@ async def test_round_trip_prepare(live: Live, mask_output: MaskOutput) -> None:
     browsers = h.engine.configs[f"footfall-{RUN}-browsers-browsers"]
     address = h.engine.ips[f"footfall-{RUN}-browsers-browsers"]
     assert endpoint == f"ws://{address}:3000{browsers['Cmd'][-1]}"
-    # The orchestrator's output is what a GitHub Actions job reads, so it masks the path there.
-    assert f"\n::add-mask::{browsers['Cmd'][-1].lstrip('/')}\n" in mask_output.read()
+    # The orchestrator never writes a mask command: through `docker compose logs` its prefix
+    # would turn the line into the path in clear.
+    assert mask_output.read() == ""
     assert len(browsers["Cmd"][-1]) == 33
     assert browsers["Cmd"][:2] == ["node", "/opt/footfall/gate.js"]
     h.engine.output["app"] = "listening on 8000\n"
