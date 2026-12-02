@@ -114,7 +114,7 @@ Inside each context a guard keeps the page on the app. The guard aborts requests
 
 ## The scripted checks
 
-The scripted checks find what a script can see without a model. They run against a copy of the app of their own before any persona starts. Footfall opens a browser context on the device of each persona in turn. It signs in when the app has its own sign-in. It then loads each page in the manifest's `test.pages`. A page has 30 seconds to load.
+The scripted checks find what a script can see without a model. They run against a copy of the app of their own before any persona starts. Footfall opens a browser context on the device of each persona in turn. It signs in when the app has its own sign-in. It then loads each page in the manifest's `test.pages`. A page has 30 seconds to load. Once a page has loaded the checks wait for it to keep still before they measure it.
 
 | Finding | Severity |
 |---|---|
@@ -125,7 +125,7 @@ The scripted checks find what a script can see without a model. They run against
 | The page scrolls sideways | Minor |
 | Touch targets are smaller than 44 by 44 pixels | Minor, on a device with touch only |
 
-The checks take one screenshot of each page for each persona. Each finding's step says which device and persona the checks used, such as `Open / on Pixel 7 as low-vision`. The checks often find the same problem for two personas on one device. Footfall merges two findings into one when their title, page, device, and description of what happened are the same. It keeps the first persona's finding and its screenshot.
+The checks take one screenshot of each page for each persona. They stop reading the page's console and requests before they take it. Each finding's step says which device and persona the checks used, such as `Open / on Pixel 7 as low-vision`. The checks often find the same problem for two personas on one device. Footfall merges two findings into one when their title, page, device, and description of what happened are the same. It keeps the first persona's finding and its screenshot.
 
 A sign-in that fails is a blocker finding for that persona's device. The checks for that persona stop there. The run goes on. The personas meet the same failure when they sign in.
 
