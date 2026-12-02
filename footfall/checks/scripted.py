@@ -187,7 +187,9 @@ async def _measure(page: Page, path: str) -> dict[str, Any]:
     try:
         raw = await asyncio.wait_for(page.evaluate(CHECKS_JS), PAGE_TIMEOUT)
     except (PlaywrightError, TimeoutError) as error:
-        LOG.warning("%s: the page measurements failed: %s", _line(path), _why(error))
+        # The class alone: the page owns the realm checks.js runs in, so it chooses the
+        # error's message, which could hold the run's password.
+        LOG.warning("%s: the page measurements failed: %s", _line(path), type(error).__name__)
         return {}
     # The page can replace JSON.stringify, so the answer is only read when it is a string of a
     # size that checks.js could have sent, and parses.
@@ -228,17 +230,12 @@ def _deep(raw: str) -> bool:
     return False
 
 
-def _why(error: BaseException) -> str:
-    lines = str(error).splitlines()
-    return f"{type(error).__name__}: {_line(lines[0])}" if lines else type(error).__name__
-
-
 async def _screenshot(page: Page, folder: Folder, name: str, path: str) -> str | None:
     try:
         jpeg = await page.screenshot(type="jpeg", quality=70, timeout=PAGE_TIMEOUT * 1000)
         folder.write(f"{name}.jpg", jpeg)
     except (PlaywrightError, OSError) as error:
-        LOG.warning("%s: no screenshot was saved: %s", _line(path), _why(error))
+        LOG.warning("%s: no screenshot was saved: %s", _line(path), type(error).__name__)
         return None
     return name
 

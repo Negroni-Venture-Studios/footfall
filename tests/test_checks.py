@@ -1,5 +1,6 @@
 """The scripted checks, against a real local Chromium and pages from `tests/app_server.py`."""
 
+import logging
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
@@ -302,6 +303,43 @@ async def test_a_failed_measurement_is_logged_and_the_rest_is_kept(
     [finding] = await check("/broken")
     assert "seen anyway" in finding.actual
     assert "/broken: the page measurements failed" in caplog.text
+
+
+async def test_a_measurement_the_page_breaks_logs_none_of_the_pages_text(
+    check: Check, app_server: AppServer, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The page owns the realm checks.js runs in, so it chooses the error's message, which
+    could be the run's password."""
+    marker = "PW-" + "chosenByThePage"  # not whole in any source line
+    app_server.page(
+        "/thrown",
+        "<h1>Thrown</h1><script>document.querySelectorAll = () => "
+        f"{{ throw new Error('{marker}') }};</script>",
+    )
+    with caplog.at_level(logging.DEBUG):
+        assert await check("/thrown") == []
+    assert "/thrown: the page measurements failed: Error" in caplog.text
+    assert marker not in caplog.text
+
+
+async def test_a_screenshot_that_cannot_be_saved_is_logged_by_class_alone(
+    check: Check,
+    app_server: AppServer,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    marker = "PW-" + "inTheErrorMessage"  # not whole in any source line
+
+    def refused(self: Folder, name: str, data: bytes) -> None:
+        raise PermissionError(13, marker)
+
+    monkeypatch.setattr(Folder, "write", refused)
+    app_server.page("/refused", "<h1>Refused</h1><script>console.error('boom')</script>")
+    with caplog.at_level(logging.DEBUG):
+        [finding] = await check("/refused")
+    assert finding.screenshots == ()
+    assert "/refused: no screenshot was saved: PermissionError" in caplog.text
+    assert marker not in caplog.text
 
 
 async def test_a_screenshot_that_cannot_be_saved_is_logged_by_page(
