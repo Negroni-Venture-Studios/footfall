@@ -29,7 +29,6 @@ import functools
 import json
 import logging
 import os
-import shutil
 import socket
 import stat
 import traceback
@@ -49,7 +48,7 @@ from django.utils import timezone
 # Importing footfall.db configures Django, which the models need before they are imported.
 from footfall import db
 from footfall.manifest import ManifestError, load_brief, load_manifest
-from footfall.orchestrator.queue import Queue, QueueFull, recover, sweep
+from footfall.orchestrator.queue import Queue, QueueFull, recover, remove_workspace, sweep
 from footfall.orchestrator.records import end_persona_rows, results_of, when
 from footfall.orchestrator.run import (
     CANCELLED,
@@ -300,7 +299,7 @@ class Orchestrator:
         state as it stands."""
         if self.queue.cancel(run_id):
             await sync_to_async(_cancel_queued)(run_id)
-            await asyncio.to_thread(_remove_workspace, self._workspaces / run_id)
+            await asyncio.to_thread(remove_workspace, self._workspaces / run_id)
             LOG.info("run %s was cancelled while it was queued", run_id)
             return {"run_id": run_id, "state": Run.State.CANCELLED}
         state = await sync_to_async(_state_of)(run_id)
@@ -341,7 +340,7 @@ class Orchestrator:
             await sync_to_async(_fail_row)(run_id, why)
         except DatabaseError as error:
             LOG.error("could not record that run %s failed (%s)", run_id, type(error).__name__)
-        await asyncio.to_thread(_remove_workspace, self._workspaces / run_id)
+        await asyncio.to_thread(remove_workspace, self._workspaces / run_id)
 
 
 def _make(fields: Mapping[str, Any], checked: _Checked) -> None:
@@ -423,17 +422,6 @@ def _fail_row(run_id: str, why: str) -> None:
             state=Run.State.FAILED, reason=why, finished_at=timezone.now()
         )
         end_persona_rows(run_id, FAILED_FIRST)
-
-
-def _remove_workspace(workspace: Path) -> None:
-    """Delete a run's workspace, a real folder directly under the workspaces' own, if it is
-    there. A link in its place is never followed."""
-    try:
-        info = workspace.lstat()
-    except FileNotFoundError:
-        return
-    if stat.S_ISDIR(info.st_mode):
-        shutil.rmtree(workspace, ignore_errors=True)
 
 
 # ---------------------------------------------------------------- the socket
@@ -644,11 +632,12 @@ async def run_service(
     """Serve runs until cancelled.
 
     In order: open the run database, read the limits, start the day's spend from today's
-    charges, fail the runs a restart left in progress and queue the queued ones again, sweep
-    the old runs, then answer on `socket_path`, start runs as the queue allows, and sweep
-    once an hour. Raises DatabaseOpenError when the database cannot be opened, and
-    LimitsError for a limit it cannot use. Cancelled, it stops accepting, cancels the runs
-    under way, each of which stops its containers as it ends, and removes its socket.
+    charges, fail the runs a restart left in progress, queue the queued ones again and delete
+    every other workspace, sweep the old runs, then answer on `socket_path`, start runs as
+    the queue allows, and sweep once an hour. Raises DatabaseOpenError when the database
+    cannot be opened, and LimitsError for a limit it cannot use. Cancelled, it stops
+    accepting, fails the runs under way, each of which stops its containers as it ends, and
+    removes its socket.
     """
     try:
         await sync_to_async(db.setup)(database)
@@ -670,7 +659,7 @@ async def run_service(
         )
 
     orchestrator = Orchestrator(limits, workspaces=workspaces, execute=go)
-    await recover(orchestrator.queue, runner)
+    await recover(orchestrator.queue, runner, workspaces)
     await _sweep_once(limits, results)
     async with listening(orchestrator, socket_path) as server:
         LOG.info("the orchestrator is serving %s", socket_path)

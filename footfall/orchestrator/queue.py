@@ -6,12 +6,14 @@ never starved by small ones that would fit beside what is running. A full run ta
 each persona and a quick run takes one.
 
 The queue holds no state the database does not. A restart loses it, and `recover` rebuilds it
-from the rows, failing the runs that were under way, which nothing is left to carry on.
+from the rows, failing the runs that were under way, which nothing is left to carry on. It
+deletes every workspace but those of the runs it queues again.
 """
 
 import asyncio
 import logging
 import shutil
+import stat
 from collections import deque
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
@@ -19,15 +21,17 @@ from pathlib import Path
 from typing import Final
 
 from asgiref.sync import sync_to_async
+from django.db import transaction
 from django.utils import timezone
 
 # Importing footfall.db configures Django, which the models need before they are imported.
 from footfall import db  # noqa: F401
-from footfall.orchestrator.run import Runner
+from footfall.orchestrator.records import end_persona_rows
+from footfall.orchestrator.run import FAILED_FIRST, Runner
 from footfall.orchestrator.settings import Limits
 from footfall.runs.models import RUN_ID_PATTERN, Run
 
-__all__ = ["RESTARTED", "Queue", "QueueFull", "recover", "sweep"]
+__all__ = ["RESTARTED", "Queue", "QueueFull", "recover", "remove_workspace", "sweep"]
 
 LOG = logging.getLogger(__name__)
 
@@ -129,14 +133,17 @@ def _slots(run: Run) -> int:
 
 
 def _fail_in_progress() -> list[str]:
-    found = list(
-        Run.objects.filter(state__in=_IN_PROGRESS)
-        .order_by("created_at")
-        .values_list("id", flat=True)
-    )
-    Run.objects.filter(id__in=found).update(
-        state=Run.State.FAILED, reason=RESTARTED, finished_at=timezone.now()
-    )
+    with transaction.atomic():
+        found = list(
+            Run.objects.filter(state__in=_IN_PROGRESS)
+            .order_by("created_at")
+            .values_list("id", flat=True)
+        )
+        Run.objects.filter(id__in=found).update(
+            state=Run.State.FAILED, reason=RESTARTED, finished_at=timezone.now()
+        )
+        for run_id in found:
+            end_persona_rows(run_id, FAILED_FIRST)
     return found
 
 
@@ -146,16 +153,46 @@ def _queued() -> list[tuple[str, int]]:
 
 
 def _refuse(run_id: str, why: str) -> None:
-    Run.objects.filter(id=run_id, state=Run.State.QUEUED).update(
-        state=Run.State.FAILED, reason=why, finished_at=timezone.now()
-    )
+    with transaction.atomic():
+        Run.objects.filter(id=run_id, state=Run.State.QUEUED).update(
+            state=Run.State.FAILED, reason=why, finished_at=timezone.now()
+        )
+        end_persona_rows(run_id, FAILED_FIRST)
 
 
-async def recover(queue: Queue, runner: Runner) -> None:
-    """Called once at start. Fail every run left in progress, ask the runner to stop each, and
-    submit the queued runs again in the order they were made. A queued run the limits no
-    longer take is failed, with the refusal as its reason; a run the runner cannot stop is
-    logged by the error's class, and the others are still dealt with."""
+def remove_workspace(workspace: Path) -> None:
+    """Delete a run's workspace, a real folder directly under the workspaces' own, if it is
+    there. A link in its place is never followed."""
+    try:
+        info = workspace.lstat()
+    except FileNotFoundError:
+        return
+    if stat.S_ISDIR(info.st_mode):
+        shutil.rmtree(workspace, ignore_errors=True)
+
+
+def _remove_workspaces(workspaces: Path, kept: set[str]) -> None:
+    """Delete each workspace in `workspaces` that is named as a run is and not in `kept`."""
+    try:
+        found = list(workspaces.iterdir())
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        LOG.warning("could not read the workspaces folder: %s", type(error).__name__)
+        return
+    for workspace in found:
+        if RUN_ID_PATTERN.fullmatch(workspace.name) and workspace.name not in kept:
+            remove_workspace(workspace)
+
+
+async def recover(queue: Queue, runner: Runner, workspaces: Path) -> None:
+    """Called once at start. Fail every run left in progress, with each of its personas that
+    had not ended, ask the runner to stop each, and submit the queued runs again in the order
+    they were made. A queued run the limits no longer take is failed, with the refusal as its
+    reason. A run the runner cannot stop is logged by the error's class, and the others are
+    still dealt with. Then delete every workspace in `workspaces` but those of the runs
+    submitted again. That takes the copies of the runs failed here, and a copy whose command
+    was killed before it started its run."""
     for run_id in await sync_to_async(_fail_in_progress)():
         try:
             await runner.stop(run_id)
@@ -163,11 +200,15 @@ async def recover(queue: Queue, runner: Runner) -> None:
             LOG.warning(
                 "could not stop a run left over from before the restart: %s", type(error).__name__
             )
+    kept: set[str] = set()
     for run_id, slots in await sync_to_async(_queued)():
         try:
             queue.submit(run_id, slots)
         except (QueueFull, ValueError) as refusal:
             await sync_to_async(_refuse)(run_id, str(refusal))
+        else:
+            kept.add(run_id)
+    await asyncio.to_thread(_remove_workspaces, workspaces, kept)
 
 
 def _sweep(retention_days: int, results: Path, now: datetime) -> int:

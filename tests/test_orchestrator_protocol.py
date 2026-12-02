@@ -809,6 +809,8 @@ async def test_the_service_opens_its_database_and_recovers_before_it_answers(
     address = short / "o.sock"
     runner = StopRecorder(address)
     calls: list[dict[str, Any]] = []
+    left_behind = tmp_path / "workspaces" / left
+    left_behind.mkdir(parents=True)
 
     async def execute(run: str, **options: Any) -> None:
         calls.append({"run": run, **options})
@@ -823,6 +825,7 @@ async def test_the_service_opens_its_database_and_recovers_before_it_answers(
     # The run left in progress was stopped before the socket answered anything.
     assert runner.stopped == [(left, False)]
     assert ((await row(left)).state, (await row(left)).reason) == ("failed", RESTARTED)
+    assert not left_behind.exists()
     (call,) = calls
     assert call["run"] == queued
     assert call["runner"] is runner

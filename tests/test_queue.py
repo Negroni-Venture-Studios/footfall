@@ -10,6 +10,7 @@ import pytest
 from asgiref.sync import sync_to_async
 
 from footfall.orchestrator.queue import Queue, QueueFull, recover, sweep
+from footfall.orchestrator.run import FAILED_FIRST
 from footfall.orchestrator.settings import Limits, load_limits
 from footfall.runs.models import Charge, Finding, FindingGroup, Run, RunPersona, Step
 
@@ -21,6 +22,7 @@ LIMITS = Limits(
     retention_days=14,
 )
 NOW = datetime(2026, 11, 30, 12, 0, tzinfo=UTC)
+NO_WORKSPACES = Path("/nonexistent-footfall-workspaces")  # recovery finds none to delete
 
 
 def _id(n: int) -> str:
@@ -367,7 +369,7 @@ async def test_runs_left_running_are_failed_and_stopped_and_queued_runs_keep_the
     await sync_to_async(_row)(1, "queued", personas=3)
     runner = FakeRunner()
     recorder = Recorder()
-    await recover(recorder.queue, runner)
+    await recover(recorder.queue, runner, NO_WORKSPACES)
     failed = await Run.objects.aget(id=_id(0))
     assert failed.state == "failed"
     assert failed.reason == "the orchestrator restarted"
@@ -384,7 +386,7 @@ async def test_every_stage_of_a_run_in_progress_is_failed_and_stopped(
         await sync_to_async(_row)(n, state)
     await sync_to_async(_row)(4, "finished")
     runner = FakeRunner()
-    await recover(Recorder().queue, runner)
+    await recover(Recorder().queue, runner, NO_WORKSPACES)
     assert sorted(runner.stopped) == sorted(_id(n) for n in range(4))
     assert (await Run.objects.aget(id=_id(4))).state == "finished"
     assert await Run.objects.filter(state="failed").acount() == 4
@@ -398,7 +400,7 @@ async def test_queued_runs_are_submitted_in_the_order_they_were_made_with_their_
         await sync_to_async(_row)(n, "queued", mode, personas)
         await Run.objects.filter(id=_id(n)).aupdate(created_at=early + timedelta(hours=3 - hours))
     recorder = Recorder()
-    await recover(recorder.queue, FakeRunner())
+    await recover(recorder.queue, FakeRunner(), NO_WORKSPACES)
     # Made in the order 2, 1, 0; a quick run takes one slot whatever its personas.
     assert recorder.submitted == [(_id(2), 2), (_id(1), 1), (_id(0), 4)]
 
@@ -411,7 +413,7 @@ async def test_a_queued_run_that_no_longer_fits_is_failed_and_the_rest_are_submi
     await Run.objects.filter(id=_id(0)).aupdate(created_at=NOW - timedelta(hours=2))
     await Run.objects.filter(id=_id(1)).aupdate(created_at=NOW - timedelta(hours=1))
     recorder = Recorder(Limits(5, 12, 20, 50.0, 14))
-    await recover(recorder.queue, FakeRunner())
+    await recover(recorder.queue, FakeRunner(), NO_WORKSPACES)
     refused = await Run.objects.aget(id=_id(0))
     assert refused.state == "failed"
     assert "5" in refused.reason
@@ -424,7 +426,7 @@ async def test_a_queued_run_past_the_queue_limit_is_failed(async_database: Path)
         await sync_to_async(_row)(n, "queued", personas=1)
         await Run.objects.filter(id=_id(n)).aupdate(created_at=NOW - timedelta(hours=3 - n))
     recorder = Recorder(Limits(12, 12, 2, 50.0, 14))
-    await recover(recorder.queue, FakeRunner())
+    await recover(recorder.queue, FakeRunner(), NO_WORKSPACES)
     assert recorder.submitted == [(_id(0), 1), (_id(1), 1)]
     last = await Run.objects.aget(id=_id(2))
     assert last.state == "failed"
@@ -440,12 +442,88 @@ async def test_a_failure_to_stop_one_run_does_not_stop_recovery_of_the_others(
     runner = FakeRunner(fail_for={_id(0)})
     recorder = Recorder()
     with caplog.at_level(logging.WARNING):
-        await recover(recorder.queue, runner)
+        await recover(recorder.queue, runner, NO_WORKSPACES)
     assert sorted(runner.stopped) == [_id(0), _id(1)]
     assert recorder.submitted == [(_id(2), 1)]
     assert "ConnectionError" in caplog.text
     assert "/secret/place" not in caplog.text
     assert await Run.objects.filter(state="failed").acount() == 2
+
+
+def _persona(n: int, persona: str, status: str) -> None:
+    RunPersona.objects.create(run_id=_id(n), persona=persona, device="Pixel 7", status=status)
+
+
+async def _statuses(n: int) -> dict[str, tuple[str, str]]:
+    rows = RunPersona.objects.filter(run_id=_id(n))
+    return {row.persona: (row.status, row.reason) async for row in rows}
+
+
+def _workspace(root: Path, name: str) -> Path:
+    folder = root / name
+    (folder / "app").mkdir(parents=True)
+    (folder / "app" / ".env").write_text("KEY=kept-by-mistake")
+    return folder
+
+
+async def test_the_personas_of_a_run_left_in_progress_end_failed(async_database: Path) -> None:
+    await sync_to_async(_row)(0, "running", personas=3)
+    for persona, status in (("p0", "finished"), ("p1", "running"), ("p2", "waiting")):
+        await sync_to_async(_persona)(0, persona, status)
+    await recover(Recorder().queue, FakeRunner(), NO_WORKSPACES)
+    assert await _statuses(0) == {
+        "p0": ("finished", ""),
+        "p1": ("failed", FAILED_FIRST),
+        "p2": ("failed", FAILED_FIRST),
+    }
+
+
+async def test_the_personas_of_a_queued_run_that_is_refused_end_failed(
+    async_database: Path,
+) -> None:
+    await sync_to_async(_row)(0, "queued", personas=6)  # Over the lowered limit of 5.
+    for n in range(6):
+        await sync_to_async(_persona)(0, f"p{n}", "waiting")
+    await recover(Recorder(Limits(5, 12, 20, 50.0, 14)).queue, FakeRunner(), NO_WORKSPACES)
+    assert set((await _statuses(0)).values()) == {("failed", FAILED_FIRST)}
+
+
+async def test_recovery_deletes_every_workspace_but_those_of_the_runs_it_queues(
+    async_database: Path, tmp_path: Path
+) -> None:
+    root = tmp_path / "workspaces"
+    await sync_to_async(_row)(0, "running")
+    await sync_to_async(_row)(1, "queued", personas=1)
+    await sync_to_async(_row)(2, "queued", personas=6)  # Over the lowered limit of 5.
+    await sync_to_async(_row)(3, "finished")
+    for n in range(4):
+        _workspace(root, _id(n))
+    _workspace(root, _id(4))  # copied by a command that was killed before it sent `start`
+    other = _workspace(root, "not-a-run")
+    await recover(Recorder(Limits(5, 12, 20, 50.0, 14)).queue, FakeRunner(), root)
+    assert sorted(path.name for path in root.iterdir()) == sorted([_id(1), "not-a-run"])
+    assert (root / _id(1) / "app" / ".env").is_file()
+    assert (other / "app" / ".env").is_file()
+
+
+async def test_recovery_follows_no_link_named_as_a_run(
+    async_database: Path, tmp_path: Path
+) -> None:
+    root = tmp_path / "workspaces"
+    root.mkdir()
+    outside = _workspace(tmp_path, "outside")
+    (root / _id(0)).symlink_to(outside, target_is_directory=True)
+    await recover(Recorder().queue, FakeRunner(), root)
+    assert (outside / "app" / ".env").is_file()
+
+
+async def test_recovery_with_no_workspaces_folder_still_queues_the_runs(
+    async_database: Path, tmp_path: Path
+) -> None:
+    await sync_to_async(_row)(0, "queued", personas=1)
+    recorder = Recorder()
+    await recover(recorder.queue, FakeRunner(), tmp_path / "missing")
+    assert recorder.submitted == [(_id(0), 1)]
 
 
 # ----------------------------------------------------------------- the sweep
