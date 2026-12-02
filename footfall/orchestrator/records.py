@@ -20,6 +20,7 @@ from typing import Any
 from asgiref.sync import sync_to_async
 from django.db import transaction
 
+from footfall.merge import SPENDER as MERGE_SPENDER
 from footfall.runs.models import Charge, FindingGroup, Run, RunPersona
 from footfall.runs.models import Finding as FindingRow
 from footfall.runs.models import Step as StepRow
@@ -221,7 +222,9 @@ def results_of(run_id: str) -> dict[str, Any]:
     """
     with transaction.atomic():  # one snapshot, whatever the run saves meanwhile
         run = Run.objects.get(id=run_id)
-        spent = sum((charge.usd for charge in Charge.objects.filter(run=run)), Decimal(0))
+        charges = list(Charge.objects.filter(run=run))
+        spent = sum((charge.usd for charge in charges), Decimal(0))
+        merging = sum((c.usd for c in charges if c.spender == MERGE_SPENDER), Decimal(0))
         findings = list(FindingRow.objects.filter(run=run).order_by("order", "pk"))
         members: dict[int, list[int]] = {}
         for finding in findings:
@@ -241,6 +244,7 @@ def results_of(run_id: str) -> dict[str, Any]:
                 "personas": list(run.persona_ids),
                 "cost_ceiling_usd": float(run.cost_ceiling_usd),
                 "cost_usd": float(spent),
+                "merge_cost_usd": float(merging),
                 "reason": run.reason,
                 "summary": run.summary,
                 "merge_status": run.merge_status,

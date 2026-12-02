@@ -24,9 +24,9 @@ from footfall.orchestrator.client import (
     OrchestratorError,
     RunStatus,
     export_results,
+    results_table,
     results_text,
     submit_folder,
-    table_of,
 )
 from footfall.orchestrator.run import APP_OUTPUT
 from footfall.personas import PersonaError
@@ -220,6 +220,7 @@ def _submit(
                 # its other progress; `footfall run` prints it as its answer.
                 queued=say(command) if command == "test" else None,
                 said=_progress(command),
+                checks=say(command) if command == "test" else None,
             )
         )
     except _EXPECTED as error:
@@ -285,7 +286,7 @@ def _status(args: argparse.Namespace, settings: RunSettings) -> int:
 def _results(args: argparse.Namespace, settings: RunSettings) -> int:
     async def work() -> tuple[dict[str, Any], str]:
         found = await _client(settings).results(args.run)
-        table = "" if args.json else table_of(found)[0]
+        table = "" if args.json else results_table(found, args.run)[0]
         if args.out is not None:
             await export_results(found, args.out, settings.results)
         return found, table

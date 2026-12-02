@@ -17,6 +17,7 @@ import contextlib
 import functools
 import json
 import logging
+import math
 import shutil
 import sys
 from collections.abc import Callable, Mapping, Sequence
@@ -58,8 +59,10 @@ __all__ = [
     "RunLine",
     "RunStatus",
     "Started",
+    "checks_line",
     "export_results",
     "failure_of",
+    "results_table",
     "results_text",
     "submit_folder",
     "table_of",
@@ -459,13 +462,42 @@ def failure_of(reason: str) -> LocalRunError:
 
 
 def table_of(results: Mapping[str, Any]) -> tuple[str, list[PersonaReport]]:
-    """Phase 1's table of a run's results, and the reports it was made from. Raises
-    OrchestratorError when the results are not shaped as `results_of` makes them."""
+    """Phase 1's table of a run's results, with the merge's cost, and the reports it was made
+    from. Raises OrchestratorError when the results are not shaped as `results_of` makes
+    them."""
     try:
         reports = reports_from(results)
     except (KeyError, TypeError, ValueError, AttributeError) as error:
         raise OrchestratorError(_GARBLED) from error
-    return format_table(reports), reports
+    merge_usd = _number(_run_of(results), "merge_cost_usd")
+    if not math.isfinite(merge_usd) or merge_usd < 0:
+        raise OrchestratorError(_GARBLED)
+    return format_table(reports, merge_usd), reports
+
+
+def checks_line(results: Mapping[str, Any], run_id: str) -> str:
+    """How many findings the scripted checks made in the run `run_id`, whose `results` these
+    are, and the command that lists them."""
+    findings = [_object(finding) for finding in _list(results.get("findings"))]
+    count = sum(1 for finding in findings if finding.get("source") == "scripted")
+    if not count:
+        return "The scripted checks found no problems."
+    problems = "problem" if count == 1 else "problems"
+    return (
+        f"The scripted checks found {count} {problems}. footfall results {run_id} --json lists "
+        "them."
+    )
+
+
+def results_table(results: Mapping[str, Any], run_id: str) -> tuple[str, list[PersonaReport]]:
+    """What `footfall run --wait` and `footfall results` print of the run `run_id`: the
+    table, then the line on the scripted checks, or that line alone for a quick run, which
+    has no personas. Returns it with the reports the table was made from."""
+    line = checks_line(results, run_id)
+    if _run_of(results).get("mode") == Run.Mode.QUICK:
+        return line, []
+    table, reports = table_of(results)
+    return f"{table}\n\n{line}", reports
 
 
 def _run_of(results: Mapping[str, Any]) -> dict[str, Any]:
@@ -491,13 +523,16 @@ async def submit_folder(
     stdout: TextIO | None = None,
     queued: Callable[[str], None] | None = None,
     said: Callable[[RunStatus], None] | None = None,
+    checks: Callable[[str], None] | None = None,
 ) -> list[PersonaReport] | None:
     """Start a run of a local folder and print its id and its place in the queue.
 
     With `wait`, wait until the run is over, then write its results into `out`, when there is
     one, in phase 1's layout, from the run's own folder, `results / run_id`, and print phase
-    1's table. Returns each persona's report, or None without `wait`. The line about the run's
-    place is printed, unless `queued` is given, which is handed it instead.
+    1's table, then a line on the scripted checks' findings. A quick run prints that line in
+    place of the table. Returns each persona's report, or None without `wait`. The line about
+    the run's place is printed, unless `queued` is given, which is handed it instead. The
+    line on the checks is handed to `checks` in the same way.
 
     Only the files git tracks are copied, unless `untracked` adds the untracked files git
     does not ignore or `all_files` copies every file; the two cannot be asked for together,
@@ -550,8 +585,13 @@ async def submit_folder(
         run = _run_of(found)
         if run.get("state") != "finished":
             raise failure_of(_text(run, "reason"))
-        table, reports = table_of(found)
-        print(table, file=printed)
+        if checks is None:
+            shown, reports = results_table(found, started.run_id)
+            print(shown, file=printed)
+        else:
+            table, reports = table_of(found)
+            print(table, file=printed)
+            checks(checks_line(found, started.run_id))
     except BaseException:
         if exported is not None:
             exported.tidy()

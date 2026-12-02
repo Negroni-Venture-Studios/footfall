@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -36,8 +37,8 @@ from footfall.proxy.policy import Policy
 from footfall.proxy.server import ProxyServer
 from footfall.runner.client import RunnerClient
 from footfall.runner.service import RunnerService
+from footfall.runs.models import Charge, Run, RunPersona
 from footfall.runs.models import Finding as FindingRow
-from footfall.runs.models import Run, RunPersona
 from footfall.tester.model import DEFAULT_MODEL
 from footfall.tester.report import OBSERVATIONS, PersonaReport, clean_text, strip_invisible
 from footfall.workspace import LocalRunError
@@ -223,6 +224,7 @@ def test_cli_test_arguments(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 
     assert client.socket_path == tmp_path / "o.sock"
     assert callable(options.pop("said"))
     assert callable(options.pop("queued"))  # `footfall test`'s place goes to standard error
+    assert callable(options.pop("checks"))  # and so does its line on the scripted checks
     assert options == {
         "persona_ids": ["low-vision", "one-handed"],
         "brief_name": "smoke",
@@ -1040,7 +1042,7 @@ def test_run_prints_the_id_and_the_place_and_wait_prints_the_results(
         lines = printed.out.splitlines()
         assert re.split(r"\s{2,}", lines[2]) == ["low-vision", "finished", "1", "3", "$0.25"]
         assert re.split(r"\s{2,}", lines[3]) == ["skims", "finished", "0", "3", "$0.25"]
-        assert lines[-1] == OBSERVATIONS
+        assert lines[-3:] == [OBSERVATIONS, "", "The scripted checks found no problems."]
         assert f"footfall run: run {run} is finished" in printed.err
         assert a_row(served, run).state == "finished"
         # Without --wait it says where the run is and goes.
@@ -1089,6 +1091,66 @@ def test_results_prints_the_table_without_a_flag(
         assert capsys.readouterr().out == "\n".join(printed.splitlines()[1:]) + "\n"
 
 
+async def checks_find_two(run: str) -> None:
+    for n in range(2):
+        await FindingRow.objects.acreate(
+            run_id=run,
+            source="scripted",
+            device="d",
+            title=f"s{n}",
+            severity="major",
+            page="/",
+            order=n,
+        )
+
+
+@pytest.mark.usefixtures("database")
+def test_a_quick_run_waited_for_says_what_the_checks_found_in_place_of_a_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    execute = FakeExecute(write=checks_find_two)
+    execute.release.set()
+    with orchestrator_for(tmp_path, monkeypatch, execute):
+        argv = ["run", str(two_pages(tmp_path)), "--quick", "--all-files", "--wait"]
+        assert main(argv) == 0
+        printed = capsys.readouterr().out
+        run = queued_line(printed)
+        checks = f"The scripted checks found 2 problems. footfall results {run} --json lists them."
+        assert printed.splitlines()[1:] == [checks]
+        assert main(["results", run]) == 0
+        assert capsys.readouterr().out == f"{checks}\n"
+
+
+async def merge_costs(run: str) -> None:
+    await personas_finish(run)
+    await Charge.objects.acreate(
+        run_id=run,
+        spender="merge",
+        model="claude-opus-5-5",
+        usd=Decimal("0.0712"),
+        input_tokens=1,
+        output_tokens=1,
+        cache_read_tokens=0,
+        cache_write_tokens=0,
+        at=datetime.now(UTC),
+    )
+
+
+@pytest.mark.usefixtures("database")
+def test_the_table_counts_the_merges_cost_in_its_total(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    execute = FakeExecute(write=merge_costs)
+    execute.release.set()
+    folder = two_pages(tmp_path)
+    asked = [str(folder), "--model", FINISHES, "--personas", "low-vision,skims", "--all-files"]
+    with orchestrator_for(tmp_path, monkeypatch, execute):
+        assert main(["run", *asked, "--wait"]) == 0
+        lines = capsys.readouterr().out.splitlines()
+    assert re.split(r"\s{2,}", lines[4].strip()) == ["merge", "$0.07"]
+    assert re.split(r"\s{2,}", lines[5].strip()) == ["total", "1", "6", "$0.57"]
+
+
 @pytest.mark.usefixtures("database")
 def test_footfall_test_prints_the_same_table_as_before(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
@@ -1118,8 +1180,13 @@ def test_footfall_test_prints_the_same_table_as_before(
     # Standard output is phase 1's exactly: the table, then where the results are. The place
     # in the queue, which phase 1 had no queue to give, goes to standard error.
     assert printed.out == f"{expected}The results are in {out}.\n"
-    queued = r"^footfall test: Run r_[a-z2-7]{26} is queued at place 1\.$"
-    assert len(re.findall(queued, printed.err, re.M)) == 1
+    queued = r"^footfall test: Run (r_[a-z2-7]{26}) is queued at place 1\.$"
+    (run,) = re.findall(queued, printed.err, re.M)
+    checks = (
+        f"footfall test: The scripted checks found 2 problems. footfall results {run} --json "
+        "lists them."
+    )
+    assert printed.err.splitlines().count(checks) == 1
     assert sorted(p.name for p in out.iterdir()) == sorted(TABLE_PERSONAS)
 
 

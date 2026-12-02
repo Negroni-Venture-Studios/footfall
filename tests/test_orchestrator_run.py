@@ -421,6 +421,16 @@ def test_the_table_has_a_line_for_each_persona_and_a_total() -> None:
     assert lines[4:] == ["", OBSERVATIONS]
 
 
+def test_the_table_adds_a_line_for_the_merge_when_it_cost_anything() -> None:
+    reports = [
+        PersonaReport("low-vision", "Pixel 7", "finished", "x", 7, "yes", "", [], 5, 0.25, 9.0)
+    ]
+    lines = format_table(reports, 0.0712).splitlines()
+    assert re.split(r"\s{2,}", lines[2].strip()) == ["merge", "$0.07"]
+    assert re.split(r"\s{2,}", lines[3].strip()) == ["total", "0", "5", "$0.32"]
+    assert "merge" not in format_table(reports, 0.0)
+
+
 # ---------------------------------------------------------------- whole runs
 
 
@@ -538,7 +548,7 @@ async def test_footfall_test_exports_the_scripted_findings_and_their_screenshots
     summary = json.loads((out / "summary.json").read_text())
     # The checks come after the personas, labelled as observations like the rest, once
     # identical findings are merged: one console finding for the one device.
-    assert list(summary)[-2:] == ["checks", "cost_usd"]
+    assert list(summary)[-3:] == ["checks", "merge_cost_usd", "cost_usd"]
     (console,) = [c for c in summary["checks"] if c["title"] == CONSOLE_ERRORS]
     assert console["source"] == "scripted"
     assert console["screenshots"] == [f"{CHECKS_COPY}/low-vision/check-pixel-7-01.jpg"]
@@ -1095,6 +1105,28 @@ class OneGroup:
             "summary": "Everyone found the same thing.",
         }
         return MergeReply(json.dumps(answer), "fake", Usage(0, 0, 0, 0))
+
+
+class PricedGroup(OneGroup):
+    """`OneGroup`, on a model with a price: 10,000 tokens in and 1,000 out cost $0.06."""
+
+    async def complete(self, system: str, prompt: str, schema: dict[str, Any]) -> MergeReply:
+        reply = await super().complete(system, prompt, schema)
+        return MergeReply(reply.text, "claude-opus-5-5", Usage(10_000, 1_000, 0, 0))
+
+
+async def test_the_runs_cost_counts_the_merge(
+    tmp_path: Path, app_server: AppServer, connect: tuple[Connect, list[tuple[str, str]]]
+) -> None:
+    serve_two_pages(app_server, LOGS_AN_ERROR)
+    runner = FakeRunner(lambda copy: f"127.0.0.1:{app_server.port}")
+    row = await run_row(two_pages(tmp_path), runner, connect[0], tmp_path, merger=PricedGroup())
+    assert (row.state, row.merge_status) == ("finished", "merged"), row.reason
+    summary = json.loads((results_folder(tmp_path, row) / "summary.json").read_text())
+    assert (summary["merge_cost_usd"], summary["cost_usd"]) == (0.06, 0.06)
+    assert list(summary)[-3:] == ["checks", "merge_cost_usd", "cost_usd"]
+    results = await sync_to_async(results_of)(row.id)
+    assert (results["run"]["merge_cost_usd"], results["run"]["cost_usd"]) == (0.06, 0.06)
 
 
 async def test_a_full_run_records_checks_personas_and_the_merge(

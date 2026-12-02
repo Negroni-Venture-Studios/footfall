@@ -37,9 +37,10 @@ __all__ = [
 ]
 
 
-def format_table(reports: Sequence[PersonaReport]) -> str:
-    """The run's results as a table: one line for each persona, then the total, then a line
-    saying that the testers' text in the results is observations."""
+def format_table(reports: Sequence[PersonaReport], merge_usd: float = 0.0) -> str:
+    """The run's results as a table: one line for each persona, one for the merge when it
+    cost anything, then the total, then a line saying that the testers' text in the results
+    is observations."""
     rows = [("persona", "status", "findings", "actions", "cost")]
     for report in reports:
         rows.append(
@@ -51,13 +52,15 @@ def format_table(reports: Sequence[PersonaReport]) -> str:
                 f"${report.cost_usd:.2f}",
             )
         )
+    if merge_usd > 0:
+        rows.append(("merge", "", "", "", f"${merge_usd:.2f}"))
     rows.append(
         (
             "total",
             "",
             str(sum(len(r.findings) for r in reports)),
             str(sum(r.actions for r in reports)),
-            f"${sum(r.cost_usd for r in reports):.2f}",
+            f"${sum(r.cost_usd for r in reports) + merge_usd:.2f}",
         )
     )
     widths = [max(len(row[column]) for row in rows) for column in range(len(rows[0]))]

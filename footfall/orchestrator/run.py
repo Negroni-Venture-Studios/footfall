@@ -68,6 +68,7 @@ from footfall.browsers import (
 from footfall.checks import CHECKS_COPY
 from footfall.checks.scripted import PAGE_TIMEOUT, check_pages, merge_identical
 from footfall.manifest import Brief, Manifest, ManifestError, load_brief, load_manifest
+from footfall.merge import SPENDER as MERGE_SPENDER
 from footfall.merge import AnthropicMergeClient, FakeMergeClient, MergeClient, Merged, merge
 from footfall.orchestrator.records import (
     Group,
@@ -784,7 +785,8 @@ class _Run:
                 for r in reports
             ],
             "checks": [self.finding_json(finding) for finding in self.checks_found()],
-            "cost_usd": sum(r.cost_usd for r in reports),
+            "merge_cost_usd": self.spend.spent_by(MERGE_SPENDER),
+            "cost_usd": sum(r.cost_usd for r in reports) + self.spend.spent_by(MERGE_SPENDER),
         }
 
     def checks_found(self) -> list[Finding]:
