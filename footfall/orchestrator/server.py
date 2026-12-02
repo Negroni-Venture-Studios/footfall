@@ -628,9 +628,19 @@ async def _sweep_once(limits: Limits, results: Path) -> None:
 
 
 async def _sweep_hourly(limits: Limits, results: Path) -> None:
+    """Sweep once an hour, for as long as the service runs. A sweep that fails for any reason
+    is logged by its class and frames, never its message, and tried again next hour: it must
+    not stop the service and the runs under way."""
     while True:
         await asyncio.sleep(SWEEP_EVERY)
-        await _sweep_once(limits, results)
+        try:
+            await _sweep_once(limits, results)
+        except Exception as error:  # noqa: BLE001  # any kind, logged by class and frames
+            LOG.warning(
+                "the sweep failed (%s); the next one tries again\n%s",
+                type(error).__name__,
+                "".join(traceback.format_tb(error.__traceback__)),
+            )
 
 
 async def run_service(

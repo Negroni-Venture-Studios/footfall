@@ -817,6 +817,38 @@ async def test_the_service_sweeps_at_start_and_every_hour_and_a_failed_sweep_wai
     assert "secret-path-marker" not in caplog.text
 
 
+async def test_an_hourly_sweep_that_fails_for_any_reason_leaves_the_service_serving(
+    tmp_path: Path,
+    async_database: Path,
+    short: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    address = short / "o.sock"
+    calls: list[int] = []
+    message = "denied at /var/lib/secret-" + "path-marker"  # not whole in any source line
+
+    async def sweep(retention_days: int, results: Path, now: datetime) -> int:
+        calls.append(1)
+        if len(calls) == 2:
+            raise PermissionError(13, message)
+        return 0
+
+    monkeypatch.setattr(server, "sweep", sweep)
+    monkeypatch.setattr(server, "SWEEP_EVERY", 0.05)
+    with caplog.at_level(logging.WARNING):
+        async with service(tmp_path, address, database=async_database):
+
+            async def thrice() -> bool:
+                return len(calls) >= 3
+
+            await eventually(thrice)
+            assert await OrchestratorClient(address).runs() == []
+    assert "the sweep failed (PermissionError)" in caplog.text
+    assert "sweep" in caplog.text and "_sweep_hourly" in caplog.text  # the frames
+    assert "secret-path-marker" not in caplog.text
+
+
 async def test_the_service_stops_cleanly(tmp_path: Path, async_database: Path, short: Path) -> None:
     execute = FakeExecute()
 
