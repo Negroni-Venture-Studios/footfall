@@ -459,6 +459,28 @@ async def test_touch_targets_are_measured_in_css_pixels_on_a_zoomed_out_page(
     assert screen.warnings == ["1 touch target is under 44x44 CSS pixels: [2] 30x30"]
 
 
+async def test_a_control_a_hair_under_44_css_pixels_warns_at_zoom_1(make_page: MakePage) -> None:
+    # At zoom 1 the check compares the size the page gives with no rounding at all.
+    page = await make_page("<body></body>")
+    evaluate = snapshot_of(good(w=43.9996, h=60))
+    screen = await capture(page, evaluate=evaluate)
+    assert screen.warnings == ["1 touch target is under 44x44 CSS pixels: [1] 43x60"]
+
+
+async def test_a_control_44_css_pixels_wide_is_enough_where_the_zoom_divides_it_short(
+    make_page: MakePage,
+) -> None:
+    # At 0.43 a control 44 CSS pixels wide is 18.92 on the screen. Divided by the zoom that
+    # comes back as 43.99999999999999. Rounding to a thousandth keeps it at 44.
+    assert 44 * 0.43 / 0.43 < 44
+    page = await make_page("<body></body>")
+    enough = good(name="Enough", w=44 * 0.43, h=44 * 0.43)
+    small = good(name="Small", x=100, w=30 * 0.43, h=30 * 0.43)
+    screen = await capture(page, evaluate=snapshot_of(enough, small, scale=0.43))
+    assert names(screen) == ["Enough", "Small"]
+    assert screen.warnings == ["1 touch target is under 44x44 CSS pixels: [2] 30x30"]
+
+
 async def test_cap_and_omitted_count_follow_the_pages_total(make_page: MakePage) -> None:
     page = await make_page("<body></body>")
     entries = [good(name=f"n{i}") for i in range(200)]
