@@ -139,7 +139,9 @@ async def loopback_browser(
         if engine == "webkit":
             proxy: ProxySettings = {
                 "server": f"http://127.0.0.1:{other_server.port}",
-                "bypass": "127.0.0.1,localhost,[::1]",
+                # WebKit on macOS reads [::1]. On Linux Playwright passes each entry to WebKit
+                # as an ignored host, which writes the address without brackets.
+                "bypass": "127.0.0.1,localhost,[::1],::1",
             }
             browser = await playwright.webkit.launch(proxy=proxy)
         else:
