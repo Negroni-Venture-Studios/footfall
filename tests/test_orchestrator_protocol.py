@@ -633,6 +633,27 @@ async def test_the_socket_is_the_orchestrators_alone(workspaces: Path) -> None:
         assert not path.exists()
 
 
+@pytest.mark.usefixtures("no_umask")
+def test_the_socket_folder_is_made_private_from_the_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    made: list[int] = []
+    real = os.mkdir
+
+    def mkdir(path: Any, mode: int = 0o777, **options: Any) -> None:
+        if Path(path).name == "orchestrator":
+            made.append(mode)
+        real(path, mode, **options)
+
+    monkeypatch.setattr(os, "mkdir", mkdir)
+    with tempfile.TemporaryDirectory(prefix="ff") as directory:
+        folder = Path(directory) / "orchestrator"
+        sock = server._bind(folder / "o.sock")
+        sock.close()
+        assert stat.S_IMODE(folder.lstat().st_mode) == 0o700
+    assert made == [0o700]  # never wider, even for a moment
+
+
 async def test_serve_replaces_a_stale_socket_but_not_a_file(workspaces: Path) -> None:
     orchestrator = server.Orchestrator(LIMITS, workspaces=workspaces, execute=FakeExecute())
     with tempfile.TemporaryDirectory(prefix="ff") as directory:

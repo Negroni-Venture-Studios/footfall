@@ -549,12 +549,8 @@ async def _handle(
 def _bind(path: Path) -> socket.socket:
     """Bind a Unix socket at `path` with mode 0600, replacing a stale socket but nothing else,
     in a folder of mode 0700 when the folder has to be made."""
-    try:
-        path.parent.mkdir()
-    except FileExistsError:
-        pass
-    else:
-        path.parent.chmod(_FOLDER_MODE)
+    with contextlib.suppress(FileExistsError):
+        path.parent.mkdir(mode=_FOLDER_MODE)  # private from the moment it exists
     with contextlib.suppress(FileNotFoundError):
         if not stat.S_ISSOCK(path.lstat().st_mode):
             raise FileExistsError(f"{path} exists and is not a socket")
