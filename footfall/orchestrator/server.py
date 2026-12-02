@@ -35,6 +35,7 @@ import shutil
 import socket
 import stat
 import traceback
+from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
@@ -259,12 +260,12 @@ class Orchestrator:
         """Check what a request names, reading the shipped personas, the model's script when
         it is fake, and the manifest and the brief in the run's workspace."""
         ids: list[str] = fields["personas"]
-        twice = sorted({persona for persona in ids if ids.count(persona) > 1})
-        if twice:
-            raise Refused(f"{twice[0]} is named twice in personas")
         most = self._limits.personas_per_run
         if len(ids) > most:
             raise Refused(f"a run may have at most {most} personas, not {len(ids)}")
+        twice = sorted(persona for persona, count in Counter(ids).items() if count > 1)
+        if twice:
+            raise Refused(f"{twice[0]} is named twice in personas")
         model: str = fields["model"]
         script = model.removeprefix("fake:")
         if model.startswith("fake:") and script and not _is_absolute_path(script):

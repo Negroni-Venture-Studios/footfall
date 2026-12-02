@@ -266,6 +266,27 @@ async def test_start_refuses_more_personas_than_a_run_may_have(
         assert not await Run.objects.aexists()
 
 
+async def test_the_limit_is_checked_before_the_duplicates_are_looked_for(
+    workspaces: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A request of 64 KiB holds thousands of ids; none is compared with another once there
+    # are more than a run may have.
+    limits = Limits(2, 12, 20, 50.0, 14)
+    async with serving(workspaces, FakeExecute(), limits=limits, serve_queue=False) as live:
+        run = run_id(11)
+        workspace_for(workspaces, run, tmp_path)
+        same = ["skims"] * 3
+        with pytest.raises(OrchestratorRefused, match="at most 2 personas, not 3"):
+            await live.client.start(**start_fields(run, personas=same))
+        # Within the limit, a repeat is still named.
+        with pytest.raises(OrchestratorRefused, match="skims is named twice"):
+            await live.client.start(**start_fields(run, personas=["skims", "skims"]))
+        # The check is linear, not quadratic, in the list's length.
+        many = [f"p{n}" for n in range(5_000)]
+        reply = await request(live.socket, "start", **start_fields(run, personas=many))
+        assert reply["error"] == "a run may have at most 2 personas, not 5000"
+
+
 async def test_start_refuses_a_run_id_whose_workspace_is_missing(live: Live) -> None:
     run = run_id(8)
     with pytest.raises(OrchestratorRefused, match=f"the workspace for {run}"):
