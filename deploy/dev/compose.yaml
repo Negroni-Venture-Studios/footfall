@@ -117,6 +117,11 @@ services:
     # that `docker compose exec orchestrator footfall ...` runs ask it.
     command: ["orchestrator"]
     restart: unless-stopped
+    # Docker gives the orchestrator a minute to stop before it kills it. The
+    # runs under way close their browsers and the runner removes their
+    # containers in that time. Each of those runs fails with the reason "the
+    # orchestrator stopped".
+    stop_grace_period: 1m
     environment:
       # The Anthropic key reaches this container and no other.
       - ANTHROPIC_API_KEY

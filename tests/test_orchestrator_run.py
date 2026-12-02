@@ -51,7 +51,9 @@ from footfall.orchestrator.export import format_table
 from footfall.orchestrator.records import results_of
 from footfall.orchestrator.run import (
     CANCELLED,
+    FAILED_FIRST,
     RUNC_WARNING,
+    STOPPED,
     execute,
     new_run_id,
     wait_ready,
@@ -1342,10 +1344,17 @@ async def test_cancelling_a_run_closes_a_real_personas_browser_context(
     assert runner.ops()[-1] == "stop"
 
 
-async def test_a_run_cancelled_from_outside_is_stopped_and_recorded(
-    tmp_path: Path, app_server: AppServer, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The orchestrator stopping, or Ctrl-C in footfall test, cancels `execute` itself."""
+async def cancelled_from_outside(
+    tmp_path: Path,
+    app_server: AppServer,
+    monkeypatch: pytest.MonkeyPatch,
+    runner: FakeRunner,
+    *,
+    asked: bool,
+) -> Run:
+    """Cancel `execute` itself while its persona loops, as the orchestrator does to the runs
+    under way when it stops, with its event set first when `asked`, as a cancel that arrives
+    at the same moment sets it. Returns the run's row once `execute` has raised."""
     serve_two_pages(app_server)
     looping = asyncio.Event()
 
@@ -1355,14 +1364,14 @@ async def test_a_run_cancelled_from_outside_is_stopped_and_recorded(
 
     connect_browser = without_a_browser(monkeypatch)
     monkeypatch.setattr(run, "run_persona", loops)
-    runner = FakeRunner(lambda copy: f"127.0.0.1:{app_server.port}")
     row = await make_run(two_pages(tmp_path), tmp_path)
+    cancelled = asyncio.Event()
     task = asyncio.create_task(
         execute(
             row.id,
             runner=runner,
             day=DaySpend(100.0, 0.0),
-            cancelled=asyncio.Event(),
+            cancelled=cancelled,
             connect=connect_browser,
             results=tmp_path / "results",
             workspaces=tmp_path / "workspaces",
@@ -1370,14 +1379,38 @@ async def test_a_run_cancelled_from_outside_is_stopped_and_recorded(
     )
     async with asyncio.timeout(15):
         await looping.wait()
+        if asked:
+            cancelled.set()
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-    row = await Run.objects.aget(id=row.id)
+    return await Run.objects.aget(id=row.id)
+
+
+async def test_a_run_under_way_when_the_orchestrator_stops_fails(
+    tmp_path: Path, app_server: AppServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A clean stop, such as docker compose restart, records what a kill and the restart
+    after it would: a failed run, not one somebody cancelled."""
+    runner = FakeRunner(lambda copy: f"127.0.0.1:{app_server.port}")
+    row = await cancelled_from_outside(tmp_path, app_server, monkeypatch, runner, asked=False)
+    assert (row.state, row.reason) == ("failed", STOPPED)
+    assert row.finished_at is not None
+    persona = (await personas_of(row))["low-vision"]
+    assert (persona.status, persona.reason) == ("failed", FAILED_FIRST)
+    assert runner.ops().count("stop") == 1
+    assert runner.ops()[-1] == "stop"
+    assert list((tmp_path / "workspaces").iterdir()) == []
+
+
+async def test_a_run_asked_to_stop_as_the_orchestrator_stops_is_cancelled(
+    tmp_path: Path, app_server: AppServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = FakeRunner(lambda copy: f"127.0.0.1:{app_server.port}")
+    row = await cancelled_from_outside(tmp_path, app_server, monkeypatch, runner, asked=True)
     assert (row.state, row.reason) == ("cancelled", CANCELLED)
     persona = (await personas_of(row))["low-vision"]
     assert (persona.status, persona.reason) == ("failed", CANCELLED)
-    assert runner.ops().count("stop") == 1
     assert runner.ops()[-1] == "stop"
     assert list((tmp_path / "workspaces").iterdir()) == []
 

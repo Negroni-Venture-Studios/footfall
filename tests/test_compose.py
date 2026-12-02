@@ -154,6 +154,12 @@ def test_the_orchestrator_serves_its_socket_and_only_it_holds_the_key() -> None:
     assert "user:" not in block
 
 
+def test_the_orchestrator_has_a_minute_to_stop_the_runs_under_way() -> None:
+    """By default Docker kills a service 10 seconds after it asks it to stop. A run under way
+    closes its browser contexts and has the runner remove its containers first."""
+    assert "    stop_grace_period: 1m" in BLOCKS["orchestrator"]
+
+
 def test_the_header_gives_the_run_commands() -> None:
     header = COMPOSE.split("\nname:", 1)[0]
     assert "docker compose exec orchestrator footfall run /repo/demo-app --wait" in header

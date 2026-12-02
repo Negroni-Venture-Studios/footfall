@@ -113,6 +113,7 @@ __all__ = [
     "PROXY_PORT",
     "RESULTS",
     "RUNC_WARNING",
+    "STOPPED",
     "DatabaseOpenError",
     "NotReadyError",
     "Runner",
@@ -147,6 +148,8 @@ APP_OUTPUT: Final = "The app's last output:"
 CANCELLED: Final = "the run was cancelled"
 # The reason of a persona that had not ended when its run failed.
 FAILED_FIRST: Final = "the run failed before this persona ended"
+# The reason of a run that was under way when the orchestrator was stopped.
+STOPPED: Final = "the orchestrator stopped"
 
 type ConnectBrowser = Callable[[str, str], Awaitable[Browser]]
 
@@ -946,9 +949,10 @@ async def execute(
     default it connects to the run's browser container. The merge uses `merger`, or a client
     for the run's own model. Screenshots, each persona's report and trace, and the summary go
     in `results / run_id`. `budget` is each persona's, and `proxy_container` is the egress
-    proxy's name on the run's network. Raises when it is cancelled itself, once the run is
-    stopped and recorded as cancelled, or when a KeyboardInterrupt or SystemExit stops it, once
-    it is stopped and recorded as failed, and when the run's row cannot be read or saved.
+    proxy's name on the run's network. Raises when it is cancelled itself, as the orchestrator
+    does when it is stopped, once the run is stopped and recorded as failed, or as cancelled
+    when `cancelled` was set. Raises when a KeyboardInterrupt or SystemExit stops it, once it
+    is stopped and recorded as failed, and when the run's row cannot be read or saved.
     """
     row = await Run.objects.aget(id=run_id)
     workspace = workspaces / run_id
@@ -981,8 +985,14 @@ async def execute(
             )
             state, reason = await run.go(cancelled)
     except asyncio.CancelledError as error:
+        # The orchestrator cancels `execute` itself only when it is stopped. The run then
+        # fails. A run fails too when the orchestrator is killed and restarts. A run someone
+        # had asked to cancel is cancelled.
         interrupted = error
-        state, reason = Run.State.CANCELLED, CANCELLED
+        if cancelled.is_set():
+            state, reason = Run.State.CANCELLED, CANCELLED
+        else:
+            state, reason = Run.State.FAILED, STOPPED
     except Exception as error:  # noqa: BLE001  # the run's failure, recorded below
         log_failure(run_id, error)
         state, reason = Run.State.FAILED, _reason(error, run.password if run else None)
