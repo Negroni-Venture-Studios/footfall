@@ -16,6 +16,7 @@ import asyncio
 import contextlib
 import functools
 import json
+import logging
 import shutil
 import sys
 from collections.abc import Callable, Mapping, Sequence
@@ -64,6 +65,8 @@ __all__ = [
     "table_of",
     "wait_for",
 ]
+
+LOG = logging.getLogger(__name__)
 
 # A run's results are its largest reply: every finding of up to 32 personas, each field cut to
 # its cap, which JSON's escapes can make several times longer.
@@ -328,18 +331,29 @@ async def _remove(workspace: Path) -> None:
     await asyncio.to_thread(shutil.rmtree, workspace, ignore_errors=True)
 
 
+async def _to_the_end(work: asyncio.Future[Any]) -> None:
+    """Wait until `work` is done, however often this task is interrupted meanwhile: what it
+    does cannot be stopped, so a second interrupt must not leave it running unwatched."""
+    while not work.done():
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.wait({work})
+
+
 async def _copy(prepared: _Prepared, workspace: Path, out: Path | None) -> None:
     """Copy the folder into the workspace. Interrupted, the copy is let finish, since its
     thread cannot be stopped and would go on writing after the workspace was deleted, and then
-    the workspace is deleted."""
+    the workspace is deleted, even if the copy failed or the interrupt came again."""
     copying = asyncio.ensure_future(
         copy_folder(prepared.folder, workspace, prepared.listing, out=out)
     )
     try:
         await asyncio.shield(copying)
     except asyncio.CancelledError:
-        await asyncio.wait({copying})  # to its end, however it ends
-        await _remove(workspace)
+        await _to_the_end(copying)
+        if not copying.cancelled() and (failure := copying.exception()) is not None:
+            # Retrieved, so that it is not logged later; its message can quote a path.
+            LOG.warning("the copy failed as it was interrupted (%s)", type(failure).__name__)
+        await _to_the_end(asyncio.ensure_future(_remove(workspace)))
         raise
 
 

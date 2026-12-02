@@ -3,6 +3,7 @@
 
 import asyncio
 import contextlib
+import gc
 import json
 import logging
 import os
@@ -1074,6 +1075,71 @@ async def test_an_interrupted_copy_is_finished_before_the_workspace_is_deleted(
     with pytest.raises(asyncio.CancelledError):
         await task
     assert client.started == [] and client.cancelled == []  # the orchestrator was never asked
+    assert list(workspaces.iterdir()) == []
+
+
+async def test_a_copy_that_fails_as_it_is_interrupted_leaves_nothing_and_no_warning(
+    tmp_path: Path,
+    workspaces: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    inside = threading.Event()
+    release = threading.Event()
+
+    def failing_copy(folder: Path, workspace: Path, *rest: Any) -> None:
+        workspace.mkdir(parents=True)
+        (workspace / "early").write_text("part of a copy")
+        inside.set()
+        assert release.wait(10)
+        raise OSError("disk full at /var/lib/secret-" + "path-marker")
+
+    unretrieved: list[dict[str, Any]] = []
+    asyncio.get_running_loop().set_exception_handler(
+        lambda loop, context: unretrieved.append(context)
+    )
+    monkeypatch.setattr(workspace_module, "_copy_folder", failing_copy)
+    client = Answers(OrchestratorError("never sent"), None)
+    task = asyncio.ensure_future(submit(client, tmp_path, workspaces))
+    while not inside.is_set():
+        await asyncio.sleep(0.01)
+    task.cancel()
+    release.set()
+    with caplog.at_level(logging.WARNING), pytest.raises(asyncio.CancelledError):
+        await task
+    assert list(workspaces.iterdir()) == []
+    assert "the copy failed as it was interrupted (OSError)" in caplog.text
+    assert "secret-path-marker" not in caplog.text
+    del task
+    gc.collect()
+    assert unretrieved == []  # no "Task exception was never retrieved"
+
+
+async def test_a_second_interrupt_while_the_copy_ends_still_removes_the_workspace(
+    tmp_path: Path, workspaces: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    inside = threading.Event()
+    release = threading.Event()
+
+    def slow_copy(folder: Path, workspace: Path, *rest: Any) -> None:
+        workspace.mkdir(parents=True)
+        inside.set()
+        assert release.wait(10)
+        (workspace / "late").write_text("written after both interrupts")
+
+    monkeypatch.setattr(workspace_module, "_copy_folder", slow_copy)
+    client = Answers(OrchestratorError("never sent"), None)
+    task = asyncio.ensure_future(submit(client, tmp_path, workspaces))
+    while not inside.is_set():
+        await asyncio.sleep(0.01)
+    task.cancel()
+    await asyncio.sleep(0.05)
+    task.cancel()  # again, while the copy is being waited for
+    await asyncio.sleep(0.05)
+    assert not task.done()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
     assert list(workspaces.iterdir()) == []
 
 
