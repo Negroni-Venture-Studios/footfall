@@ -120,6 +120,34 @@ async def test_a_page_with_a_strict_policy_has_only_its_own_console_error(
     assert finding.screenshots == ("check-pixel-test-01",)
 
 
+@BOTH_ENGINES
+async def test_what_a_page_does_a_moment_after_it_loads_is_still_found(
+    check: Check, app_server: AppServer
+) -> None:
+    """The page asks for its tasks once it has loaded, and the app answers a fifth of a
+    second later with an error, which the page then logs."""
+    app_server.reply(
+        "/later",
+        "<!doctype html><title>Later</title><h1>Later</h1><script src='/later.js'></script>",
+        headers=STRICT,
+    )
+    app_server.reply(
+        "/later.js",
+        "addEventListener('load', () => fetch('/later-tasks')"
+        ".then((reply) => console.error('the tasks failed to load: ' + reply.status)))",
+        headers={"Content-Type": "text/javascript; charset=utf-8"},
+    )
+    app_server.reply("/later-tasks", "busy", status=503, delay=0.2)
+    findings = await check("/later")
+    assert [(finding.title, finding.actual) for finding in findings] == [
+        (
+            "The page logged errors to the console",
+            "1 console error:\n- the tasks failed to load: 503",
+        ),
+        ("Requests from the page failed", "1 failed request:\n- 503 GET /later-tasks"),
+    ]
+
+
 async def test_an_uncaught_error_is_a_console_error(check: Check, app_server: AppServer) -> None:
     app_server.page(
         "/settings",
