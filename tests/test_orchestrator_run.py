@@ -431,6 +431,14 @@ def test_the_table_adds_a_line_for_the_merge_when_it_cost_anything() -> None:
     assert "merge" not in format_table(reports, 0.0)
 
 
+def test_the_line_on_the_scripted_checks_comes_before_the_observations_note() -> None:
+    reports = [
+        PersonaReport("low-vision", "Pixel 7", "finished", "x", 7, "yes", "", [], 5, 0.25, 9.0)
+    ]
+    lines = format_table(reports, checks="The scripted checks found 4 problems.").splitlines()
+    assert lines[-4:] == ["", "The scripted checks found 4 problems.", "", OBSERVATIONS]
+
+
 # ---------------------------------------------------------------- whole runs
 
 

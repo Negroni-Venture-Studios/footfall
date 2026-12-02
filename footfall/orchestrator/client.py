@@ -461,10 +461,12 @@ def failure_of(reason: str) -> LocalRunError:
     return LocalRunError(message, tail)
 
 
-def table_of(results: Mapping[str, Any]) -> tuple[str, list[PersonaReport]]:
-    """Phase 1's table of a run's results, with the merge's cost, and the reports it was made
-    from. Raises OrchestratorError when the results are not shaped as `results_of` makes
-    them."""
+def table_of(
+    results: Mapping[str, Any], checks: str | None = None
+) -> tuple[str, list[PersonaReport]]:
+    """Phase 1's table of a run's results, with the merge's cost and the line `checks` when
+    there is one, and the reports it was made from. Raises OrchestratorError when the results
+    are not shaped as `results_of` makes them."""
     try:
         reports = reports_from(results)
     except (KeyError, TypeError, ValueError, AttributeError) as error:
@@ -472,7 +474,7 @@ def table_of(results: Mapping[str, Any]) -> tuple[str, list[PersonaReport]]:
     merge_usd = _number(_run_of(results), "merge_cost_usd")
     if not math.isfinite(merge_usd) or merge_usd < 0:
         raise OrchestratorError(_GARBLED)
-    return format_table(reports, merge_usd), reports
+    return format_table(reports, merge_usd, checks), reports
 
 
 def checks_line(results: Mapping[str, Any], run_id: str) -> str:
@@ -482,22 +484,47 @@ def checks_line(results: Mapping[str, Any], run_id: str) -> str:
     count = sum(1 for finding in findings if finding.get("source") == "scripted")
     if not count:
         return "The scripted checks found no problems."
-    problems = "problem" if count == 1 else "problems"
+    problems, them = ("problem", "it") if count == 1 else ("problems", "them")
     return (
         f"The scripted checks found {count} {problems}. footfall results {run_id} --json lists "
-        "them."
+        f"{them}."
     )
 
 
 def results_table(results: Mapping[str, Any], run_id: str) -> tuple[str, list[PersonaReport]]:
-    """What `footfall run --wait` and `footfall results` print of the run `run_id`: the
-    table, then the line on the scripted checks, or that line alone for a quick run, which
-    has no personas. Returns it with the reports the table was made from."""
+    """What `footfall run --wait` and `footfall results` print of the finished run `run_id`:
+    the table with the line on the scripted checks before its note, or that line alone for a
+    quick run, which has no personas. Returns it with the reports the table was made from.
+
+    Raises LocalRunError for a run that has not finished, which says how the run stands in
+    place of a line that would say the checks found no problems."""
+    unfinished = _unfinished(results, run_id)
+    if unfinished is not None:
+        raise unfinished
     line = checks_line(results, run_id)
     if _run_of(results).get("mode") == Run.Mode.QUICK:
         return line, []
-    table, reports = table_of(results)
-    return f"{table}\n\n{line}", reports
+    return table_of(results, line)
+
+
+def _unfinished(results: Mapping[str, Any], run_id: str) -> LocalRunError | None:
+    """Why the run `run_id` has no results to show yet, or for good, or None once it has
+    finished. A failed run's reason keeps the app's last output apart, as `failure_of` does."""
+    run = _run_of(results)
+    state = _text(run, "state")
+    if state == Run.State.FINISHED:
+        return None
+    if state not in OVER:
+        return LocalRunError(
+            f"run {run_id} is still {state}; its results are ready once it has finished"
+        )
+    count = len(_list(results.get("findings")))
+    findings = "finding" if count == 1 else "findings"
+    listed = f"; footfall results {run_id} --json lists its {count} {findings}" if count else ""
+    if state == Run.State.CANCELLED:
+        return LocalRunError(f"run {run_id} was cancelled{listed}")
+    failure = failure_of(_text(run, "reason"))
+    return LocalRunError(f"run {run_id} failed: {failure}{listed}", failure.log_tail)
 
 
 def _run_of(results: Mapping[str, Any]) -> dict[str, Any]:

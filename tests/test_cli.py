@@ -1042,7 +1042,8 @@ def test_run_prints_the_id_and_the_place_and_wait_prints_the_results(
         lines = printed.out.splitlines()
         assert re.split(r"\s{2,}", lines[2]) == ["low-vision", "finished", "1", "3", "$0.25"]
         assert re.split(r"\s{2,}", lines[3]) == ["skims", "finished", "0", "3", "$0.25"]
-        assert lines[-3:] == [OBSERVATIONS, "", "The scripted checks found no problems."]
+        # The observations note labels the testers' text, so it stays the last line.
+        assert lines[-3:] == ["The scripted checks found no problems.", "", OBSERVATIONS]
         assert f"footfall run: run {run} is finished" in printed.err
         assert a_row(served, run).state == "finished"
         # Without --wait it says where the run is and goes.
@@ -1091,8 +1092,8 @@ def test_results_prints_the_table_without_a_flag(
         assert capsys.readouterr().out == "\n".join(printed.splitlines()[1:]) + "\n"
 
 
-async def checks_find_two(run: str) -> None:
-    for n in range(2):
+async def checks_find(run: str, count: int) -> None:
+    for n in range(count):
         await FindingRow.objects.acreate(
             run_id=run,
             source="scripted",
@@ -1104,21 +1105,112 @@ async def checks_find_two(run: str) -> None:
         )
 
 
+async def checks_find_two(run: str) -> None:
+    await checks_find(run, 2)
+
+
 @pytest.mark.usefixtures("database")
+@pytest.mark.parametrize(
+    ("count", "said"),
+    [
+        (1, "1 problem. footfall results {run} --json lists it."),
+        (2, "2 problems. footfall results {run} --json lists them."),
+    ],
+)
 def test_a_quick_run_waited_for_says_what_the_checks_found_in_place_of_a_table(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    count: int,
+    said: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    execute = FakeExecute(write=checks_find_two)
+    async def write(run: str) -> None:
+        await checks_find(run, count)
+
+    execute = FakeExecute(write=write)
     execute.release.set()
     with orchestrator_for(tmp_path, monkeypatch, execute):
         argv = ["run", str(two_pages(tmp_path)), "--quick", "--all-files", "--wait"]
         assert main(argv) == 0
         printed = capsys.readouterr().out
         run = queued_line(printed)
-        checks = f"The scripted checks found 2 problems. footfall results {run} --json lists them."
+        checks = "The scripted checks found " + said.format(run=run)
         assert printed.splitlines()[1:] == [checks]
         assert main(["results", run]) == 0
         assert capsys.readouterr().out == f"{checks}\n"
+
+
+@pytest.mark.usefixtures("database")
+@pytest.mark.parametrize(
+    ("state", "mode", "reason", "found", "said"),
+    [
+        ("queued", "quick", "", 0, "is still queued; its results are ready once it has finished"),
+        (
+            "checking",
+            "quick",
+            "",
+            0,
+            "is still checking; its results are ready once it has finished",
+        ),
+        ("running", "full", "", 1, "is still running; its results are ready once it has finished"),
+        (
+            "failed",
+            "quick",
+            "the app's install step exited with 3",
+            0,
+            "failed: the app's install step exited with 3",
+        ),
+        (
+            "failed",
+            "full",
+            "the day's spend ceiling of $50 was reached",
+            2,
+            "failed: the day's spend ceiling of $50 was reached; footfall results {run} --json "
+            "lists its 2 findings",
+        ),
+        (
+            "cancelled",
+            "quick",
+            "the run was cancelled",
+            1,
+            "was cancelled; footfall results {run} --json lists its 1 finding",
+        ),
+        ("cancelled", "full", "the run was cancelled", 0, "was cancelled"),
+    ],
+)
+def test_results_says_how_a_run_that_has_not_finished_stands(
+    state: str,
+    mode: str,
+    reason: str,
+    found: int,
+    said: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Such a run has no line on the scripted checks, which would say they found no problems,
+    and the command exits with 1 because it has no results to show."""
+    with orchestrator_for(tmp_path, monkeypatch, FakeExecute()) as served:
+
+        async def made() -> str:
+            row = await Run.objects.acreate(
+                state=state,
+                mode=mode,
+                app_name="a",
+                source=str(tmp_path),
+                brief="default",
+                model=FINISHES,
+                cost_ceiling_usd=Decimal(1),
+                reason=reason,
+            )
+            await checks_find(row.id, found)
+            return row.id
+
+        run = served.call(made)
+        assert main(["results", run]) == 1
+    printed = capsys.readouterr()
+    assert printed.out == ""
+    assert printed.err.splitlines() == [f"footfall results: run {run} {said.format(run=run)}"]
 
 
 async def merge_costs(run: str) -> None:

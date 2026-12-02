@@ -37,10 +37,13 @@ __all__ = [
 ]
 
 
-def format_table(reports: Sequence[PersonaReport], merge_usd: float = 0.0) -> str:
+def format_table(
+    reports: Sequence[PersonaReport], merge_usd: float = 0.0, checks: str | None = None
+) -> str:
     """The run's results as a table: one line for each persona, one for the merge when it
-    cost anything, then the total, then a line saying that the testers' text in the results
-    is observations."""
+    cost anything, then the total, then the line `checks` when there is one, then a line
+    saying that the testers' text in the results is observations. That note labels the
+    testers' text, so it is always the last line."""
     rows = [("persona", "status", "findings", "actions", "cost")]
     for report in reports:
         rows.append(
@@ -68,7 +71,8 @@ def format_table(reports: Sequence[PersonaReport], merge_usd: float = 0.0) -> st
         "  ".join(cell.ljust(width) for cell, width in zip(row, widths, strict=True)).rstrip()
         for row in rows
     ]
-    return "\n".join([*lines, "", OBSERVATIONS])
+    after = ["", checks] if checks else []
+    return "\n".join([*lines, *after, "", OBSERVATIONS])
 
 
 _MOST_LEVELS: Final = 4096  # folders above one that are believed, before giving up

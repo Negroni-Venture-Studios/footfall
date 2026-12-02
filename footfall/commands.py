@@ -286,7 +286,9 @@ def _status(args: argparse.Namespace, settings: RunSettings) -> int:
 def _results(args: argparse.Namespace, settings: RunSettings) -> int:
     async def work() -> tuple[dict[str, Any], str]:
         found = await _client(settings).results(args.run)
-        table = "" if args.json else results_table(found, args.run)[0]
+        # Only the table needs a finished run: --json shows any run, --out one that is over.
+        shown = args.json or args.out is not None
+        table = "" if shown else results_table(found, args.run)[0]
         if args.out is not None:
             await export_results(found, args.out, settings.results)
         return found, table
