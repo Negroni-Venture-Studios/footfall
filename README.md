@@ -40,7 +40,7 @@ Build the images as [images/README.md](images/README.md) describes. Then start t
 
 [docs/manifest.md](docs/manifest.md) says how to write the manifest and briefs for your own app. [docs/personas.md](docs/personas.md) describes the twelve personas.
 
-Twelve testers ran against Tiny Tasks twice on a droplet in phase 1. Their results are in [docs/phase-1-run.md](docs/phase-1-run.md).
+Twelve testers ran against Tiny Tasks twice on a droplet in phase 1. Their results are in [docs/phase-1-run.md](docs/phase-1-run.md). Phase 2's run added the scripted checks and a merged report. Its results are in [docs/phase-2-run.md](docs/phase-2-run.md).
 
 Docker Desktop on a Mac has no gVisor. To develop on a Mac set `FOOTFALL_RUNTIME=runc`. Footfall then runs the containers under test without gVisor and warns you. Never set it on a server.
 
