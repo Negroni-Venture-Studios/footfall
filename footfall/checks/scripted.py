@@ -55,6 +55,7 @@ _BROWSER_LOG: Final = "Failed to load resource"  # Chromium's console line for a
 
 def _finding(
     page: str,
+    persona: str,
     device: Device,
     shot: str | None,
     title: str,
@@ -62,11 +63,13 @@ def _finding(
     expected: str,
     actual: str,
 ) -> Finding:
+    # Personas share devices, so the step names the persona whose settings found it.
+    step = f"Open {page} on {device.name} as {persona}"
     return Finding(
         title=title,
         severity=severity,
         page=clean_text(page, PAGE_CAP, single_line=True),
-        steps=(clean_text(f"Open {page} on {device.name}", CAPS["step"], single_line=True),),
+        steps=(clean_text(step, CAPS["step"], single_line=True),),
         expected=expected,
         actual=clean_text(actual, CAPS["actual"]),
         screenshots=(shot,) if shot else (),
@@ -270,12 +273,14 @@ async def _check_page(
     origin: str,
     path: str,
     number: int,
+    persona: str,
     device: Device,
     touch: bool,
     screenshots: Folder,
 ) -> list[Finding]:
     def blocker(why: str) -> list[Finding]:
-        return [_finding(path, device, None, _LOAD_FAILED, "blocker", _EXPECTED_LOAD, why)]
+        expected = _EXPECTED_LOAD
+        return [_finding(path, persona, device, None, _LOAD_FAILED, "blocker", expected, why)]
 
     try:
         url = validate_path(path, origin)
@@ -293,7 +298,7 @@ async def _check_page(
         watch.stop()
 
     def found(title: str, severity: Severity, expected: str, actual: str) -> Finding:
-        return _finding(path, device, shot, title, severity, expected, actual)
+        return _finding(path, persona, device, shot, title, severity, expected, actual)
 
     findings: list[Finding] = []
     if watch.console:
@@ -367,11 +372,13 @@ async def check_pages(
     *,
     origin: str,
     pages: Sequence[str],
+    persona: str,
     device: Device,
     touch: bool,
     screenshots: Folder,
 ) -> list[Finding]:
-    """Check each of `pages`, paths on the app at `origin`, on `device`, in order.
+    """Check each of `pages`, paths on the app at `origin`, on the device of the persona
+    whose id is `persona`, `device`, in order. Each finding's step names both.
 
     `context` is the device's, with the guard installed. The paths share its first page,
     because the guard closes any other, and the context closes it. `screenshots` is a folder
@@ -391,6 +398,7 @@ async def check_pages(
             origin=origin,
             path=path,
             number=number,
+            persona=persona,
             device=device,
             touch=touch,
             screenshots=screenshots,

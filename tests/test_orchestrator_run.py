@@ -1306,6 +1306,7 @@ async def test_personas_on_one_device_share_a_finding_but_not_a_screenshot(
     (finding,) = [f for f in await findings_of(row) if f.title == CONSOLE_ERRORS]
     assert finding.device == "Pixel 7"
     assert finding.screenshots == [f"{CHECKS_COPY}/low-vision/check-pixel-7-01.jpg"]
+    assert finding.steps == ["Open / on Pixel 7 as low-vision"]  # whose screenshot it has
     for persona in SAME_DEVICE:
         shot = results_folder(tmp_path, row) / CHECKS_COPY / persona / "check-pixel-7-01.jpg"
         assert shot.is_file()
@@ -2475,7 +2476,7 @@ async def test_a_sign_in_that_fails_in_the_checks_is_a_finding_not_a_failed_run(
     devices = load_devices()
     device = devices[load_personas(devices)[CHROMIUM_PERSONAS[0]].device].name
     assert finding.device == device
-    assert finding.steps == [f"Sign in on {device}"]
+    assert finding.steps == [f"Sign in on {device} as {CHROMIUM_PERSONAS[0]}"]
     assert finding.expected == "The run's account signs in"
     assert finding.actual == SIGN_IN_FAILED
     assert finding.screenshots == []

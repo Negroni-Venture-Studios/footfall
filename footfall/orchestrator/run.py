@@ -507,11 +507,12 @@ class _Run:
                         # A broken sign-in form is what a persona should report, so it is a
                         # finding here, the rest of these checks are skipped, and the run
                         # goes on. The persona meets the same failure itself.
-                        return [self.sign_in_failed(device, error)]
+                        return [self.sign_in_failed(persona, device, error)]
                 return await check_pages(
                     context,
                     origin=origin,
                     pages=self.manifest.test.pages,
+                    persona=persona.id,
                     device=device,
                     touch=self.touch(device),
                     screenshots=shots,
@@ -556,16 +557,18 @@ class _Run:
             raise
         return context, guard
 
-    def sign_in_failed(self, device: Device, error: SignInError) -> Finding:
-        """The scripted finding for a context whose sign-in failed, with its cleaned reason."""
+    def sign_in_failed(self, persona: Persona, device: Device, error: SignInError) -> Finding:
+        """The scripted finding for a persona's context whose sign-in failed, with its cleaned
+        reason."""
         login = self.manifest.login
         page = login.page if login is not None else "/"
         name = clean_text(device.name, CAPS["title"], single_line=True)
+        step = f"Sign in on {device.name} as {persona.id}"
         return Finding(
             title="Signing in failed",
             severity="blocker",
             page=clean_text(page, PAGE_CAP, single_line=True),
-            steps=(clean_text(f"Sign in on {device.name}", CAPS["step"], single_line=True),),
+            steps=(clean_text(step, CAPS["step"], single_line=True),),
             expected="The run's account signs in",
             actual=clean_text(_clean_tail(str(error), self.password), CAPS["actual"]),
             screenshots=(),

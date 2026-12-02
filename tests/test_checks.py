@@ -39,6 +39,7 @@ async def check(
             context,
             origin=app_server.origin,
             pages=list(pages),
+            persona="largest-text",
             device=PHONE,
             touch=touch,
             screenshots=folder,
@@ -73,7 +74,8 @@ async def test_a_console_error_becomes_a_major_finding(
     assert "tasks failed to load: 7" in finding.actual
     assert finding.expected == "The page logs no errors to the console"
     assert (finding.source, finding.device, finding.page) == ("scripted", "Pixel test", "/tasks")
-    assert finding.steps == ("Open /tasks on Pixel test",)
+    # Personas share devices, so the step names the persona whose settings found it.
+    assert finding.steps == ("Open /tasks on Pixel test as largest-text",)
     [shot] = finding.screenshots
     assert (tmp_path / f"{shot}.jpg").read_bytes().startswith(b"\xff\xd8")
 
@@ -456,7 +458,7 @@ def finding(**changes: object) -> Finding:
         "title": "The page scrolls sideways",
         "severity": "minor",
         "page": "/tasks",
-        "steps": ("Open /tasks on Pixel test",),
+        "steps": ("Open /tasks on Pixel test as largest-text",),
         "expected": "The page fits the width of the screen",
         "actual": "2000 wide",
         "screenshots": ("check-pixel-test-01",),
