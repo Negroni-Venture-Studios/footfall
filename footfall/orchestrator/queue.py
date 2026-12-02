@@ -78,6 +78,13 @@ class Queue:
         self._changed.set()
         return len(self._waiting)
 
+    def place(self, run_id: str) -> int | None:
+        """The run's place in the queue, from 1, or None when it is not waiting."""
+        for place, (waiting, _) in enumerate(self._waiting, start=1):
+            if waiting == run_id:
+                return place
+        return None
+
     def cancel(self, run_id: str) -> bool:
         """Take a run out of the queue; true if it was still waiting. A run that has started,
         or that is unknown, is left alone and gives false."""

@@ -1,0 +1,227 @@
+"""An orchestrator served in the test's own process, and a stand-in for `execute`.
+
+`serving` serves an `Orchestrator` on a socket in a short temporary folder, since a Unix
+socket's path has a small limit, and its queue too unless the test says not to.
+`ServedInThread` does the same in a thread of its own, for a test that calls `main`, which
+runs its own event loop.
+"""
+
+import asyncio
+import contextlib
+import shutil
+import tempfile
+import threading
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from asgiref.sync import sync_to_async
+from django.db import connections
+from django.utils import timezone
+
+from footfall.orchestrator.client import OrchestratorClient
+from footfall.orchestrator.run import CANCELLED
+from footfall.orchestrator.server import Orchestrator, serve
+from footfall.orchestrator.settings import Limits
+from footfall.runs.models import Run
+from tests.folders import two_pages
+
+LIMITS = Limits(
+    personas_per_run=12,
+    personas_at_once=12,
+    queued_runs=20,
+    day_ceiling_usd=50.0,
+    retention_days=14,
+)
+SCRIPTS = Path(__file__).parent / "fixtures" / "scripts"
+FINISHES = f"fake:{SCRIPTS / 'finishes.json'}"
+
+
+def run_id(n: int) -> str:
+    """A run id that no other test's can coincide with."""
+    return "r_" + "orchestratortestsabcdefg"[:24] + "234567"[n % 6] + "abcdefghij"[n // 6]
+
+
+def workspace_for(workspaces: Path, run: str, tmp_path: Path) -> Path:
+    """A workspace for `run` holding the two-page app, as the command line copies it."""
+    source = two_pages(tmp_path / f"source-{run}")
+    workspace = workspaces / run
+    workspace.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(source, workspace)
+    return workspace
+
+
+def start_fields(run: str, **changes: Any) -> dict[str, Any]:
+    """A `start` request's fields that the orchestrator takes, with `changes` made."""
+    fields: dict[str, Any] = {
+        "run_id": run,
+        "source": "/checkouts/two-pages",
+        "mode": "full",
+        "personas": ["low-vision", "skims"],
+        "brief": "default",
+        "focus": "the second page",
+        "model": FINISHES,
+        "cost_ceiling_usd": 7.5,
+    }
+    fields.update(changes)
+    return fields
+
+
+async def set_state(run: str, state: str, reason: str = "") -> None:
+    await Run.objects.filter(id=run).aupdate(state=state, reason=reason)
+
+
+class FakeExecute:
+    """Stands in for `execute`. Each run it is given is marked running, then waits until the
+    test releases it, when it is marked finished after `write` has saved its rows, or until it
+    is cancelled, when it is marked cancelled, as `execute` records them."""
+
+    def __init__(
+        self,
+        write: Callable[[str], Awaitable[None]] | None = None,
+        fail: BaseException | None = None,
+    ) -> None:
+        self.started: list[str] = []
+        self.events: dict[str, asyncio.Event] = {}
+        self.ended: list[str] = []
+        self.stopped: list[str] = []  # cancelled themselves, as when the service stops
+        self.release = asyncio.Event()
+        self.write = write
+        self.fail = fail
+
+    async def __call__(self, run: str, cancelled: asyncio.Event) -> None:
+        self.started.append(run)
+        self.events[run] = cancelled
+        await Run.objects.filter(id=run).aupdate(state="running", started_at=timezone.now())
+        if self.fail is not None:
+            raise self.fail
+        waits = [asyncio.create_task(cancelled.wait()), asyncio.create_task(self.release.wait())]
+        try:
+            await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError:
+            self.stopped.append(run)
+            raise
+        finally:
+            for wait in waits:
+                wait.cancel()
+            await asyncio.gather(*waits, return_exceptions=True)
+        if cancelled.is_set():
+            state, reason = "cancelled", CANCELLED
+        else:
+            if self.write is not None:
+                await self.write(run)
+            state, reason = "finished", ""
+        await Run.objects.filter(id=run).aupdate(
+            state=state, reason=reason, finished_at=timezone.now()
+        )
+        self.ended.append(run)
+
+
+@dataclass
+class Live:
+    orchestrator: Orchestrator
+    client: OrchestratorClient
+    socket: Path
+
+
+async def wait_for_socket(path: Path, task: asyncio.Task[Any]) -> None:
+    for _ in range(500):
+        if path.exists() or task.done():
+            break
+        await asyncio.sleep(0.01)
+    if task.done():
+        task.result()
+
+
+@contextlib.asynccontextmanager
+async def serving(
+    workspaces: Path,
+    execute: Callable[[str, asyncio.Event], Awaitable[None]],
+    *,
+    limits: Limits = LIMITS,
+    serve_queue: bool = True,
+    socket: Path | None = None,
+) -> AsyncIterator[Live]:
+    """An orchestrator on a socket of its own, at `socket` or in a temporary folder, its queue
+    served unless `serve_queue` is false, so that every run it takes stays queued."""
+    orchestrator = Orchestrator(limits, workspaces=workspaces, execute=execute)
+    with tempfile.TemporaryDirectory(prefix="ff") as directory:
+        path = socket or Path(directory) / "o.sock"
+        tasks = [asyncio.create_task(serve(orchestrator, path))]
+        if serve_queue:
+            tasks.append(asyncio.create_task(orchestrator.queue.serve()))
+        try:
+            await wait_for_socket(path, tasks[0])
+            yield Live(orchestrator, OrchestratorClient(path), path)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+
+class ServedInThread:
+    """An orchestrator served on its own event loop in a thread of its own, for a test that
+    calls `main`, which runs an event loop of its own in the test's thread. The async ORM's
+    connection is closed before and after, so that it opens the test's own database."""
+
+    def __init__(
+        self,
+        workspaces: Path,
+        execute: Callable[[str, asyncio.Event], Awaitable[None]],
+        *,
+        limits: Limits = LIMITS,
+    ) -> None:
+        self.workspaces = workspaces
+        self.execute = execute
+        self.limits = limits
+        self.directory = Path(tempfile.mkdtemp(prefix="ff"))
+        self.socket = self.directory / "o.sock"
+        self.orchestrator: Orchestrator | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._stop: asyncio.Event | None = None
+        self._ready = threading.Event()
+        self._thread = threading.Thread(target=asyncio.run, args=(self._main(),), daemon=True)
+
+    async def _main(self) -> None:
+        await sync_to_async(connections.close_all)()
+        self._loop = asyncio.get_running_loop()
+        self._stop = asyncio.Event()
+        try:
+            async with serving(
+                self.workspaces, self.execute, limits=self.limits, socket=self.socket
+            ) as live:
+                self.orchestrator = live.orchestrator
+                self._ready.set()
+                await self._stop.wait()
+        finally:
+            self._ready.set()
+            await sync_to_async(connections.close_all)()
+
+    def call(self, work: Callable[[], Coroutine[Any, Any, Any]]) -> Any:
+        """Run `work` on the orchestrator's loop and return what it returns."""
+        assert self._loop is not None
+        return asyncio.run_coroutine_threadsafe(work(), self._loop).result(timeout=30)
+
+    def __enter__(self) -> "ServedInThread":
+        self._thread.start()
+        self._ready.wait(timeout=30)
+        assert self.orchestrator is not None, "the orchestrator did not start"
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        if self._loop is not None and self._stop is not None:
+            self._loop.call_soon_threadsafe(self._stop.set)
+        self._thread.join(timeout=30)
+        shutil.rmtree(self.directory, ignore_errors=True)
+
+
+@contextlib.contextmanager
+def served_in_thread(
+    workspaces: Path,
+    execute: Callable[[str, asyncio.Event], Awaitable[None]],
+    *,
+    limits: Limits = LIMITS,
+) -> Iterator[ServedInThread]:
+    with ServedInThread(workspaces, execute, limits=limits) as served:
+        yield served

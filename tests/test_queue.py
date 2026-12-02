@@ -158,6 +158,23 @@ async def test_a_cancelled_run_leaves_the_queue_and_the_next_moves_up() -> None:
     await _stop(serving)
 
 
+async def test_place_is_a_waiting_runs_place_and_none_once_it_has_started() -> None:
+    gates = Gates()
+    queue = Queue(LIMITS, gates.start)
+    a, b, c = _id(0), _id(1), _id(2)
+    queue.submit(a, 8)
+    queue.submit(b, 6)
+    queue.submit(c, 1)
+    assert [queue.place(a), queue.place(b), queue.place(c)] == [1, 2, 3]
+    serving = await _serving(queue)
+    # The 8 has started, so the 6 is the head now.
+    assert [queue.place(a), queue.place(b), queue.place(c)] == [None, 1, 2]
+    queue.cancel(b)
+    assert queue.place(c) == 1
+    assert queue.place(_id(5)) is None
+    await _stop(serving)
+
+
 async def test_cancel_never_touches_a_run_that_has_started_or_is_unknown() -> None:
     gates = Gates()
     queue = Queue(LIMITS, gates.start)

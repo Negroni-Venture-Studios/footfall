@@ -10,13 +10,12 @@ inside the checkout under test is followed.
 import contextlib
 import os
 import stat
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Final, cast
+from typing import Any, Final, cast
 
 from footfall.checks import CHECKS_COPY
-from footfall.personas import Persona
 from footfall.runs.models import Finding as FindingRow
 from footfall.runs.models import Run, RunPersona
 from footfall.tester.folder import FOLDER_MODE, Folder
@@ -36,6 +35,7 @@ __all__ = [
     "format_table",
     "open_results",
     "prepare_results",
+    "reports_from",
     "reports_of",
 ]
 
@@ -102,21 +102,24 @@ def lies_in(fd: int, top: Identity) -> bool:
         os.close(current)
 
 
-def open_results(out: Path, tested: Path) -> Folder:
+def open_results(out: Path, tested: Path | None) -> Folder:
     """Open the results folder `out`, one part at a time from the root, or from the working
     folder when `out` is relative, making each part that is missing, mode 0o700.
 
     `tested` is the checkout under test, all of which is the tested branch's, so in any
     folder that lies inside it a part that is a link is refused with OutputError, whatever
     path led there. Anywhere else a link is the operator's own, as /var and /tmp are on a
-    Mac, or a home folder can be, and is followed. `out` itself is never followed when it is
-    a link, wherever it is.
+    Mac, or a home folder can be, and is followed. With no checkout, because the tested
+    folder is gone, every link above `out` is the operator's. `out` itself is never followed
+    when it is a link, wherever it is.
     """
-    try:
-        info = tested.stat()
-    except OSError as error:
-        raise OutputError(f"cannot read {shown(tested)} ({error.strerror})") from None
-    top = (info.st_dev, info.st_ino)
+    top: Identity | None = None
+    if tested is not None:
+        try:
+            info = tested.stat()
+        except OSError as error:
+            raise OutputError(f"cannot read {shown(tested)} ({error.strerror})") from None
+        top = (info.st_dev, info.st_ino)
     first = 1 if out.is_absolute() else 0
     parts = out.parts[first:]
     # Every folder above the results is opened only to go through it, which needs search
@@ -129,7 +132,8 @@ def open_results(out: Path, tested: Path) -> Folder:
                 with contextlib.suppress(FileExistsError):
                     os.mkdir(part, FOLDER_MODE, dir_fd=current)
             above_out = index < len(parts)
-            follow = above_out and (part == ".." or not lies_in(current, top))
+            inside = top is not None and lies_in(current, top)
+            follow = above_out and (part == ".." or not inside)
             access = SEARCH if above_out else os.O_RDONLY
             flags = access | os.O_DIRECTORY | (0 if follow else os.O_NOFOLLOW)
             try:
@@ -182,9 +186,10 @@ class Results:
         self.out.close()
 
 
-def prepare_results(out: Path, personas: Sequence[Persona], tested: Path) -> Results:
+def prepare_results(out: Path, personas: Sequence[str], tested: Path | None) -> Results:
     """Open the results folder, making it if it is missing, make a folder in it for each
-    persona, refusing to overwrite what an earlier run left there, and return them all, open.
+    persona, by its id, refusing to overwrite what an earlier run left there, and return
+    them all, open.
 
     The results folder may lie inside `tested`, the checkout under test, whose branch
     decides what is there. `open_results` says which links on the way there it refuses;
@@ -196,7 +201,7 @@ def prepare_results(out: Path, personas: Sequence[Persona], tested: Path) -> Res
     folder = open_results(out, tested)
     made: dict[str, Folder] = {}
     try:
-        names = [*(p.id for p in personas), CHECKS_COPY, "summary.json"]
+        names = [*personas, CHECKS_COPY, "summary.json"]
         for name in names:
             if folder.kind(name) == stat.S_IFLNK:
                 raise OutputError(
@@ -210,7 +215,7 @@ def prepare_results(out: Path, personas: Sequence[Persona], tested: Path) -> Res
                 "or move the old results away"
             )
         for persona in personas:
-            made[persona.id] = folder.make(persona.id)
+            made[persona] = folder.make(persona)
     except BaseException:
         Results(folder, made).close()
         raise
@@ -290,3 +295,50 @@ def reports_of(run_id: str) -> list[PersonaReport]:
         for persona in run.persona_ids
         if (record := records.get(persona)) is not None
     ]
+
+
+def _finding(data: Mapping[str, Any]) -> Finding:
+    return Finding(
+        title=str(data["title"]),
+        severity=cast(Severity, data["severity"]),
+        page=str(data["page"]),
+        steps=tuple(str(step) for step in data["steps"]),
+        expected=str(data["expected"]),
+        actual=str(data["actual"]),
+        screenshots=tuple(str(shot) for shot in data["screenshots"]),
+        source=str(data["source"]),
+        device=str(data["device"]),
+    )
+
+
+def reports_from(results: Mapping[str, Any]) -> list[PersonaReport]:
+    """Each persona's report as `results_of` gives the run, in the run's order, as
+    `reports_of` makes them from its rows: the persona's findings are those it made, which
+    leaves the scripted checks' out. Raises KeyError, TypeError or ValueError for results
+    shaped otherwise."""
+    found: dict[str, list[Finding]] = {}
+    for data in results["findings"]:
+        finding = _finding(data)
+        found.setdefault(finding.source, []).append(finding)
+    records = {str(record["persona"]): record for record in results["personas"]}
+    reports = []
+    for persona in results["run"]["personas"]:
+        record = records.get(str(persona))
+        if record is None:
+            continue
+        reports.append(
+            PersonaReport(
+                persona=str(record["persona"]),
+                device=str(record["device"]),
+                status=cast(Status, record["status"]),
+                reason=str(record["reason"]),
+                score=record["score"],
+                goal_reached=cast(GoalReached | None, record["goal_reached"]),
+                summary=str(record["summary"]),
+                findings=found.get(str(record["persona"]), []),
+                actions=int(record["actions"]),
+                cost_usd=float(record["cost_usd"]),
+                seconds=float(record["seconds"]),
+            )
+        )
+    return reports

@@ -1659,8 +1659,7 @@ def exported_checks(tmp_path: Path, files: bool) -> Path:
     if files:
         (source / CHECKS_COPY / "low-vision" / "check-01.jpg").write_bytes(b"shot")
     out = tmp_path / "failed-out"
-    grace = select(load_personas(load_devices()), ["low-vision"])
-    results = export.prepare_results(out, grace, two_pages(tmp_path))
+    results = export.prepare_results(out, ["low-vision"], two_pages(tmp_path))
     try:
         export.export_run(source, results)
         results.tidy()
@@ -2014,9 +2013,8 @@ def test_a_parent_that_cannot_be_opened_on_the_way_up_is_an_output_error(
 
 @pytest.mark.usefixtures("no_umask")
 def test_results_are_made_for_their_owner_alone(tmp_path: Path) -> None:
-    (grace,) = select(load_personas(load_devices()), ["low-vision"])
     out = tmp_path / "new" / "out"
-    results = export.prepare_results(out, [grace], two_pages(tmp_path))
+    results = export.prepare_results(out, ["low-vision"], two_pages(tmp_path))
     try:
         run._write_json(results.out, "summary.json", {"run": "r"}, None)
         # Each way `footfall test` writes in a persona's folder: the report, the trace's
@@ -2075,9 +2073,8 @@ def test_a_link_above_the_results_outside_the_tested_folder_is_followed(tmp_path
     real = tmp_path / "real-results-parent"
     real.mkdir()
     (tmp_path / "linked").symlink_to(real)
-    (grace,) = select(load_personas(load_devices()), ["low-vision"])
     out = tmp_path / "linked" / "deeper" / "out"
-    export.prepare_results(out, [grace], two_pages(tmp_path)).close()
+    export.prepare_results(out, ["low-vision"], two_pages(tmp_path)).close()
     assert (real / "deeper" / "out" / "low-vision").is_dir()
 
 
