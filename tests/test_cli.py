@@ -343,6 +343,7 @@ def test_the_command_line_no_longer_checks_for_the_key_itself() -> None:
 def test_a_command_with_no_key_still_asks_the_orchestrator(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     recorder = Recorder()
     monkeypatch.setattr(commands, "submit_folder", recorder)
     assert main(["test", "app"]) == 0

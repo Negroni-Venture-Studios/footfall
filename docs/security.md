@@ -64,7 +64,7 @@ The commands reach the orchestrator over a Unix socket. The socket has mode 0600
 
 Only the orchestrator's container holds your Anthropic API key. Footfall never logs it. Make the key in an Anthropic Console workspace with a spend limit.
 
-The orchestrator checks for the key itself, before it copies or records anything. A full run of a real model with no key is refused, and `footfall run` or `footfall test` prints the orchestrator's message and exits 1. A quick run and a run of a `fake:` model need no key.
+The orchestrator checks for the key itself, before it records or queues the run. A full run of a real model with no key is refused, and `footfall run` or `footfall test` prints the orchestrator's message and exits 1. A quick run and a run of a `fake:` model need no key.
 
 Footfall starts no new turn once a run has spent $12. A run can go over by one turn for each persona still running. The merge's single call can take a run over too, but Footfall skips the merge once the ceiling is reached. You can change the ceiling with `FOOTFALL_RUN_COST_CEILING_USD`, or for one run with `footfall run --cost-ceiling`. A tested repository cannot raise it.
 
