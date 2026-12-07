@@ -251,6 +251,8 @@ cmd_setup() {
 
     prepare_folders
     compose up -d --remove-orphans
+    # The stack came up with the current Caddyfile.
+    rm -f "$FOOTFALL_HOME/.caddy-changed"
 
     waited=0
     until compose exec -T orchestrator footfall runs >/dev/null 2>&1; do
@@ -349,9 +351,10 @@ cmd_update() {
     done
     chmod 0755 "$FOOTFALL_BIN/footfall.new"
     chown root:root "$FOOTFALL_BIN/footfall.new"
-    caddy_changed=1
-    if cmp -s "$home/Caddyfile.new" "$home/Caddyfile"; then
-        caddy_changed=0
+    # The need to recreate Caddy is written down, so that an update that fails
+    # after the move still recreates it the next time.
+    if ! cmp -s "$home/Caddyfile.new" "$home/Caddyfile"; then
+        : >"$home/.caddy-changed"
     fi
     for name in compose.yaml Caddyfile version.env; do
         mv "$home/$name.new" "$home/$name"
@@ -365,8 +368,9 @@ cmd_update() {
         compose up -d --remove-orphans
         # Caddy bind-mounts the one file, which `mv` replaced with a new inode, and its
         # Caddyfile turns the admin API off. Only a new container reads the new file.
-        if [ "$caddy_changed" -eq 1 ]; then
+        if [ -f "$home/.caddy-changed" ]; then
             compose up -d --force-recreate caddy
+            rm -f "$home/.caddy-changed"
         fi
     fi
     printf 'Footfall %s at %s is installed.\n' "$ref" "$commit"

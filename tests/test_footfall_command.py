@@ -147,6 +147,7 @@ case $1 in
     ;;
   compose)
     case "$*" in
+      *"up -d --remove-orphans") [ -z "${FAKE_UP_FAILS:-}" ] ;;
       *"exec -T orchestrator footfall doctor")
         echo 'ok    gVisor runs the test containers'
         [ -z "${FAKE_SANDBOX_FAILS:-}" ] || { echo 'FAIL  The browsers start: no'; exit 1; }
@@ -1048,3 +1049,28 @@ def test_version_refuses_without_root_and_touches_nothing(host: Host) -> None:
     assert result.stdout == ""
     assert result.stderr == "footfall version: Run this as root, for example with sudo.\n"
     assert host.lines("docker") == []
+
+
+def test_a_caddy_recreate_that_failed_happens_on_the_next_update(host: Host) -> None:
+    host.install_previous()
+    env = {"FOOTFALL_REF": "main"}
+    failed = host.run("update", "--build", env={**env, "FAKE_UP_FAILS": "1"})
+    assert failed.returncode != 0
+    assert "--force-recreate" not in host.log()
+    assert (host.home / ".caddy-changed").exists()
+    mark = len(host.log())
+    again = host.run("update", "--build", env=env)
+    assert again.returncode == 0, again.stderr
+    log = host.log()[mark:]
+    up = host.compose("up -d --remove-orphans")
+    recreate = host.compose("up -d --force-recreate caddy")
+    assert log.index(up) < log.index(recreate)
+    assert not (host.home / ".caddy-changed").exists()
+
+
+def test_setup_clears_the_marker_when_the_stack_is_up(host: Host) -> None:
+    host.install_previous(env=False)
+    (host.home / ".caddy-changed").write_text("")
+    result = host.setup()
+    assert result.returncode == 0, result.stderr
+    assert not (host.home / ".caddy-changed").exists()
