@@ -48,7 +48,8 @@ runcmd:
   - systemctl try-reload-or-restart ssh
   # The disk limit: a 32 GiB ext4 file, mounted where the runs keep their files. The file is
   # formatted only when it does not already hold ext4, so a step that died partway is redone
-  # and a good file is never formatted again.
+  # and a good file is never formatted again. The fstab line's check pass is 0, because systemd
+  # skips a check of a file-backed loop mount and warns at every boot when the pass is 2.
   - |
     set -e
     if [ ! -e /var/lib/footfall-runs.ext4 ]; then

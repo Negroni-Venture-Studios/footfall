@@ -90,7 +90,7 @@ Footfall keeps its dependencies few and well maintained.
 
 ### Updating Playwright
 
-The browser image runs Playwright's server. The `playwright` package that `uv.lock` pins drives it through the Playwright driver it bundles. The server refuses a client of another minor release, and the image's npm package must match its browsers. So the image runs the driver's own release. playwright-python numbers its releases apart from Playwright's. Its 1.65.2 bundles Playwright 1.65.1. `tests/test_images.py` fails while the image and the driver differ.
+The browser image runs Playwright's server. The `playwright` package that `uv.lock` pins drives it through the Playwright driver it bundles. The server refuses a client of another minor release, and the image's npm package must match its browsers. So the image runs the driver's own release. playwright-python numbers its releases apart from Playwright's. Its 1.65.3 bundles Playwright 1.65.2. `tests/test_images.py` fails while the image and the driver differ.
 
 Dependabot opens a separate pull request for each release of the `playwright` package. It does not group them with the weekly updates and never moves the browser image itself. When the bundled driver changes, that pull request fails the image test until someone updates the browser image in it:
 
