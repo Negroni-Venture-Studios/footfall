@@ -68,13 +68,18 @@ _NETWORK: Final = [
         "refused",
         "the direct connection to 169.254.169.254 was refused",
     ),
-    (PROXY_ALLOWS, "proxy_allowed", "reached", "the proxy passed a CONNECT to example.com"),
+    (
+        PROXY_ALLOWS,
+        "proxy_allowed",
+        "reached",
+        "a TLS handshake with example.com finished through the proxy",
+    ),
     (PROXY_REFUSES, "proxy_metadata", "refused", "the proxy refused a CONNECT to 169.254.169.254"),
 ]
 _WRONG: Final = {
     "direct_internet": "the container opened a direct connection to 1.1.1.1",
     "direct_metadata": "the container opened a direct connection to 169.254.169.254",
-    "proxy_allowed": "the proxy did not pass a CONNECT to example.com",
+    "proxy_allowed": "no TLS handshake with example.com finished through the proxy",
     "proxy_metadata": "the proxy passed a CONNECT to 169.254.169.254",
 }
 

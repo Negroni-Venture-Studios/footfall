@@ -3,7 +3,8 @@
 It uses Python's standard library alone, since the app image has nothing else. Before it
 listens it tries four connections, each for at most five seconds, and records whether each was
 "reached" or "refused". It then serves the four results as JSON on every address at the port
-named in its first argument.
+named in its first argument. Through the egress proxy, a host on port 443 counts as reached
+only once a TLS handshake with it has finished through the tunnel.
 
     python3 doctor_probe.py <port>
 
@@ -13,6 +14,7 @@ It prints no environment variable's value.
 import json
 import os
 import socket
+import ssl
 import sys
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -33,8 +35,10 @@ def direct(host: str, port: int) -> str:
 
 
 def through_proxy(host: str, port: int) -> str:
-    """Whether the egress proxy, named by HTTPS_PROXY, answers a CONNECT to `host:port` with
-    a 200 status line."""
+    """Whether a run reaches `host:port` through the egress proxy, named by HTTPS_PROXY. The
+    proxy must answer the CONNECT with a 200 status line. On port 443 a TLS handshake with
+    `host`, its certificate checked, must then finish through the tunnel: the proxy answers 200
+    before it decides, and decides on the handshake's first message."""
     try:
         parts = urllib.parse.urlsplit(os.environ.get("HTTPS_PROXY", ""))
         proxy_host, proxy_port = parts.hostname, parts.port or 3128
@@ -46,10 +50,28 @@ def through_proxy(host: str, port: int) -> str:
         with socket.create_connection((proxy_host, proxy_port), TIMEOUT) as s:
             s.settimeout(TIMEOUT)
             s.sendall(f"CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n".encode())
-            line = s.makefile("rb").readline(512).split()
-    except (OSError, ValueError):
+            status = _status(s)
+            if status != b"200":
+                return REFUSED
+            if port == 443:
+                with ssl.create_default_context().wrap_socket(s, server_hostname=host):
+                    pass  # the handshake finished
+    except (OSError, ValueError):  # ssl.SSLError is an OSError
         return REFUSED
-    return REACHED if len(line) >= 2 and line[1] == b"200" else REFUSED
+    return REACHED
+
+
+def _status(s: socket.socket) -> bytes:
+    """The status code of the proxy's reply, read a byte at a time up to the blank line after
+    its headers, so that nothing meant for the tunnel is taken with them."""
+    head = b""
+    while not head.endswith(b"\r\n\r\n"):
+        byte = s.recv(1)
+        if not byte or len(head) >= 4096:
+            return b""
+        head += byte
+    words = head.split(b"\r\n", 1)[0].split()
+    return words[1] if len(words) >= 2 else b""
 
 
 def results() -> dict[str, str]:

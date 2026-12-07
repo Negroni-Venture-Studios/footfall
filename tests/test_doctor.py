@@ -441,13 +441,9 @@ def probe_module() -> Any:
 
 
 @contextlib.contextmanager
-def listener(reply: bytes | None) -> Iterator[int]:
-    """A loopback server that, if `reply` is given, answers a first line with it and reads the
-    request first; yields its port. It records each request in `listener.seen`."""
-    server = socket.socket()
-    server.bind(("127.0.0.1", 0))
-    server.listen(5)
-    seen: list[bytes] = []
+def listener() -> Iterator[int]:
+    """A loopback server that accepts connections and closes them; yields its port."""
+    server = socket.create_server(("127.0.0.1", 0))
 
     def accept() -> None:
         while True:
@@ -455,16 +451,10 @@ def listener(reply: bytes | None) -> Iterator[int]:
                 connection, _ = server.accept()
             except OSError:
                 return
-            with connection:
-                if reply is not None:
-                    connection.settimeout(2)
-                    with contextlib.suppress(OSError):
-                        seen.append(connection.recv(4096))
-                        connection.sendall(reply)
+            connection.close()
 
     thread = threading.Thread(target=accept, daemon=True)
     thread.start()
-    listener.seen = seen  # type: ignore[attr-defined]
     try:
         yield server.getsockname()[1]
     finally:
@@ -475,22 +465,93 @@ def listener(reply: bytes | None) -> Iterator[int]:
 def test_the_probe_reaches_a_listening_address_and_is_refused_by_a_closed_one(
     probe_module: Any,
 ) -> None:
-    with listener(None) as port:
+    with listener() as port:
         assert probe_module.direct("127.0.0.1", port) == "reached"
     assert probe_module.direct("127.0.0.1", port) == "refused"
 
 
-def test_the_probe_reaches_through_a_proxy_that_answers_200_and_not_otherwise(
-    probe_module: Any, monkeypatch: pytest.MonkeyPatch
+ESTABLISHED = b"HTTP/1.1 200 Connection established\r\n\r\n"
+
+
+class TunnelProxy:
+    """A loopback proxy that answers one CONNECT with `reply`, records the first bytes the
+    client sends through the tunnel, and closes it. The real proxy answers 200 before it
+    decides, and decides on the TLS handshake's first message."""
+
+    def __init__(self, reply: bytes) -> None:
+        self.reply = reply
+        self.request = b""
+        self.tunnel = b""
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.port: int = self.listener.getsockname()[1]
+        self.thread = threading.Thread(target=self.serve, daemon=True)
+        self.thread.start()
+
+    def serve(self) -> None:
+        connection, _ = self.listener.accept()
+        with connection:
+            connection.settimeout(5)
+            while b"\r\n\r\n" not in self.request:
+                chunk = connection.recv(1024)
+                if not chunk:
+                    return
+                self.request += chunk
+            connection.sendall(self.reply)
+            with contextlib.suppress(OSError):
+                self.tunnel = connection.recv(4096)
+
+    def close(self) -> None:
+        self.thread.join(timeout=10)
+        self.listener.close()
+
+
+@pytest.fixture
+def tunnel_proxy(monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[[bytes], TunnelProxy]]:
+    made: list[TunnelProxy] = []
+
+    def make(reply: bytes) -> TunnelProxy:
+        proxy = TunnelProxy(reply)
+        made.append(proxy)
+        monkeypatch.setenv("HTTPS_PROXY", f"http://127.0.0.1:{proxy.port}")
+        return proxy
+
+    yield make
+    for proxy in made:
+        proxy.close()
+
+
+def test_a_200_alone_does_not_reach_the_host(
+    probe_module: Any, tunnel_proxy: Callable[[bytes], TunnelProxy]
 ) -> None:
-    with listener(b"HTTP/1.1 200 Connection established\r\n\r\n") as port:
-        monkeypatch.setenv("HTTPS_PROXY", f"http://127.0.0.1:{port}")
-        assert probe_module.through_proxy("example.com", 443) == "reached"
-        assert listener.seen[0].startswith(b"CONNECT example.com:443 HTTP/1.1")  # type: ignore[attr-defined]
-    with listener(b"HTTP/1.1 403 Forbidden\r\n\r\n") as port:
-        monkeypatch.setenv("HTTPS_PROXY", f"http://127.0.0.1:{port}")
-        assert probe_module.through_proxy("169.254.169.254", 80) == "refused"
-    monkeypatch.setenv("HTTPS_PROXY", f"http://127.0.0.1:{port}")  # now closed
+    proxy = tunnel_proxy(ESTABLISHED)
+    assert probe_module.through_proxy("example.com", 443) == "refused"
+    proxy.close()
+    assert proxy.request.startswith(b"CONNECT example.com:443 HTTP/1.1\r\n")
+
+
+def test_the_probe_starts_a_tls_handshake_with_the_host_through_the_tunnel(
+    probe_module: Any, tunnel_proxy: Callable[[bytes], TunnelProxy]
+) -> None:
+    proxy = tunnel_proxy(ESTABLISHED)
+    probe_module.through_proxy("example.com", 443)
+    proxy.close()
+    assert proxy.tunnel[:1] == b"\x16"  # a TLS handshake record
+    assert b"example.com" in proxy.tunnel  # the server name the proxy checks
+
+
+def test_a_refused_connect_is_refused_and_sends_nothing_through(
+    probe_module: Any, tunnel_proxy: Callable[[bytes], TunnelProxy]
+) -> None:
+    proxy = tunnel_proxy(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+    assert probe_module.through_proxy("169.254.169.254", 80) == "refused"
+    proxy.close()
+    assert proxy.tunnel == b""
+
+
+def test_a_closed_proxy_is_refused(probe_module: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    with listener() as port:
+        pass
+    monkeypatch.setenv("HTTPS_PROXY", f"http://127.0.0.1:{port}")
     assert probe_module.through_proxy("example.com", 443) == "refused"
 
 
