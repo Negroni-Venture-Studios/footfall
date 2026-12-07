@@ -191,7 +191,7 @@ Footfall reads its settings from the environment. Set each in the environment of
 | `FOOTFALL_DISK_BUDGET_MIB` | 8192 | The most disk a run may use, in MiB |
 | `FOOTFALL_RUN_LIFETIME_MINUTES` | 90 | How many minutes a run may last |
 | `FOOTFALL_PROXY_CONNECTIONS_PER_RUN` | 256 | The most connections a run may hold open through the proxy |
-| `FOOTFALL_DOMAIN` | none | The domain your server answers on. The proxy refuses every address it resolves to |
+| `FOOTFALL_DOMAIN` | none | The domain your server answers on. It must resolve to the server itself, not to a CDN or another proxy in front of it, because the proxy refuses every address it resolves to |
 | `FOOTFALL_SERVER_ADDRESSES` | none | A comma-separated list of your server's own IP addresses, which the proxy refuses |
 | `FOOTFALL_DATABASE` | `/var/lib/footfall/footfall.sqlite3` | The run database |
 | `FOOTFALL_RESULTS` | `/var/lib/footfall/results` | The folder for each run's files |

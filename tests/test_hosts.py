@@ -276,7 +276,7 @@ def test_parse_addresses() -> None:
         ipaddress.ip_address("2606:4700:4700::1111"),
     }
     assert parse_addresses("::ffff:1.1.1.1") == {ipaddress.ip_address("1.1.1.1")}
-    for bad in ("1.1.1", "footfall.example.com", "1.1.1.1,,8.8.4.4"):
+    for bad in ("1.1.1", "footfall.example.com", "1.1.1.1,,8.8.4.4", "fe80::1%eth0"):
         with pytest.raises(HostError, match="is not an IP address"):
             parse_addresses(bad)
 

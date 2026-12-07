@@ -318,30 +318,63 @@ async def test_private_resolution_403(live: Live) -> None:
     assert live.policy.reached(RUN) == []
 
 
-async def test_a_manifest_that_lists_the_instances_own_domain_is_refused(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+@contextlib.asynccontextmanager
+async def instance_domain(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Live]:
+    """A proxy that refuses 1.1.1.1, where the instance's domain resolves to it and ALLOWED to
+    8.8.4.4. Its opener records each dial and refuses it, so nothing leaves loopback."""
+    dialled: list[tuple[str, int]] = []
+
     async def lookup(host: str, port: int) -> list[str]:
         return {"footfall.example.com": ["1.1.1.1"], ALLOWED: ["8.8.4.4"]}[host]
 
+    async def refuse(address: str, port: int) -> tuple[asyncio.StreamReader, Any]:
+        dialled.append((address, port))
+        raise ConnectionRefusedError(61, "Connection refused")
+
     monkeypatch.setattr("footfall.proxy.server.pooled_resolver", lambda pool: lookup)
-    async with running(real_resolve=True, own=parse_addresses("1.1.1.1")) as live:
+    async with running(
+        real_resolve=True, own=parse_addresses("1.1.1.1"), open_upstream=refuse
+    ) as live:
         live.policy.allow(CLIENT, RUN, ["footfall.example.com", ALLOWED])
+        live.connects = dialled
+        yield live
+
+
+async def test_a_manifest_that_lists_the_instances_own_domain_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with instance_domain(monkeypatch) as live:
         reply = await exchange(live.port, get("footfall.example.com:443", method="CONNECT"))
         assert status(reply) == 403
         assert b"public" in reply
         assert b"1.1.1.1" not in reply
         assert live.connects == []
-        # Another public host still gets through to the dial.
-        # The test's dial goes to the real address, which the socket guard blocks, but the
-        # address the proxy chose is on record.
+        # Another public host still reaches the dial.
         async with tunnel(live.port, f"{ALLOWED}:443") as t:
-            assert t.reply.startswith(b"HTTP/1.1 200")
             t.writer.write(real_client_hello(ALLOWED))
             await t.writer.drain()
-            async with asyncio.timeout(TIMEOUT):
-                await t.reader.read()
+            await read_to_end(t.reader)
         assert live.connects == [("8.8.4.4", 443)]
+
+
+async def test_a_plain_http_request_to_the_instances_own_domain_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with instance_domain(monkeypatch) as live:
+        reply = await exchange(live.port, get("http://footfall.example.com/"))
+        assert status(reply) == 403
+        assert b"1.1.1.1" not in reply
+        assert live.connects == []
+        assert status(await exchange(live.port, get(f"http://{ALLOWED}/"))) == 502
+        assert live.connects == [("8.8.4.4", 80)]
+
+
+def test_own_addresses_cannot_go_with_a_resolve_of_ones_own() -> None:
+    async def resolve(host: str, port: int) -> str:
+        return "8.8.4.4"
+
+    with pytest.raises(ValueError, match="own"):
+        ProxyServer(Policy(), resolve, own=parse_addresses("1.1.1.1"))
 
 
 async def test_metadata_address_refused_by_the_real_resolution() -> None:

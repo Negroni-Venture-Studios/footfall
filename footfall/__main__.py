@@ -78,9 +78,11 @@ its results, after it ends. `FOOTFALL_RUNS` must belong to root and be writable 
 alone, as must every folder above it, or the runner will not start. The runner sees the
 folders above it only as its own container shows them, so on the host, where Docker finds
 the folder, each folder above it must be root's alone too. `FOOTFALL_DOMAIN` is the domain
-Footfall answers on and `FOOTFALL_SERVER_ADDRESSES` a comma-separated list of the server's other
-IP addresses. The egress proxy refuses a host that resolves to any of them, or to an address the
-domain resolves to when the proxy starts, and will not start if the domain does not resolve.
+your server answers on, and it must resolve to the server itself. `FOOTFALL_SERVER_ADDRESSES`
+is a comma-separated list of your server's own IP addresses. The egress proxy refuses a host
+that resolves to an address in `FOOTFALL_SERVER_ADDRESSES` or to any address that
+`FOOTFALL_DOMAIN` resolved to when the proxy started. It will not start if the domain does not
+resolve.
 """
 
 import argparse
@@ -241,13 +243,19 @@ class Settings:
             try:
                 return validate_host_name(value)
             except HostError as error:
-                raise SettingsError(f"FOOTFALL_DOMAIN is not a domain name: {error}") from None
+                raise SettingsError(
+                    f"FOOTFALL_DOMAIN must be a domain name, not {value!r}: {error}"
+                ) from None
 
         def addresses() -> frozenset[IPAddress]:
+            value = env.get("FOOTFALL_SERVER_ADDRESSES", "")
             try:
-                return parse_addresses(env.get("FOOTFALL_SERVER_ADDRESSES", ""))
+                return parse_addresses(value)
             except HostError as error:
-                raise SettingsError(f"FOOTFALL_SERVER_ADDRESSES: {error}") from None
+                raise SettingsError(
+                    f"FOOTFALL_SERVER_ADDRESSES must be IP addresses separated by commas, "
+                    f"not {value!r}: {error}"
+                ) from None
 
         runtime = get("FOOTFALL_RUNTIME")
         if runtime not in RUNTIMES:
@@ -348,6 +356,15 @@ async def run_proxy(settings: Settings, *, port: int = PROXY_PORT, allowed_uid: 
         await serve_control(proxy, settings.proxy_control, allowed_uid=allowed_uid)
     finally:
         await proxy.close()
+
+
+def _proxy(settings: Settings) -> int:
+    try:
+        until_stopped(run_proxy(settings))
+    except HostError as error:
+        print(f"footfall proxy: {error}", file=sys.stderr)
+        return 2
+    return 0
 
 
 def _orchestrator(settings: Settings) -> int:
@@ -538,14 +555,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             return COMMANDS[args.command](args, settings)
         if args.command == "orchestrator":
             return _orchestrator(settings)
-        until_stopped(run_runner(settings) if args.command == "runner" else run_proxy(settings))
+        if args.command == "proxy":
+            return _proxy(settings)
+        until_stopped(run_runner(settings))
     except (KeyboardInterrupt, asyncio.CancelledError):
         return _STOPPED
     except RunnerSetupError as error:
         print(f"footfall runner: {error}", file=sys.stderr)
-        return 2
-    except HostError as error:
-        print(f"footfall proxy: {error}", file=sys.stderr)
         return 2
     return 0
 

@@ -771,6 +771,8 @@ class ProxyServer:
         }
         if min(budgets.values()) < 1 or refusal_window <= 0:
             raise ValueError("the log's budgets must be at least 1, refusal_window positive")
+        if resolve is not None and own:
+            raise ValueError("own applies to the default resolver, so it cannot go with resolve")
         if not 0 <= port <= 65535:
             raise ValueError("port must be from 0 to 65535")
         self._policy = policy
