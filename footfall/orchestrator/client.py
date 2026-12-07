@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Final, TextIO
 
 from footfall.manifest import load_brief, load_manifest, require_listed
+from footfall.orchestrator.doctor import Check
 from footfall.orchestrator.export import (
     export_run,
     format_table,
@@ -143,6 +144,13 @@ def _list(value: object) -> list[Any]:
 def _text(data: Mapping[str, Any], name: str) -> str:
     value = data.get(name)
     if not isinstance(value, str):
+        raise OrchestratorError(_GARBLED)
+    return value
+
+
+def _bool(data: Mapping[str, Any], name: str) -> bool:
+    value = data.get(name)
+    if not isinstance(value, bool):
         raise OrchestratorError(_GARBLED)
     return value
 
@@ -277,6 +285,13 @@ class OrchestratorClient:
                 finished_at=_optional_text(line, "finished_at"),
             )
             for line in map(_object, _list(await self._call("runs")))
+        ]
+
+    async def doctor(self) -> list[Check]:
+        """Run the sandbox's checks, which take up to a minute or two, and return them."""
+        return [
+            Check(_text(line, "name"), _bool(line, "passed"), _text(line, "detail"))
+            for line in map(_object, _list(await self._call("doctor")))
         ]
 
 

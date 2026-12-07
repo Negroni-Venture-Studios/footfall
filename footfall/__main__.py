@@ -7,11 +7,14 @@
     footfall results <run> [--json] [--out dir]
     footfall cancel <run>
     footfall runs
+    footfall setup-code
+    footfall doctor
     footfall test <folder> [--personas ids] [--brief name] [--focus text] [--model spec]
                            [--out dir] [--cost-ceiling dollars] [--untracked | --all-files]
     footfall orchestrator
     footfall runner
     footfall proxy
+    footfall web
 
 `footfall orchestrator` serves runs: it keeps the run database, the queue and the day's
 spend, and answers the commands above on its Unix socket. `footfall run` copies a local
@@ -20,12 +23,20 @@ the run's id and its place in the queue; with `--wait` it waits for the run to e
 prints its table. It copies only the files git tracks, unless `--untracked` adds the
 untracked files git does not ignore or `--all-files` copies every file. `--quick` runs the
 scripted checks alone. `footfall status`, `footfall results`, `footfall cancel` and
-`footfall runs` ask the orchestrator about a run, or the newest fifty. `footfall test` is
-`footfall run --wait` with phase 1's table, and the results written to `--out`; its standard
-output is phase 1's, with the run's place in the queue on standard error.
+`footfall runs` ask the orchestrator about a run, or the newest fifty. `footfall setup-code`
+prints a new one-time setup code for the first-run page, and keeps only its hash, in the web
+process's own database; it runs in the web container, and fails until `footfall web` has made
+that database.
+`footfall doctor` runs the sandbox's checks, through a check run that starts like any other, and
+prints a line for each; it exits 1 when one fails, and is refused while a run is under way.
+`footfall test` is `footfall run --wait` with phase 1's table, and the results written to
+`--out`; its standard output is phase 1's, with the run's place in the queue on standard error.
 `footfall runner` serves the runner, the one process that holds the Docker socket, on its
-Unix socket. `footfall proxy` serves the egress proxy and its control socket. The
-development compose file, `deploy/dev/compose.yaml`, runs them together.
+Unix socket. `footfall proxy` serves the egress proxy and its control socket. `footfall web`
+serves the web process under Uvicorn on port 8000, for Caddy; it will not start without
+`FOOTFALL_DOMAIN` and a `FOOTFALL_SECRET_KEY` of at least 50 characters, at least five of them
+distinct, which only it reads and never prints. It makes and migrates its own database before
+it serves. The development compose file, `deploy/dev/compose.yaml`, runs the others together.
 
 Settings come from the environment:
 
@@ -44,46 +55,56 @@ Settings come from the environment:
 | `FOOTFALL_RUN_COST_CEILING_USD` | `12` |
 | `FOOTFALL_DATABASE` | `/var/lib/footfall/footfall.sqlite3` |
 | `FOOTFALL_RESULTS` | `/var/lib/footfall/results` |
+| `FOOTFALL_WEB_DATABASE` | `/var/lib/footfall/web/footfall-web.sqlite3` |
 | `FOOTFALL_PROXY_CONNECTIONS_PER_RUN` | `256` |
 | `FOOTFALL_MAX_PERSONAS_PER_RUN` | `12` |
 | `FOOTFALL_MAX_PERSONAS_AT_ONCE` | `12` |
 | `FOOTFALL_MAX_QUEUED_RUNS` | `20` |
 | `FOOTFALL_DAILY_SPEND_USD` | `50` |
 | `FOOTFALL_RETENTION_DAYS` | `14` |
+| `FOOTFALL_BROWSERS_IMAGE` | `footfall-browsers:dev` |
+| `FOOTFALL_PYTHON_IMAGE` | `footfall-python3.13:dev` |
+| `FOOTFALL_NODE_IMAGE` | `footfall-node26:dev` |
 | `FOOTFALL_DOMAIN` | none |
 | `FOOTFALL_SERVER_ADDRESSES` | none |
 
-`FOOTFALL_ORCHESTRATOR_SOCKET` is where the orchestrator answers, mode 0600, so that only its
-own user can ask it anything; the commands above find it there. `FOOTFALL_RUNTIME=runc`
-starts containers without gVisor, for development on a machine that lacks it, and every
-command then prints a warning. `FOOTFALL_DISK_BUDGET_MIB` is the most disk, in MiB, that the
-runner lets one run use, counting every copy of its app. `FOOTFALL_RUN_LIFETIME_MINUTES` is
-the longest a run may last before the runner stops it, whether or not its caller is still
-there. `FOOTFALL_RUN_COST_CEILING_USD`, which `--cost-ceiling` overrides, is the most a run
-may spend on model calls, in dollars from 0.01 to 1000: once its personas together reach it,
-none starts another turn. The tested repository cannot raise it. `FOOTFALL_DATABASE` is the
-run database, which the orchestrator opens and migrates, and `FOOTFALL_RESULTS` the folder
-each run's screenshots and exports are written to, which `--out` copies from.
-`FOOTFALL_PROXY_CONNECTIONS_PER_RUN` is the most connections one run may hold open through
-the egress proxy at once; the proxy refuses the next with a 503, so that one run cannot
-starve the others. The orchestrator reads the next five when it starts.
-`FOOTFALL_MAX_PERSONAS_PER_RUN` is the most personas one run may have, at most 32, the most
-the browsers are sized for, and `FOOTFALL_MAX_PERSONAS_AT_ONCE` the most that may run at
-once across every run; a full run takes one of those for each persona and a quick run one.
-`FOOTFALL_MAX_QUEUED_RUNS` is the most runs that may wait in the queue.
-`FOOTFALL_DAILY_SPEND_USD` is the most every run together may spend on model calls in a UTC
-day: once it is reached, every persona stops at its next turn, and a full run fails at its
-start, while quick runs still go. `FOOTFALL_RETENTION_DAYS` is how long a run is kept, with
-its results, after it ends. `FOOTFALL_RUNS` must belong to root and be writable by root
-alone, as must every folder above it, or the runner will not start. The runner sees the
-folders above it only as its own container shows them, so on the host, where Docker finds
-the folder, each folder above it must be root's alone too. `FOOTFALL_DOMAIN` is the domain
-your server answers on, and it must resolve to the server itself. `FOOTFALL_SERVER_ADDRESSES`
-is a comma-separated list of your server's own IP addresses. The egress proxy refuses a host
-that resolves to an address in `FOOTFALL_SERVER_ADDRESSES` or to any address that
-`FOOTFALL_DOMAIN` resolved to when the proxy started. It will not start if the domain does not
-resolve.
-"""
+`FOOTFALL_ORCHESTRATOR_SOCKET` is where the orchestrator answers, mode 0600, so that only
+its own user can ask it anything; the commands above find it there. An orchestrator that is
+in group 10003, which the web process is in too, shares the socket with it as mode 0660.
+`FOOTFALL_RUNTIME=runc` starts containers without gVisor, for development on a machine that
+lacks it, and every command then prints a warning. `FOOTFALL_DISK_BUDGET_MIB` is the most
+disk, in MiB, that the runner lets one run use, counting every copy of its app.
+`FOOTFALL_RUN_LIFETIME_MINUTES` is the longest a run may last before the runner stops it,
+whether or not its caller is still there. `FOOTFALL_RUN_COST_CEILING_USD`, which
+`--cost-ceiling` overrides, is the most a run may spend on model calls, in dollars from 0.01
+to 1000: once its personas together reach it, none starts another turn. The tested
+repository cannot raise it. `FOOTFALL_DATABASE` is the run database, which only the
+orchestrator opens and migrates, and `FOOTFALL_RESULTS` the folder each run's screenshots and
+exports are written to, which `--out` copies from. `FOOTFALL_WEB_DATABASE` is the web process's
+own database, which only it opens, and which `footfall setup-code` writes a code's hash to.
+Each database file has mode 0600 and must be a regular file of the user that opens it.
+`FOOTFALL_PROXY_CONNECTIONS_PER_RUN` is the most connections one run may hold open through the
+egress proxy at once; the proxy refuses the next with a 503, so that one run cannot starve the
+others. The orchestrator reads the next five when it starts. `FOOTFALL_MAX_PERSONAS_PER_RUN` is
+the most personas one run may have, at most 32, the most the browsers are sized for, and
+`FOOTFALL_MAX_PERSONAS_AT_ONCE` the most that may run at once across every run; a full run takes
+one of those for each persona and a quick run one. `FOOTFALL_MAX_QUEUED_RUNS` is the most runs
+that may wait in the queue. `FOOTFALL_DAILY_SPEND_USD` is the most every run together may spend
+on model calls in a UTC day: once it is reached, every persona stops at its next turn, and a
+full run fails at its start, while quick runs still go. `FOOTFALL_RETENTION_DAYS` is how long a
+run is kept, with its results, after it ends. `FOOTFALL_RUNS` must belong to root and be
+writable by root alone, as must every folder above it, or the runner will not start. The runner
+sees the folders above it only as its own container shows them, so on the host, where Docker
+finds the folder, each folder above it must be root's alone too. `FOOTFALL_BROWSERS_IMAGE`,
+`FOOTFALL_PYTHON_IMAGE` and `FOOTFALL_NODE_IMAGE` name the images the runner starts for a run's
+browsers and for an app on Python or on Node. Each is a Docker image reference: lower-case path
+components, a repository name of at most 255 characters, an optional `:tag`, an optional
+`@sha256:` digest, and no registry port. The runner will not start on a value that is not one.
+`FOOTFALL_DOMAIN` is the domain your server answers on, and it must resolve to the server
+itself. `FOOTFALL_SERVER_ADDRESSES` is a comma-separated list of your server's own IP addresses.
+The egress proxy refuses a host that resolves to an address in `FOOTFALL_SERVER_ADDRESSES` or to
+any address that `FOOTFALL_DOMAIN` resolved to when the proxy started. It will not start if the
+domain does not resolve."""
 
 import argparse
 import asyncio
@@ -97,8 +118,10 @@ from pathlib import Path
 from typing import Final, TextIO
 
 from django.db import Error as DatabaseError
+from django.db import connections
 
 import footfall.hosts
+from footfall import db
 from footfall.actions import no_legacy_commands
 from footfall.commands import (
     ALL_FILES_WARNING,
@@ -112,7 +135,7 @@ from footfall.hosts import HostError, IPAddress, own_addresses, parse_addresses,
 from footfall.orchestrator.run import PROXY_PORT, RUNC_WARNING, DatabaseOpenError
 from footfall.orchestrator.server import run_service
 from footfall.orchestrator.settings import LimitsError
-from footfall.peers import ORCHESTRATOR_UID
+from footfall.peers import ORCHESTRATOR_UID, shared_group
 from footfall.proxy.control import ProxyControlClient, serve_control
 from footfall.proxy.policy import Policy
 from footfall.proxy.server import ProxyServer
@@ -121,6 +144,7 @@ from footfall.runner.engine import DockerEngine
 from footfall.runner.server import serve
 from footfall.runner.service import RunnerService, RunnerSetupError
 from footfall.runs.models import RUN_ID_PATTERN
+from footfall.settings import WEB_DATABASE_DEFAULT
 from footfall.spend import MOST_DOLLARS, is_cost_ceiling
 from footfall.tester.model import DEFAULT_MODEL
 from footfall.tester.report import strip_invisible
@@ -140,6 +164,13 @@ RUNTIMES: Final = ("runsc", "runc")
 RUNTIME_IMAGES: Final = {"python3.13": "footfall-python3.13:dev", "node26": "footfall-node26:dev"}
 BROWSERS_IMAGE: Final = "footfall-browsers:dev"
 DEFAULT_OUT: Final = Path("footfall-results")
+# Docker's reference grammar, without a registry port: path components, a tag, a digest.
+_IMAGE_COMPONENT: Final = r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*"
+_IMAGE: Final = re.compile(
+    rf"{_IMAGE_COMPONENT}(?:/{_IMAGE_COMPONENT})*"
+    r"(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?(?:@sha256:[0-9a-f]{64})?"
+)
+_MOST_REPOSITORY: Final = 255  # Docker's limit on a repository name, before any tag or digest
 _CONTAINER_NAME: Final = re.compile(r"[a-z0-9][a-z0-9.-]{0,62}")
 _MIB: Final = 1024**2
 _MOST_MIB: Final = 16 * 1024**2  # 16 TiB, far beyond any disk a run could have
@@ -159,6 +190,9 @@ _DEFAULTS: Final = {
     "FOOTFALL_RUNTIME": "runsc",
     "FOOTFALL_PROXY_CONTAINER": "footfall-proxy",
     "FOOTFALL_ORCHESTRATOR_CONTAINER": "footfall-orchestrator",
+    "FOOTFALL_BROWSERS_IMAGE": BROWSERS_IMAGE,
+    "FOOTFALL_PYTHON_IMAGE": RUNTIME_IMAGES["python3.13"],
+    "FOOTFALL_NODE_IMAGE": RUNTIME_IMAGES["node26"],
     "FOOTFALL_DISK_BUDGET_MIB": "8192",
     # A persona stops by its own limits within about an hour of the run's start, install and
     # seed included (docs/design.md, Limits and spend), so this is margin, not a limit on work.
@@ -168,6 +202,8 @@ _DEFAULTS: Final = {
     "FOOTFALL_PROXY_CONNECTIONS_PER_RUN": "256",
     "FOOTFALL_DATABASE": "/var/lib/footfall/footfall.sqlite3",
     "FOOTFALL_RESULTS": "/var/lib/footfall/results",
+    # A folder of its own, which only the web process mounts.
+    "FOOTFALL_WEB_DATABASE": WEB_DATABASE_DEFAULT,
 }
 
 
@@ -204,6 +240,10 @@ class Settings:
     proxy_connections_per_run: int  # open at once, through the egress proxy
     database: Path
     results: Path
+    web_database: Path
+    browsers_image: str = BROWSERS_IMAGE
+    python_image: str = RUNTIME_IMAGES["python3.13"]
+    node_image: str = RUNTIME_IMAGES["node26"]
     domain: str | None = None
     server_addresses: frozenset[IPAddress] = frozenset()
 
@@ -224,6 +264,19 @@ class Settings:
                 raise SettingsError(
                     f"{name} must be a container name of lower-case letters, digits, dots "
                     f"and hyphens, not {value!r}"
+                )
+            return value
+
+        def image(name: str) -> str:
+            # Set but empty is an error too: what the runner starts is never a guess.
+            value = env[name] if name in env else _DEFAULTS[name]
+            if (
+                not _IMAGE.fullmatch(value)
+                or len(value.split("@")[0].split(":")[0]) > _MOST_REPOSITORY
+            ):
+                raise SettingsError(
+                    f"{name} must be a Docker image reference such as "
+                    f"ghcr.io/owner/name:tag, not {value!r}"
                 )
             return value
 
@@ -283,6 +336,10 @@ class Settings:
             ),
             database=path("FOOTFALL_DATABASE"),
             results=path("FOOTFALL_RESULTS"),
+            web_database=path("FOOTFALL_WEB_DATABASE"),
+            browsers_image=image("FOOTFALL_BROWSERS_IMAGE"),
+            python_image=image("FOOTFALL_PYTHON_IMAGE"),
+            node_image=image("FOOTFALL_NODE_IMAGE"),
             domain=domain(),
             server_addresses=addresses(),
         )
@@ -303,8 +360,8 @@ async def run_runner(settings: Settings) -> None:
         ProxyControlClient(settings.proxy_control),
         workspaces=settings.workspaces,
         runs=settings.runs,
-        images=RUNTIME_IMAGES,
-        browsers_image=BROWSERS_IMAGE,
+        images={"python3.13": settings.python_image, "node26": settings.node_image},
+        browsers_image=settings.browsers_image,
         proxy_container=settings.proxy_container,
         orchestrator_container=settings.orchestrator_container,
         proxy_port=PROXY_PORT,
@@ -335,6 +392,7 @@ async def run_orchestrator(settings: Settings) -> None:
         results=settings.results,
         workspaces=settings.workspaces,
         proxy_container=settings.proxy_container,
+        socket_group=shared_group(),
     )
 
 
@@ -364,6 +422,51 @@ def _proxy(settings: Settings) -> int:
     except HostError as error:
         print(f"footfall proxy: {error}", file=sys.stderr)
         return 2
+    return 0
+
+
+MIN_SECRET_KEY_LENGTH = 50
+MIN_SECRET_KEY_DISTINCT = 5
+
+
+def _web(settings: Settings) -> int:
+    """Make and migrate the web process's own database, then serve the web process. The
+    secret key is read here and checked, never printed."""
+    if settings.domain is None:
+        print(
+            "footfall web: FOOTFALL_DOMAIN must be set to the domain Caddy serves", file=sys.stderr
+        )
+        return 2
+    key = os.environ.get("FOOTFALL_SECRET_KEY", "")
+    if len(key) < MIN_SECRET_KEY_LENGTH or len(set(key)) < MIN_SECRET_KEY_DISTINCT:
+        # Django's own rule for a deployment's key.
+        # The numbers are written out, and a test keeps them equal to the constants.
+        print(
+            "footfall web: FOOTFALL_SECRET_KEY must be set, to at least 50 characters "
+            "with at least 5 different ones",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        db.setup(settings.web_database, "web")
+    except DatabaseError as error:
+        # The class alone: the database's message can quote a path.
+        print(
+            "footfall web: could not make the web database, which FOOTFALL_WEB_DATABASE names "
+            f"({type(error).__name__})",
+            file=sys.stderr,
+        )
+        return 1
+    finally:
+        # The server's event loop runs in this thread, where Django closes no connection. The
+        # requests open their own, in a thread of their own.
+        connections.close_all()
+    # Imported here so that no other command loads Uvicorn.
+    import uvicorn
+
+    from footfall.web.server import web_config
+
+    asyncio.run(uvicorn.Server(web_config()).serve())
     return 0
 
 
@@ -513,6 +616,8 @@ def _parser() -> argparse.ArgumentParser:
     cancel = commands.add_parser("cancel", help="cancel a queued run, or stop a running one")
     cancel.add_argument("run", type=_run_id, help="the run's id")
     commands.add_parser("runs", help="list the newest fifty runs")
+    commands.add_parser("setup-code", help="print a one-time setup code for the first-run page")
+    commands.add_parser("doctor", help="check the sandbox, with a test run of a small probe app")
     test = commands.add_parser(
         "test",
         help="test a local folder with AI personas",
@@ -536,6 +641,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     commands.add_parser("runner", help="serve the runner, which alone holds the Docker socket")
     commands.add_parser("proxy", help="serve the egress proxy")
+    commands.add_parser("web", help="serve the web process, which Caddy passes requests to")
     return parser
 
 
@@ -557,6 +663,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _orchestrator(settings)
         if args.command == "proxy":
             return _proxy(settings)
+        if args.command == "web":
+            return _web(settings)
         until_stopped(run_runner(settings))
     except (KeyboardInterrupt, asyncio.CancelledError):
         return _STOPPED

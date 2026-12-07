@@ -5,7 +5,8 @@ Each connection carries one request and one reply, each a JSON object on one lin
 runner's socket (`footfall.runner.server`). A request is at most 64 KiB and names an op and
 exactly that op's fields, each of the right type; anything else is refused before anything
 runs. The socket's mode is 0600, in a folder of mode 0700 when the orchestrator makes it, so
-only the orchestrator's own user can open it. The kernel also says which user is calling.
+only the orchestrator's own user can open it; given a group, as 0660 and 0750 in that group,
+so that the group's members can too. The kernel also says which user is calling.
 The orchestrator answers only users it knows, refuses any other before it reads the request,
 and lets each ask only for its own ops.
 
@@ -15,6 +16,7 @@ and lets each ask only for its own ops.
     {"op": "results", "run_id": "r_..."}
     {"op": "cancel", "run_id": "r_..."}
     {"op": "runs"}
+    {"op": "doctor"}
 
     {"ok": true, "result": ...}
     {"ok": false, "error": "..."}
@@ -50,6 +52,7 @@ from django.utils import timezone
 # Importing footfall.db configures Django, which the models need before they are imported.
 from footfall import db
 from footfall.manifest import ManifestError, load_brief, load_manifest
+from footfall.orchestrator.doctor import Check, sandbox_checks
 from footfall.orchestrator.queue import Queue, QueueFull, recover, remove_workspace, sweep
 from footfall.orchestrator.records import end_persona_rows, results_of, when
 from footfall.orchestrator.run import (
@@ -97,6 +100,8 @@ _DISCARD_LIMIT: Final = 1024 * 1024
 _MAX_ERROR: Final = 4000
 _SOCKET_MODE: Final = 0o600
 _FOLDER_MODE: Final = 0o700
+_SHARED_SOCKET_MODE: Final = 0o660
+_SHARED_FOLDER_MODE: Final = 0o750
 
 
 def _is_run_id(value: object) -> bool:
@@ -149,6 +154,7 @@ _OPS: Final[Mapping[str, Mapping[str, tuple[Callable[[object], bool], str]]]] = 
     "results": {"run_id": _RUN},
     "cancel": {"run_id": _RUN},
     "runs": {},
+    "doctor": {},
 }
 
 OPERATIONS: Final = frozenset(_OPS)
@@ -215,13 +221,17 @@ class _Checked:
     devices: dict[str, str]
 
 
+async def _no_doctor() -> list[Check]:
+    raise Refused("this orchestrator has no sandbox checks to run")
+
+
 def _key_in_environment() -> bool:
     """Whether this process's environment holds an Anthropic API key."""
     return bool(os.environ.get("ANTHROPIC_API_KEY"))
 
 
 class Orchestrator:
-    """The five operations, on the queue of runs and the run database.
+    """The six operations, on the queue of runs and the run database.
 
     `execute` runs one run, given its id and the event that cancels it; the service gives it
     `footfall.orchestrator.run.execute` with the runner and the day's spend. Each run it has
@@ -235,8 +245,11 @@ class Orchestrator:
         workspaces: Path,
         execute: Execute,
         has_key: Callable[[], bool] = _key_in_environment,
+        doctor: Callable[[], Awaitable[list[Check]]] = _no_doctor,
     ) -> None:
         self._limits = limits
+        self._doctor = doctor
+        self._doctoring = False
         self._has_key = has_key
         self._workspaces = workspaces
         self._execute = execute
@@ -260,8 +273,28 @@ class Orchestrator:
                 return await sync_to_async(results_of)(fields["run_id"])
             case "cancel":
                 return await self.cancel(fields["run_id"])
+            case "doctor":
+                return await self.doctor()
             case _:
                 return await sync_to_async(_newest)()
+
+    async def doctor(self) -> list[dict[str, Any]]:
+        """Run the sandbox's checks and return each as a name, whether it passed, and a detail.
+        Refused while a run is running, which the check run would compete with for the
+        machine, and while another doctor is. Runs queued meanwhile wait for it to end."""
+        if self.running() or self.queue.active():
+            raise Refused("a run is under way. Run footfall doctor when it ends.")
+        if self._doctoring:
+            raise Refused("footfall doctor is already running. Wait for it to end.")
+        # Nothing awaits between the check above and the hold, so no run slips in. A run
+        # queued meanwhile waits, and starts when the doctor ends.
+        self._doctoring = True
+        try:
+            async with self.queue.held():
+                checks = await self._doctor()
+        finally:
+            self._doctoring = False
+        return [{"name": c.name, "passed": c.passed, "detail": c.detail} for c in checks]
 
     async def start(self, fields: Mapping[str, Any]) -> dict[str, Any]:
         """Make the run's row, and a row for each persona of a full run, and queue it. Every
@@ -344,7 +377,7 @@ class Orchestrator:
         state as it stands."""
         if self.queue.cancel(run_id):
             await sync_to_async(_cancel_queued)(run_id)
-            await asyncio.to_thread(remove_workspace, self._workspaces / run_id)
+            await asyncio.to_thread(remove_workspace, self._workspaces, run_id)
             LOG.info("run %s was cancelled while it was queued", run_id)
             return {"run_id": run_id, "state": Run.State.CANCELLED}
         state = await sync_to_async(_state_of)(run_id)
@@ -385,7 +418,7 @@ class Orchestrator:
             await sync_to_async(_fail_row)(run_id, why)
         except DatabaseError as error:
             LOG.error("could not record that run %s failed (%s)", run_id, type(error).__name__)
-        await asyncio.to_thread(remove_workspace, self._workspaces / run_id)
+        await asyncio.to_thread(remove_workspace, self._workspaces, run_id)
 
 
 def _make(fields: Mapping[str, Any], checked: _Checked) -> None:
@@ -566,11 +599,20 @@ async def _handle(
             await writer.wait_closed()
 
 
-def _bind(path: Path) -> socket.socket:
+def _bind(path: Path, group: int | None = None) -> socket.socket:
     """Bind a Unix socket at `path` with mode 0600, replacing a stale socket but nothing else,
-    in a folder of mode 0700 when the folder has to be made."""
-    with contextlib.suppress(FileExistsError):
+    in a folder of mode 0700 when the folder has to be made.
+
+    With `group`, the socket is given to that group before it is opened to it, as mode 0660,
+    and a folder that had to be made is given to the group as mode 0750."""
+    try:
         path.parent.mkdir(mode=_FOLDER_MODE)  # private from the moment it exists
+    except FileExistsError:
+        pass
+    else:
+        if group is not None:
+            os.chown(path.parent, -1, group, follow_symlinks=False)
+            path.parent.chmod(_SHARED_FOLDER_MODE)
     with contextlib.suppress(FileNotFoundError):
         if not stat.S_ISSOCK(path.lstat().st_mode):
             raise FileExistsError(f"{path} exists and is not a socket")
@@ -583,7 +625,11 @@ def _bind(path: Path) -> socket.socket:
             sock.bind(str(path))
         finally:
             os.umask(previous)
-        path.chmod(_SOCKET_MODE)
+        if group is not None:
+            os.chown(path, -1, group, follow_symlinks=False)
+            path.chmod(_SHARED_SOCKET_MODE)
+        else:
+            path.chmod(_SOCKET_MODE)
     except BaseException:
         sock.close()
         raise
@@ -596,13 +642,15 @@ async def listening(
     socket_path: Path,
     *,
     callers: Mapping[int, frozenset[str]] | None = None,
+    group: int | None = None,
 ) -> AsyncIterator[asyncio.Server]:
     """Answer requests on `socket_path` while the context lasts. The kernel says who is
     calling. A user not in `callers`, which maps each user to the ops it may ask for, is
-    refused before its request is read. `callers` defaults to `default_callers()`. On the way
-    out it stops accepting, ends the requests still being answered, and removes its socket."""
+    refused before its request is read. `callers` defaults to `default_callers()`. With `group`,
+    the socket is shared with that group. On the way out it stops accepting, ends the requests
+    still being answered, and removes its socket."""
     allowed = default_callers() if callers is None else dict(callers)
-    sock = _bind(socket_path)
+    sock = _bind(socket_path, group)
     inode = socket_path.lstat().st_ino
     gate = asyncio.Semaphore(MAX_CONNECTIONS)
     handlers: set[asyncio.Task[Any]] = set()
@@ -632,9 +680,10 @@ async def serve(
     socket_path: Path,
     *,
     callers: Mapping[int, frozenset[str]] | None = None,
+    group: int | None = None,
 ) -> None:
     """Answer requests on `socket_path` until cancelled."""
-    async with listening(orchestrator, socket_path, callers=callers):
+    async with listening(orchestrator, socket_path, callers=callers, group=group):
         await asyncio.Event().wait()
 
 
@@ -700,19 +749,21 @@ async def run_service(
     budget: Budget | None = None,
     clock: Callable[[], datetime] = _now,
     callers: Mapping[int, frozenset[str]] | None = None,
+    socket_group: int | None = None,
 ) -> None:
     """Serve runs until cancelled.
 
     In order: open the run database, read the limits, start the day's spend from today's
     charges, fail the runs a restart left in progress, queue the queued ones again and delete
     every other workspace, sweep the old runs, then answer on `socket_path`, start runs as
-    the queue allows, and sweep once an hour. Raises DatabaseOpenError when the database
-    cannot be opened, and LimitsError for a limit it cannot use. Cancelled, it stops
+    the queue allows, and sweep once an hour. A `socket_group` shares
+    the socket with that group. Raises DatabaseOpenError when the database cannot be opened,
+    and LimitsError for a limit it cannot use. Cancelled, it stops
     accepting, fails the runs under way, each of which stops its containers as it ends, and
     removes its socket.
     """
     try:
-        await sync_to_async(db.setup)(database)
+        await sync_to_async(db.setup)(database, "runs")
     except DatabaseError as error:
         raise DatabaseOpenError("the run database could not be opened") from error
     limits = load_limits(environ)
@@ -735,10 +786,13 @@ async def run_service(
         workspaces=workspaces,
         execute=go,
         has_key=lambda: bool(environ.get("ANTHROPIC_API_KEY")),
+        doctor=functools.partial(
+            sandbox_checks, runner, workspaces, proxy_container=proxy_container
+        ),
     )
     await recover(orchestrator.queue, runner, workspaces)
     await _sweep_once(limits, results)
-    async with listening(orchestrator, socket_path, callers=callers) as server:
+    async with listening(orchestrator, socket_path, callers=callers, group=socket_group) as server:
         LOG.info("the orchestrator is serving %s", socket_path)
         background = [
             asyncio.create_task(orchestrator.queue.serve()),

@@ -8,10 +8,19 @@ runs its own event loop.
 
 import asyncio
 import contextlib
+import http.server
 import shutil
 import tempfile
 import threading
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Coroutine,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -21,6 +30,7 @@ from django.db import connections
 from django.utils import timezone
 
 from footfall.orchestrator.client import OrchestratorClient
+from footfall.orchestrator.doctor import Check
 from footfall.orchestrator.run import CANCELLED
 from footfall.orchestrator.server import Orchestrator, serve
 from footfall.orchestrator.settings import Limits
@@ -144,12 +154,16 @@ async def serving(
     socket: Path | None = None,
     callers: Mapping[int, frozenset[str]] | None = None,
     has_key: Callable[[], bool] = lambda: True,
+    doctor: Callable[[], Awaitable[list[Check]]] | None = None,
 ) -> AsyncIterator[Live]:
     """An orchestrator on a socket of its own, at `socket` or in a temporary folder, its queue
     served unless `serve_queue` is false, so that every run it takes stays queued. `callers` is
     who may ask for what; the default is the server's own. `has_key` says whether the
     orchestrator has an API key; the default has one."""
-    orchestrator = Orchestrator(limits, workspaces=workspaces, execute=execute, has_key=has_key)
+    options: dict[str, Any] = {} if doctor is None else {"doctor": doctor}
+    orchestrator = Orchestrator(
+        limits, workspaces=workspaces, execute=execute, has_key=has_key, **options
+    )
     with tempfile.TemporaryDirectory(prefix="ff") as directory:
         path = socket or Path(directory) / "o.sock"
         tasks = [asyncio.create_task(serve(orchestrator, path, callers=callers))]
@@ -244,3 +258,96 @@ def served_in_thread(
 ) -> Iterator[ServedInThread]:
     with ServedInThread(workspaces, execute, limits=limits, has_key=has_key) as served:
         yield served
+
+
+class RecordingRunner:
+    """A runner that records each call's arguments and answers with a fake address and endpoint.
+
+    `runtime` is what `prepare` returns. `fail` maps a call's name to the error it raises, after
+    it is recorded. `address` is what `start_app` gives, which a test points at a loopback
+    server. `workspace_files` is what the workspace held when `prepare` was called.
+    """
+
+    def __init__(self, address: str = "127.0.0.1:9", runtime: str | None = "runsc") -> None:
+        self.address = address
+        self.runtime = runtime
+        self.fail: dict[str, Exception] = {}
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.workspace_files: dict[str, int] = {}
+
+    def _record(self, name: str, **arguments: Any) -> None:
+        self.calls.append((name, arguments))
+        if name in self.fail:
+            raise self.fail[name]
+
+    def called(self, name: str) -> list[dict[str, Any]]:
+        return [arguments for call, arguments in self.calls if call == name]
+
+    async def prepare(
+        self,
+        run_id: str,
+        workspace: Path,
+        runtime: str,
+        install: str | None,
+        seed: str | None,
+        egress: Sequence[str],
+        env: Mapping[str, str],
+    ) -> str | None:
+        self.workspace_files = {p.name: p.stat().st_mode & 0o777 for p in workspace.iterdir()}
+        self._record(
+            "prepare",
+            run_id=run_id,
+            workspace=workspace,
+            runtime=runtime,
+            install=install,
+            seed=seed,
+            egress=list(egress),
+            env=dict(env),
+        )
+        return self.runtime
+
+    async def start_app(
+        self, run_id: str, copy: str, start: str, port: int, egress: Sequence[str]
+    ) -> str:
+        self._record(
+            "start_app", run_id=run_id, copy=copy, start=start, port=port, egress=list(egress)
+        )
+        return self.address
+
+    async def start_browsers(self, run_id: str, assets: Sequence[str], personas: int) -> str:
+        self._record("start_browsers", run_id=run_id, assets=list(assets), personas=personas)
+        return "ws://127.0.0.1:9/secret"
+
+    async def logs(self, run_id: str, copy: str) -> str:
+        self._record("logs", run_id=run_id, copy=copy)
+        return ""
+
+    async def stop(self, run_id: str) -> None:
+        self._record("stop", run_id=run_id)
+
+
+@contextlib.contextmanager
+def json_server(body: Callable[[], bytes]) -> Iterator[str]:
+    """A server on 127.0.0.1 that answers every GET with `body()`, as 200 JSON. Yields its
+    "host:port"."""
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            data = body()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"127.0.0.1:{server.server_address[1]}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)

@@ -1,0 +1,94 @@
+#cloud-config
+# This file holds no secrets. DigitalOcean serves it to anything running on the droplet.
+package_update: true
+package_upgrade: true
+packages:
+  - ca-certificates
+  - curl
+  - git
+  - gnupg
+  - ufw
+  - unattended-upgrades
+
+ssh_pwauth: false
+
+write_files:
+  # The name starts with 10- because sshd keeps the first value it reads, and
+  # DigitalOcean's image has 50-cloud-init.conf.
+  - path: /etc/ssh/sshd_config.d/10-footfall.conf
+    permissions: "0644"
+    content: |
+      PasswordAuthentication no
+      KbdInteractiveAuthentication no
+  - path: /etc/apt/apt.conf.d/20auto-upgrades
+    permissions: "0644"
+    content: |
+      APT::Periodic::Update-Package-Lists "1";
+      APT::Periodic::Unattended-Upgrade "1";
+
+swap:
+  filename: /swapfile
+  size: 2147483648
+  maxsize: 2147483648
+
+# Cloud-init joins every step below into one shell script. The first step's `set -e` stays in
+# force for the whole script, which is why a failed step stops the ones after it. Keep it. The
+# firewall, ssh and the disk limit come first so a failed install cannot leave them undone.
+# Each step is safe to run twice.
+runcmd:
+  # The firewall. Docker's published ports bypass it, and only Caddy publishes any.
+  - |
+    set -e
+    ufw default deny incoming
+    ufw default allow outgoing
+    ufw allow 22/tcp
+    ufw allow 80/tcp
+    ufw allow 443
+    ufw --force enable
+  - systemctl try-reload-or-restart ssh
+  # The disk limit: a 32 GiB ext4 file, mounted where the runs keep their files. The file is
+  # formatted only when it does not already hold ext4, so a step that died partway is redone
+  # and a good file is never formatted again.
+  - |
+    set -e
+    if [ ! -e /var/lib/footfall-runs.ext4 ]; then
+      fallocate -l 32G /var/lib/footfall-runs.ext4
+    fi
+    chmod 0600 /var/lib/footfall-runs.ext4
+    if [ "$(blkid -o value -s TYPE /var/lib/footfall-runs.ext4 || true)" != "ext4" ]; then
+      mkfs.ext4 -q -F /var/lib/footfall-runs.ext4
+    fi
+    mkdir -p /var/lib/footfall-runs
+    if ! grep -qF "/var/lib/footfall-runs.ext4 /var/lib/footfall-runs " /etc/fstab; then
+      echo "/var/lib/footfall-runs.ext4 /var/lib/footfall-runs ext4 loop,nodev,nosuid 0 0" >> /etc/fstab
+    fi
+    mountpoint -q /var/lib/footfall-runs || mount /var/lib/footfall-runs
+    chown root:root /var/lib/footfall-runs
+    chmod 0700 /var/lib/footfall-runs
+  # Docker, from Docker's apt repository.
+  - |
+    set -e
+    export DEBIAN_FRONTEND=noninteractive
+    install -m 0755 -d /etc/apt/keyrings
+    curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+    chmod a+r /etc/apt/keyrings/docker.asc
+    cat > /etc/apt/sources.list.d/docker.sources <<EOF
+    Types: deb
+    URIs: https://download.docker.com/linux/ubuntu
+    Suites: $(. /etc/os-release && echo "${UBUNTU_CODENAME:-$VERSION_CODENAME}")
+    Components: stable
+    Architectures: $(dpkg --print-architecture)
+    Signed-By: /etc/apt/keyrings/docker.asc
+    EOF
+    apt-get update
+    apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+  # gVisor, from its apt repository, registered with Docker as the runsc runtime.
+  - |
+    set -e
+    export DEBIAN_FRONTEND=noninteractive
+    curl -fsSL https://gvisor.dev/archive.key | gpg --batch --yes --dearmor -o /usr/share/keyrings/gvisor-archive-keyring.gpg
+    echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/gvisor-archive-keyring.gpg] https://storage.googleapis.com/gvisor/releases release main" > /etc/apt/sources.list.d/gvisor.list
+    apt-get update
+    apt-get install -y runsc
+    runsc install
+    systemctl restart docker

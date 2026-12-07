@@ -1,0 +1,109 @@
+/* Footfall's pages. Colours come from the Negroni palette: Vermouth for the neutrals and
+   Campari for the accent. Each token is a light-dark() pair, light first. The design's
+   default is dark. */
+:root {
+  color-scheme: dark;
+  --surface: light-dark(#ffffff, #1a0b00);
+  --raised: light-dark(#ffe2ce, #421c00);
+  --text: light-dark(#1a0b00, #ffe2ce);
+  --text-muted: light-dark(#5e2c08, #ffb080);
+  --border: light-dark(#975526, #975526);
+  --accent: light-dark(#b24400, #b24400);
+  --accent-hover: light-dark(#8f3600, #cc4e00);
+  --on-accent: light-dark(#ffffff, #ffffff);
+  --error: light-dark(#a12600, #ff9a73);
+  --font: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--surface);
+  color: var(--text);
+  font-family: var(--font);
+  font-size: 1rem;
+  line-height: 1.5;
+}
+
+.bar {
+  background: var(--accent);
+  color: var(--on-accent);
+  padding: 0.75rem 1.5rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+main {
+  max-width: 32rem;
+  margin: 0 auto;
+  padding: 2rem 1.5rem;
+}
+
+h1 {
+  font-size: 1.75rem;
+  line-height: 1.2;
+  margin: 0 0 1rem;
+}
+
+p {
+  color: var(--text-muted);
+  margin: 0 0 1rem;
+}
+
+code {
+  font-family: var(--mono);
+  background: var(--raised);
+  color: var(--text);
+  padding: 0.1em 0.35em;
+  border-radius: 0.25rem;
+}
+
+.error {
+  color: var(--error);
+  font-weight: 600;
+}
+
+label {
+  display: block;
+  font-weight: 600;
+  margin: 1.5rem 0 0.5rem;
+}
+
+input {
+  display: block;
+  width: 100%;
+  padding: 0.65rem 0.75rem;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 0.375rem;
+  font-family: var(--mono);
+  font-size: 1.125rem;
+  letter-spacing: 0.08em;
+}
+
+button {
+  margin-top: 1rem;
+  padding: 0.65rem 1.25rem;
+  background: var(--accent);
+  color: var(--on-accent);
+  border: 0;
+  border-radius: 0.375rem;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+button:hover {
+  background: var(--accent-hover);
+}
+
+input:focus-visible,
+button:focus-visible {
+  outline: 3px solid var(--text);
+  outline-offset: 2px;
+}

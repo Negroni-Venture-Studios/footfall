@@ -11,11 +11,12 @@ deletes every workspace but those of the runs it queues again.
 """
 
 import asyncio
+import contextlib
 import logging
 import shutil
 import stat
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Final
@@ -34,6 +35,8 @@ from footfall.runs.models import RUN_ID_PATTERN, Run
 __all__ = ["RESTARTED", "Queue", "QueueFull", "recover", "remove_workspace", "sweep"]
 
 LOG = logging.getLogger(__name__)
+
+BAD_ID: Final = "the run's id is not one Footfall makes"
 
 _IN_PROGRESS: Final = (
     Run.State.PREPARING,
@@ -57,6 +60,7 @@ class Queue:
         self._waiting: deque[tuple[str, int]] = deque()
         self._free = limits.personas_at_once
         self._changed = asyncio.Event()
+        self._holds = 0
 
     def submit(self, run_id: str, slots: int) -> int:
         """Add a run that needs `slots` and return its place, from 1. Raises `QueueFull` when
@@ -78,6 +82,23 @@ class Queue:
         self._waiting.append((run_id, slots))
         self._changed.set()
         return len(self._waiting)
+
+    @contextlib.asynccontextmanager
+    async def held(self) -> AsyncIterator[None]:
+        """Start no run while the hold lasts, however many slots are free. Runs submitted
+        meanwhile wait, and start when the last hold ends, however it ends. Entering the hold
+        awaits nothing, so a caller that checks the runs under way just before entering
+        it cannot be overtaken by a start."""
+        self._holds += 1
+        try:
+            yield
+        finally:
+            self._holds -= 1
+            self._changed.set()
+
+    def active(self) -> bool:
+        """Whether a run the queue has started has not yet ended."""
+        return self._free < self._limits.personas_at_once
 
     def place(self, run_id: str) -> int | None:
         """The run's place in the queue, from 1, or None when it is not waiting."""
@@ -104,7 +125,7 @@ class Queue:
         try:
             while True:
                 self._changed.clear()
-                while self._waiting and self._waiting[0][1] <= self._free:
+                while not self._holds and self._waiting and self._waiting[0][1] <= self._free:
                     run_id, slots = self._waiting.popleft()
                     self._free -= slots
                     task = asyncio.create_task(self._run(run_id, slots))
@@ -148,8 +169,17 @@ def _fail_in_progress() -> list[str]:
 
 
 def _queued() -> list[tuple[str, int]]:
+    """The queued runs, in the order they were made, each with its slots. A row whose id is
+    not one `new_run_id` makes is failed here and never returned: the id names a folder."""
     rows = Run.objects.filter(state=Run.State.QUEUED).order_by("created_at", "id")
-    return [(run.id, _slots(run)) for run in rows]
+    queued: list[tuple[str, int]] = []
+    for run in rows:
+        if RUN_ID_PATTERN.fullmatch(run.id):
+            queued.append((run.id, _slots(run)))
+        else:
+            LOG.error("a queued row has an id that is not a run id; it was failed")
+            _refuse(run.id, BAD_ID)
+    return queued
 
 
 def _refuse(run_id: str, why: str) -> None:
@@ -160,15 +190,22 @@ def _refuse(run_id: str, why: str) -> None:
         end_persona_rows(run_id, FAILED_FIRST)
 
 
-def remove_workspace(workspace: Path) -> None:
-    """Delete a run's workspace, a real folder directly under the workspaces' own, if it is
-    there. A link in its place is never followed."""
+def remove_workspace(workspaces: Path, run_id: str) -> bool:
+    """Delete a run's workspace, `workspaces / run_id`, and return whether it was deleted. The
+    name must be one `new_run_id` makes, and the workspace a real folder directly under
+    `workspaces`. Any other name is refused, and a link in its place is never followed."""
+    if not RUN_ID_PATTERN.fullmatch(run_id):
+        LOG.error("refused to delete a workspace whose name is not a run id")
+        return False
+    workspace = workspaces / run_id
     try:
         info = workspace.lstat()
     except FileNotFoundError:
-        return
-    if stat.S_ISDIR(info.st_mode):
-        shutil.rmtree(workspace, ignore_errors=True)
+        return False
+    if not stat.S_ISDIR(info.st_mode):
+        return False
+    shutil.rmtree(workspace, ignore_errors=True)
+    return True
 
 
 def _remove_workspaces(workspaces: Path, kept: set[str]) -> None:
@@ -182,7 +219,7 @@ def _remove_workspaces(workspaces: Path, kept: set[str]) -> None:
         return
     for workspace in found:
         if RUN_ID_PATTERN.fullmatch(workspace.name) and workspace.name not in kept:
-            remove_workspace(workspace)
+            remove_workspace(workspaces, workspace.name)
 
 
 async def recover(queue: Queue, runner: Runner, workspaces: Path) -> None:

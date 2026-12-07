@@ -31,6 +31,7 @@ from footfall.orchestrator.client import (
     submit_folder,
     wait_for,
 )
+from footfall.orchestrator.doctor import Check
 from footfall.orchestrator.queue import RESTARTED
 from footfall.orchestrator.run import CANCELLED, FAILED_FIRST, DatabaseOpenError
 from footfall.orchestrator.server import (
@@ -43,6 +44,7 @@ from footfall.orchestrator.server import (
     run_service,
 )
 from footfall.orchestrator.settings import Limits, LimitsError
+from footfall.peers import shared_group
 from footfall.runs.models import Charge, Run, RunPersona
 from footfall.tester.model import DEFAULT_MODEL
 from footfall.tester.report import OBSERVATIONS
@@ -746,7 +748,7 @@ async def test_the_web_user_may_read_runs_but_not_start_one(
 
 def test_the_default_callers_are_the_orchestrators_own_user_and_the_web_process() -> None:
     assert default_callers() == {os.geteuid(): OPERATIONS, 10002: WEB_OPERATIONS}
-    assert {"start", "status", "results", "cancel", "runs"} == OPERATIONS
+    assert {"start", "status", "results", "cancel", "runs", "doctor"} == OPERATIONS
     assert {"status", "results", "cancel", "runs"} == WEB_OPERATIONS
 
 
@@ -770,6 +772,36 @@ async def test_the_socket_is_the_orchestrators_alone(workspaces: Path) -> None:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
         assert not path.exists()
+
+
+async def test_a_socket_with_a_group_is_shared_with_that_group(workspaces: Path) -> None:
+    others = [g for g in os.getgroups() if g != os.getegid()]
+    if not others:
+        pytest.skip("the test process is in no group but its own")
+    orchestrator = server.Orchestrator(LIMITS, workspaces=workspaces, execute=FakeExecute())
+    with tempfile.TemporaryDirectory(prefix="ff") as directory:
+        path = Path(directory) / "orchestrator" / "o.sock"
+        async with server.listening(orchestrator, path, group=others[0]):
+            assert stat.S_IMODE(path.stat().st_mode) == 0o660
+            assert path.stat().st_gid == others[0]
+            assert stat.S_IMODE(path.parent.stat().st_mode) == 0o750
+            assert path.parent.stat().st_gid == others[0]
+
+
+async def test_a_socket_without_a_group_stays_the_orchestrators_alone(workspaces: Path) -> None:
+    orchestrator = server.Orchestrator(LIMITS, workspaces=workspaces, execute=FakeExecute())
+    with tempfile.TemporaryDirectory(prefix="ff") as directory:
+        path = Path(directory) / "orchestrator" / "o.sock"
+        async with server.listening(orchestrator, path):
+            assert stat.S_IMODE(path.stat().st_mode) == 0o600
+            assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+
+
+def test_shared_group_is_10003_only_for_a_member(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(os, "getgroups", lambda: [10001, 10003])
+    assert shared_group() == 10003
+    monkeypatch.setattr(os, "getgroups", lambda: [10001])
+    assert shared_group() is None
 
 
 @pytest.mark.usefixtures("no_umask")
@@ -1382,3 +1414,181 @@ async def test_waiting_for_a_run_that_is_interrupted_cancels_it(
 
         await eventually(cancelled)
         assert execute.events[run].is_set()
+
+
+async def test_the_orchestrator_has_no_setup_code_to_give(workspaces: Path) -> None:
+    """The web container issues the code into the web database: the orchestrator neither
+    makes one nor knows the operation."""
+    async with serving(workspaces, FakeExecute(), serve_queue=False) as live:
+        reply = await request(live.socket, "setup_code")
+    assert reply == {"ok": False, "error": "unknown op: 'setup_code'"}
+    assert not hasattr(live.client, "setup_code")
+
+
+# ---------------------------------------------------------------- doctor
+
+DOCTOR_CHECKS = [
+    Check("The first", True, "all well"),
+    Check("The second", False, "a limit was missing"),
+]
+RUN_UNDER_WAY = "a run is under way. Run footfall doctor when it ends."
+
+
+async def fake_doctor() -> list[Check]:
+    return DOCTOR_CHECKS
+
+
+async def test_the_orchestrators_own_user_gets_the_checks_as_json(workspaces: Path) -> None:
+    async with serving(workspaces, FakeExecute(), serve_queue=False, doctor=fake_doctor) as live:
+        reply = await request(live.socket, "doctor")
+        checks = await live.client.doctor()
+    assert reply == {
+        "ok": True,
+        "result": [
+            {"name": "The first", "passed": True, "detail": "all well"},
+            {"name": "The second", "passed": False, "detail": "a limit was missing"},
+        ],
+    }
+    assert checks == DOCTOR_CHECKS
+
+
+async def test_the_web_user_may_not_ask_for_the_doctor(workspaces: Path) -> None:
+    called: list[str] = []
+
+    async def doctor() -> list[Check]:
+        called.append("doctor")
+        return []
+
+    callers = {os.getuid(): WEB_OPERATIONS}
+    async with serving(
+        workspaces, FakeExecute(), serve_queue=False, callers=callers, doctor=doctor
+    ) as live:
+        reply = await request(live.socket, "doctor")
+    assert reply == {"ok": False, "error": f"user {os.getuid()} may not ask for doctor"}
+    assert called == []
+    assert "doctor" not in WEB_OPERATIONS
+    assert default_callers()[10002] == WEB_OPERATIONS
+
+
+async def test_the_doctor_takes_no_fields(workspaces: Path) -> None:
+    async with serving(workspaces, FakeExecute(), serve_queue=False, doctor=fake_doctor) as live:
+        reply = await request(live.socket, "doctor", run_id=run_id(0))
+    assert reply == {"ok": False, "error": "unexpected field: run_id"}
+
+
+async def test_the_doctor_is_refused_while_a_run_is_running_and_runs_after_it(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    called: list[str] = []
+
+    async def doctor() -> list[Check]:
+        called.append("doctor")
+        return DOCTOR_CHECKS
+
+    execute = FakeExecute()
+    async with serving(workspaces, execute, doctor=doctor) as live:
+        run = run_id(40)
+        workspace_for(workspaces, run, tmp_path)
+        await live.client.start(**start_fields(run))
+
+        async def running() -> bool:
+            return live.orchestrator.running() == [run]
+
+        await eventually(running)
+        refused = await request(live.socket, "doctor")
+        assert refused == {"ok": False, "error": RUN_UNDER_WAY}
+        assert called == []
+        execute.release.set()
+
+        async def over() -> bool:
+            return live.orchestrator.running() == []
+
+        await eventually(over)
+        assert await live.client.doctor() == DOCTOR_CHECKS
+    assert called == ["doctor"]
+
+
+async def test_a_second_doctor_is_refused_while_one_is_under_way(workspaces: Path) -> None:
+    gate = asyncio.Event()
+    entered = asyncio.Event()
+
+    async def slow() -> list[Check]:
+        entered.set()
+        await gate.wait()
+        return DOCTOR_CHECKS
+
+    async with serving(workspaces, FakeExecute(), serve_queue=False, doctor=slow) as live:
+        first = asyncio.create_task(request(live.socket, "doctor"))
+        await entered.wait()
+        second = await request(live.socket, "doctor")
+        assert second == {
+            "ok": False,
+            "error": "footfall doctor is already running. Wait for it to end.",
+        }
+        gate.set()
+        assert (await first)["ok"] is True
+        # The refusal does not keep a later doctor out.
+        assert (await request(live.socket, "doctor"))["ok"] is True
+
+
+async def test_a_doctor_that_fails_leaves_the_next_one_free_to_run(workspaces: Path) -> None:
+    calls: list[int] = []
+
+    async def broken() -> list[Check]:
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("it broke")
+        return DOCTOR_CHECKS
+
+    async with serving(workspaces, FakeExecute(), serve_queue=False, doctor=broken) as live:
+        first = await request(live.socket, "doctor")
+        second = await request(live.socket, "doctor")
+    assert first["ok"] is False
+    assert second["ok"] is True
+
+
+async def test_a_run_submitted_during_the_doctor_waits_and_starts_after_it(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    gate = asyncio.Event()
+    entered = asyncio.Event()
+
+    async def slow() -> list[Check]:
+        entered.set()
+        await gate.wait()
+        return DOCTOR_CHECKS
+
+    execute = FakeExecute()
+    async with serving(workspaces, execute, doctor=slow) as live:
+        doctoring = asyncio.create_task(request(live.socket, "doctor"))
+        await entered.wait()
+        run = run_id(41)
+        workspace_for(workspaces, run, tmp_path)
+        await live.client.start(**start_fields(run))
+        await settle()
+        assert execute.started == []
+        assert live.orchestrator.queue.place(run) == 1
+        gate.set()
+        assert (await doctoring)["ok"] is True
+
+        async def started() -> bool:
+            return execute.started == [run]
+
+        await eventually(started)
+
+
+async def test_the_hold_ends_when_the_doctor_raises(workspaces: Path, tmp_path: Path) -> None:
+    async def broken() -> list[Check]:
+        raise RuntimeError("it broke")
+
+    execute = FakeExecute()
+    async with serving(workspaces, execute, doctor=broken) as live:
+        assert (await request(live.socket, "doctor"))["ok"] is False
+        run = run_id(42)
+        workspace_for(workspaces, run, tmp_path)
+        await live.client.start(**start_fields(run))
+
+        async def started() -> bool:
+            return execute.started == [run]
+
+        await eventually(started)

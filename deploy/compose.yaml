@@ -1,0 +1,217 @@
+# Footfall on one server: Caddy, the web process, the orchestrator, the runner,
+# and the egress proxy. The host script runs this file from /opt/footfall with
+# the settings in footfall.env and version.env beside it, and each service is
+# passed only the settings it needs. Only Caddy listens on the host's ports.
+# Only the runner holds the Docker socket. Every service has a memory limit,
+# and its swap limit equals it, so that the server's swap does not stretch it.
+# The development stack is in dev/compose.yaml.
+
+name: footfall
+
+x-logging: &logging
+  # Docker keeps container output forever by default.
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  caddy:
+    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    container_name: footfall-caddy
+    restart: unless-stopped
+    user: "10005:10005"
+    environment:
+      FOOTFALL_DOMAIN: ${FOOTFALL_DOMAIN:?}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - /var/lib/footfall-caddy/data:/data
+      - /var/lib/footfall-caddy/config:/config
+    networks:
+      - edge
+      - front
+    sysctls:
+      # What lets user 10005 bind ports 80 and 443 under no-new-privileges.
+      net.ipv4.ip_unprivileged_port_start: 0
+    mem_limit: 256m
+    memswap_limit: 256m
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    cap_add:
+      # The image's caddy binary has this file capability, and the kernel
+      # refuses to run it outside the bounding set.
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    init: true
+    logging: *logging
+
+  web:
+    image: ghcr.io/negroni-venture-studios/footfall:${FOOTFALL_VERSION:?}
+    container_name: footfall-web
+    command: ["web"]
+    restart: unless-stopped
+    # A user of its own, in the shared group 10003 for the orchestrator's
+    # socket and the results. A numeric user drops the image's groups, so
+    # group_add names it.
+    user: "10002:10002"
+    group_add:
+      - "10003"
+    environment:
+      - FOOTFALL_DOMAIN=${FOOTFALL_DOMAIN:?}
+      - FOOTFALL_SECRET_KEY=${FOOTFALL_SECRET_KEY:?}
+      - FOOTFALL_WEB_DATABASE=/var/lib/footfall/web/footfall-web.sqlite3
+    # Its own database's folder, which no other service mounts. The run
+    # database is the orchestrator's alone, and reached only through its
+    # socket.
+    volumes:
+      - /var/lib/footfall/web:/var/lib/footfall/web
+      - /var/lib/footfall/results:/var/lib/footfall/results:ro
+      - orchestrator-socket:/run/footfall-orchestrator
+    # The internal network reaches Caddy and nothing else.
+    networks:
+      - front
+    mem_limit: 512m
+    memswap_limit: 512m
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    init: true
+    logging: *logging
+
+  orchestrator:
+    image: ghcr.io/negroni-venture-studios/footfall:${FOOTFALL_VERSION:?}
+    container_name: footfall-orchestrator
+    command: ["orchestrator"]
+    restart: unless-stopped
+    # Docker gives the orchestrator a minute to stop before it kills it. The
+    # runs under way close their browsers and the runner removes their
+    # containers in that time.
+    stop_grace_period: 1m
+    user: "10001:10001"
+    group_add:
+      - "10003"
+    environment:
+      - FOOTFALL_DATABASE=/var/lib/footfall/data/footfall.sqlite3
+      - FOOTFALL_RESULTS=/var/lib/footfall/results
+      - FOOTFALL_PROXY_CONTAINER=footfall-proxy
+    volumes:
+      - /var/lib/footfall/data:/var/lib/footfall/data
+      - /var/lib/footfall/results:/var/lib/footfall/results
+      - /var/lib/footfall/workspaces:/var/lib/footfall/workspaces
+      - runner-socket:/run/footfall
+      - orchestrator-socket:/run/footfall-orchestrator
+    # Docker's default bridge, for the Anthropic API. The runner connects it
+    # to each run's network, so that it can drive the browsers.
+    network_mode: bridge
+    depends_on:
+      - proxy
+      - runner
+    mem_limit: 1g
+    memswap_limit: 1g
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    init: true
+    logging: *logging
+
+  runner:
+    image: ghcr.io/negroni-venture-studios/footfall:${FOOTFALL_VERSION:?}
+    container_name: footfall-runner
+    command: ["runner"]
+    restart: unless-stopped
+    # Root, because it holds the Docker socket and gives each run's files to
+    # the containers' user. Its group is the orchestrator's, which may use its
+    # socket.
+    user: "0:10001"
+    environment:
+      FOOTFALL_PROXY_CONTROL: /run/footfall-proxy/proxy.sock
+      FOOTFALL_PROXY_CONTAINER: footfall-proxy
+      FOOTFALL_ORCHESTRATOR_CONTAINER: footfall-orchestrator
+      FOOTFALL_RUNS: /var/lib/footfall-runs
+      FOOTFALL_BROWSERS_IMAGE: ghcr.io/negroni-venture-studios/footfall-browsers:${FOOTFALL_VERSION:?}
+      FOOTFALL_PYTHON_IMAGE: ghcr.io/negroni-venture-studios/footfall-python3.13:${FOOTFALL_VERSION:?}
+      FOOTFALL_NODE_IMAGE: ghcr.io/negroni-venture-studios/footfall-node26:${FOOTFALL_VERSION:?}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      # Docker reads a container's bind sources on the host, so the runs
+      # folder has the same path in here as on the host.
+      - /var/lib/footfall-runs:/var/lib/footfall-runs
+      - /var/lib/footfall/workspaces:/var/lib/footfall/workspaces:ro
+      - runner-socket:/run/footfall
+      - proxy-control:/run/footfall-proxy
+    # It needs no network: it reaches Docker and the proxy by Unix socket.
+    network_mode: none
+    mem_limit: 256m
+    memswap_limit: 256m
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN  # gives each copy of the app to the containers' user
+      - DAC_OVERRIDE  # reads workspaces, and measures folders a container locked down
+      - FOWNER  # sets the modes of files it does not own
+    security_opt:
+      - no-new-privileges:true
+    init: true
+    logging: *logging
+
+  proxy:
+    image: ghcr.io/negroni-venture-studios/footfall:${FOOTFALL_VERSION:?}
+    container_name: footfall-proxy
+    command: ["proxy"]
+    restart: unless-stopped
+    # A user and group of its own, outside the runner's group, so that it
+    # cannot reach the runner's socket. It starts in / because it cannot
+    # enter the image's working folder.
+    user: "10004:10004"
+    working_dir: /
+    environment:
+      FOOTFALL_PROXY_CONTROL: /run/footfall-proxy/proxy.sock
+      # It refuses these, so that a run cannot reach the server itself.
+      FOOTFALL_DOMAIN: ${FOOTFALL_DOMAIN:?}
+      FOOTFALL_SERVER_ADDRESSES: ${FOOTFALL_SERVER_ADDRESSES:?}
+    volumes:
+      - proxy-control:/run/footfall-proxy
+    # Docker's default bridge, from which it reaches the hosts each run is
+    # allowed.
+    network_mode: bridge
+    mem_limit: 256m
+    memswap_limit: 256m
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    init: true
+    logging: *logging
+
+networks:
+  edge: {}
+  front:
+    internal: true
+
+volumes:
+  # Each takes its owner and mode from the folder in the footfall image.
+  runner-socket:
+  proxy-control:
+  orchestrator-socket:

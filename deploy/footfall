@@ -1,0 +1,545 @@
+#!/bin/sh
+# The footfall command for the host. Root runs `footfall setup`,
+# `footfall update --build`, `footfall version`, and `footfall doctor` on the
+# droplet. `footfall version` reports what is installed, and `footfall doctor`
+# makes the host's four checks before it asks the orchestrator's container for
+# the sandbox's. `setup-code` goes to the web process's container, which keeps
+# the setup code, and every other command to the orchestrator's.
+#
+# POSIX sh, so that dash on Ubuntu runs it as the tests do. CI checks it with
+# `shellcheck --shell=sh`. Nothing here prints the setup code or the secret key
+# except the one line of `setup` that shows the code to the person at the
+# keyboard. Never add `set -x`.
+
+set -eu
+
+FOOTFALL_HOME=${FOOTFALL_HOME:-/opt/footfall}
+FOOTFALL_BIN=${FOOTFALL_BIN:-/usr/local/bin}
+REPOSITORY=https://github.com/Negroni-Venture-Studios/footfall.git
+REGISTRY=ghcr.io/negroni-venture-studios
+METADATA=http://169.254.169.254/metadata/v1
+
+COMMAND=footfall
+
+say() {
+    printf 'footfall %s: %s\n' "$COMMAND" "$*" >&2
+}
+
+die() {
+    status=$1
+    shift
+    say "$@"
+    exit "$status"
+}
+
+usage() {
+    cat >&2 <<'USAGE'
+Usage: footfall <command>
+
+  setup                    Set the domain and start Footfall (root)
+  update --build           Build FOOTFALL_REF from GitHub and install it (root)
+  version                  Show what is installed
+  doctor                   Check the disk and memory limits, the certificate, and the sandbox (root)
+  setup-code               Print a new setup code for the first-run page
+  <anything else>          Runs in the orchestrator, for example: footfall runs
+USAGE
+    exit 2
+}
+
+# The one way every command reaches Docker Compose.
+compose() {
+    docker compose --project-name footfall --project-directory "$FOOTFALL_HOME" \
+        --file "$FOOTFALL_HOME/compose.yaml" \
+        --env-file "$FOOTFALL_HOME/footfall.env" \
+        --env-file "$FOOTFALL_HOME/version.env" "$@"
+}
+
+require_root() {
+    [ "$(id -u)" = 0 ] || die 1 "Run this as root, for example with sudo."
+}
+
+# A second setup or update would race the first over the same files.
+take_lock() {
+    exec 9>"$FOOTFALL_HOME/.lock"
+    flock -n 9 || die 1 "Another setup or update is running. Wait for it to finish."
+}
+
+# The value of a name in a file of NAME=value lines, which is read and never run.
+read_var() {
+    sed -n "s/^$2=//p" "$1" | head -n 1
+}
+
+# The folders the stack keeps its files in. The run database's folder is the
+# orchestrator's alone and the web database's the web process's alone. The
+# results folder is setgid in the shared group 10003, which the web process
+# reads it through.
+make_folder() {
+    install -d -o "$1" -g "$2" -m "$3" "$4"
+}
+
+prepare_folders() {
+    make_folder root root 0755 /var/lib/footfall
+    make_folder 10001 10001 0750 /var/lib/footfall/workspaces
+    make_folder 10001 10001 0700 /var/lib/footfall/data
+    make_folder 10002 10002 0700 /var/lib/footfall/web
+    make_folder 10001 10003 2750 /var/lib/footfall/results
+    make_folder 10005 10005 0700 /var/lib/footfall-caddy
+    make_folder 10005 10005 0700 /var/lib/footfall-caddy/data
+    make_folder 10005 10005 0700 /var/lib/footfall-caddy/config
+}
+
+# Asks the metadata service for a path. It sets meta_code to the HTTP status
+# and meta_body to the answer. Only the body of a 200 is ever shown, and only
+# in the address checks below.
+metadata() {
+    meta_out=$(curl --silent --show-error --max-time 5 --write-out '\n%{http_code}' \
+        "$METADATA/$1") ||
+        die 1 "Could not reach the metadata service at $METADATA."
+    meta_code=$(printf '%s\n' "$meta_out" | tail -n 1)
+    meta_body=$(printf '%s\n' "$meta_out" | sed '$d')
+}
+
+# A host name of at least two labels, each 1 to 63 letters, digits, or hyphens
+# that neither starts nor ends with a hyphen. The caller has lower-cased it.
+valid_domain() {
+    case $1 in
+        '' | *[!a-z0-9.-]*) return 1 ;;
+        .* | *. | *..*) return 1 ;;
+        *.*) ;;
+        *) return 1 ;;
+    esac
+    rest=$1
+    while [ -n "$rest" ]; do
+        label=${rest%%.*}
+        case $rest in
+            *.*) rest=${rest#*.} ;;
+            *) rest= ;;
+        esac
+        if [ "${#label}" -lt 1 ] || [ "${#label}" -gt 63 ]; then
+            return 1
+        fi
+        case $label in
+            -* | *-) return 1 ;;
+        esac
+    done
+    return 0
+}
+
+# The addresses getent gives for a name, one each, lower case. glibc answers an
+# IPv6 lookup of a name with only A records with IPv4-mapped addresses, which
+# are not IPv6 answers, so the third argument says to drop them.
+resolved() {
+    getent "$1" "$2" 2>/dev/null | awk -v skip="$3" '
+        { a = tolower($1) }
+        skip == 1 && a ~ /^::ffff:/ { next }
+        { print a }' | sort -u
+}
+
+# Checks one family's answers against the droplet's address. An empty expected
+# address means the droplet has none, so there must be no answers.
+check_family() {
+    label=$1
+    expected=$2
+    answers=$3
+    found=0
+    bad=0
+    while IFS= read -r addr; do
+        [ -n "$addr" ] || continue
+        if [ -n "$expected" ] && [ "$addr" = "$expected" ]; then
+            found=1
+        elif [ -n "$expected" ]; then
+            say "$domain has an $label record for $addr, which is not this droplet's address $expected."
+            bad=1
+        else
+            say "$domain has an $label record for $addr, but this droplet has no IPv6 address. Remove it."
+            bad=1
+        fi
+    done <<EOF
+$answers
+EOF
+    if [ -n "$expected" ] && [ "$found" -eq 0 ]; then
+        say "$domain has no $label record for this droplet's address $expected. Add one."
+        bad=1
+    fi
+    return "$bad"
+}
+
+cmd_setup() {
+    COMMAND=setup
+    require_root
+    [ -f "$FOOTFALL_HOME/version.env" ] ||
+        die 1 "Footfall is not installed. Run sudo footfall update first."
+    take_lock
+
+    env_file=$FOOTFALL_HOME/footfall.env
+    current=
+    key=
+    if [ -f "$env_file" ]; then
+        current=$(read_var "$env_file" FOOTFALL_DOMAIN)
+        key=$(read_var "$env_file" FOOTFALL_SECRET_KEY)
+    fi
+    hint=
+    [ -z "$current" ] || hint=" [$current]"
+    printf 'Domain name for Footfall%s: ' "$hint" >&2
+    answer=
+    IFS= read -r answer || true
+    domain=$(printf '%s' "$answer" | tr -d '\r' | tr '[:upper:]' '[:lower:]')
+    [ -n "$domain" ] || domain=$current
+    valid_domain "$domain" ||
+        die 1 "That is not a host name. Use a name such as footfall.example.com, with no scheme and no path."
+
+    metadata interfaces/public/0/ipv4/address
+    if [ "$meta_code" != 200 ] || [ -z "$meta_body" ]; then
+        die 1 "The metadata service gave no IPv4 address for this droplet (answer $meta_code)."
+    fi
+    v4=$meta_body
+    metadata interfaces/public/0/ipv6/address
+    v6=
+    case $meta_code in
+        # Only a 404 means the droplet has no IPv6 address.
+        404) ;;
+        200)
+            # Only a literal IPv6 address goes to getent, which would also
+            # resolve a host name or an IPv4 address. Only the first 64
+            # characters of the first line are shown if it is refused.
+            # Only printable characters are kept, so that a terminal escape in
+            # the body cannot reach the operator's terminal.
+            shown=$(printf '%s\n' "$meta_body" | head -n 1 | tr -cd '[:print:]')
+            shown=$(printf '%.64s' "$shown")
+            case $meta_body in
+                '' | *[!0-9A-Fa-f:]*) die 1 "The metadata service gave an IPv6 address that could not be read: $shown" ;;
+                *:*:*) ;;
+                *) die 1 "The metadata service gave an IPv6 address that could not be read: $shown" ;;
+            esac
+            # The metadata service writes the address in full and in capitals.
+            # getent gives the form that DNS answers are compared in.
+            v6=$(getent ahostsv6 "$meta_body" 2>/dev/null | awk 'NR == 1 { print tolower($1) }')
+            case $v6 in
+                '' | ::ffff:*)
+                    die 1 "The metadata service gave an IPv6 address that could not be read: $shown"
+                    ;;
+            esac
+            ;;
+        *) die 1 "The metadata service answered $meta_code for the droplet's IPv6 address." ;;
+    esac
+
+    answers_a=$(resolved ahostsv4 "$domain" 0)
+    answers_aaaa=$(resolved ahostsv6 "$domain" 1)
+    # getent reads /etc/hosts before DNS. DigitalOcean's images list the droplet's
+    # host name there as 127.0.1.1, so a droplet named for its domain answers with
+    # a loopback address here, whatever its DNS records say.
+    if printf '%s\n%s\n' "$answers_a" "$answers_aaaa" | grep -Eq '^(127\.|::1$)'; then
+        die 1 "/etc/hosts lists $domain as a loopback address because this droplet's host name, $(hostname), is the domain. Remove $domain from that line of /etc/hosts, or give the droplet another name, and run footfall setup again."
+    fi
+    failed=0
+    check_family A "$v4" "$answers_a" || failed=1
+    check_family AAAA "$v6" "$answers_aaaa" || failed=1
+    [ "$failed" -eq 0 ] ||
+        die 1 "Fix the DNS records for $domain, wait for them to spread, and run footfall setup again."
+
+    if [ -z "$key" ]; then
+        key=$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')
+    fi
+    [ -n "$key" ] || die 1 "Could not make a secret key."
+    addresses=$v4
+    [ -z "$v6" ] || addresses=$v4,$v6
+    tmp=$env_file.new
+    rm -f "$tmp"
+    (
+        umask 077
+        printf 'FOOTFALL_DOMAIN=%s\nFOOTFALL_SERVER_ADDRESSES=%s\nFOOTFALL_SECRET_KEY=%s\n' \
+            "$domain" "$addresses" "$key" >"$tmp"
+    )
+    chmod 0600 "$tmp"
+    chown root:root "$tmp"
+    mv "$tmp" "$env_file"
+
+    prepare_folders
+    compose up -d --remove-orphans
+    # A Caddyfile that update installed while Caddy was running reaches it only
+    # in a new container.
+    if [ -f "$FOOTFALL_HOME/.caddy-changed" ]; then
+        compose up -d --force-recreate caddy
+        rm -f "$FOOTFALL_HOME/.caddy-changed"
+    fi
+
+    # The web process makes and migrates its database as it starts, and until
+    # then it has no setup code to give. What it says meanwhile is not shown.
+    waited=0
+    code=
+    while :; do
+        if ! compose exec -T orchestrator footfall runs >/dev/null 2>&1; then
+            late="The orchestrator did not answer within 60 seconds. Look at its log with: docker logs footfall-orchestrator"
+        elif code=$(compose exec -T web footfall setup-code 2>/dev/null); then
+            break
+        else
+            late="The web process gave no setup code within 60 seconds. Look at its log with: docker logs footfall-web"
+        fi
+        waited=$((waited + 1))
+        if [ "$waited" -gt 60 ]; then
+            die 1 "$late"
+        fi
+        sleep 1
+    done
+    printf 'Open https://%s/setup and type this setup code. It works once, within 24 hours.\n\n    %s\n' \
+        "$domain" "$code"
+}
+
+# A branch or tag name that git could take for an option, a path trick, or a
+# lock file is refused before git runs.
+valid_ref() {
+    [ "${#1}" -le 200 ] || return 1
+    case $1 in
+        *[!A-Za-z0-9._/-]*) return 1 ;;
+        -* | /* | */ | *.lock | *..* | *//*) return 1 ;;
+    esac
+    return 0
+}
+
+build_image() {
+    docker build --tag "$REGISTRY/$1:$tag" --file "$src_new/images/$2/Dockerfile" "$src_new"
+}
+
+# Every step returns 1 on failure by itself, because set -e is off inside a
+# function that an `if` tests.
+fetch_and_build() {
+    rm -rf "$src_new"
+    GIT_TERMINAL_PROMPT=0 git clone --quiet --depth 1 --branch "$ref" -- \
+        "$REPOSITORY" "$src_new" || return 1
+    commit=$(git -C "$src_new" rev-parse HEAD) || return 1
+    case $commit in
+        *[!0-9a-f]*) return 1 ;;
+    esac
+    [ "${#commit}" -eq 40 ] || return 1
+    tag=build-$(printf '%.12s' "$commit")
+    [ -f "$src_new/deploy/compose.yaml" ] || return 1
+    [ -f "$src_new/deploy/Caddyfile" ] || return 1
+    [ -f "$src_new/deploy/footfall" ] || return 1
+    build_image footfall footfall || return 1
+    build_image footfall-browsers browsers || return 1
+    build_image footfall-python3.13 python || return 1
+    build_image footfall-node26 node || return 1
+    return 0
+}
+
+cmd_update() {
+    COMMAND=update
+    build=0
+    for arg in "$@"; do
+        case $arg in
+            --build) build=1 ;;
+            *) die 2 "Unknown option $arg. Set FOOTFALL_REF to a branch and add --build." ;;
+        esac
+    done
+    ref=${FOOTFALL_REF:-}
+    if [ "$build" -ne 1 ] || [ -z "$ref" ]; then
+        die 2 "Set FOOTFALL_REF to a branch and add --build."
+    fi
+    valid_ref "$ref" ||
+        die 2 "FOOTFALL_REF is not a branch or tag name that update accepts."
+    require_root
+
+    # The first update on a new droplet runs before anything exists.
+    if [ ! -d "$FOOTFALL_HOME" ]; then
+        mkdir -p "$FOOTFALL_HOME"
+        chmod 0755 "$FOOTFALL_HOME"
+        chown root:root "$FOOTFALL_HOME"
+    fi
+    take_lock
+
+    src_new=$FOOTFALL_HOME/src.new
+    if ! fetch_and_build; then
+        rm -rf "$src_new"
+        die 1 "The build failed. Nothing was changed."
+    fi
+
+    # Only now does anything change. The files are put beside their places
+    # first and moved in together, so that a failed copy leaves the old set.
+    home=$FOOTFALL_HOME
+    cp "$src_new/deploy/compose.yaml" "$home/compose.yaml.new"
+    cp "$src_new/deploy/Caddyfile" "$home/Caddyfile.new"
+    printf 'FOOTFALL_VERSION=%s\nFOOTFALL_REF=%s\nFOOTFALL_COMMIT=%s\n' \
+        "$tag" "$ref" "$commit" >"$home/version.env.new"
+    cp "$src_new/deploy/footfall" "$FOOTFALL_BIN/footfall.new"
+    for name in compose.yaml Caddyfile version.env; do
+        chmod 0644 "$home/$name.new"
+        chown root:root "$home/$name.new"
+    done
+    chmod 0755 "$FOOTFALL_BIN/footfall.new"
+    chown root:root "$FOOTFALL_BIN/footfall.new"
+    # The need to recreate Caddy is written down, so that an update that fails
+    # after the move still recreates it the next time.
+    if ! cmp -s "$home/Caddyfile.new" "$home/Caddyfile"; then
+        : >"$home/.caddy-changed"
+    fi
+    for name in compose.yaml Caddyfile version.env; do
+        mv "$home/$name.new" "$home/$name"
+    done
+    rm -rf "$home/src"
+    mv "$src_new" "$home/src"
+    mv "$FOOTFALL_BIN/footfall.new" "$FOOTFALL_BIN/footfall"
+
+    if [ -f "$home/footfall.env" ]; then
+        prepare_folders
+        compose up -d --remove-orphans
+        # Caddy bind-mounts the one file, which `mv` replaced with a new inode, and its
+        # Caddyfile turns the admin API off. Only a new container reads the new file.
+        if [ -f "$home/.caddy-changed" ]; then
+            compose up -d --force-recreate caddy
+            rm -f "$home/.caddy-changed"
+        fi
+    fi
+    printf 'Footfall %s at %s is installed.\n' "$ref" "$commit"
+}
+
+cmd_version() {
+    COMMAND=version
+    require_root
+    file=$FOOTFALL_HOME/version.env
+    [ -f "$file" ] || die 1 "Footfall is not installed."
+    tag=$(read_var "$file" FOOTFALL_VERSION)
+    printf 'Footfall %s at %s\n' "$(read_var "$file" FOOTFALL_REF)" "$(read_var "$file" FOOTFALL_COMMIT)"
+    for name in footfall footfall-browsers footfall-python3.13 footfall-node26; do
+        id=$(docker image inspect --format '{{.Id}}' "$REGISTRY/$name:$tag") || id=missing
+        printf '%s  %s\n' "$name" "$id"
+    done
+}
+
+# Prints one check as the orchestrator prints its own, and notes a failure.
+# Arguments: ok or fail, the check's name, and its detail, which may be empty.
+report() {
+    if [ "$1" = ok ]; then
+        label='ok    '
+    else
+        label='FAIL  '
+        doctor_failed=1
+    fi
+    if [ -n "$3" ]; then
+        printf '%s%s: %s\n' "$label" "$2" "$3"
+    else
+        printf '%s%s\n' "$label" "$2"
+    fi
+}
+
+# The host's four checks, which only the host can make.
+check_runs_disk() {
+    name='The disk limit for runs is mounted'
+    mounted=$(findmnt --noheadings --output FSTYPE,SIZE,AVAIL \
+        --mountpoint /var/lib/footfall-runs 2>/dev/null) || mounted=
+    fstype=
+    size=
+    avail=
+    read -r fstype size avail <<EOF || true
+$mounted
+EOF
+    if [ -z "$mounted" ]; then
+        report fail "$name" "nothing is mounted at /var/lib/footfall-runs"
+    elif [ "$fstype" != ext4 ]; then
+        report fail "$name" "/var/lib/footfall-runs is $fstype, not ext4 ($size, $avail left)"
+    else
+        report ok "$name" "ext4, $size, $avail left"
+    fi
+}
+
+check_root_disk() {
+    name="The server's disk has room"
+    kib=$(df -P -k / 2>/dev/null | awk 'NR == 2 { print $4 }')
+    case $kib in
+        '' | *[!0-9]*) report fail "$name" "could not read the free space on /" ;;
+        *)
+            if [ "$kib" -ge 5242880 ]; then
+                report ok "$name" "$((kib / 1048576)) GiB free"
+            else
+                report fail "$name" "/ has $((kib / 1048576)) GiB free, and needs at least 5"
+            fi
+            ;;
+    esac
+}
+
+check_memory_limits() {
+    name='Every service has a memory limit'
+    unlimited=
+    limits=
+    for container in footfall-caddy footfall-web footfall-orchestrator footfall-runner footfall-proxy; do
+        limit=$(docker inspect --format '{{.HostConfig.Memory}}' "$container" 2>/dev/null) || limit=
+        case $limit in
+            '' | *[!0-9]* | 0) unlimited="$unlimited $container" ;;
+            *) limits="$limits, $container $((limit / 1048576)) MiB" ;;
+        esac
+    done
+    if [ -z "$unlimited" ]; then
+        report ok "$name" "${limits#, }"
+    else
+        report fail "$name" "no memory limit on:$unlimited"
+    fi
+}
+
+check_certificate() {
+    name='Footfall answers with a valid certificate'
+    answer=$(curl --fail --silent --show-error --max-time 10 "https://$1/health" 2>&1) ||
+        answer="no answer from https://$1/health"
+    if [ "$answer" = ok ]; then
+        report ok "$name" "https://$1/health answered ok"
+    else
+        report fail "$name" "$(printf '%.200s' "$answer" | tr '\n' ' ')"
+    fi
+}
+
+cmd_doctor() {
+    COMMAND=doctor
+    require_root
+    env_file=$FOOTFALL_HOME/footfall.env
+    [ -f "$env_file" ] || die 1 "Footfall is not set up. Run sudo footfall setup first."
+    domain=$(read_var "$env_file" FOOTFALL_DOMAIN)
+    [ -n "$domain" ] || die 1 "footfall.env names no domain. Run sudo footfall setup first."
+
+    doctor_failed=0
+    check_runs_disk
+    check_root_disk
+    check_memory_limits
+    check_certificate "$domain"
+    # The sandbox's checks run in the orchestrator, which starts a check run.
+    if ! compose exec -T orchestrator footfall doctor; then
+        doctor_failed=1
+    fi
+    [ "$doctor_failed" -eq 0 ] || exit 1
+}
+
+cmd_other() {
+    COMMAND=$1
+    # The web process keeps the setup code, in a database of its own.
+    service=orchestrator
+    if [ "$1" = setup-code ]; then
+        service=web
+    fi
+    if [ -t 0 ]; then
+        compose exec "$service" footfall "$@"
+    else
+        compose exec -T "$service" footfall "$@"
+    fi
+}
+
+main() {
+    [ "$#" -gt 0 ] || usage
+    case $1 in
+        setup)
+            shift
+            cmd_setup "$@"
+            ;;
+        update)
+            shift
+            cmd_update "$@"
+            ;;
+        version)
+            shift
+            cmd_version "$@"
+            ;;
+        doctor)
+            shift
+            cmd_doctor "$@"
+            ;;
+        *) cmd_other "$@" ;;
+    esac
+}
+
+main "$@"

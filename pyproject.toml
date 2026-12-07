@@ -24,6 +24,8 @@ dependencies = [
     "django>=6.1.3,<6.2",
     # Django's own, declared because Footfall imports sync_to_async from it.
     "asgiref>=3.13,<4",
+    # Serves the web process. Without its `standard` extra, so no uvloop or httptools.
+    "uvicorn>=0.55,<1",
 ]
 
 [project.scripts]
@@ -59,7 +61,12 @@ target-version = "py312"
 line-length = 100
 force-exclude = true
 # The plan's code blocks are sketches of later tasks, not code; migrations are generated.
-extend-exclude = ["docs/plans", "docs/specs", "footfall/runs/migrations"]
+extend-exclude = [
+    "docs/plans",
+    "docs/specs",
+    "footfall/runs/migrations",
+    "footfall/web/migrations",
+]
 
 [tool.ruff.lint]
 select = [

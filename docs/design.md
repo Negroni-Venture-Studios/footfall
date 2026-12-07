@@ -56,7 +56,7 @@ Agents call the MCP endpoint with a token a person made for them.
 Even if it works, Footfall has failed if any of these becomes true:
 
 - It can be used as a general-purpose browser or proxy to reach arbitrary hosts.
-- A tester or the code under test can reach the Anthropic key, the GitHub App's keys, agent tokens, or Footfall's own files and database.
+- A tester or the code under test can reach the Anthropic key, the GitHub App's keys, agent tokens, or Footfall's own files and databases.
 - Text a tester wrote reaches a calling agent in a form that reads as instructions. That text may echo what the app displayed.
 - A run, a person, or a day can spend without limit.
 - Anyone outside the deployer's GitHub organisation can start runs or read results. On a personal instance that means anyone but the deployer.
@@ -92,14 +92,14 @@ A run is a request to test one commit of one app. Footfall keeps the parts that 
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/diagrams/overview-dark.svg">
-  <img alt="Agents and people reach Footfall through Caddy. The web process serves the pages, sign-in, the MCP endpoint and live updates. The orchestrator runs the queue, clones repositories, runs the testers and merges their findings. It alone talks to the Anthropic API and fetches code from GitHub. The web process and the orchestrator share the database and screenshots. Only the runner holds the Docker socket. For each run it starts an app container for every persona and one browser container. All of them run under gVisor and hold no secrets. The orchestrator drives the browsers through Playwright and the browsers reach the app. Anything else either container fetches goes through the egress proxy. The proxy allows only the hosts the run's manifest names." src="images/diagrams/overview-light.svg">
+  <img alt="Agents and people reach Footfall through Caddy. The web process serves the pages, sign-in, the MCP endpoint and live updates. The orchestrator runs the queue, clones repositories, runs the testers and merges their findings. It alone talks to the Anthropic API and fetches code from GitHub. The web process and the orchestrator each have a database of their own. The orchestrator writes the screenshots and the web process reads them. Only the runner holds the Docker socket. For each run it starts an app container for every persona and one browser container. All of them run under gVisor and hold no secrets. The orchestrator drives the browsers through Playwright and the browsers reach the app. Anything else either container fetches goes through the egress proxy. The proxy allows only the hosts the run's manifest names." src="images/diagrams/overview-light.svg">
 </picture>
 
 | Part | What it does | What it holds | What it can reach |
 |---|---|---|---|
 | Caddy | HTTPS and its certificates | Certificates | The internet, and the web process |
-| Web | Pages, sign-in, settings, the MCP endpoint, live updates | Django's secret key and the GitHub App's client secret, for sign-in | The database, the orchestrator's local socket, GitHub for sign-in, and OAuth clients' metadata documents through the public-address check |
-| Orchestrator | The queue, cloning, scripted checks, the tester loops, the merge | The Anthropic key and the GitHub App's private key | The database and screenshots, the runner's local socket, each run's network (where it listens on nothing), the Anthropic API, GitHub |
+| Web | Pages, sign-in, settings, the MCP endpoint, live updates | Django's secret key and the GitHub App's client secret, for sign-in | Its own database, the screenshots read-only, the orchestrator's local socket, GitHub for sign-in, and OAuth clients' metadata documents through the public-address check |
+| Orchestrator | The queue, cloning, scripted checks, the tester loops, the merge | The Anthropic key and the GitHub App's private key | The run database and the screenshots, the runner's local socket, each run's network (where it listens on nothing), the Anthropic API, GitHub |
 | Runner | Starts and stops containers with fixed settings | The Docker socket | Docker |
 | App containers, one per persona | Each runs its own copy of the app under test | Nothing | The egress proxy only |
 | Browser container, one per run | Runs Chromium and WebKit, with a separate browser context for each persona | Nothing | That run's app containers, and the egress proxy |
@@ -107,7 +107,7 @@ A run is a request to test one commit of one app. Footfall keeps the parts that 
 
 The web process and the orchestrator are separate containers. A flaw in the part that faces the internet then exposes neither the Anthropic key nor the GitHub App's private key. It cannot start a container either.
 
-The orchestrator runs as user 10001, the web process as 10002, and the egress proxy as 10004. Group 10003 owns the database, the screenshots, and the orchestrator's socket. The orchestrator and the web process are both in it. Group 10001 owns the runner's socket. Only the orchestrator and the runner are in it. The orchestrator and the runner check which user is calling before they read a request.
+The orchestrator runs as user 10001, the web process as 10002, and the egress proxy as 10004. Group 10003 owns the screenshots and the orchestrator's socket. The orchestrator and the web process are both in it. Only the orchestrator opens the run database. The web process has a database of its own. Group 10001 owns the runner's socket. Only the orchestrator and the runner are in it. The orchestrator and the runner check which user is calling before they read a request.
 
 ### A run, start to finish
 
@@ -321,7 +321,7 @@ The code under test is untrusted even when the deployer's own agent wrote it. It
 | A tester's text steers the calling agent | Length limits on every field; tool descriptions that call findings observations; the merge sees titles only |
 | A hostile page attacks the browser | Browsers run in their own container per run, under gVisor, with no secrets |
 | Someone on the internet | Sign-in only for the organisation's members; hashed tokens; rate limits; strict security headers and a content security policy; no published ports except Caddy's; a firewall on the droplet and SSH by key only |
-| The web process is compromised | It holds neither the Anthropic key nor the GitHub App's private key; it runs outside the runner's group and cannot start containers; the orchestrator accepts only four kinds of request from it |
+| The web process is compromised | It holds neither the Anthropic key nor the GitHub App's private key; it runs outside the runner's group and cannot start containers; it cannot open the run database; the orchestrator accepts only four kinds of request from it |
 | Spending runs away | The limits above, checked after every model call |
 
 Hosts in `app.egress` and `browser.assets` must be host names, never addresses or wildcards. The proxy refuses any host that resolves to a private, loopback, or link-local address. It connects to the address it checked and does not look the name up again. Anyone who can push to a tested repository can therefore widen what that repository's runs may reach but only to public hosts. Footfall lists every host a run's containers reached on the run's page.
@@ -330,7 +330,7 @@ Footfall cannot protect against someone with root on the droplet, against Digita
 
 ### Data and retention
 
-State lives in SQLite in WAL mode: runs, the personas in each run, findings, recorded steps, spend, hashed tokens, people and their cached roles, sessions, settings other than keys, and an append-only audit log protected by triggers. Screenshots are files on a volume. Runs are deleted after 14 days by default and the audit log after a year.
+State lives in two SQLite databases in WAL mode. The orchestrator's run database holds runs, the personas in each run, findings, recorded steps, spend, hashed tokens, people and their cached roles, settings other than keys, and an append-only audit log protected by triggers. The web process's own database holds sessions and the setup code. Screenshots are files on a volume. Runs are deleted after 14 days by default and the audit log after a year.
 
 Version 1 has no backups. Everything except settings and tokens expires within two weeks. Settings and tokens can both be made again in a few minutes. DigitalOcean's own droplet backups are an option for anyone who wants them.
 
@@ -338,7 +338,7 @@ Version 1 has no backups. Everything except settings and tokens expires within t
 
 One `docker compose` file runs Caddy, the web process, the orchestrator, the runner, and the egress proxy. The runner starts the per-run containers. Images are built in CI, published to GitHub's container registry, and pinned by digest. A `cloud-init` file prepares a fresh Ubuntu 24.04 droplet: Docker from its own apt repository, gVisor installed and registered, a firewall, unattended upgrades, swap, and SSH by key only. It contains no secrets because DigitalOcean's metadata service serves it back to anything on the droplet that asks. An update script fetches release files, checks them against published checksums, pins images by digest, and refuses to downgrade. The runner gives each run a disk budget of `FOOTFALL_DISK_BUDGET_MIB` MiB. That is 8192 unless set. The budget counts every copy of the run's app. The runner also gives each run a lifetime of `FOOTFALL_RUN_LIFETIME_MINUTES` minutes. That is 90 unless set. After that it stops the run whether or not its caller is still there. The runner starts only if the disk budget is a whole number of MiB from 1 to 16,777,216 (16 TiB). The lifetime must be a whole number of minutes from 1 to 10,080 (a week). An empty value stops the runner too. Each run's files are in `/var/lib/footfall-runs`. That folder must belong to root and be writable by root alone. So must every folder above it on the host because the runner writes there as root and names its folders to Docker. Only the runner mounts it. The runner refuses to start unless `/var/lib/footfall-runs` as mounted passes that check. Inside the runner's own container each folder above it must pass too. The runner cannot see the host's folders above it. Docker goes through those to find the mount. The deployment keeps them owned by root. Before it serves the runner removes every container, network, and run folder an earlier runner left. One Footfall stack owns each Docker daemon. Whichever stack made them, that sweep removes every container and network with Footfall's run label from the daemon. The egress proxy listens only at its own address on each run's network when the runner tells it.
 
-The `footfall` command on the host runs `setup`, `update`, `doctor`, and `version` itself. It passes any other command to the orchestrator's container. A workflow publishes each release's images by digest. It also publishes the release's deployment files and their checksums in `deploy.sha256`. `footfall update` installs a branch only when the deployer names one with `FOOTFALL_REF`. `cloud-init` makes a 32 GiB ext4 file and mounts it at `/var/lib/footfall-runs`. A run that fills it leaves the rest of the host's disk free. Every service in the compose file has a memory limit.
+The `footfall` command on the host runs `setup`, `update`, `doctor`, and `version` itself. It runs `setup-code` in the web process's container as the web process's user. It runs any other command in the orchestrator's container as the orchestrator's user. A workflow publishes each release's images by digest. It also publishes the release's deployment files and their checksums in `deploy.sha256`. `footfall update` installs a branch only when the deployer names one with `FOOTFALL_REF`. `cloud-init` makes a 32 GiB ext4 file and mounts it at `/var/lib/footfall-runs`. A run that fills it leaves the rest of the host's disk free. Every service in the compose file has a memory limit.
 
 A `footfall doctor` command checks that gVisor runs, that a test container cannot reach the internet or the metadata address, that the proxy refuses a host it should, that the browsers start, and that the disk limit, the memory limits, the disk space, and the certificate are in order.
 
@@ -469,10 +469,11 @@ I settled these while writing the design. They are listed so they can be revisit
 - Membership re-checked at least hourly.
 - Hosts in a manifest are trusted as their authors write them, limited to public host names, and listed on each run's page.
 - A one-time setup code protects the first-run page.
-- The web process runs as user 10002 and the egress proxy as 10004. Group 10003 shares the database, the screenshots, and the orchestrator's socket.
+- The web process runs as user 10002 and the egress proxy as 10004. Group 10003 shares the screenshots and the orchestrator's socket.
+- Only the orchestrator opens the run database. The web process has a database of its own.
 - Keys live on volumes that only their owner mounts.
 - The setup code has 12 characters and works once within 24 hours, with 10 tries.
-- The `footfall` command passes any command it does not know to the orchestrator's container. With `FOOTFALL_REF` and `--build` it puts a branch on the server.
+- The `footfall` command runs `setup-code` in the web process's container and passes any other command it does not know to the orchestrator's container. With `FOOTFALL_REF` and `--build` it puts a branch on the server.
 - The GitHub App has no webhooks. Access is checked at sign-in and hourly.
 - An organisation's owners may sign in when Settings names a team.
 - Each person's daily ceiling is $25 unless set.

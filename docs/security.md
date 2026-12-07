@@ -56,9 +56,21 @@ Footfall deletes a run and its files 14 days after the run ends. You can change 
 
 The orchestrator deletes a run's copy of the tested folder when the run ends. After a restart it deletes the copies left by the runs that were under way.
 
+## What `footfall doctor` proves
+
+`footfall doctor` tests the sandbox as a run meets it, not as it is configured. It starts a probe in a test container, with the settings every app container gets, and the probe tries four connections from inside. A sound sandbox refuses a direct connection to `1.1.1.1` and one to the metadata address `169.254.169.254`, since a run's network has no route out. It lets a TLS handshake with `example.com` finish through the egress proxy, because the check run lists that host, and it refuses a `CONNECT` to the metadata address, because the egress proxy refuses every IP literal. That check proves the allow list. The doctor also reports whether the runner started the container under gVisor, and whether the browsers loaded the probe's page.
+
+A pass shows the sandbox kept those four connections apart at the moment of the check. It does not show that gVisor has no flaw, or that the proxy refuses every address it should. The isolation tests cover far more. The doctor is there to catch a server set up wrongly: a runtime that fell back to `runc`, a missing network rule, a proxy that is down, or browsers that cannot start. It never needs a secret: the probe gets none, and it reaches the internet only through the proxy and only to `example.com`.
+
+On the host, the doctor also checks that the disk for runs is a mount of its own, that your server's disk has room, that each service has a memory limit, and that the certificate is valid.
+
 ## The orchestrator's socket
 
-The commands reach the orchestrator over a Unix socket. The socket has mode 0600 in a folder of mode 0700. Both belong to the orchestrator's user. `docker compose exec orchestrator` runs the commands as that user. The orchestrator also asks the kernel which user is calling. It answers its own user for every operation. It answers user 10002, the user the web process runs as, for four: status, results, cancel, and runs. It refuses any other user before it reads a word. Only the orchestrator's own user can start a run. The orchestrator refuses a request over 64 KiB or one with a field it does not expect before anything runs.
+The commands reach the orchestrator over a Unix socket. The socket has mode 0660 in a folder of mode 0750. Both belong to the orchestrator's user and to group 10003, `footfall-shared`. Only the orchestrator's user and the web process's user, 10002, are in that group. `docker compose exec orchestrator` runs the commands as the orchestrator's user. The orchestrator also asks the kernel which user is calling. It answers its own user for every operation. It answers user 10002, the user the web process runs as, for four: status, results, cancel, and runs. Only the orchestrator's own user can start a run or run the doctor. It refuses any other user before it reads a word. The orchestrator refuses a request over 64 KiB or one with a field it does not expect before anything runs.
+
+Only the orchestrator opens the run database. The file has mode 0600 and belongs to the orchestrator's user. On a server it is in a folder of mode 0700 that only the orchestrator's container mounts. The orchestrator refuses to open a link, a file of another user, or anything but a regular file at the database's path. The orchestrator checks each queued run's id before it uses the id as a folder name. It fails a row whose id Footfall did not make.
+
+The web process runs as user 10002 in group 10003. It reaches the orchestrator's data only through the socket. It keeps the setup code's hash in a database of its own, in a folder of mode 0700 that only its container mounts. It makes that file with the same mode and checks as the run database. The web process cannot make a workspace. Workspaces belong to user 10001, have mode 0750, and are not mounted into its container. It cannot read a key. The orchestrator answers it only the operations in `WEB_OPERATIONS`: status, results, cancel, and runs.
 
 ## Your API key and your spend
 
@@ -72,12 +84,14 @@ All the runs on the server share a second ceiling of $50 a day. The day starts a
 
 ## What each container holds
 
-The runner, the orchestrator, and the egress proxy run Footfall's own code on Docker's default runtime. The runner starts every container of a run under gVisor.
+Caddy, the web process, the runner, the orchestrator, and the egress proxy run on Docker's default runtime. The runner starts every container of a run under gVisor.
 
 | Container | Holds | Can reach |
 |---|---|---|
+| Caddy | Your domain's certificate and its key. It runs as a user of its own | The internet, on ports 80 and 443, and the web process |
+| Web process | Django's secret key, and the setup code's hash in a database of its own. The results folder is mounted read-only, and it cannot open a run's folder in it | Caddy, and the orchestrator's socket. It has no route to the internet |
 | Runner | Docker's socket, as root, and every run's files | Docker and the proxy's control socket. It has no network |
-| Orchestrator | Your API key, the repository it tests, the run database, the results, and each run's throwaway account | The internet and your server, directly; each run's network; the runner's socket |
+| Orchestrator | On a server, the run database, the results, the workspaces in `/var/lib/footfall/workspaces`, and each run's throwaway account. Only it opens the run database. In the development stack it also holds your API key and the repository it tests; on a server it gets the key through Settings in a later release | The internet and your server, directly; each run's network; the runner's socket |
 | Egress proxy | The allow lists. It runs as a user of its own, which cannot reach the runner's socket | Public addresses on ports 80 and 443. It listens only on runs' networks |
 | Install | The app's files | The run's other containers; the package registries and the manifest's hosts through the proxy |
 | Seed | The app's files and the throwaway password | The run's other containers; the manifest's hosts through the proxy |
@@ -101,9 +115,9 @@ Anyone with root on your server can read your API key and everything else on it.
 
 Anyone who can change a tested repository's manifest can add hosts its runs may reach. The proxy still refuses addresses that are not public, but any public host can be added. The app can send what it holds to those hosts. That is its own files, its seed data, and anything copied in with `--untracked` or `--all-files`.
 
-The runner measures a run's disk use by walking its folders. An app can hide what it writes from the walk. It can delete a file it still holds open and go on writing to it. Put `/var/lib/footfall-runs` on a file system of its own. A run that fills it then cannot fill your server's own disk. A hard limit for each run from the host is [issue #4](https://github.com/Negroni-Venture-Studios/footfall/issues/4).
+The runner measures a run's disk use by walking its folders. An app can hide what it writes from the walk. It can delete a file it still holds open and go on writing to it. On a server cloud-init makes a 32 GiB ext4 file system for `/var/lib/footfall-runs`. A run that fills it cannot fill your server's own disk. In the development stack, put `/var/lib/footfall-runs` on a file system of its own for the same reason. A hard limit for each run from the host is [issue #4](https://github.com/Negroni-Venture-Studios/footfall/issues/4).
 
-Footfall's own three containers have no memory limits. One that grows without limit can take all of your server's memory. Adding limits is [issue #13](https://github.com/Negroni-Venture-Studios/footfall/issues/13).
+On a server, each of Footfall's five services has a memory limit, and its swap limit is the same. The development stack's three containers have none. One that grows without limit there can take all of your machine's memory.
 
 Footfall removes the throwaway password wherever it appears whole in what it keeps or prints. It removes it from the reports, the step traces, the run database, the results, and the app's output in a failed run's reason. The isolation tests run a seed step that prints the password. They check that the commands' error output and the results show a marker in its place. The isolation workflow then checks the logs of the proxy, the runner, and the orchestrator the same way. A screenshot can still show the password when the app shows what was typed. Hiding it in screenshots is [issue #7](https://github.com/Negroni-Venture-Studios/footfall/issues/7).
 

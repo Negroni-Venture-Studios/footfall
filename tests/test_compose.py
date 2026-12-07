@@ -8,27 +8,14 @@ from pathlib import Path
 
 import pytest
 
+from tests.compose_text import listed, services
+
 ROOT = Path(__file__).resolve().parent.parent
 COMPOSE = (ROOT / "deploy" / "dev" / "compose.yaml").read_text()
 SERVICES = ("proxy", "runner", "orchestrator")
 
 
-def services() -> dict[str, str]:
-    """Each service's lines, comments left out, keyed by its name."""
-    body = COMPOSE.split("\nservices:\n", 1)[1].split("\nvolumes:\n", 1)[0]
-    blocks: dict[str, list[str]] = {}
-    name = ""
-    for line in body.splitlines():
-        found = re.fullmatch(r"  ([a-z]+):", line)
-        if found:
-            name = found.group(1)
-            blocks[name] = []
-        elif name and not line.strip().startswith("#"):
-            blocks[name].append(line.split("  #")[0].rstrip())
-    return {key: "\n".join(lines) for key, lines in blocks.items()}
-
-
-BLOCKS = services()
+BLOCKS = services(COMPOSE)
 
 
 def test_three_services_from_the_dev_image() -> None:
@@ -87,12 +74,6 @@ def test_the_runner_is_root_with_three_capabilities_and_no_network() -> None:
     assert added is not None
     assert re.findall(r"- ([A-Z_]+)", added.group(1)) == ["CHOWN", "DAC_OVERRIDE", "FOWNER"]
     assert "    network_mode: none" in block
-
-
-def listed(block: str, key: str) -> list[str]:
-    """The items of a service's list `key`, such as its volumes, comments left out."""
-    found = re.search(rf"^    {key}:\n((?:      - .*\n?)+)", block, re.MULTILINE)
-    return [] if found is None else re.findall(r"^      - (.*)$", found.group(1), re.MULTILINE)
 
 
 def test_each_service_mounts_exactly_what_it_needs() -> None:
@@ -199,8 +180,11 @@ def test_the_image_makes_the_socket_folders() -> None:
         "useradd --system --uid 10004 --gid footfall-proxy --no-create-home"
         " --home-dir /nonexistent --shell /usr/sbin/nologin footfall-proxy \\"
     ) in dockerfile
-    # The orchestrator's own: its user's alone, and the user that runs the commands.
-    assert "--owner footfall --group footfall --mode 0700 /run/footfall-orchestrator" in dockerfile
+    # The orchestrator's own: its user's, shared with the web process through group 10003.
+    assert (
+        "--owner footfall --group footfall-shared --mode 0750 /run/footfall-orchestrator"
+        in dockerfile
+    )
 
 
 TEST_OVERLAY = (ROOT / "deploy" / "dev" / "compose.test.yaml").read_text()

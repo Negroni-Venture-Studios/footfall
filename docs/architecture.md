@@ -1,20 +1,22 @@
 # How Footfall works
 
-Footfall runs on one Linux machine as three containers: the runner, the egress proxy, and the orchestrator. The orchestrator is a service that queues runs and keeps them in a database. For each run the runner starts a copy of the app for every persona, one more for the scripted checks, and one browsers container. [docs/design.md](design.md) says why Footfall is built this way and what later phases add. [AGENTS.md](../AGENTS.md) holds the rules for changing it.
+Footfall runs on one Linux machine as five services: Caddy, the web process, the orchestrator, the runner, and the egress proxy. The orchestrator is a service that queues runs and keeps them in a database. For each run the runner starts a copy of the app for every persona, one more for the scripted checks, and one browsers container. [docs/design.md](design.md) says why Footfall is built this way and what later phases add. [AGENTS.md](../AGENTS.md) holds the rules for changing it.
 
-## Three containers
+## Five services
 
-Docker Compose starts all three from [`deploy/dev/compose.yaml`](../deploy/dev/compose.yaml). They run the `footfall:dev` image. [images/README.md](../images/README.md) says how to build it.
+Docker Compose starts the development stack from [`deploy/dev/compose.yaml`](../deploy/dev/compose.yaml). It has three services, the runner, the egress proxy, and the orchestrator, from the `footfall:dev` image. [images/README.md](../images/README.md) says how to build it. A server runs all five from [`deploy/compose.yaml`](../deploy/compose.yaml), with the images of one version. `footfall update --build` builds them on the server from a branch and tags them `build-` and the first 12 characters of the commit.
 
+- **Caddy** is the only service with ports on the host: 80 and 443. It gets the certificate for your domain, serves HTTPS, and passes every request to the web process. It answers no other host name and has no admin endpoint. It runs as a user of its own.
+- **The web process** runs `footfall web`, which serves the pages. It keeps the setup code in a database of its own. It makes and migrates that database when it starts. It has the results folder mounted read-only. Each run's folder there belongs to the orchestrator's user with mode 0700. The web process cannot open it. It reaches the orchestrator's data only over the orchestrator's Unix socket. It is on an internal network with Caddy and nothing else, so it cannot reach the internet. It holds Django's secret key.
+- **The orchestrator** runs `footfall orchestrator`, the service that keeps the queue and the run database. Only the orchestrator opens the run database. It reaches the Anthropic API over Docker's default bridge. The runner connects it to each run's network so that it can drive the browsers. It listens on no port.
 - **The runner** is the only part of Footfall that talks to Docker. It runs as root because it holds the Docker socket and gives each run's files to the containers' user. It has no network. The orchestrator asks it to start and stop things over a Unix socket.
-- **The egress proxy** is the only route from a run to the internet. It runs as a user of its own, outside the runner's group, so it cannot reach the runner's socket. It sits on Docker's default bridge. The runner also connects it to each run's network.
-- **The orchestrator** runs `footfall orchestrator`, the service that keeps the queue and the run database. It is the only container that holds the Anthropic API key. It reaches the API over Docker's default bridge. The runner connects it to each run's network so that it can drive the browsers. It listens on no port.
+- **The egress proxy** is the only route from a run to the internet. It runs as a user of its own, outside the runner's group, so it cannot reach the runner's socket. It sits on Docker's default bridge. The runner also connects it to each run's network. It refuses your server's own addresses.
 
-All three drop every Linux capability and have a read-only root. The runner adds back `CHOWN` to give each run's files to the containers' user. It adds `DAC_OVERRIDE` to read the workspaces and to measure folders a container has locked down. It adds `FOWNER` to set the modes of files it does not own.
+Each service has a memory limit: 1 GiB for the orchestrator, 512 MiB for the web process, and 256 MiB for each of the others. Its swap limit is the same, so the server's swap does not stretch it. All five drop every Linux capability and have a read-only root. The runner adds back `CHOWN` to give each run's files to the containers' user. It adds `DAC_OVERRIDE` to read the workspaces and to measure folders a container has locked down. It adds `FOWNER` to set the modes of files it does not own. Caddy adds back `NET_BIND_SERVICE`, because the capability is set on its binary, and binds ports 80 and 443 through a sysctl.
 
 ## The commands
 
-You run Footfall's commands in the orchestrator's container with `docker compose exec orchestrator footfall`. They run as the orchestrator's own user. They reach the service over its Unix socket. Only that user can reach the socket because its mode is 0600. The orchestrator also asks the kernel which user is calling and refuses any user it does not know.
+You run Footfall's commands in the orchestrator's container with `docker compose exec orchestrator footfall`. They run as the orchestrator's own user. They reach the service over its Unix socket. Without a shared group the socket's mode is 0600, so only that user can reach it. On a server the socket is 0660 in the shared group 10003, so that the web process (user 10002) can connect too. The orchestrator asks the kernel which user is calling and refuses any user it does not know. It answers the web process's user only the operations in `WEB_OPERATIONS`: `status`, `results`, `cancel`, and `runs`. `footfall setup-code` runs in the web process's container instead. It runs as the web process's user and writes to the web process's own database.
 
 | Command | What it does |
 |---|---|
@@ -23,9 +25,43 @@ You run Footfall's commands in the orchestrator's container with `docker compose
 | `footfall results <run>` | Prints the run's table of personas and how many problems the scripted checks found. For a run that has not finished it says how the run stands and exits with 1. `--json` prints its findings and their groups. `--out` copies its files into a folder once the run has ended |
 | `footfall cancel <run>` | Takes a waiting run out of the queue, or stops a run under way |
 | `footfall runs` | Lists the newest fifty runs |
+| `footfall setup-code` | Prints a one-time setup code for the first-run page and keeps only its hash, in the web process's database. It fails until `footfall web` has made that database. The code has 12 characters, works once within 24 hours, and stops working after 10 wrong tries. A new code replaces the old one |
+| `footfall doctor` | Checks the sandbox with a test run of a small probe app, and prints a line for each of six checks, `ok` or `FAIL` with the reason. It exits with 1 when one fails. The orchestrator refuses it while a run is under way, and while another doctor is running |
 | `footfall test <folder>` | Queues a run, waits for it to end, prints its table, and copies its files into `--out` |
 
 `footfall run --wait` waits for the run to end and then prints its table. A line after the table says how many problems the scripted checks found. When they found any, the line includes the command that lists them. While it waits it prints each new state on standard error. `footfall run --quick` runs the scripted checks alone and needs no API key. `footfall run --quick --wait` prints that line alone. `footfall test` also waits for the run and prints the same table. It prints the run's place in the queue and the line on the scripted checks on standard error. It exits with 1 when a persona failed.
+
+### The doctor's check run
+
+`footfall doctor` starts a check run the way any run starts, with a probe in place of the app under test. The orchestrator writes `doctor_probe.py` into a new workspace named for a new run id, and asks the runner to prepare it with Python 3.13, no install step, no seed, and `example.com` as its one egress host. It starts the probe as the only app copy, and waits up to 60 seconds for it, since the probe spends up to 20 seconds on its four connections before it listens. Those are a direct connection to `1.1.1.1`, a direct connection to `169.254.169.254`, a TLS handshake with `example.com` through the proxy, and a `CONNECT` to `169.254.169.254` through the proxy. The proxy answers a `CONNECT` to a listed host with 200 at once. It connects onwards only once the handshake's first message names that host. Only a finished handshake counts as reaching `example.com`. The probe serves what became of each as JSON.
+
+The orchestrator reads that JSON over HTTP itself, so the four network checks never depend on the browsers. It then starts the browsers with one persona's worth of memory, connects, and opens the same page in a plain browser context. The browsers check passes when the response's body is the same JSON. The page opens in a plain context, not the guarded one a persona gets, because the guard and the context's settings are built from a persona and a manifest, and the check run has neither. The run ends as every run ends: the runner stops its containers, and the orchestrator removes the workspace, whatever failed. It has no row in the run database.
+
+A step that fails fails its own check and every sandbox check after it, with the step's error as the detail. The six sandbox checks are that gVisor runs the test containers, that a test container cannot reach the internet or the metadata address, that the egress proxy lets a run reach its listed hosts and refuses the metadata address, and that the browsers start and load a page.
+
+### The command on the host
+
+On the server, `/usr/local/bin/footfall` is a shell script that wraps those commands. Root runs `setup`, `update`, and `doctor`. `setup` and `update` each take a lock on `/opt/footfall/.lock`, so two cannot run together.
+
+| Command | What it does |
+|---|---|
+| `footfall setup` | Asks for the domain name and checks that its A record, and its AAAA record when the droplet has an IPv6 address, point at the droplet and nowhere else. It writes `footfall.env` with the domain, the server's addresses, and a secret key, which it keeps on later runs. It then prepares the folders below and starts the stack. It waits up to 60 seconds for the orchestrator to answer and the web process to give a setup code. It prints the code for the first-run page |
+| `FOOTFALL_REF=<branch> footfall update --build` | Clones the branch, builds the four images, and only when all four build replaces `compose.yaml`, `Caddyfile`, `version.env`, and the script itself. A failed build changes nothing. When `footfall.env` exists it restarts the stack. `version.env` names the images `build-` and the first 12 characters of the commit |
+| `footfall version` | Prints the branch, the commit, and the id of each of the four images |
+| `footfall doctor` | Root runs it. It checks that `/var/lib/footfall-runs` is an ext4 mount, that `/` has at least 5 GiB free, that each of the five containers has a memory limit, and that `https://<domain>/health` answers `ok` with a valid certificate. It prints a line for each, then runs `footfall doctor` in the orchestrator for the sandbox's six, and exits with 1 when any fails |
+| `footfall setup-code` | Runs in the web process's container and prints a new setup code |
+| anything else | Runs in the orchestrator's container, for example `footfall runs` |
+
+The stack keeps its files in these folders. The data folder holds the run database and is the orchestrator's alone. The web folder holds the web process's database and is the web process's alone. The web process reads the results folder as a member of the shared group.
+
+| Folder | Owner | Mode |
+|---|---|---|
+| `/var/lib/footfall` | `root:root` | 0755 |
+| `/var/lib/footfall/workspaces` | `10001:10001` | 0750 |
+| `/var/lib/footfall/data` | `10001:10001` | 0700 |
+| `/var/lib/footfall/web` | `10002:10002` | 0700 |
+| `/var/lib/footfall/results` | `10001:10003` | 2750 |
+| `/var/lib/footfall-caddy`, with `data` and `config` in it | `10005:10005` | 0700 |
 
 ## A run's stages
 
@@ -166,7 +202,9 @@ The personas' model calls and the merge's count against both ceilings. Once eith
 
 ## Results and the run database
 
-The orchestrator keeps each run in a SQLite database. It holds the run, its personas, their steps, the findings and their groups, and the cost of each model call. [Django](https://www.djangoproject.com/) is a Python web framework. Footfall uses its models and migrations. The orchestrator brings the database up to date when it starts.
+The orchestrator keeps each run in a SQLite database. It holds the run, its personas, their steps, the findings and their groups, and the cost of each model call. [Django](https://www.djangoproject.com/) is a Python web framework. Footfall uses its models and migrations. The orchestrator brings the database up to date when it starts. Only the orchestrator opens the file. It has mode 0600. The orchestrator refuses a link, a file of another user, or anything but a regular file at its path.
+
+The web process is a Django application under [Uvicorn](https://www.uvicorn.org/), a Python web server, that [Caddy](https://caddyserver.com/) passes requests to on port 8000. `footfall web` starts it, and only when `FOOTFALL_DOMAIN` and a `FOOTFALL_SECRET_KEY` of at least 50 characters are set. It answers only the domain, and it trusts the forwarded headers because only Caddy can reach it. `footfall web` makes and migrates the web process's own database at `FOOTFALL_WEB_DATABASE` before it serves. That file holds only the web app's tables. It has the same mode and checks as the run database. A request opens the file read and write but never creates it. `/health` answers 200 with `ok` when it can read the database's migrations table. Otherwise it answers 503.
 
 Each run's files go in a folder of their own in the results folder. The folder holds `summary.json`, a folder for each persona, and a `checks` folder. A persona's folder holds `report.json`, `trace.jsonl` with a line for each action, and the screenshots. The `checks` folder holds a folder of the scripted checks' screenshots for each persona. `summary.json` lists how each persona ended, the scripted checks' findings, and what the merge cost.
 
@@ -194,6 +232,7 @@ Footfall reads its settings from the environment. Set each in the environment of
 | `FOOTFALL_DOMAIN` | none | The domain your server answers on. It must resolve to the server itself, not to a CDN or another proxy in front of it, because the proxy refuses every address it resolves to |
 | `FOOTFALL_SERVER_ADDRESSES` | none | A comma-separated list of your server's own IP addresses, which the proxy refuses |
 | `FOOTFALL_DATABASE` | `/var/lib/footfall/footfall.sqlite3` | The run database |
+| `FOOTFALL_WEB_DATABASE` | `/var/lib/footfall/web/footfall-web.sqlite3` | The web process's own database |
 | `FOOTFALL_RESULTS` | `/var/lib/footfall/results` | The folder for each run's files |
 | `FOOTFALL_WORKSPACES` | `/var/lib/footfall/workspaces` | The folder for the copies of the folders under test |
 | `FOOTFALL_RUNS` | `/var/lib/footfall-runs` | The runner's folder for each run |

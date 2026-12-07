@@ -45,6 +45,8 @@ FOOTFALL_DATABASE=$(mktemp) uv run django-admin makemigrations runs --settings f
 
 Django opens the run database before it writes a migration. The default is the orchestrator's own database in `/var/lib/footfall`. The command points `FOOTFALL_DATABASE` at a temporary file instead. `tests/test_runs_models.py` fails while a model and its migrations differ.
 
+The web process's own database has its tables in `footfall/web/models.py`. Its migrations are made the same way, with `web` in place of `runs`.
+
 ## How a change gets into `main`
 
 `main` is protected:

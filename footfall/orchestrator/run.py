@@ -40,7 +40,6 @@ import json
 import logging
 import os
 import secrets
-import shutil
 import sys
 import time
 import traceback
@@ -1011,7 +1010,7 @@ async def execute(
     try:
         # The runner first: whatever else goes wrong from here, the run is stopped.
         try:
-            await _finish(runner, run_id, workspace, quiet=state != Run.State.FINISHED)
+            await _finish(runner, run_id, workspaces, quiet=state != Run.State.FINISHED)
         except Exception as error:  # noqa: BLE001  # a stop that failed fails the run
             state, reason = Run.State.FAILED, _reason(error, password)
         try:
@@ -1032,7 +1031,7 @@ async def execute(
         raise interrupted
 
 
-async def _finish(runner: Runner, run_id: str, workspace: Path, *, quiet: bool) -> None:
+async def _finish(runner: Runner, run_id: str, workspaces: Path, *, quiet: bool) -> None:
     """Stop the run and delete its workspace. A stop that fails is raised, unless `quiet`,
     when the run is ending on another error, which is then the one recorded."""
     try:
@@ -1044,4 +1043,7 @@ async def _finish(runner: Runner, run_id: str, workspace: Path, *, quiet: bool) 
         # password cut by a character that shows nothing can ride on.
         LOG.error("could not stop run %s (%s)", run_id, type(error).__name__)
     finally:
-        await asyncio.to_thread(shutil.rmtree, workspace, ignore_errors=True)
+        # Imported here: the queue module imports this one.
+        from footfall.orchestrator.queue import remove_workspace
+
+        await asyncio.to_thread(remove_workspace, workspaces, run_id)
