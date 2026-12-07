@@ -48,10 +48,11 @@ RUN apt-get update \
 # reach, the proxy's control socket, which only the proxy's user and root may
 # reach, and the orchestrator's own, which the orchestrator and the web process
 # may reach through the group footfall-shared (10003). That group also owns the
-# orchestrator's state folder, where the run database lives. The commands that
-# `docker compose exec` runs are the orchestrator's user. The proxy has a user
-# and group of its own, outside the runner's group and the shared one, so that it
-# cannot reach the runner's socket or the run database.
+# working folder, /var/lib/footfall. The web process passes through it to the
+# web and results folders mounted inside it. A command that
+# `docker compose exec` runs has its service's user. The proxy has a user and
+# group of its own outside the runner's group and the shared one. It cannot
+# reach the runner's socket or enter /var/lib/footfall.
 RUN groupadd --system --gid 10001 footfall \
  && groupadd --system --gid 10002 footfall-web \
  && groupadd --system --gid 10003 footfall-shared \

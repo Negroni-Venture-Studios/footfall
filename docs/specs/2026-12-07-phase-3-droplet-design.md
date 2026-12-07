@@ -124,7 +124,7 @@ The setup code has 12 characters from an alphabet without look-alike characters.
 - `doctor` checks what the design lists, plus the disk limit and every service's memory limit. It asks the orchestrator to ask the runner for its test containers. They start with the settings in `runner/spec.py` like any other container.
 - `version` prints the installed release or the branch and commit. It also prints each image's digest.
 
-Any other command goes to the orchestrator's container. So `sudo footfall runs` becomes `docker compose exec orchestrator footfall runs`. The documentation then uses one name for every command.
+`setup-code` goes to the web process's container and runs as the web process's user because the web process keeps the code in its own database. Any other command goes to the orchestrator's container and runs as the orchestrator's user. So `sudo footfall runs` becomes `docker compose exec orchestrator footfall runs`. The documentation then uses one name for every command.
 
 ### The release path
 
@@ -323,7 +323,7 @@ Phase 3 is done when I have followed the guide on both passes with nothing from 
 - The egress proxy runs as its own user, 10004, outside group 10001.
 - The keys live on volumes that only their owner mounts.
 - The setup code has 12 characters and works once within 24 hours, with 10 tries.
-- The host command passes any command it does not know to the orchestrator's container.
+- The host command runs `setup-code` in the web process's container and passes any other command it does not know to the orchestrator's container.
 - `footfall update --build` with `FOOTFALL_REF` puts a branch on the droplet while phase 3 is built.
 - The App has no webhooks. Access is checked at sign-in and hourly.
 - An organisation's owners may sign in when Settings names a team.

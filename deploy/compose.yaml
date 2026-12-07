@@ -179,8 +179,8 @@ services:
     command: ["proxy"]
     restart: unless-stopped
     # A user and group of its own, outside the runner's group, so that it
-    # cannot reach the runner's socket. The image's working folder is the
-    # orchestrator's alone, so it starts in /.
+    # cannot reach the runner's socket. It starts in / because it cannot
+    # enter the image's working folder.
     user: "10004:10004"
     working_dir: /
     environment:
