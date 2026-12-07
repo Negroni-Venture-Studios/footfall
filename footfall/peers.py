@@ -1,6 +1,7 @@
 """Which user is at the other end of a Unix socket, as the kernel reports it.
 
-The orchestrator and the egress proxy's control socket both use it to decide whom to answer.
+The orchestrator, the runner, and the egress proxy's control socket all use it to decide
+whom to answer.
 """
 
 import socket

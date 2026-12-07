@@ -185,6 +185,7 @@ def _parse(line: bytes, uid: int, allowed: frozenset[str]) -> tuple[str, dict[st
     if not isinstance(op, str) or op not in _OPS:
         raise Refused(f"unknown op: {_show(op)}")
     if op not in allowed:
+        LOG.warning("refused user %d the operation %s", uid, op)
         raise Refused(f"user {uid} may not ask for {op}")
     fields = _OPS[op]
     for name in request:

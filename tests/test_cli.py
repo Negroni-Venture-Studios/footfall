@@ -172,7 +172,7 @@ async def test_the_proxy_refuses_the_servers_own_addresses(
     )
     await cli.run_proxy(settings)
     assert made[0]["own"] == parse_addresses("1.1.1.1, 2606:4700:4700::1111, 8.8.4.4")
-    assert "refuses 3 of the server's own addresses" in caplog.text
+    assert "refuses 3 addresses as the server's own" in caplog.text
     assert "1.1.1.1" not in caplog.text
 
 
@@ -346,20 +346,21 @@ def test_a_bad_cost_ceiling_flag_is_a_setting_error(
     assert recorder.calls == []
 
 
+@pytest.mark.parametrize("command", ["run", "test"])
 def test_all_files_copies_every_file_with_a_warning(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], command: str
 ) -> None:
     recorder = Recorder()
     monkeypatch.setattr(commands, "submit_folder", recorder)
-    assert main(["test", "app", "--model", "fake:s.json", "--all-files"]) == 0
+    assert main([command, "app", "--model", "fake:s.json", "--all-files"]) == 0
     ((_, _, options),) = recorder.calls
     assert options["all_files"] is True
     printed = capsys.readouterr()
-    assert ALL_FILES_WARNING in printed.err
+    assert ALL_FILES_WARNING.replace("footfall test:", f"footfall {command}:") in printed.err
     assert ".env" in ALL_FILES_WARNING
-    assert main(["test", "app", "--model", "fake:s.json"]) == 0
+    assert main([command, "app", "--model", "fake:s.json"]) == 0
     assert recorder.calls[1][2]["all_files"] is False
-    assert ALL_FILES_WARNING not in capsys.readouterr().err
+    assert "warning: --all-files" not in capsys.readouterr().err
 
 
 def test_untracked_copies_untracked_files_too(monkeypatch: pytest.MonkeyPatch) -> None:

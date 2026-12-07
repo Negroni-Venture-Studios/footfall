@@ -66,6 +66,7 @@ def test_only_the_runner_holds_the_docker_socket() -> None:
 
 def test_the_proxy_runs_as_its_own_user_outside_the_runners_group() -> None:
     assert '    user: "10004:10004"' in BLOCKS["proxy"]
+    assert "group_add" not in BLOCKS["proxy"]
 
 
 def test_the_proxy_starts_in_a_folder_its_user_can_enter() -> None:
@@ -75,8 +76,8 @@ def test_the_proxy_starts_in_a_folder_its_user_can_enter() -> None:
 
 def test_only_the_orchestrator_and_the_runner_mount_the_runners_socket() -> None:
     for name, block in BLOCKS.items():
-        mounts = listed(block, "volumes")
-        assert ("runner-socket:/run/footfall" in mounts) == (name in {"orchestrator", "runner"})
+        sources = [mount.split(":")[0] for mount in listed(block, "volumes")]
+        assert ("runner-socket" in sources) == (name in {"orchestrator", "runner"})
 
 
 def test_the_runner_is_root_with_three_capabilities_and_no_network() -> None:
@@ -194,7 +195,10 @@ def test_the_image_makes_the_socket_folders() -> None:
     assert "--owner root --group footfall --mode 0750 /run/footfall " in dockerfile
     proxy_folder = "--owner footfall-proxy --group footfall-proxy --mode 0700 /run/footfall-proxy"
     assert proxy_folder in dockerfile
-    assert "useradd --system --uid 10004 --gid footfall-proxy" in dockerfile
+    assert (
+        "useradd --system --uid 10004 --gid footfall-proxy --no-create-home"
+        " --home-dir /nonexistent --shell /usr/sbin/nologin footfall-proxy \\"
+    ) in dockerfile
     # The orchestrator's own: its user's alone, and the user that runs the commands.
     assert "--owner footfall --group footfall --mode 0700 /run/footfall-orchestrator" in dockerfile
 

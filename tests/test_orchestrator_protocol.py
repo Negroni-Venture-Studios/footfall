@@ -725,7 +725,10 @@ async def row_count() -> int:
     return await Run.objects.acount()
 
 
-async def test_the_web_user_may_read_runs_but_not_start_one(workspaces: Path) -> None:
+async def test_the_web_user_may_read_runs_but_not_start_one(
+    workspaces: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING, logger=server.LOG.name)
     callers = {os.getuid(): WEB_OPERATIONS}
     async with serving(workspaces, FakeExecute(), serve_queue=False, callers=callers) as live:
         fields = start_fields(run_id(0))
@@ -736,12 +739,15 @@ async def test_the_web_user_may_read_runs_but_not_start_one(workspaces: Path) ->
         assert await row_count() == 0
     assert start_reply == {"ok": False, "error": f"user {os.getuid()} may not ask for start"}
     assert runs_reply["ok"] is True
+    assert [r.getMessage() for r in caplog.records] == [
+        f"refused user {os.getuid()} the operation start"
+    ]
 
 
 def test_the_default_callers_are_the_orchestrators_own_user_and_the_web_process() -> None:
     assert default_callers() == {os.geteuid(): OPERATIONS, 10002: WEB_OPERATIONS}
     assert {"start", "status", "results", "cancel", "runs"} == OPERATIONS
-    assert "start" not in WEB_OPERATIONS
+    assert {"status", "results", "cancel", "runs"} == WEB_OPERATIONS
 
 
 # ---------------------------------------------------------------- the socket

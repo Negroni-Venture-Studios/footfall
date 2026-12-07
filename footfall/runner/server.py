@@ -228,9 +228,10 @@ async def _handle(
         async with gate:
             uid = peer_uid(writer.get_extra_info("socket"))
             if uid is None or uid != allowed_uid:
-                logger.warning(
-                    "refused a connection from user %s", "unknown" if uid is None else uid
-                )
+                if uid is None:
+                    logger.warning("refused a connection from an unknown user")
+                else:
+                    logger.warning("refused a connection from user %d", uid)
                 reply = _failure(f"this socket answers only user {allowed_uid}")
             else:
                 reply = await _reply(service, control, reader)

@@ -242,9 +242,9 @@ class Settings:
                 return None
             try:
                 return validate_host_name(value)
-            except HostError as error:
+            except HostError:
                 raise SettingsError(
-                    f"FOOTFALL_DOMAIN must be a domain name, not {value!r}: {error}"
+                    f"FOOTFALL_DOMAIN must be a domain name, not {value!r}"
                 ) from None
 
         def addresses() -> frozenset[IPAddress]:
@@ -348,7 +348,7 @@ async def run_proxy(settings: Settings, *, port: int = PROXY_PORT, allowed_uid: 
     own = await own_addresses(
         settings.domain, settings.server_addresses, resolver=footfall.hosts.system_resolver
     )
-    logging.getLogger(__name__).info("the proxy refuses %d of the server's own addresses", len(own))
+    logging.getLogger(__name__).info("the proxy refuses %d addresses as the server's own", len(own))
     proxy = ProxyServer(
         Policy(), port=port, max_per_run=settings.proxy_connections_per_run, own=own
     )
