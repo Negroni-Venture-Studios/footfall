@@ -33,10 +33,12 @@ from footfall.orchestrator.client import OrchestratorClient, OrchestratorRefused
 from footfall.orchestrator.run import DatabaseOpenError
 from footfall.orchestrator.server import NO_KEY
 from footfall.orchestrator.settings import Limits, LimitsError
+from footfall.peers import ORCHESTRATOR_UID
 from footfall.proxy.control import ProxyControlClient
 from footfall.proxy.policy import Policy
 from footfall.proxy.server import ProxyServer
 from footfall.runner.client import RunnerClient
+from footfall.runner.server import serve as real_serve
 from footfall.runner.service import RunnerService
 from footfall.runs.models import Charge, Run, RunPersona
 from footfall.runs.models import Finding as FindingRow
@@ -819,6 +821,14 @@ async def test_the_runner_socket_is_for_the_runner_and_its_group(
         return service
 
     monkeypatch.setattr(cli, "RunnerService", recording)
+    given: list[int] = []
+
+    async def serving(*args: Any, allowed_uid: int, **options: Any) -> None:
+        # The runner answers the orchestrator's user; here, the test's own user stands in.
+        given.append(allowed_uid)
+        await real_serve(*args, allowed_uid=os.getuid(), **options)
+
+    monkeypatch.setattr(cli, "serve", serving)
     (tmp_path / "workspaces").mkdir()
     folder = short_dir()
     # The runner gives its socket to its own group, which for a runner started as "0:10001"
@@ -875,6 +885,7 @@ async def test_the_runner_socket_is_for_the_runner_and_its_group(
     assert options["disk_budget"] == 77 * 1024**2
     assert options["lifetime"] == 90 * 60
     assert swept == [False]  # swept once, before the socket was there to answer
+    assert given == [ORCHESTRATOR_UID]
     assert options["browsers_image"] == "footfall-browsers:dev"
     assert options["images"] == {
         "python3.13": "footfall-python3.13:dev",
