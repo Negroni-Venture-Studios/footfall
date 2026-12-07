@@ -13,6 +13,7 @@
     footfall orchestrator
     footfall runner
     footfall proxy
+    footfall web
 
 `footfall orchestrator` serves runs: it keeps the run database, the queue and the day's
 spend, and answers the commands above on its Unix socket. `footfall run` copies a local
@@ -26,8 +27,11 @@ prints a new one-time setup code for the first-run page, and keeps only its hash
 `footfall run --wait` with phase 1's table, and the results written to `--out`; its standard
 output is phase 1's, with the run's place in the queue on standard error.
 `footfall runner` serves the runner, the one process that holds the Docker socket, on its
-Unix socket. `footfall proxy` serves the egress proxy and its control socket. The
-development compose file, `deploy/dev/compose.yaml`, runs them together.
+Unix socket. `footfall proxy` serves the egress proxy and its control socket. `footfall web`
+serves the web process under Uvicorn on port 8000, for Caddy; it will not start without
+`FOOTFALL_DOMAIN` and a `FOOTFALL_SECRET_KEY` of at least 50 characters, which only it reads
+and never prints. The development compose file, `deploy/dev/compose.yaml`, runs the
+others together.
 
 Settings come from the environment:
 
@@ -105,6 +109,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, TextIO
 
+import uvicorn
 from django.db import Error as DatabaseError
 
 import footfall.hosts
@@ -133,6 +138,7 @@ from footfall.runs.models import RUN_ID_PATTERN
 from footfall.spend import MOST_DOLLARS, is_cost_ceiling
 from footfall.tester.model import DEFAULT_MODEL
 from footfall.tester.report import strip_invisible
+from footfall.web.server import web_config
 
 __all__ = [
     "ALL_FILES_WARNING",
@@ -406,6 +412,27 @@ def _proxy(settings: Settings) -> int:
     return 0
 
 
+MIN_SECRET_KEY_LENGTH = 50
+
+
+def _web(settings: Settings) -> int:
+    """Serve the web process. The secret key is read here and checked, never printed."""
+    if settings.domain is None:
+        print(
+            "footfall web: FOOTFALL_DOMAIN must be set to the domain Caddy serves", file=sys.stderr
+        )
+        return 2
+    if len(os.environ.get("FOOTFALL_SECRET_KEY", "")) < MIN_SECRET_KEY_LENGTH:
+        print(
+            f"footfall web: FOOTFALL_SECRET_KEY must be set, to at least {MIN_SECRET_KEY_LENGTH} "
+            "characters",
+            file=sys.stderr,
+        )
+        return 2
+    asyncio.run(uvicorn.Server(web_config()).serve())
+    return 0
+
+
 def _orchestrator(settings: Settings) -> int:
     tell = say("orchestrator")
     try:
@@ -576,6 +603,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     commands.add_parser("runner", help="serve the runner, which alone holds the Docker socket")
     commands.add_parser("proxy", help="serve the egress proxy")
+    commands.add_parser("web", help="serve the web process, which Caddy passes requests to")
     return parser
 
 
@@ -597,6 +625,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _orchestrator(settings)
         if args.command == "proxy":
             return _proxy(settings)
+        if args.command == "web":
+            return _web(settings)
         until_stopped(run_runner(settings))
     except (KeyboardInterrupt, asyncio.CancelledError):
         return _STOPPED

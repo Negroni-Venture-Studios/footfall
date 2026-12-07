@@ -1,12 +1,16 @@
-"""Django settings. Footfall uses Django for its models and migrations only.
+"""Django settings, for the orchestrator's models and migrations and for the web process.
 
-There is no `SECRET_KEY`: nothing here signs or hashes anything.
+The orchestrator and the other commands sign and hash nothing and have no `SECRET_KEY`. Only
+the web process reads `FOOTFALL_SECRET_KEY`, and it is kept out of `footfall.__main__.Settings`,
+whose `repr` would print it. The web settings below are ignored by the orchestrator.
 """
 
 import os
 from typing import Any, Final
 
-INSTALLED_APPS: Final = ["footfall.runs"]
+from django.utils.csp import CSP
+
+INSTALLED_APPS: Final = ["footfall.runs", "footfall.web"]
 USE_TZ: Final = True
 TIME_ZONE: Final = "UTC"
 DEFAULT_AUTO_FIELD: Final = "django.db.models.BigAutoField"
@@ -28,4 +32,41 @@ DATABASES: dict[str, dict[str, Any]] = {
             ),
         },
     }
+}
+
+# ---------------------------------------------------------------- the web process
+
+_DOMAIN: Final = os.environ.get("FOOTFALL_DOMAIN", "").strip().lower()
+
+SECRET_KEY: Final = os.environ.get("FOOTFALL_SECRET_KEY", "")
+DEBUG: Final = False
+ALLOWED_HOSTS: Final = [_DOMAIN] if _DOMAIN else []
+CSRF_TRUSTED_ORIGINS: Final = [f"https://{_DOMAIN}"] if _DOMAIN else []
+ROOT_URLCONF: Final = "footfall.web.urls"
+MIDDLEWARE: Final = [
+    "django.middleware.security.SecurityMiddleware",
+    "django.middleware.csp.ContentSecurityPolicyMiddleware",
+    "django.middleware.common.CommonMiddleware",
+    "django.middleware.csrf.CsrfViewMiddleware",
+    "django.middleware.clickjacking.XFrameOptionsMiddleware",
+]
+TEMPLATES: Final = [
+    {"BACKEND": "django.template.backends.django.DjangoTemplates", "APP_DIRS": True}
+]
+
+# Caddy ends TLS and forwards the scheme.
+SECURE_PROXY_SSL_HEADER: Final = ("HTTP_X_FORWARDED_PROTO", "https")
+SECURE_HSTS_SECONDS: Final = 31536000
+SECURE_REFERRER_POLICY: Final = "same-origin"
+X_FRAME_OPTIONS: Final = "DENY"
+CSRF_COOKIE_SECURE: Final = True
+CSRF_COOKIE_HTTPONLY: Final = True
+SESSION_COOKIE_SECURE: Final = True
+SECURE_CSP: Final = {
+    "default-src": [CSP.NONE],
+    "style-src": [CSP.SELF],
+    "img-src": [CSP.SELF],
+    "form-action": [CSP.SELF],
+    "base-uri": [CSP.NONE],
+    "frame-ancestors": [CSP.NONE],
 }

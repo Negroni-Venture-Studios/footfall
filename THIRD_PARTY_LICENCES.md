@@ -18,7 +18,7 @@ These packages use the Apache-2.0, BSD-3-Clause, MIT, and PSF-2.0 licences. All 
 | typing-extensions | PSF-2.0 | Newer typing features for the Anthropic client and pydantic |
 | httpx2 | BSD-3-Clause | The Anthropic client's HTTP requests |
 | httpcore2 | BSD-3-Clause | The connections under httpx2 |
-| h11 | MIT | HTTP/1.1 for httpcore2 |
+| h11 | MIT | HTTP/1.1 for httpcore2 and Uvicorn |
 | idna | BSD-3-Clause | Internationalised host names for httpx2 |
 | truststore | MIT | The system's certificate store, for httpx2's TLS |
 | pydantic | MIT | The Anthropic client's data models |
@@ -31,6 +31,8 @@ These packages use the Apache-2.0, BSD-3-Clause, MIT, and PSF-2.0 licences. All 
 | django | BSD-3-Clause | The database of runs: its models and migrations |
 | asgiref | BSD-3-Clause | Django's bridge between synchronous and asynchronous code |
 | sqlparse | BSD-3-Clause | Django's reading of SQL |
+| uvicorn | BSD-3-Clause | Serving the web process |
+| click | BSD-3-Clause | Uvicorn's command line, which Footfall's own does not use |
 
 ## Fonts
 

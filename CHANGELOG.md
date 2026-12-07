@@ -6,6 +6,7 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 
 ### Added
 
+- `footfall web` serves the web process under Uvicorn, with a health check at `/health`.
 - `footfall setup-code` prints a one-time setup code for the first-run page. Footfall keeps only its hash.
 - `footfall test <folder>` queues a run of the AI testers against an app in a local folder and prints a table of their results.
 - Each tester writes a report with its screenshots and the steps it took. Footfall writes a summary of each run in `summary.json`.
