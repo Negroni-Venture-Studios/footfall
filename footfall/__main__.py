@@ -53,26 +53,25 @@ Settings come from the environment:
 | `FOOTFALL_DOMAIN` | none |
 | `FOOTFALL_SERVER_ADDRESSES` | none |
 
-`FOOTFALL_ORCHESTRATOR_SOCKET` is where the orchestrator answers, mode 0600, so that only its
-own user can ask it anything; the commands above find it there. An orchestrator that is in
-group 10003, which the web process is in too, shares the socket with it as mode 0660.
+`FOOTFALL_ORCHESTRATOR_SOCKET` is where the orchestrator answers, mode 0600, so that only
+its own user can ask it anything; the commands above find it there. An orchestrator that is
+in group 10003, which the web process is in too, shares the socket with it as mode 0660.
 `FOOTFALL_RUNTIME=runc` starts containers without gVisor, for development on a machine that
 lacks it, and every command then prints a warning. `FOOTFALL_DISK_BUDGET_MIB` is the most
-disk, in MiB, that the
-runner lets one run use, counting every copy of its app. `FOOTFALL_RUN_LIFETIME_MINUTES` is
-the longest a run may last before the runner stops it, whether or not its caller is still
-there. `FOOTFALL_RUN_COST_CEILING_USD`, which `--cost-ceiling` overrides, is the most a run
-may spend on model calls, in dollars from 0.01 to 1000: once its personas together reach it,
-none starts another turn. The tested repository cannot raise it. `FOOTFALL_DATABASE` is the
-run database, which the orchestrator opens and migrates, and `FOOTFALL_RESULTS` the folder
-each run's screenshots and exports are written to, which `--out` copies from.
-`FOOTFALL_PROXY_CONNECTIONS_PER_RUN` is the most connections one run may hold open through
-the egress proxy at once; the proxy refuses the next with a 503, so that one run cannot
-starve the others. The orchestrator reads the next five when it starts.
-`FOOTFALL_MAX_PERSONAS_PER_RUN` is the most personas one run may have, at most 32, the most
-the browsers are sized for, and `FOOTFALL_MAX_PERSONAS_AT_ONCE` the most that may run at
-once across every run; a full run takes one of those for each persona and a quick run one.
-`FOOTFALL_MAX_QUEUED_RUNS` is the most runs that may wait in the queue.
+disk, in MiB, that the runner lets one run use, counting every copy of its app.
+`FOOTFALL_RUN_LIFETIME_MINUTES` is the longest a run may last before the runner stops it,
+whether or not its caller is still there. `FOOTFALL_RUN_COST_CEILING_USD`, which
+`--cost-ceiling` overrides, is the most a run may spend on model calls, in dollars from 0.01
+to 1000: once its personas together reach it, none starts another turn. The tested
+repository cannot raise it. `FOOTFALL_DATABASE` is the run database, which the orchestrator
+opens and migrates, and `FOOTFALL_RESULTS` the folder each run's screenshots and exports are
+written to, which `--out` copies from. `FOOTFALL_PROXY_CONNECTIONS_PER_RUN` is the most
+connections one run may hold open through the egress proxy at once; the proxy refuses the
+next with a 503, so that one run cannot starve the others. The orchestrator reads the next
+five when it starts. `FOOTFALL_MAX_PERSONAS_PER_RUN` is the most personas one run may have,
+at most 32, the most the browsers are sized for, and `FOOTFALL_MAX_PERSONAS_AT_ONCE` the
+most that may run at once across every run; a full run takes one of those for each persona
+and a quick run one. `FOOTFALL_MAX_QUEUED_RUNS` is the most runs that may wait in the queue.
 `FOOTFALL_DAILY_SPEND_USD` is the most every run together may spend on model calls in a UTC
 day: once it is reached, every persona stops at its next turn, and a full run fails at its
 start, while quick runs still go. `FOOTFALL_RETENTION_DAYS` is how long a run is kept, with
@@ -80,12 +79,11 @@ its results, after it ends. `FOOTFALL_RUNS` must belong to root and be writable 
 alone, as must every folder above it, or the runner will not start. The runner sees the
 folders above it only as its own container shows them, so on the host, where Docker finds
 the folder, each folder above it must be root's alone too. `FOOTFALL_DOMAIN` is the domain
-your server answers on, and it must resolve to the server itself. `FOOTFALL_SERVER_ADDRESSES`
-is a comma-separated list of your server's own IP addresses. The egress proxy refuses a host
-that resolves to an address in `FOOTFALL_SERVER_ADDRESSES` or to any address that
-`FOOTFALL_DOMAIN` resolved to when the proxy started. It will not start if the domain does not
-resolve.
-"""
+your server answers on, and it must resolve to the server itself.
+`FOOTFALL_SERVER_ADDRESSES` is a comma-separated list of your server's own IP addresses. The
+egress proxy refuses a host that resolves to an address in `FOOTFALL_SERVER_ADDRESSES` or to
+any address that `FOOTFALL_DOMAIN` resolved to when the proxy started. It will not start if
+the domain does not resolve."""
 
 import argparse
 import asyncio

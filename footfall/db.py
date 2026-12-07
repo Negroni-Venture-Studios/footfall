@@ -7,6 +7,8 @@ import django
 from django.core.management import call_command
 from django.db import OperationalError, connections
 
+from footfall.peers import shared_group
+
 # Importing this module configures Django, so that the models can be imported after it.
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "footfall.settings")
 django.setup()
@@ -16,18 +18,22 @@ _FILE_MODE = 0o660  # the owner's and the shared group's, which the web process 
 
 
 def _share(database: Path) -> None:
-    """Make the database file, if it is missing, and give it mode 0660 either way, before
-    Django opens it. SQLite gives the `-wal` and `-shm` files the database file's mode when it
-    makes them, so they are left alone: one the web process made could not be changed here."""
+    """Make the database file, if it is missing, and give it mode 0660 and, when this process
+    is in the shared group, that group, before Django opens it. SQLite gives the `-wal` and
+    `-shm` files the database file's mode when it makes them, and the folder's group when the
+    folder is setgid, so they are left alone: one the web process made could not be changed
+    here. Any failure is reported as the database's own, as SQLite would have reported it."""
+    group = shared_group()
     try:
         descriptor = os.open(database, os.O_RDWR | os.O_CREAT, _FILE_MODE)
+        try:
+            if group is not None:
+                os.fchown(descriptor, -1, group)
+            os.fchmod(descriptor, _FILE_MODE)  # not the umask's choice, and not an older mode
+        finally:
+            os.close(descriptor)
     except OSError as error:
-        # Reported as the database's own failure, as SQLite would have reported it.
-        raise OperationalError("unable to open the database file") from error
-    try:
-        os.fchmod(descriptor, _FILE_MODE)  # not the umask's choice, and not an older mode
-    finally:
-        os.close(descriptor)
+        raise OperationalError(f"unable to share the database file: {error.strerror}") from error
 
 
 def setup(database: Path) -> None:

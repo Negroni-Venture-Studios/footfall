@@ -5,7 +5,7 @@ import stat
 from pathlib import Path
 
 import pytest
-from django.db import connection
+from django.db import OperationalError, connection
 
 from footfall import db
 from footfall.runs.models import Run
@@ -50,3 +50,44 @@ def test_the_database_is_shared_with_the_group(tmp_path: Path) -> None:
         assert stat.S_IMODE(database.stat().st_mode) == 0o660
     finally:
         os.umask(previous)
+
+
+def test_the_database_joins_the_shared_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    others = [g for g in os.getgroups() if g != os.getegid()]
+    if not others:
+        pytest.skip("the test process is in no group but its own")
+    monkeypatch.setattr(db, "shared_group", lambda: others[0])
+    new = tmp_path / "new.sqlite3"
+    db.setup(new)
+    assert new.stat().st_gid == others[0]
+    old = tmp_path / "old.sqlite3"
+    old.touch()
+    db.setup(old)
+    assert old.stat().st_gid == others[0]
+
+
+def test_the_database_keeps_its_group_without_a_shared_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    others = [g for g in os.getgroups() if g != os.getegid()]
+    if not others:
+        pytest.skip("the test process is in no group but its own")
+    monkeypatch.setattr(db, "shared_group", lambda: None)
+    database = tmp_path / "footfall.sqlite3"
+    database.touch()
+    os.chown(database, -1, others[0])
+    db.setup(database)
+    assert database.stat().st_gid == others[0]
+
+
+def test_a_database_that_cannot_be_shared_is_an_operational_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(descriptor: int, mode: int) -> None:
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(os, "fchmod", refuse)
+    with pytest.raises(OperationalError, match="Operation not permitted"):
+        db.setup(tmp_path / "footfall.sqlite3")

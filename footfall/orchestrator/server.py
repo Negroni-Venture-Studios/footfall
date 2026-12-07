@@ -726,9 +726,9 @@ async def run_service(
     In order: open the run database, read the limits, start the day's spend from today's
     charges, fail the runs a restart left in progress, queue the queued ones again and delete
     every other workspace, sweep the old runs, then answer on `socket_path`, start runs as
-    the queue allows, and sweep once an hour. A `socket_group` shares the
-    socket with that group. Raises DatabaseOpenError when the database
-    cannot be opened, and LimitsError for a limit it cannot use. Cancelled, it stops
+    the queue allows, and sweep once an hour. A `socket_group` shares
+    the socket with that group. Raises DatabaseOpenError when the database cannot be opened,
+    and LimitsError for a limit it cannot use. Cancelled, it stops
     accepting, fails the runs under way, each of which stops its containers as it ends, and
     removes its socket.
     """
