@@ -17,10 +17,29 @@ def test_it_makes_the_32_gib_disk_limit_for_runs() -> None:
     fstab = "/var/lib/footfall-runs.ext4 /var/lib/footfall-runs ext4 loop,nodev,nosuid 0 2"
     assert fstab in TEXT
     assert "noexec" not in TEXT
+    assert "chown root:root /var/lib/footfall-runs\n" in TEXT
+    assert "chmod 0700 /var/lib/footfall-runs\n" in TEXT
+    assert "chmod 0600 /var/lib/footfall-runs.ext4" in TEXT
+
+
+def test_the_disk_is_formatted_only_when_it_holds_no_ext4() -> None:
+    assert "blkid -o value -s TYPE /var/lib/footfall-runs.ext4" in TEXT
+    assert TEXT.index("blkid") < TEXT.index("mkfs.ext4")
+
+
+def test_the_firewall_and_disk_come_before_the_installs() -> None:
+    """One failed install stops the steps after it, so the safeguards run first."""
+    firewall = TEXT.index("ufw --force enable")
+    disk = TEXT.index("mkfs.ext4")
+    docker = TEXT.index("download.docker.com")
+    gvisor = TEXT.index("runsc install")
+    assert firewall < disk < docker < gvisor
 
 
 def test_it_adds_2_gib_of_swap() -> None:
+    assert "filename: /swapfile" in TEXT
     assert "size: 2147483648" in TEXT
+    assert "maxsize: 2147483648" in TEXT
 
 
 def test_the_firewall_allows_only_ssh_and_the_web() -> None:
@@ -45,6 +64,7 @@ def test_it_installs_git_because_the_footfall_command_clones_with_it() -> None:
     packages = re.search(r"^packages:\n((?:  - .*\n)+)", TEXT, re.MULTILINE)
     assert packages
     assert "  - git\n" in packages[1]
+    assert "  - gnupg\n" in packages[1]  # gVisor's key is added with gpg --dearmor
 
 
 def test_it_turns_on_unattended_upgrades() -> None:

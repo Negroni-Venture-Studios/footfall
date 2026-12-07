@@ -6,6 +6,7 @@ packages:
   - ca-certificates
   - curl
   - git
+  - gnupg
   - ufw
   - unattended-upgrades
 
@@ -30,11 +31,43 @@ swap:
   size: 2147483648
   maxsize: 2147483648
 
-# Each step is safe to run twice.
+# Cloud-init runs every step below in one shell script, so a failed step stops the ones after
+# it. The firewall, ssh and the disk limit come first so a failed install cannot leave them
+# undone. Each step is safe to run twice.
 runcmd:
+  # The firewall. Docker's published ports bypass it, and only Caddy publishes any.
+  - |
+    set -e
+    ufw default deny incoming
+    ufw default allow outgoing
+    ufw allow 22/tcp
+    ufw allow 80/tcp
+    ufw allow 443
+    ufw --force enable
+  - systemctl try-reload-or-restart ssh
+  # The disk limit: a 32 GiB ext4 file, mounted where the runs keep their files. The file is
+  # formatted only when it does not already hold ext4, so a step that died partway is redone
+  # and a good file is never formatted again.
+  - |
+    set -e
+    if [ ! -e /var/lib/footfall-runs.ext4 ]; then
+      fallocate -l 32G /var/lib/footfall-runs.ext4
+      chmod 0600 /var/lib/footfall-runs.ext4
+    fi
+    if [ "$(blkid -o value -s TYPE /var/lib/footfall-runs.ext4 || true)" != "ext4" ]; then
+      mkfs.ext4 -q -F /var/lib/footfall-runs.ext4
+    fi
+    mkdir -p /var/lib/footfall-runs
+    if ! grep -qF "/var/lib/footfall-runs.ext4 /var/lib/footfall-runs " /etc/fstab; then
+      echo "/var/lib/footfall-runs.ext4 /var/lib/footfall-runs ext4 loop,nodev,nosuid 0 2" >> /etc/fstab
+    fi
+    mountpoint -q /var/lib/footfall-runs || mount /var/lib/footfall-runs
+    chown root:root /var/lib/footfall-runs
+    chmod 0700 /var/lib/footfall-runs
   # Docker, from Docker's apt repository.
   - |
     set -e
+    export DEBIAN_FRONTEND=noninteractive
     install -m 0755 -d /etc/apt/keyrings
     curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
     chmod a+r /etc/apt/keyrings/docker.asc
@@ -51,34 +84,10 @@ runcmd:
   # gVisor, from its apt repository, registered with Docker as the runsc runtime.
   - |
     set -e
+    export DEBIAN_FRONTEND=noninteractive
     curl -fsSL https://gvisor.dev/archive.key | gpg --batch --yes --dearmor -o /usr/share/keyrings/gvisor-archive-keyring.gpg
     echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/gvisor-archive-keyring.gpg] https://storage.googleapis.com/gvisor/releases release main" > /etc/apt/sources.list.d/gvisor.list
     apt-get update
     apt-get install -y runsc
     runsc install
     systemctl restart docker
-  # The disk limit: a 32 GiB ext4 file, mounted where the runs keep their files.
-  - |
-    set -e
-    if [ ! -e /var/lib/footfall-runs.ext4 ]; then
-      fallocate -l 32G /var/lib/footfall-runs.ext4
-      chmod 0600 /var/lib/footfall-runs.ext4
-      mkfs.ext4 -q -F /var/lib/footfall-runs.ext4
-    fi
-    mkdir -p /var/lib/footfall-runs
-    if ! grep -qF "/var/lib/footfall-runs.ext4 /var/lib/footfall-runs " /etc/fstab; then
-      echo "/var/lib/footfall-runs.ext4 /var/lib/footfall-runs ext4 loop,nodev,nosuid 0 2" >> /etc/fstab
-    fi
-    mountpoint -q /var/lib/footfall-runs || mount /var/lib/footfall-runs
-    chown root:root /var/lib/footfall-runs
-    chmod 0700 /var/lib/footfall-runs
-  # The firewall. Docker's published ports bypass it, and only Caddy publishes any.
-  - |
-    set -e
-    ufw default deny incoming
-    ufw default allow outgoing
-    ufw allow 22/tcp
-    ufw allow 80/tcp
-    ufw allow 443
-    ufw --force enable
-  - systemctl try-reload-or-restart ssh
