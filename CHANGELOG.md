@@ -50,6 +50,7 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 - `docs/architecture.md` says how each part of Footfall works and how a run goes from the queue to its results.
 - `docs/manifest.md` says how to write an app's manifest, briefs, and seed data.
 - `docs/personas.md` describes the personas, their devices, and what the tests expect of them.
+- `FOOTFALL_BROWSERS_IMAGE`, `FOOTFALL_PYTHON_IMAGE`, and `FOOTFALL_NODE_IMAGE` name the images the runner starts.
 
 ### Fixed
 

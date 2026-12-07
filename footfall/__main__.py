@@ -50,6 +50,9 @@ Settings come from the environment:
 | `FOOTFALL_MAX_QUEUED_RUNS` | `20` |
 | `FOOTFALL_DAILY_SPEND_USD` | `50` |
 | `FOOTFALL_RETENTION_DAYS` | `14` |
+| `FOOTFALL_BROWSERS_IMAGE` | `footfall-browsers:dev` |
+| `FOOTFALL_PYTHON_IMAGE` | `footfall-python3.13:dev` |
+| `FOOTFALL_NODE_IMAGE` | `footfall-node26:dev` |
 | `FOOTFALL_DOMAIN` | none |
 | `FOOTFALL_SERVER_ADDRESSES` | none |
 
@@ -78,7 +81,11 @@ start, while quick runs still go. `FOOTFALL_RETENTION_DAYS` is how long a run is
 its results, after it ends. `FOOTFALL_RUNS` must belong to root and be writable by root
 alone, as must every folder above it, or the runner will not start. The runner sees the
 folders above it only as its own container shows them, so on the host, where Docker finds
-the folder, each folder above it must be root's alone too. `FOOTFALL_DOMAIN` is the domain
+the folder, each folder above it must be root's alone too. `FOOTFALL_BROWSERS_IMAGE`,
+`FOOTFALL_PYTHON_IMAGE` and `FOOTFALL_NODE_IMAGE` name the images the runner starts for a
+run's browsers and for an app on Python or on Node. Each is a Docker image reference: lower-case
+path components, an optional `:tag`, an optional `@sha256:` digest, and no registry port. The
+runner will not start on a value that is not one. `FOOTFALL_DOMAIN` is the domain
 your server answers on, and it must resolve to the server itself.
 `FOOTFALL_SERVER_ADDRESSES` is a comma-separated list of your server's own IP addresses. The
 egress proxy refuses a host that resolves to an address in `FOOTFALL_SERVER_ADDRESSES` or to
@@ -140,6 +147,12 @@ RUNTIMES: Final = ("runsc", "runc")
 RUNTIME_IMAGES: Final = {"python3.13": "footfall-python3.13:dev", "node26": "footfall-node26:dev"}
 BROWSERS_IMAGE: Final = "footfall-browsers:dev"
 DEFAULT_OUT: Final = Path("footfall-results")
+# Docker's reference grammar, without a registry port: path components, a tag, a digest.
+_IMAGE_COMPONENT: Final = r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*"
+_IMAGE: Final = re.compile(
+    rf"{_IMAGE_COMPONENT}(?:/{_IMAGE_COMPONENT})*"
+    r"(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?(?:@sha256:[0-9a-f]{64})?"
+)
 _CONTAINER_NAME: Final = re.compile(r"[a-z0-9][a-z0-9.-]{0,62}")
 _MIB: Final = 1024**2
 _MOST_MIB: Final = 16 * 1024**2  # 16 TiB, far beyond any disk a run could have
@@ -159,6 +172,9 @@ _DEFAULTS: Final = {
     "FOOTFALL_RUNTIME": "runsc",
     "FOOTFALL_PROXY_CONTAINER": "footfall-proxy",
     "FOOTFALL_ORCHESTRATOR_CONTAINER": "footfall-orchestrator",
+    "FOOTFALL_BROWSERS_IMAGE": BROWSERS_IMAGE,
+    "FOOTFALL_PYTHON_IMAGE": RUNTIME_IMAGES["python3.13"],
+    "FOOTFALL_NODE_IMAGE": RUNTIME_IMAGES["node26"],
     "FOOTFALL_DISK_BUDGET_MIB": "8192",
     # A persona stops by its own limits within about an hour of the run's start, install and
     # seed included (docs/design.md, Limits and spend), so this is margin, not a limit on work.
@@ -204,6 +220,9 @@ class Settings:
     proxy_connections_per_run: int  # open at once, through the egress proxy
     database: Path
     results: Path
+    browsers_image: str = BROWSERS_IMAGE
+    python_image: str = RUNTIME_IMAGES["python3.13"]
+    node_image: str = RUNTIME_IMAGES["node26"]
     domain: str | None = None
     server_addresses: frozenset[IPAddress] = frozenset()
 
@@ -224,6 +243,16 @@ class Settings:
                 raise SettingsError(
                     f"{name} must be a container name of lower-case letters, digits, dots "
                     f"and hyphens, not {value!r}"
+                )
+            return value
+
+        def image(name: str) -> str:
+            # Set but empty is an error too: what the runner starts is never a guess.
+            value = env[name] if name in env else _DEFAULTS[name]
+            if not _IMAGE.fullmatch(value):
+                raise SettingsError(
+                    f"{name} must be a Docker image reference such as "
+                    f"ghcr.io/owner/name:tag, not {value!r}"
                 )
             return value
 
@@ -283,6 +312,9 @@ class Settings:
             ),
             database=path("FOOTFALL_DATABASE"),
             results=path("FOOTFALL_RESULTS"),
+            browsers_image=image("FOOTFALL_BROWSERS_IMAGE"),
+            python_image=image("FOOTFALL_PYTHON_IMAGE"),
+            node_image=image("FOOTFALL_NODE_IMAGE"),
             domain=domain(),
             server_addresses=addresses(),
         )
@@ -303,8 +335,8 @@ async def run_runner(settings: Settings) -> None:
         ProxyControlClient(settings.proxy_control),
         workspaces=settings.workspaces,
         runs=settings.runs,
-        images=RUNTIME_IMAGES,
-        browsers_image=BROWSERS_IMAGE,
+        images={"python3.13": settings.python_image, "node26": settings.node_image},
+        browsers_image=settings.browsers_image,
         proxy_container=settings.proxy_container,
         orchestrator_container=settings.orchestrator_container,
         proxy_port=PROXY_PORT,

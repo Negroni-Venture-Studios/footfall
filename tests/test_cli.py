@@ -1723,3 +1723,96 @@ def test_results_out_refuses_a_run_whose_tested_folder_it_cannot_find(
         assert "is no longer there" in line
     assert "Traceback" not in printed
     assert not out.exists()
+
+
+_PYTHON_REFERENCE = "ghcr.io/negroni-venture-studios/footfall-python3.13:build-0123456789ab"
+_NODE_REFERENCE = "ghcr.io/negroni-venture-studios/footfall-node26@sha256:" + "a" * 64
+_BROWSERS_REFERENCE = "ghcr.io/negroni-venture-studios/footfall-browsers:build-0123456789ab"
+
+
+def test_the_runner_takes_its_images_from_the_environment() -> None:
+    settings = Settings.from_env(
+        {
+            "FOOTFALL_BROWSERS_IMAGE": _BROWSERS_REFERENCE,
+            "FOOTFALL_PYTHON_IMAGE": _PYTHON_REFERENCE,
+            "FOOTFALL_NODE_IMAGE": _NODE_REFERENCE,
+        }
+    )
+    assert settings.browsers_image == _BROWSERS_REFERENCE
+    assert settings.python_image == _PYTHON_REFERENCE
+    assert settings.node_image == _NODE_REFERENCE
+
+
+def test_the_images_default_to_the_development_tags() -> None:
+    settings = Settings.from_env({})
+    assert (settings.browsers_image, settings.python_image, settings.node_image) == (
+        "footfall-browsers:dev",
+        "footfall-python3.13:dev",
+        "footfall-node26:dev",
+    )
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "Footfall:dev",
+        "--privileged",
+        "img;rm -rf /",
+        " ",
+        "",
+        "img@sha256:abc",
+        "img:",
+        "img:.dev",
+        "img:-dev",
+        "img:" + "a" * 129,
+        "img@sha256:" + "A" * 64,
+        "registry:5000/img",
+        "img/",
+        "/img",
+        "a//b",
+        "a..b",
+        "img:dev\n",
+    ],
+)
+@pytest.mark.parametrize(
+    "name", ["FOOTFALL_BROWSERS_IMAGE", "FOOTFALL_PYTHON_IMAGE", "FOOTFALL_NODE_IMAGE"]
+)
+def test_an_image_that_is_not_a_reference_is_refused(name: str, value: str) -> None:
+    with pytest.raises(SettingsError, match=name):
+        Settings.from_env({name: value})
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["img", "a/b-c/d_e:1.2", "a__b", "a.b--c", "img:" + "a" * 128, "img:_x@sha256:" + "0" * 64],
+)
+def test_a_docker_image_reference_is_accepted(value: str) -> None:
+    assert Settings.from_env({"FOOTFALL_NODE_IMAGE": value}).node_image == value
+
+
+class _Stopped(Exception):
+    pass
+
+
+async def test_the_runner_starts_the_images_its_settings_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    built: list[dict[str, Any]] = []
+
+    def recording(*args: Any, **options: Any) -> RunnerService:
+        built.append(options)
+        raise _Stopped
+
+    monkeypatch.setattr(cli, "RunnerService", recording)
+    settings = Settings.from_env(
+        {
+            "FOOTFALL_BROWSERS_IMAGE": _BROWSERS_REFERENCE,
+            "FOOTFALL_PYTHON_IMAGE": _PYTHON_REFERENCE,
+            "FOOTFALL_NODE_IMAGE": _NODE_REFERENCE,
+        }
+    )
+    with pytest.raises(_Stopped):
+        await cli.run_runner(settings)
+    (options,) = built
+    assert options["browsers_image"] == _BROWSERS_REFERENCE
+    assert options["images"] == {"python3.13": _PYTHON_REFERENCE, "node26": _NODE_REFERENCE}
