@@ -63,6 +63,8 @@ def setup(request: HttpRequest) -> HttpResponse:
     closed code gets one page whatever the reason, so the page says nothing about which."""
     if request.method == "GET":
         return _page(request, "footfall/setup.html")
+    # The typed code has no length cap of its own. Django refuses a body over
+    # DATA_UPLOAD_MAX_MEMORY_SIZE, and the page's field takes 32 characters.
     typed = request.POST.get("code", "")
     if not typed.strip():  # not a try: `check` would count it as a wrong one
         return _page(request, "footfall/setup.html", {"error": "Type the setup code."}, status=400)

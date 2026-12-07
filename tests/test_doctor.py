@@ -8,6 +8,7 @@ import socket
 import stat
 import sys
 import threading
+import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -443,13 +444,21 @@ def probe_module() -> Any:
 
 @contextlib.contextmanager
 def listener() -> Iterator[int]:
-    """A loopback server that accepts connections and closes them; yields its port."""
+    """A loopback server that accepts connections and closes them; yields its port.
+
+    The thread stops before the socket closes. On Linux a thread blocked in accept() keeps a
+    listening socket open after close(), and the next connection would reach it.
+    """
     server = socket.create_server(("127.0.0.1", 0))
+    server.settimeout(0.05)
+    done = threading.Event()
 
     def accept() -> None:
-        while True:
+        while not done.is_set():
             try:
                 connection, _ = server.accept()
+            except TimeoutError:
+                continue
             except OSError:
                 return
             connection.close()
@@ -459,8 +468,10 @@ def listener() -> Iterator[int]:
     try:
         yield server.getsockname()[1]
     finally:
-        server.close()
+        done.set()
         thread.join(timeout=5)
+        server.close()
+    assert not thread.is_alive()
 
 
 def test_the_probe_reaches_a_listening_address_and_is_refused_by_a_closed_one(
@@ -468,6 +479,8 @@ def test_the_probe_reaches_a_listening_address_and_is_refused_by_a_closed_one(
 ) -> None:
     with listener() as port:
         assert probe_module.direct("127.0.0.1", port) == "reached"
+        # The listener's thread is waiting for the next connection when it closes.
+        time.sleep(0.1)
     assert probe_module.direct("127.0.0.1", port) == "refused"
 
 

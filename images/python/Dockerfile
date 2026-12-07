@@ -1,7 +1,7 @@
 # The Python base image for apps under test. Footfall starts an app in it with
 # the root file system read-only, so installs go into /workspace.
 
-FROM python:3.13-slim@sha256:7249d5587b78209a006dc4a3b5340678f84ea729239193aa559962cd8c1fce50
+FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
 
 RUN groupadd --gid 10010 app \
  && useradd --uid 10010 --gid 10010 --home-dir /workspace --no-create-home --shell /usr/sbin/nologin app \
