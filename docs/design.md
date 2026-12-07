@@ -107,6 +107,8 @@ A run is a request to test one commit of one app. Footfall keeps the parts that 
 
 The web process and the orchestrator are separate containers. A flaw in the part that faces the internet then exposes neither the Anthropic key nor the GitHub App's private key. It cannot start a container either.
 
+The orchestrator runs as user 10001, the web process as 10002, and the egress proxy as 10004. Group 10003 owns the database, the screenshots, and the orchestrator's socket. The orchestrator and the web process are both in it. Group 10001 owns the runner's socket. Only the orchestrator and the runner are in it. The orchestrator and the runner check which user is calling before they read a request.
+
 ### A run, start to finish
 
 <picture>
@@ -165,11 +167,12 @@ personas = ["largest-text", "low-vision", "edge-cases", "right-to-left", "in-a-h
 | `app.egress` | Hosts the app may reach while seeding and running. None by default |
 | `browser.assets` | Hosts the pages may load besides the app itself. None by default |
 | `login` | Optional. How to sign in to the app: the sign-in page, the labels of its two fields, and its button |
+| `login.code_label`, `login.code_submit` | Optional. For an app that asks for a code from an authenticator app after the password: the label of the field for the code and the text of the button that sends it. The button is `login.submit` unless set |
 | `test.pages` | The pages the scripted checks load. The start page by default |
 | `test.briefs` | A folder of briefs. Each says what the app is for, what each persona should try, which pages and states matter, and what is out of scope. A brief has at most 8,000 characters because it goes into every persona's prompt |
 | `test.personas` | The personas used unless the caller names others |
 
-For an app with its own sign-in Footfall makes a throwaway username and password for each run and passes them to `seed` as `FOOTFALL_USERNAME` and `FOOTFALL_PASSWORD`. The seed step creates that account. Every container also has `FOOTFALL=1` set. An app can use it to turn on a way in meant only for testing, such as skipping an emailed code. Footfall signs each persona in before it starts unless the brief says to test signing in. It also signs in before the scripted checks load their pages.
+For an app with its own sign-in Footfall makes a throwaway username and password for each run and passes them to `seed` as `FOOTFALL_USERNAME` and `FOOTFALL_PASSWORD`. The seed step creates that account. For an app that asks for an authenticator code Footfall also makes a throwaway authenticator secret. The seed step gets it as `FOOTFALL_TOTP_SECRET` and sets up the account with it. The orchestrator works out each code from the secret and types it. The browsers see only codes. Every container also has `FOOTFALL=1` set. An app can use it to turn on a way in meant only for testing, such as skipping an emailed code. Footfall signs each persona in before it starts unless the brief says to test signing in. It also signs in before the scripted checks load their pages.
 
 Where the data comes from is up to each app. [docs/manifest.md](manifest.md) says that seed steps should include awkward states as well as the happy path. For a flood map that means a severe flood warning, a gauge that has stopped reporting, gaps in a time series, and readings either side of midnight. An agent that writes both a change and the data against which it is tested can otherwise test only what it expects.
 
@@ -273,9 +276,9 @@ Both are also in the repository as HTML: [the live run page](design/mockups/live
 
 Each instance has its own GitHub App. The deployer creates it from Footfall's first-run page through GitHub's [manifest flow](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest). The App is created in one click on GitHub with its permissions already set. GitHub sends its credentials straight back to the server. The App belongs to the deployer's organisation or account and can be installed only there. It asks for read access to repository contents and metadata and to the organisation's members.
 
-People sign in through the App. It reads repositories through short-lived installation tokens. No long-lived repository credential is stored. The App also sets who may sign in:
+People sign in through the App. Footfall uses the person's GitHub token once to learn who signed in and then discards it. The orchestrator makes every access check and reads repositories with short-lived installation tokens. No long-lived repository credential is stored. The App also sets who may sign in:
 
-- On an organisation's instance any member of the organisation may sign in, or only the members of one team if an admin sets one in Settings. The organisation's owners are Footfall's admins and can change settings.
+- On an organisation's instance any member of the organisation may sign in. If an admin names a team in Settings, only its members and the organisation's owners may sign in. The organisation's owners are Footfall's admins and can change settings.
 - Each person sees and can start runs only for the installed repositories they can read on GitHub. The runs list, reports, screenshots, MCP tools, and agent tokens are all limited in the same way.
 - On a personal instance only the account that owns it may sign in. It is the admin.
 - Membership and the repositories each person can read are checked at each sign-in. They are checked again at least hourly for open sessions and for tokens in use. Someone who leaves the organisation or loses access to a repository loses it in Footfall too without anyone editing Footfall.
@@ -288,17 +291,17 @@ Phase 4 adds an OAuth authorisation server built on a maintained library inside 
 
 ### Settings
 
-The setup script on the server sets two values once. They are the domain and Django's secret key. Until the GitHub App exists there is nobody to sign in. The first-run page asks for a one-time code the setup script prints. That stops anyone who finds the address first from claiming the instance. Everything else is on the Settings page for admins:
+The `footfall setup` command on the server sets three values once. They are the domain, the server's public addresses, and Django's secret key. Until the GitHub App exists there is nobody to sign in. The first-run page asks for a one-time code that the setup command prints. That stops anyone who finds the address first from claiming the instance. Everything else is on the Settings page for admins:
 
 - the Anthropic key and the default model;
-- limits and spend ceilings;
+- limits and spend ceilings, with $25 a day for each person unless an admin sets another;
 - the team that may sign in, if not the whole organisation;
 - how long runs are kept;
 - the default personas and the ceiling on a persona's actions;
 - the default allowance for a run and the cap on it;
 - the OAuth clients allowed to connect, if not every client.
 
-Keys typed into Settings are write-only. The web process passes them to the orchestrator over its local socket. The orchestrator keeps them in a file on its own volume. The page shows only the last four characters. The GitHub App's credentials arrive the same way during setup. The private key goes to the orchestrator and the client secret stays with the web process. Every change to Settings goes in the audit log.
+Keys typed into Settings are write-only. The web process passes them to the orchestrator over its local socket. The orchestrator keeps them in a file on a volume that only it mounts. The page shows only the last four characters. The GitHub App's credentials arrive the same way during setup. The private key goes to the orchestrator and the client secret stays with the web process. Every change to Settings goes in the audit log.
 
 ### Limits and spend
 
@@ -313,12 +316,12 @@ The code under test is untrusted even when the deployer's own agent wrote it. It
 | Threat | Controls |
 |---|---|
 | Code under test escapes its container | gVisor; no Linux capabilities; a read-only root filesystem except the workspace and a temporary folder; limits on memory, CPU, processes, and disk; nothing secret inside; only the runner can talk to Docker |
-| Code under test reaches the internet, the host, or other services | An internal network only; everything else goes through the egress proxy, which allows each run only its manifest's hosts (and package registries during `install`); DigitalOcean's metadata address, `169.254.169.254`, is refused outright |
+| Code under test reaches the internet, the host, or other services | An internal network only; everything else goes through the egress proxy, which allows each run only its manifest's hosts (and package registries during `install`); DigitalOcean's metadata address, `169.254.169.254`, and the server's own public addresses are refused outright |
 | A page steers the tester | The tools accept paths, never URLs; requests to any other host are aborted; the tester holds nothing worth leaking; the prompt says page text is data |
 | A tester's text steers the calling agent | Length limits on every field; tool descriptions that call findings observations; the merge sees titles only |
 | A hostile page attacks the browser | Browsers run in their own container per run, under gVisor, with no secrets |
 | Someone on the internet | Sign-in only for the organisation's members; hashed tokens; rate limits; strict security headers and a content security policy; no published ports except Caddy's; a firewall on the droplet and SSH by key only |
-| The web process is compromised | It holds neither the Anthropic key nor the GitHub App's private key and cannot start containers |
+| The web process is compromised | It holds neither the Anthropic key nor the GitHub App's private key; it runs outside the runner's group and cannot start containers; the orchestrator accepts only four kinds of request from it |
 | Spending runs away | The limits above, checked after every model call |
 
 Hosts in `app.egress` and `browser.assets` must be host names, never addresses or wildcards. The proxy refuses any host that resolves to a private, loopback, or link-local address. It connects to the address it checked and does not look the name up again. Anyone who can push to a tested repository can therefore widen what that repository's runs may reach but only to public hosts. Footfall lists every host a run's containers reached on the run's page.
@@ -335,7 +338,9 @@ Version 1 has no backups. Everything except settings and tokens expires within t
 
 One `docker compose` file runs Caddy, the web process, the orchestrator, the runner, and the egress proxy. The runner starts the per-run containers. Images are built in CI, published to GitHub's container registry, and pinned by digest. A `cloud-init` file prepares a fresh Ubuntu 24.04 droplet: Docker from its own apt repository, gVisor installed and registered, a firewall, unattended upgrades, swap, and SSH by key only. It contains no secrets because DigitalOcean's metadata service serves it back to anything on the droplet that asks. An update script fetches release files, checks them against published checksums, pins images by digest, and refuses to downgrade. The runner gives each run a disk budget of `FOOTFALL_DISK_BUDGET_MIB` MiB. That is 8192 unless set. The budget counts every copy of the run's app. The runner also gives each run a lifetime of `FOOTFALL_RUN_LIFETIME_MINUTES` minutes. That is 90 unless set. After that it stops the run whether or not its caller is still there. The runner starts only if the disk budget is a whole number of MiB from 1 to 16,777,216 (16 TiB). The lifetime must be a whole number of minutes from 1 to 10,080 (a week). An empty value stops the runner too. Each run's files are in `/var/lib/footfall-runs`. That folder must belong to root and be writable by root alone. So must every folder above it on the host because the runner writes there as root and names its folders to Docker. Only the runner mounts it. The runner refuses to start unless `/var/lib/footfall-runs` as mounted passes that check. Inside the runner's own container each folder above it must pass too. The runner cannot see the host's folders above it. Docker goes through those to find the mount. The deployment keeps them owned by root. Before it serves the runner removes every container, network, and run folder an earlier runner left. One Footfall stack owns each Docker daemon. Whichever stack made them, that sweep removes every container and network with Footfall's run label from the daemon. The egress proxy listens only at its own address on each run's network when the runner tells it.
 
-A `footfall doctor` command checks that gVisor runs, that a test container cannot reach the internet or the metadata address, that the proxy refuses a host it should, that the browsers start, and that the disk space and the certificate are in order.
+The `footfall` command on the host runs `setup`, `update`, `doctor`, and `version` itself. It passes any other command to the orchestrator's container. A workflow publishes each release's images by digest. It also publishes the release's deployment files and their checksums in `deploy.sha256`. `footfall update` installs a branch only when the deployer names one with `FOOTFALL_REF`. `cloud-init` makes a 32 GiB ext4 file and mounts it at `/var/lib/footfall-runs`. A run that fills it leaves the rest of the host's disk free. Every service in the compose file has a memory limit.
+
+A `footfall doctor` command checks that gVisor runs, that a test container cannot reach the internet or the metadata address, that the proxy refuses a host it should, that the browsers start, and that the disk limit, the memory limits, the disk space, and the certificate are in order.
 
 The droplet's size depends on how many personas run at once. A droplet with 4 vCPUs and 8 GB holds one run of twelve personas. The figures are in [How Footfall works](architecture.md#memory-and-time). The deployment guide will have a chart of memory against personas so deployers can choose.
 
@@ -345,11 +350,11 @@ The repository's `AGENTS.md` has a section an agent can follow to set Footfall u
 
 1. create a droplet from the `cloud-init` file;
 2. point a DNS name at it;
-3. run the setup script in DigitalOcean's console. It writes the domain and the secret key and prints a one-time setup code;
+3. run `sudo footfall setup` in DigitalOcean's console. It writes the domain, the server's public addresses, and the secret key and prints a one-time setup code;
 4. open the address, type the setup code, and follow the first-run page. It creates the GitHub App and has the person install it on their repositories;
 5. paste the Anthropic key into Settings;
 6. make a token and add Footfall to the agent's MCP configuration;
-7. run the demo app.
+7. write a manifest and a brief for one of the person's own repositories and start a run.
 
 ### Front end and branding
 
@@ -397,13 +402,13 @@ The repository has:
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/diagrams/build-order-dark.svg">
-  <img alt="Phase 1 builds the sandbox and the tester. That is the runner, the gVisor containers, the egress proxy, the browsers, the tester's tools and loop, and the demo app. It is done when every isolation test passes. Phase 2 builds runs: the queue, limits, scripted checks, findings, merging and spend. It is done when a run produces a merged report. Phase 3 puts Footfall on a droplet with compose, Caddy, cloud-init, the GitHub App, sign-in, settings and tokens. It is done when a fresh droplet can be set up from the docs. Phase 4 builds the MCP endpoint, the OAuth server, the Tasks extension, the spend allowance, and the skills served over MCP and as a plugin. It is done when a cloud session fixes something Footfall found. Phase 5 builds the live device wall and the report. It is done when the mockups' layouts are live. Later work is tracked as GitHub issues. That includes replaying a finding to check a fix, comparing versions, an MCP App and iOS on a Mac." src="images/diagrams/build-order-light.svg">
+  <img alt="Phase 1 builds the sandbox and the tester. That is the runner, the gVisor containers, the egress proxy, the browsers, the tester's tools and loop, and the demo app. It is done when every isolation test passes. Phase 2 builds runs: the queue, limits, scripted checks, findings, merging and spend. It is done when a run produces a merged report. Phase 3 closes five security issues and puts Footfall on a droplet with compose, Caddy, cloud-init, the GitHub App, sign-in, settings, runs from GitHub, and the release of 0.3.0. It is done when a fresh droplet can be set up from the docs. Phase 4 builds the MCP endpoint, the OAuth server, agent tokens, the Tasks extension, the spend allowance, and the skills served over MCP and as a plugin. It is done when a cloud session fixes something Footfall found. Phase 5 builds the live device wall and the report. It is done when the mockups' layouts are live. Later work is tracked as GitHub issues. That includes replaying a finding to check a fix, comparing versions, an MCP App and iOS on a Mac." src="images/diagrams/build-order-light.svg">
 </picture>
 
 1. **The sandbox and the tester.** The runner, the base images, the app container under gVisor, the egress proxy, the browser container, the six tools, the tester loop, and the demo app with its planted bugs. For development a command runs the testers against a local folder. A fake model replays scripted replies so that CI can test the loop with no API key. Tests show that a container cannot reach the internet, the metadata address, or the Docker socket and that a tester cannot leave the app. Phase 1 also confirms that Chromium and WebKit run under gVisor. If Chromium's own sandbox cannot run there, gVisor and the container are the browsers' only wall. That is already assumed in the threat table. Memory is measured per persona. The phase is done when every isolation test passes in CI and on a droplet and the testers find most of the demo app's planted bugs.
 2. **Runs.** The orchestrator, the queue and limits, scripted checks, findings, the merge, spend, the database schema, and a command to start a run and read its results. It is done when a run of the demo app gives a merged report with its costs within its limits.
-3. **The droplet.** The Django web process, the compose stack, Caddy, `cloud-init`, the setup script, the first-run page and the GitHub App, sign-in by organisation membership, Settings, agent tokens and the audit log, and cloning from GitHub. It is done when a fresh droplet can be set up by following the documentation and a signed-in person can start a run of a real repository from a page.
-4. **Agents.** The MCP endpoint on the 2026-07-28 protocol, with start and poll and the Tasks extension; the OAuth authorisation server; token checking; the allowance and approval for costly runs; the shape of the results; the skills served over MCP and as a plugin; and the documentation for connecting agents. It is done when a Claude Code cloud session with Footfall as a connector and a local session have both tested a change to a real app and fixed something Footfall found.
+3. **The droplet.** The five security issues that close before Footfall faces the internet (#4, #10, #11, #13, and #40), the Django web process, the compose stack, Caddy, `cloud-init`, the `footfall` command, the first-run page and the GitHub App, sign-in, Settings and the audit log, runs of a repository from GitHub with a plain run page, authenticator codes, and the release path. Phase 3 cuts release 0.3.0. I then follow the deployment guide twice on a fresh droplet, first for a personal account and then for an organisation. It is done when I have followed the guide on both passes with nothing from outside it and a run on each instance has finished with its findings. The details are in the [design for phase 3](specs/2026-12-07-phase-3-droplet-design.md).
+4. **Agents.** The MCP endpoint on the 2026-07-28 protocol, with start and poll and the Tasks extension; the OAuth authorisation server; agent tokens and token checking; the allowance and approval for costly runs; the shape of the results; the skills served over MCP and as a plugin; and the documentation for connecting agents. It is done when a Claude Code cloud session with Footfall as a connector and a local session have both tested a change to a real app and fixed something Footfall found.
 5. **The device wall and the report.** The live page, the report page with its replay and charts, and generated screenshots for the documentation. It is done when the mockups' layouts are live in Footfall's own styling.
 6. **Later.** Replaying a finding's recorded steps to check a fix; comparing two versions; building an app's own Dockerfile; iOS on a Mac worker. Later work is tracked as [GitHub issues labelled enhancement](https://github.com/Negroni-Venture-Studios/footfall/issues?q=label%3Aenhancement). Showing the live wall in Claude as an MCP App is issue [#2](https://github.com/Negroni-Venture-Studios/footfall/issues/2).
 
@@ -464,12 +469,26 @@ I settled these while writing the design. They are listed so they can be revisit
 - Membership re-checked at least hourly.
 - Hosts in a manifest are trusted as their authors write them, limited to public host names, and listed on each run's page.
 - A one-time setup code protects the first-run page.
+- The web process runs as user 10002 and the egress proxy as 10004. Group 10003 shares the database, the screenshots, and the orchestrator's socket.
+- Keys live on volumes that only their owner mounts.
+- The setup code has 12 characters and works once within 24 hours, with 10 tries.
+- The `footfall` command passes any command it does not know to the orchestrator's container. With `FOOTFALL_REF` and `--build` it puts a branch on the server.
+- The GitHub App has no webhooks. Access is checked at sign-in and hourly.
+- An organisation's owners may sign in when Settings names a team.
+- Each person's daily ceiling is $25 unless set.
+- Values in Settings override `FOOTFALL_` settings. The runner's own settings stay in its environment.
+- The audit log has a page for admins.
+- The orchestrator reads the manifest and the brief through GitHub's contents API before it queues a run.
+- A commit given by its SHA is accepted only when a branch or tag of the repository reaches it.
+- A commit arrives as a tarball. Footfall extracts it with `tarfile`'s `data` filter within the run's disk budget.
+- Until phase 5 a run's page needs no JavaScript. The person who started a run, or an admin, can stop it.
+- Authenticator codes follow RFC 6238 with SHA-1, six digits, and 30 seconds. The scripted checks sign in once when an app asks for a code.
+- The disk limit is a 32 GiB ext4 file. The memory limits start at 1 GiB for the orchestrator, 512 MiB for the web process, and 256 MiB each for the others.
 
 ## Left to the builder
 
 - Repository layout and module boundaries.
 - The choice of OAuth library for the authorisation server.
-- How Footfall asks GitHub which repositories a person can read, including while their agents use tokens and they are signed out. This fixes the GitHub App's permissions and must be settled before phase 3.
 - How the prepared app is copied for each persona.
 - The exact screenshot and element-list format.
 - The tester's system prompt, the starter briefs, the merge prompt, and the demo app's planted bugs.
