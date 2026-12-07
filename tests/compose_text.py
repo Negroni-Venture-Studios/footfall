@@ -11,7 +11,7 @@ def services(compose: str) -> dict[str, str]:
     blocks: dict[str, list[str]] = {}
     name = ""
     for line in body.splitlines():
-        found = re.fullmatch(r"  ([a-z]+):", line)
+        found = re.fullmatch(r"  ([a-z][a-z0-9_-]*):", line)
         if found:
             name = found.group(1)
             blocks[name] = []

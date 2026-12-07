@@ -70,3 +70,7 @@ updates:
       prefix: "image"
     labels: ["dependencies"]
     open-pull-requests-limit: 5
+    # Caddy minor and patch releases only. A new major is a deliberate change.
+    ignore:
+      - dependency-name: "caddy"
+        update-types: ["version-update:semver-major"]

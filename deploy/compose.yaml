@@ -45,7 +45,8 @@ services:
     cap_drop:
       - ALL
     cap_add:
-      # The image's caddy binary has this file capability, and the kernel refuses to run it outside the bounding set.
+      # The image's caddy binary has this file capability, and the kernel
+      # refuses to run it outside the bounding set.
       - NET_BIND_SERVICE
     security_opt:
       - no-new-privileges:true

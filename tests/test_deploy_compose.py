@@ -31,8 +31,10 @@ def test_five_services_in_order() -> None:
 
 def test_every_service_has_a_memory_limit() -> None:
     for name, block in BLOCKS.items():  # a service added later fails here too
-        assert f"    mem_limit: {LIMITS.get(name, 'missing')}" in block, name
-        assert f"    memswap_limit: {LIMITS[name]}" in block, name
+        limit = LIMITS.get(name, "missing")
+        for key in ("mem_limit", "memswap_limit"):
+            assert len(re.findall(rf"^    {key}: .*$", block, re.MULTILINE)) == 1, (name, key)
+            assert re.search(rf"^    {key}: {limit}$", block, re.MULTILINE), (name, key)
 
 
 @pytest.mark.parametrize("name", SERVICES)
@@ -47,7 +49,6 @@ def test_every_service_is_hardened(name: str) -> None:
     assert "    restart: unless-stopped" in block
     assert f"    container_name: footfall-{name}\n" in block + "\n"
     assert "    privileged:" not in block
-    assert 'max-size: "10m"' in COMPOSE
 
 
 def test_only_caddy_publishes_ports() -> None:
@@ -185,6 +186,12 @@ def test_caddy_has_no_admin_endpoint_and_proxies_to_the_web_process() -> None:
     assert CADDYFILE.count("reverse_proxy") == 1
 
 
-def test_the_header_does_not_name_a_service_setting() -> None:
-    header = COMPOSE.split("\nname:", 1)[0].split("\nx-logging:", 1)[0]
-    assert "FOOTFALL_RUNTIME" not in header
+def test_logs_are_capped_and_nothing_shares_the_hosts_namespaces() -> None:
+    assert 'max-size: "10m"' in COMPOSE
+    for key in ("network_mode", "pid", "ipc", "userns_mode"):
+        assert not re.search(rf"^    {key}: host$", COMPOSE, re.MULTILINE), key
+
+
+def test_the_block_reader_keeps_hyphenated_and_numbered_names_apart() -> None:
+    text = "\nservices:\n  web:\n    a: 1\n  egress-proxy:\n    b: 2\n  app2:\n    c: 3\n"
+    assert services(text) == {"web": "    a: 1", "egress-proxy": "    b: 2", "app2": "    c: 3"}

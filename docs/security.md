@@ -79,7 +79,7 @@ Caddy, the web process, the runner, the orchestrator, and the egress proxy run o
 | Caddy | Your domain's certificate and its key. It runs as a user of its own | The internet, on ports 80 and 443, and the web process |
 | Web process | Django's secret key, the run database, and the results, which it cannot change | Caddy, and the orchestrator's socket. It has no route to the internet |
 | Runner | Docker's socket, as root, and every run's files | Docker and the proxy's control socket. It has no network |
-| Orchestrator | Your API key, the repository it tests, the run database, which it shares with group 10003, the results, and each run's throwaway account | The internet and your server, directly; each run's network; the runner's socket |
+| Orchestrator | On a server, the run database, which it shares with group 10003, the results, and each run's throwaway account. In the development stack it also holds your API key and the repository it tests; on a server it gets the key through Settings in a later release | The internet and your server, directly; each run's network; the runner's socket |
 | Egress proxy | The allow lists. It runs as a user of its own, which cannot reach the runner's socket | Public addresses on ports 80 and 443. It listens only on runs' networks |
 | Install | The app's files | The run's other containers; the package registries and the manifest's hosts through the proxy |
 | Seed | The app's files and the throwaway password | The run's other containers; the manifest's hosts through the proxy |
