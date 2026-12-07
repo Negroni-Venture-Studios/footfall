@@ -7,6 +7,7 @@
     footfall results <run> [--json] [--out dir]
     footfall cancel <run>
     footfall runs
+    footfall setup-code
     footfall test <folder> [--personas ids] [--brief name] [--focus text] [--model spec]
                            [--out dir] [--cost-ceiling dollars] [--untracked | --all-files]
     footfall orchestrator
@@ -20,7 +21,8 @@ the run's id and its place in the queue; with `--wait` it waits for the run to e
 prints its table. It copies only the files git tracks, unless `--untracked` adds the
 untracked files git does not ignore or `--all-files` copies every file. `--quick` runs the
 scripted checks alone. `footfall status`, `footfall results`, `footfall cancel` and
-`footfall runs` ask the orchestrator about a run, or the newest fifty. `footfall test` is
+`footfall runs` ask the orchestrator about a run, or the newest fifty. `footfall setup-code`
+prints a new one-time setup code for the first-run page, and keeps only its hash. `footfall test` is
 `footfall run --wait` with phase 1's table, and the results written to `--out`; its standard
 output is phase 1's, with the run's place in the queue on standard error.
 `footfall runner` serves the runner, the one process that holds the Docker socket, on its
@@ -550,6 +552,7 @@ def _parser() -> argparse.ArgumentParser:
     cancel = commands.add_parser("cancel", help="cancel a queued run, or stop a running one")
     cancel.add_argument("run", type=_run_id, help="the run's id")
     commands.add_parser("runs", help="list the newest fifty runs")
+    commands.add_parser("setup-code", help="print a one-time setup code for the first-run page")
     test = commands.add_parser(
         "test",
         help="test a local folder with AI personas",

@@ -65,6 +65,7 @@ from footfall.orchestrator.settings import Limits, load_limits
 from footfall.peers import WEB_UID, peer_uid
 from footfall.personas import PersonaError, load_devices, load_personas, select
 from footfall.runs.models import RUN_ID_PATTERN, Charge, Run, RunPersona
+from footfall.setup_code import issue
 from footfall.spend import MOST_DOLLARS, DaySpend, is_cost_ceiling
 from footfall.tester.loop import Budget
 from footfall.tester.model import ModelSpecError, model_from_spec
@@ -152,6 +153,7 @@ _OPS: Final[Mapping[str, Mapping[str, tuple[Callable[[object], bool], str]]]] = 
     "results": {"run_id": _RUN},
     "cancel": {"run_id": _RUN},
     "runs": {},
+    "setup_code": {},
 }
 
 OPERATIONS: Final = frozenset(_OPS)
@@ -263,6 +265,8 @@ class Orchestrator:
                 return await sync_to_async(results_of)(fields["run_id"])
             case "cancel":
                 return await self.cancel(fields["run_id"])
+            case "setup_code":
+                return {"code": await sync_to_async(issue)(datetime.now(UTC))}
             case _:
                 return await sync_to_async(_newest)()
 

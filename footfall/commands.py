@@ -340,11 +340,21 @@ def _runs(args: argparse.Namespace, settings: RunSettings) -> int:
     return 0
 
 
+def _setup_code(args: argparse.Namespace, settings: RunSettings) -> int:
+    try:
+        code = until_stopped(_client(settings).setup_code())
+    except OrchestratorError as error:
+        return _refused("setup-code", error)
+    print(code)
+    return 0
+
+
 COMMANDS: Final[Mapping[str, Callable[[argparse.Namespace, RunSettings], int]]] = {
     "run": _run,
     "status": _status,
     "results": _results,
     "cancel": _cancel,
     "runs": _runs,
+    "setup-code": _setup_code,
     "test": _test,
 }

@@ -22,6 +22,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 import pytest
+from asgiref.sync import sync_to_async
 from django.db import DatabaseError, OperationalError
 
 import footfall.__main__ as cli
@@ -43,6 +44,7 @@ from footfall.runner.server import serve as real_serve
 from footfall.runner.service import RunnerService
 from footfall.runs.models import Charge, Run, RunPersona
 from footfall.runs.models import Finding as FindingRow
+from footfall.setup_code import Outcome, check
 from footfall.tester.model import DEFAULT_MODEL
 from footfall.tester.report import OBSERVATIONS, PersonaReport, clean_text, strip_invisible
 from footfall.workspace import LocalRunError
@@ -1585,6 +1587,32 @@ def test_status_cancel_and_runs_say_how_runs_stand(
         assert capsys.readouterr().err.splitlines() == [
             f"footfall status: there is no run r_{'b' * 26}"
         ]
+
+
+@pytest.mark.usefixtures("database")
+def test_setup_code_prints_the_code_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with orchestrator_for(tmp_path, monkeypatch, FakeExecute()) as served:
+        assert main(["setup-code"]) == 0
+        printed = capsys.readouterr()
+
+        async def accepted() -> Outcome:
+            return await sync_to_async(check)(printed.out, datetime.now(UTC))
+
+        assert re.fullmatch(r"[2-9A-Z]{4}-[2-9A-Z]{4}-[2-9A-Z]{4}\n", printed.out)
+        assert printed.err == ""
+        assert served.call(accepted) is Outcome.ACCEPTED
+
+
+def test_setup_code_fails_when_the_orchestrator_is_not_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("FOOTFALL_ORCHESTRATOR_SOCKET", str(tmp_path / "none.sock"))
+    assert main(["setup-code"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith("footfall setup-code: ")
 
 
 def test_status_prints_the_apps_last_output_inert() -> None:
