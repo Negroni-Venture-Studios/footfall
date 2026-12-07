@@ -1,0 +1,59 @@
+"""The droplet's cloud-init file, read as text. `cloud-init schema` checks its shape in CI."""
+
+import re
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+TEXT = (ROOT / "deploy" / "cloud-init.yaml").read_text()
+
+
+def test_it_is_cloud_config() -> None:
+    assert TEXT.startswith("#cloud-config\n")
+
+
+def test_it_makes_the_32_gib_disk_limit_for_runs() -> None:
+    assert "fallocate -l 32G /var/lib/footfall-runs.ext4" in TEXT
+    assert "mkfs.ext4 -q -F /var/lib/footfall-runs.ext4" in TEXT
+    fstab = "/var/lib/footfall-runs.ext4 /var/lib/footfall-runs ext4 loop,nodev,nosuid 0 2"
+    assert fstab in TEXT
+    assert "noexec" not in TEXT
+
+
+def test_it_adds_2_gib_of_swap() -> None:
+    assert "size: 2147483648" in TEXT
+
+
+def test_the_firewall_allows_only_ssh_and_the_web() -> None:
+    assert re.findall(r"ufw allow (\S+)", TEXT) == ["22/tcp", "80/tcp", "443"]
+    assert "ufw default deny incoming" in TEXT and "ufw --force enable" in TEXT
+
+
+def test_ssh_takes_keys_only_and_comes_first() -> None:
+    assert "ssh_pwauth: false" in TEXT
+    assert "/etc/ssh/sshd_config.d/10-footfall.conf" in TEXT
+    assert "PasswordAuthentication no" in TEXT and "KbdInteractiveAuthentication no" in TEXT
+
+
+def test_docker_and_gvisor_come_from_their_own_repositories() -> None:
+    assert "https://download.docker.com/linux/ubuntu" in TEXT
+    assert "https://storage.googleapis.com/gvisor/releases" in TEXT
+    assert "runsc install" in TEXT
+
+
+def test_it_installs_git_because_the_footfall_command_clones_with_it() -> None:
+    """`footfall update --build` clones the repository, so the droplet needs git."""
+    packages = re.search(r"^packages:\n((?:  - .*\n)+)", TEXT, re.MULTILINE)
+    assert packages
+    assert "  - git\n" in packages[1]
+
+
+def test_it_turns_on_unattended_upgrades() -> None:
+    assert "  - unattended-upgrades\n" in TEXT
+    assert "/etc/apt/apt.conf.d/20auto-upgrades" in TEXT
+    assert 'APT::Periodic::Update-Package-Lists "1";' in TEXT
+    assert 'APT::Periodic::Unattended-Upgrade "1";' in TEXT
+
+
+def test_it_holds_no_secret() -> None:
+    lines = [line for line in TEXT.splitlines() if "PasswordAuthentication" not in line]
+    assert not re.search(r"(?i)(api[_-]?key|token|secret|password)\s*[:=]", "\n".join(lines))

@@ -53,6 +53,12 @@ jobs:
           done
       - name: Dependency licences are compatible with MIT
         run: uv run python scripts/check_licences.py
+      - name: Install Ubuntu's cloud-init for the schema check
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cloud-init
+      - name: The droplet's cloud-init file matches cloud-init's schema
+        run: cloud-init schema --config-file deploy/cloud-init.yaml
 
   typecheck:
     name: typecheck
