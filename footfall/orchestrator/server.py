@@ -577,6 +577,7 @@ async def _handle(
     if task is not None:
         handlers.add(task)
     try:
+        # The refusal is made inside the gate, so a flood of refused callers stays bounded.
         async with gate:
             uid = peer_uid(writer.get_extra_info("socket"))
             if uid is None:
