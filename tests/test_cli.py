@@ -1934,6 +1934,9 @@ def test_the_web_process_will_not_start_on_a_short_secret_key(
     captured = capsys.readouterr()
     assert "FOOTFALL_SECRET_KEY" in captured.err
     assert key not in captured.out + captured.err
+    # The message spells the rule out; these keep it in step with the check.
+    assert f"at least {cli.MIN_SECRET_KEY_LENGTH} characters" in captured.err
+    assert f"at least {cli.MIN_SECRET_KEY_DISTINCT} different ones" in captured.err
 
 
 def test_the_web_process_will_not_start_on_a_key_of_one_character(

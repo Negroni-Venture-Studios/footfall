@@ -428,9 +428,10 @@ def _web(settings: Settings) -> int:
     key = os.environ.get("FOOTFALL_SECRET_KEY", "")
     if len(key) < MIN_SECRET_KEY_LENGTH or len(set(key)) < MIN_SECRET_KEY_DISTINCT:
         # Django's own rule for a deployment's key.
+        # The numbers are written out, and a test keeps them equal to the constants.
         print(
-            f"footfall web: FOOTFALL_SECRET_KEY must be set, to at least {MIN_SECRET_KEY_LENGTH} "
-            f"characters with at least {MIN_SECRET_KEY_DISTINCT} different ones",
+            "footfall web: FOOTFALL_SECRET_KEY must be set, to at least 50 characters "
+            "with at least 5 different ones",
             file=sys.stderr,
         )
         return 2
