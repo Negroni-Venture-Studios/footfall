@@ -153,13 +153,3 @@ class Charge(models.Model):
     cache_read_tokens = models.IntegerField()
     cache_write_tokens = models.IntegerField()
     at = models.DateTimeField(db_index=True)
-
-
-class SetupCode(models.Model):
-    """The one-time code that proves a deployer holds the server. Only its SHA-256 hash is kept,
-    and at most one row exists."""
-
-    code_hash = models.CharField(max_length=64)
-    created_at = models.DateTimeField()
-    wrong_tries = models.PositiveSmallIntegerField(default=0)
-    used_at = models.DateTimeField(null=True)

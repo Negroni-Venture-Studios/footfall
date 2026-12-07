@@ -287,10 +287,6 @@ class OrchestratorClient:
             for line in map(_object, _list(await self._call("runs")))
         ]
 
-    async def setup_code(self) -> str:
-        """A new one-time setup code, which replaces any earlier one."""
-        return _text(_object(await self._call("setup_code")), "code")
-
     async def doctor(self) -> list[Check]:
         """Run the sandbox's checks, which take up to a minute or two, and return them."""
         return [

@@ -18,8 +18,8 @@ TEXT = "text/plain; charset=utf-8"
 @csrf_exempt  # it acts on no method, so CSRF protects nothing, and a POST is 405, not 403
 @require_http_methods(["GET", "HEAD"])
 def health(request: HttpRequest) -> HttpResponse:
-    """Say whether the run database is there and migrated, which is the orchestrator's doing:
-    the web process never makes it. `footfall doctor` reads this through Caddy."""
+    """Say whether the web database is there and migrated, which `footfall web` sees to before
+    it serves: a request never makes it. `footfall doctor` reads this through Caddy."""
     try:
         with connection.cursor() as cursor:
             cursor.execute("SELECT 1 FROM django_migrations LIMIT 1")

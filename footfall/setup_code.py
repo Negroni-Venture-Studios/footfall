@@ -1,8 +1,9 @@
 """The one-time code a deployer types on the first-run page to prove they hold the server.
 
-The orchestrator issues a code and keeps only its SHA-256 hash in the run database. The web
-process checks what was typed against it. The code works once within 24 hours and stops
-working after ten wrong tries. Nothing here logs the code or puts it in a message.
+`footfall setup-code`, in the web container, issues a code and keeps only its SHA-256 hash in
+the web process's own database. The web process checks what was typed against it. The code
+works once within 24 hours and stops working after ten wrong tries. Nothing here logs the
+code or puts it in a message.
 """
 
 import hashlib
@@ -14,7 +15,7 @@ from typing import Final
 
 from django.db import transaction
 
-from footfall.runs.models import SetupCode
+from footfall.web.models import SetupCode
 
 __all__ = ["ALPHABET", "LENGTH", "LIFETIME", "MOST_WRONG", "Outcome", "check", "issue"]
 

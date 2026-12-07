@@ -7,7 +7,6 @@ import gc
 import json
 import logging
 import os
-import re
 import socket
 import stat
 import tempfile
@@ -19,7 +18,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from asgiref.sync import sync_to_async
 from django.db import OperationalError
 
 from footfall import workspace as workspace_module
@@ -47,8 +45,7 @@ from footfall.orchestrator.server import (
 )
 from footfall.orchestrator.settings import Limits, LimitsError
 from footfall.peers import shared_group
-from footfall.runs.models import Charge, Run, RunPersona, SetupCode
-from footfall.setup_code import Outcome, check
+from footfall.runs.models import Charge, Run, RunPersona
 from footfall.tester.model import DEFAULT_MODEL
 from footfall.tester.report import OBSERVATIONS
 from tests.folders import two_pages
@@ -751,7 +748,7 @@ async def test_the_web_user_may_read_runs_but_not_start_one(
 
 def test_the_default_callers_are_the_orchestrators_own_user_and_the_web_process() -> None:
     assert default_callers() == {os.geteuid(): OPERATIONS, 10002: WEB_OPERATIONS}
-    assert {"start", "status", "results", "cancel", "runs", "setup_code", "doctor"} == OPERATIONS
+    assert {"start", "status", "results", "cancel", "runs", "doctor"} == OPERATIONS
     assert {"status", "results", "cancel", "runs"} == WEB_OPERATIONS
 
 
@@ -1419,25 +1416,13 @@ async def test_waiting_for_a_run_that_is_interrupted_cancels_it(
         assert execute.events[run].is_set()
 
 
-async def test_the_orchestrators_own_user_gets_a_setup_code_that_is_then_accepted(
-    workspaces: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    caplog.set_level(logging.DEBUG)
+async def test_the_orchestrator_has_no_setup_code_to_give(workspaces: Path) -> None:
+    """The web container issues the code into the web database: the orchestrator neither
+    makes one nor knows the operation."""
     async with serving(workspaces, FakeExecute(), serve_queue=False) as live:
         reply = await request(live.socket, "setup_code")
-    assert reply["ok"] is True
-    code = reply["result"]["code"]
-    assert re.fullmatch(r"[2-9A-Z]{4}-[2-9A-Z]{4}-[2-9A-Z]{4}", code)
-    assert await sync_to_async(check)(code, datetime.now(UTC)) is Outcome.ACCEPTED
-    assert code.replace("-", "") not in caplog.text.replace("-", "")
-
-
-async def test_the_web_user_may_not_ask_for_a_setup_code(workspaces: Path) -> None:
-    callers = {os.getuid(): WEB_OPERATIONS}
-    async with serving(workspaces, FakeExecute(), serve_queue=False, callers=callers) as live:
-        reply = await request(live.socket, "setup_code")
-        assert await SetupCode.objects.acount() == 0
-    assert reply == {"ok": False, "error": f"user {os.getuid()} may not ask for setup_code"}
+    assert reply == {"ok": False, "error": "unknown op: 'setup_code'"}
+    assert not hasattr(live.client, "setup_code")
 
 
 # ---------------------------------------------------------------- doctor

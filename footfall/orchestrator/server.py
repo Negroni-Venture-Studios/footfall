@@ -16,7 +16,6 @@ and lets each ask only for its own ops.
     {"op": "results", "run_id": "r_..."}
     {"op": "cancel", "run_id": "r_..."}
     {"op": "runs"}
-    {"op": "setup_code"}
     {"op": "doctor"}
 
     {"ok": true, "result": ...}
@@ -68,7 +67,6 @@ from footfall.orchestrator.settings import Limits, load_limits
 from footfall.peers import WEB_UID, peer_uid
 from footfall.personas import PersonaError, load_devices, load_personas, select
 from footfall.runs.models import RUN_ID_PATTERN, Charge, Run, RunPersona
-from footfall.setup_code import issue
 from footfall.spend import MOST_DOLLARS, DaySpend, is_cost_ceiling
 from footfall.tester.loop import Budget
 from footfall.tester.model import ModelSpecError, model_from_spec
@@ -156,7 +154,6 @@ _OPS: Final[Mapping[str, Mapping[str, tuple[Callable[[object], bool], str]]]] = 
     "results": {"run_id": _RUN},
     "cancel": {"run_id": _RUN},
     "runs": {},
-    "setup_code": {},
     "doctor": {},
 }
 
@@ -234,7 +231,7 @@ def _key_in_environment() -> bool:
 
 
 class Orchestrator:
-    """The seven operations, on the queue of runs and the run database.
+    """The six operations, on the queue of runs and the run database.
 
     `execute` runs one run, given its id and the event that cancels it; the service gives it
     `footfall.orchestrator.run.execute` with the runner and the day's spend. Each run it has
@@ -276,8 +273,6 @@ class Orchestrator:
                 return await sync_to_async(results_of)(fields["run_id"])
             case "cancel":
                 return await self.cancel(fields["run_id"])
-            case "setup_code":
-                return {"code": await sync_to_async(issue)(datetime.now(UTC))}
             case "doctor":
                 return await self.doctor()
             case _:
@@ -768,7 +763,7 @@ async def run_service(
     removes its socket.
     """
     try:
-        await sync_to_async(db.setup)(database)
+        await sync_to_async(db.setup)(database, "runs")
     except DatabaseError as error:
         raise DatabaseOpenError("the run database could not be opened") from error
     limits = load_limits(environ)

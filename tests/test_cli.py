@@ -3,6 +3,7 @@
 
 import asyncio
 import contextlib
+import hashlib
 import io
 import json
 import logging
@@ -11,6 +12,7 @@ import re
 import shutil
 import signal
 import socket
+import sqlite3
 import stat
 import tempfile
 import threading
@@ -22,7 +24,6 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 import pytest
-from asgiref.sync import sync_to_async
 from django.db import DatabaseError, OperationalError
 
 import footfall.__main__ as cli
@@ -48,7 +49,9 @@ from footfall.runs.models import Finding as FindingRow
 from footfall.setup_code import Outcome, check
 from footfall.tester.model import DEFAULT_MODEL
 from footfall.tester.report import OBSERVATIONS, PersonaReport, clean_text, strip_invisible
+from footfall.web.models import SetupCode
 from footfall.workspace import LocalRunError
+from tests.conftest import forget_the_database
 from tests.folders import two_pages
 from tests.orchestrator_fakes import (
     FINISHES,
@@ -117,6 +120,8 @@ def test_settings_have_the_documented_defaults() -> None:
         proxy_connections_per_run=256,
         database=Path("/var/lib/footfall/footfall.sqlite3"),
         results=Path("/var/lib/footfall/results"),
+        # In a folder of its own, which only the web process mounts.
+        web_database=Path("/var/lib/footfall/web/footfall-web.sqlite3"),
         domain=None,
         server_addresses=frozenset(),
     )
@@ -196,6 +201,7 @@ def test_settings_come_from_the_environment() -> None:
             "FOOTFALL_PROXY_CONNECTIONS_PER_RUN": "40",
             "FOOTFALL_DATABASE": "/data/runs.sqlite3",
             "FOOTFALL_RESULTS": "/data/results",
+            "FOOTFALL_WEB_DATABASE": "/data/web-2291.sqlite3",
         }
     )
     assert settings == Settings(
@@ -213,6 +219,7 @@ def test_settings_come_from_the_environment() -> None:
         proxy_connections_per_run=40,
         database=Path("/data/runs.sqlite3"),
         results=Path("/data/results"),
+        web_database=Path("/data/web-2291.sqlite3"),
     )
 
 
@@ -225,6 +232,7 @@ def test_settings_come_from_the_environment() -> None:
         ("FOOTFALL_WORKSPACES", "relative/path"),
         ("FOOTFALL_ORCHESTRATOR_SOCKET", "orchestrator.sock"),
         ("FOOTFALL_RESULTS", "results"),
+        ("FOOTFALL_WEB_DATABASE", "footfall-web.sqlite3"),
         ("FOOTFALL_DISK_BUDGET_MIB", "0"),
         ("FOOTFALL_DISK_BUDGET_MIB", "-5"),
         ("FOOTFALL_DISK_BUDGET_MIB", "1.5"),
@@ -646,6 +654,7 @@ def test_the_docstring_lists_every_setting() -> None:
     doc = cli.__doc__ or ""
     assert "| `FOOTFALL_DATABASE` | `/var/lib/footfall/footfall.sqlite3` |" in doc
     assert "| `FOOTFALL_RESULTS` | `/var/lib/footfall/results` |" in doc
+    assert "| `FOOTFALL_WEB_DATABASE` | `/var/lib/footfall/web/footfall-web.sqlite3` |" in doc
     assert (
         "| `FOOTFALL_ORCHESTRATOR_SOCKET` | `/run/footfall-orchestrator/orchestrator.sock` |" in doc
     )
@@ -1590,30 +1599,47 @@ def test_status_cancel_and_runs_say_how_runs_stand(
         ]
 
 
-@pytest.mark.usefixtures("database")
-def test_setup_code_prints_the_code_alone(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+def test_setup_code_writes_a_hash_into_the_web_database_and_prints_the_code(
+    web_database: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    with orchestrator_for(tmp_path, monkeypatch, FakeExecute()) as served:
-        assert main(["setup-code"]) == 0
-        printed = capsys.readouterr()
+    monkeypatch.setenv("FOOTFALL_WEB_DATABASE", str(web_database))
+    # It never asks the orchestrator, which is not there.
+    monkeypatch.setenv("FOOTFALL_ORCHESTRATOR_SOCKET", "/nonexistent-7713/o.sock")
+    assert main(["setup-code"]) == 0
+    printed = capsys.readouterr()
+    assert re.fullmatch(r"[2-9A-Z]{4}-[2-9A-Z]{4}-[2-9A-Z]{4}\n", printed.out)
+    assert printed.err == ""
+    (row,) = SetupCode.objects.all()
+    typed = printed.out.strip().replace("-", "")
+    assert row.code_hash == hashlib.sha256(typed.encode()).hexdigest()
+    assert check(printed.out, datetime.now(UTC)) is Outcome.ACCEPTED
 
-        async def accepted() -> Outcome:
-            return await sync_to_async(check)(printed.out, datetime.now(UTC))
 
-        assert re.fullmatch(r"[2-9A-Z]{4}-[2-9A-Z]{4}-[2-9A-Z]{4}\n", printed.out)
-        assert printed.err == ""
-        assert served.call(accepted) is Outcome.ACCEPTED
-
-
-def test_setup_code_fails_when_the_orchestrator_is_not_running(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("found", ["nothing", "an empty file"])
+def test_setup_code_fails_cleanly_until_the_web_process_has_made_its_database(
+    found: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setenv("FOOTFALL_ORCHESTRATOR_SOCKET", str(tmp_path / "none.sock"))
-    assert main(["setup-code"]) == 1
+    """`footfall setup` asks again until it succeeds, while `footfall web` makes and migrates
+    the database. It never makes or migrates the database itself."""
+    file = tmp_path / "web-6620.sqlite3"
+    if found == "an empty file":
+        file.touch()
+    monkeypatch.setenv("FOOTFALL_WEB_DATABASE", str(file))
+    try:
+        assert main(["setup-code"]) == 1
+    finally:
+        forget_the_database()
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert captured.err.startswith("footfall setup-code: ")
+    assert captured.err.splitlines() == [
+        "footfall setup-code: the web database, which FOOTFALL_WEB_DATABASE names, is not "
+        "ready yet (OperationalError). footfall web makes it when it starts."
+    ]
+    assert file.exists() is (found == "an empty file")
+    if file.exists():
+        with contextlib.closing(sqlite3.connect(file)) as opened:
+            tables = opened.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+            assert tables.fetchall() == []
 
 
 def _with_doctor(monkeypatch: pytest.MonkeyPatch, checks: list[Check]) -> None:
@@ -1951,6 +1977,27 @@ def test_the_web_process_will_not_start_on_a_key_of_one_character(
     assert key not in captured.out + captured.err
 
 
+@pytest.fixture
+def web_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    """What `footfall web` needs to start, with its database in the test's own folder, and
+    the default connection put back afterwards. Returns where the database goes."""
+    file = tmp_path / "web-5521.sqlite3"
+    monkeypatch.setenv("FOOTFALL_DOMAIN", "footfall.example")
+    monkeypatch.setenv("FOOTFALL_SECRET_KEY", "q7Zx9" * 10)
+    monkeypatch.setenv("FOOTFALL_WEB_DATABASE", str(file))
+    try:
+        yield file
+    finally:
+        forget_the_database()
+
+
+def tables_in(file: Path) -> set[str]:
+    with contextlib.closing(sqlite3.connect(f"{file.as_uri()}?mode=ro", uri=True)) as opened:
+        found = opened.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+        return {name for (name,) in found.fetchall()}
+
+
+@pytest.mark.usefixtures("web_settings")
 def test_the_web_process_serves_its_config_when_both_are_set(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1960,7 +2007,43 @@ def test_the_web_process_serves_its_config_when_both_are_set(
         served.append(self.config)
 
     monkeypatch.setattr("uvicorn.Server.serve", serve)
-    monkeypatch.setenv("FOOTFALL_DOMAIN", "footfall.example")
-    monkeypatch.setenv("FOOTFALL_SECRET_KEY", "q7Zx9" * 10)
     assert main(["web"]) == 0
     assert [(config.host, config.port) for config in served] == [("0.0.0.0", 8000)]  # noqa: S104
+
+
+@pytest.mark.usefixtures("no_umask")
+def test_the_web_process_makes_and_migrates_its_own_database_before_it_serves(
+    web_settings: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    found: list[set[str]] = []
+
+    async def serve(self: Any, *args: Any, **options: Any) -> None:
+        found.append(tables_in(web_settings))
+
+    monkeypatch.setattr("uvicorn.Server.serve", serve)
+    assert main(["web"]) == 0
+    (tables,) = found
+    assert {"django_migrations", "web_setupcode"} <= tables
+    assert {name for name in tables if name.startswith("runs_")} == set()
+    assert stat.S_IMODE(web_settings.stat().st_mode) == 0o600
+    assert main(["web"]) == 0  # a database that is there is opened and brought up to date
+    assert found[1] == tables
+
+
+def test_the_web_process_will_not_serve_without_its_database(
+    web_settings: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    served: list[Any] = []
+
+    async def serve(self: Any, *args: Any, **options: Any) -> None:
+        served.append(self.config)
+
+    monkeypatch.setattr("uvicorn.Server.serve", serve)
+    web_settings.symlink_to(web_settings.parent / "elsewhere.sqlite3")
+    assert main(["web"]) == 1
+    assert capsys.readouterr().err.splitlines() == [
+        "footfall web: could not make the web database, which FOOTFALL_WEB_DATABASE names "
+        "(OperationalError)"
+    ]
+    assert served == []
+    assert not (web_settings.parent / "elsewhere.sqlite3").exists()

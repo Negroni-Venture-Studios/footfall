@@ -61,7 +61,12 @@ target-version = "py312"
 line-length = 100
 force-exclude = true
 # The plan's code blocks are sketches of later tasks, not code; migrations are generated.
-extend-exclude = ["docs/plans", "docs/specs", "footfall/runs/migrations"]
+extend-exclude = [
+    "docs/plans",
+    "docs/specs",
+    "footfall/runs/migrations",
+    "footfall/web/migrations",
+]
 
 [tool.ruff.lint]
 select = [

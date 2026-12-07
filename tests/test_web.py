@@ -1,6 +1,8 @@
-"""The web process: its health check, its settings and the socket it answers on."""
+"""The web process: its health check, its settings, its own database and the socket it
+answers on."""
 
 import asyncio
+import importlib
 import re
 import socket
 from collections.abc import AsyncIterator, Iterator
@@ -8,14 +10,16 @@ from pathlib import Path
 
 import pytest
 import uvicorn
+from asgiref.sync import sync_to_async
 from django.db import connections
 from django.test import Client, override_settings
 from django.utils import timezone
 
-from footfall.runs.models import SetupCode
+from footfall import db
 from footfall.setup_code import issue
+from footfall.web.models import SetupCode
 from footfall.web.server import WEB_PORT, web_config
-from tests.conftest import UNUSED_DATABASE
+from tests.conftest import UNUSED_DATABASE, UNUSED_WEB_DATABASE
 
 DOMAIN = "footfall.example"
 
@@ -33,7 +37,7 @@ def the_domain() -> Iterator[None]:
 
 
 @pytest.fixture
-def client(database: Path) -> Client:
+def client(web_database: Path) -> Client:
     return Client(HTTP_HOST=DOMAIN, HTTP_X_FORWARDED_PROTO="https")
 
 
@@ -51,9 +55,9 @@ def test_the_health_check_answers_a_head_request(client: Client) -> None:
     assert response["Cache-Control"] == "no-store"
 
 
-def test_the_web_process_never_makes_the_database(client: Client, tmp_path: Path) -> None:
+def test_a_request_never_makes_the_database(client: Client, tmp_path: Path) -> None:
     missing = tmp_path / "never-made.sqlite3"
-    use_database(f"file:{missing}?mode=rw")
+    use_database(db.read_write_uri(missing))
     response = client.get("/health")
     assert response.status_code == 503
     assert response.content == b"the database is not ready\n"
@@ -67,7 +71,7 @@ def test_the_health_check_takes_no_other_method(client: Client) -> None:
 
 
 def test_the_unready_health_check_answers_a_head_request(client: Client, tmp_path: Path) -> None:
-    use_database(f"file:{tmp_path / 'never-made.sqlite3'}?mode=rw")
+    use_database(db.read_write_uri(tmp_path / "never-made.sqlite3"))
     response = client.head("/health")
     assert response.status_code == 503
     assert response["Cache-Control"] == "no-store"
@@ -76,18 +80,28 @@ def test_the_unready_health_check_answers_a_head_request(client: Client, tmp_pat
 def test_a_path_with_a_hash_and_a_percent_reaches_its_own_file(
     client: Client, tmp_path: Path
 ) -> None:
-    from footfall import db
-    from footfall.web.asgi import read_write_uri
-
     odd = tmp_path / "a#b%25c?d.sqlite3"
-    db.setup(odd)  # migrated; the `database` fixture's reset follows
-    use_database(read_write_uri(str(odd)))
+    db.setup(odd, "web")  # migrated; the `web_database` fixture's reset follows
+    use_database(db.read_write_uri(odd))
     assert client.get("/health").status_code == 200
     assert sorted(
         path.name
         for path in tmp_path.iterdir()
         if "sqlite3" in path.name and not path.name.endswith(("-wal", "-shm"))
-    ) == sorted([odd.name, "footfall.sqlite3"])
+    ) == sorted([odd.name, "footfall-web.sqlite3"])
+
+
+def test_loading_the_application_points_it_at_the_web_database() -> None:
+    """The server imports the module inside its event loop, so it changes only the name."""
+    import footfall.web.asgi
+
+    importlib.reload(footfall.web.asgi)  # sets the name, as the server's first load does
+    try:
+        assert connections["default"].settings_dict["NAME"] == db.read_write_uri(
+            UNUSED_WEB_DATABASE
+        )
+    finally:
+        connections["default"].settings_dict["NAME"] = str(UNUSED_DATABASE)
 
 
 def test_a_request_for_another_host_is_refused(client: Client) -> None:
@@ -118,14 +132,15 @@ def test_the_web_process_is_configured_for_caddy() -> None:
 
 
 @pytest.fixture
-async def serving(async_database: Path) -> AsyncIterator[int]:
+async def serving(web_database: Path) -> AsyncIterator[int]:
     """`web_config()` served on a loopback socket, and its port. Loading the application sets
     the database's name from the environment, which is then pointed at the test's own file."""
     import footfall.web.asgi  # noqa: F401  # sets the name, as the server's load would
 
-    # Only the name: the async ORM's thread, not this one, holds the connections, and
-    # `async_database` has closed them.
-    connections["default"].settings_dict["NAME"] = f"file:{async_database}?mode=rw"
+    # Only the name: the async ORM's thread, not this one, serves the requests, and its
+    # connections are closed here so that it opens the test's own file.
+    await sync_to_async(connections.close_all)()
+    connections["default"].settings_dict["NAME"] = db.read_write_uri(web_database)
     sock = socket.socket()
     sock.bind(("127.0.0.1", 0))
     server = uvicorn.Server(web_config(host="127.0.0.1", port=0))
@@ -139,6 +154,7 @@ async def serving(async_database: Path) -> AsyncIterator[int]:
         server.should_exit = True
         await task
         sock.close()
+        await sync_to_async(connections.close_all)()
         connections["default"].settings_dict["NAME"] = str(UNUSED_DATABASE)
 
 

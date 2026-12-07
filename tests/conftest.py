@@ -12,10 +12,12 @@ import pytest
 from asgiref.sync import sync_to_async
 from playwright.async_api import Browser, ProxySettings, async_playwright
 
-# Before footfall.db is imported: the run database's settings read this when they load, and no
-# test may be left to reach the default under /var/lib, where a real database may be.
+# Before footfall.db is imported: the databases' settings read these when they load, and no
+# test may be left to reach the defaults under /var/lib, where a real database may be.
 UNUSED_DATABASE = Path(tempfile.gettempdir()) / "footfall-tests-unused.sqlite3"
 os.environ["FOOTFALL_DATABASE"] = str(UNUSED_DATABASE)
+UNUSED_WEB_DATABASE = Path(tempfile.gettempdir()) / "footfall-tests-unused-web.sqlite3"
+os.environ["FOOTFALL_WEB_DATABASE"] = str(UNUSED_WEB_DATABASE)
 
 from django.db import connections  # noqa: E402
 
@@ -174,17 +176,35 @@ def no_umask() -> Iterator[None]:
         os.umask(old)
 
 
+def forget_the_database() -> None:
+    """Close this thread's connections and point the default one at no test's file."""
+    connections.close_all()
+    # A stray ORM call after a test must not reconnect to that test's file.
+    connections["default"].settings_dict["NAME"] = str(UNUSED_DATABASE)
+
+
 @pytest.fixture
 def database(tmp_path: Path) -> Iterator[Path]:
-    """A fresh, migrated run database in a file of the test's own, closed afterwards."""
+    """A fresh run database, migrated for the `runs` app, in a file of the test's own, closed
+    afterwards."""
     file = tmp_path / "footfall.sqlite3"
-    db.setup(file)
+    db.setup(file, "runs")
     try:
         yield file
     finally:
-        connections.close_all()
-        # A stray ORM call after this test must not reconnect to this test's file.
-        connections["default"].settings_dict["NAME"] = str(UNUSED_DATABASE)
+        forget_the_database()
+
+
+@pytest.fixture
+def web_database(tmp_path: Path) -> Iterator[Path]:
+    """A fresh web database, migrated for the `web` app, in a file of the test's own, closed
+    afterwards. Only one database is open at a time: a test has this or `database`."""
+    file = tmp_path / "footfall-web.sqlite3"
+    db.setup(file, "web")
+    try:
+        yield file
+    finally:
+        forget_the_database()
 
 
 @pytest.fixture

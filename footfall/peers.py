@@ -14,7 +14,7 @@ __all__ = ["ORCHESTRATOR_UID", "SHARED_GID", "WEB_UID", "peer_uid", "shared_grou
 ORCHESTRATOR_UID: Final = 10001
 WEB_UID: Final = 10002
 # The group that only the orchestrator and the web process are in. It owns the orchestrator's
-# socket and the run database.
+# socket and the results.
 SHARED_GID: Final = 10003
 
 # What the kernel reports of a Unix socket's peer: struct ucred on Linux (pid, uid, gid), and

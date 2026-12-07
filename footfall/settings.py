@@ -1,8 +1,11 @@
-"""Django settings, for the orchestrator's models and migrations and for the web process.
+"""Django settings, for the orchestrator's models and migrations and for the web process's.
 
-The orchestrator and the other commands sign and hash nothing and have no `SECRET_KEY`. Only
-the web process reads `FOOTFALL_SECRET_KEY`, and it is kept out of `footfall.__main__.Settings`,
-whose `repr` would print it. The web settings below are ignored by the orchestrator.
+One module serves both. Each process points the default connection at a file of its own and
+migrates only its own app there: the orchestrator the run database and `runs`, the web process
+its own database and `web`. The orchestrator and the other commands sign and hash nothing and
+have no `SECRET_KEY`. Only the web process reads `FOOTFALL_SECRET_KEY`, and it is kept out of
+`footfall.__main__.Settings`, whose `repr` would print it. The web settings below are ignored
+by the orchestrator.
 """
 
 import os
@@ -15,7 +18,8 @@ USE_TZ: Final = True
 TIME_ZONE: Final = "UTC"
 DEFAULT_AUTO_FIELD: Final = "django.db.models.BigAutoField"
 
-# `footfall.db.setup` changes the file's name, so this is not Final.
+# `footfall.db.setup` changes the file's name, so this is not Final. The name here is the
+# run database's; the web process points the connection at `WEB_DATABASE` instead.
 # One writer at a time, taking the write lock when a transaction begins, so that two
 # writers wait for each other and never fail half way through. WAL lets readers go on.
 DATABASES: dict[str, dict[str, Any]] = {
@@ -35,6 +39,11 @@ DATABASES: dict[str, dict[str, Any]] = {
 }
 
 # ---------------------------------------------------------------- the web process
+
+# The web process's own database, which `footfall web` makes and migrates before it serves.
+WEB_DATABASE: Final = (
+    os.environ.get("FOOTFALL_WEB_DATABASE") or "/var/lib/footfall/web/footfall-web.sqlite3"
+)
 
 _DOMAIN: Final = os.environ.get("FOOTFALL_DOMAIN", "").strip().lower()
 

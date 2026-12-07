@@ -1,6 +1,8 @@
 """The commands that ask the orchestrator for runs, and the way they print what it says:
 `footfall run`, `footfall test`, `footfall status`, `footfall results`, `footfall cancel` and
-`footfall runs`.
+`footfall runs`. Also `footfall doctor`, which asks the orchestrator for the sandbox's checks,
+and `footfall setup-code`, which asks it nothing: it runs in the web container and writes to
+the web process's own database.
 
 Everything a run's row or the app under test wrote is cleaned before it is printed: control
 and invisible characters stripped, each text cut to a line, every `##[` broken. The settings
@@ -16,6 +18,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final, Protocol
 
+from django.db import Error as DatabaseError
+
+from footfall import db
 from footfall.actions import no_legacy_commands
 from footfall.manifest import ManifestError
 from footfall.orchestrator.client import (
@@ -29,6 +34,7 @@ from footfall.orchestrator.client import (
 )
 from footfall.orchestrator.run import APP_OUTPUT
 from footfall.personas import PersonaError
+from footfall.setup_code import issue
 from footfall.tester.model import ModelSpecError
 from footfall.tester.report import clean_text, strip_invisible
 from footfall.workspace import LocalRunError
@@ -70,6 +76,9 @@ class RunSettings(Protocol):
 
     @property
     def run_cost_ceiling(self) -> float: ...
+
+    @property
+    def web_database(self) -> Path: ...
 
 
 def until_stopped[T](work: Coroutine[Any, Any, T]) -> T:
@@ -341,10 +350,19 @@ def _runs(args: argparse.Namespace, settings: RunSettings) -> int:
 
 
 def _setup_code(args: argparse.Namespace, settings: RunSettings) -> int:
+    """Issue a code into the web database, which `footfall web` makes and migrates when it
+    starts. The file is opened read-write and never made or migrated here, so until the web
+    process has done both this fails, and `footfall setup` asks again."""
     try:
-        code = until_stopped(_client(settings).setup_code())
-    except OrchestratorError as error:
-        return _refused("setup-code", error)
+        db.use(settings.web_database)
+        code = issue(datetime.now(UTC))
+    except DatabaseError as error:
+        # The class alone: the database's message can quote a path.
+        say("setup-code")(
+            "the web database, which FOOTFALL_WEB_DATABASE names, is not ready yet "
+            f"({type(error).__name__}). footfall web makes it when it starts."
+        )
+        return 1
     print(code)
     return 0
 

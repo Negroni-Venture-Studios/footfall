@@ -1,4 +1,5 @@
-"""The setup code: its alphabet, what is kept, and how many tries and how long it has."""
+"""The setup code: its alphabet, what is kept in the web database, and how many tries and how
+long it has."""
 
 import hashlib
 import re
@@ -7,10 +8,10 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from django.forms.models import model_to_dict
 
-from footfall.runs.models import SetupCode
 from footfall.setup_code import ALPHABET, LIFETIME, MOST_WRONG, Outcome, check, issue
+from footfall.web.models import SetupCode
 
-pytestmark = pytest.mark.usefixtures("database")
+pytestmark = pytest.mark.usefixtures("web_database")
 
 NOW = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
 
