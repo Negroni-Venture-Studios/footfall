@@ -15,7 +15,7 @@ import stat
 import tempfile
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path, PurePosixPath
@@ -31,6 +31,7 @@ from footfall.manifest import ManifestError
 from footfall.orchestrator import client as orchestrator_client
 from footfall.orchestrator.client import OrchestratorClient, OrchestratorRefused, RunStatus
 from footfall.orchestrator.run import DatabaseOpenError
+from footfall.orchestrator.server import NO_KEY
 from footfall.orchestrator.settings import Limits, LimitsError
 from footfall.proxy.control import ProxyControlClient
 from footfall.proxy.policy import Policy
@@ -242,7 +243,6 @@ def test_cli_test_arguments(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 
 
 
 def test_cli_test_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test-not-a-real-key")  # gitleaks:allow
     recorder = Recorder()
     monkeypatch.setattr(commands, "submit_folder", recorder)
     assert main(["test", "app"]) == 0
@@ -334,28 +334,50 @@ def test_the_help_says_what_is_copied(capsys: pytest.CaptureFixture[str]) -> Non
     assert "refuses a sparse checkout without --all-files" in shown
 
 
-def test_a_real_model_needs_the_api_key(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+def test_the_command_line_no_longer_checks_for_the_key_itself() -> None:
+    assert not hasattr(commands, "_no_key")
+
+
+def test_a_command_with_no_key_still_asks_the_orchestrator(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     recorder = Recorder()
     monkeypatch.setattr(commands, "submit_folder", recorder)
-    assert main(["test", "app"]) == 2
-    assert "ANTHROPIC_API_KEY" in capsys.readouterr().err
-    assert recorder.calls == []
+    assert main(["test", "app"]) == 0
+    assert main(["run", "app"]) == 0
+    assert len(recorder.calls) == 2
 
 
-def test_run_needs_the_api_key_for_a_real_model_and_not_for_a_quick_run(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.usefixtures("database")
+@pytest.mark.parametrize("command", ["run", "test"])
+def test_a_full_run_with_no_key_shows_the_orchestrators_refusal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    command: str,
 ) -> None:
-    recorder = Recorder()
-    monkeypatch.setattr(commands, "submit_folder", recorder)
-    assert main(["run", "app"]) == 2
-    assert "footfall run: set ANTHROPIC_API_KEY" in capsys.readouterr().err
-    assert recorder.calls == []
-    assert main(["run", "app", "--quick", "--all-files"]) == 0
-    ((_, _, options),) = recorder.calls
-    assert (options["quick"], options["wait"], options["out"]) == (True, False, None)
-    assert "footfall run: warning: --all-files" in capsys.readouterr().err
+    folder = two_pages(tmp_path)
+    with orchestrator_for(tmp_path, monkeypatch, FakeExecute(), has_key=lambda: False) as served:
+        assert main([command, str(folder), "--all-files"]) == 1
+
+        async def none() -> bool:
+            return not await Run.objects.aexists()
+
+        assert served.call(none)
+    printed = capsys.readouterr()
+    assert printed.err.splitlines()[-1] == f"footfall {command}: {NO_KEY}"
+    assert printed.out == ""
+    assert list((tmp_path / "workspaces").iterdir()) == []
+
+
+@pytest.mark.usefixtures("database")
+def test_a_quick_run_with_no_key_is_queued(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    folder = two_pages(tmp_path)
+    with orchestrator_for(tmp_path, monkeypatch, FakeExecute(), has_key=lambda: False):
+        assert main(["run", str(folder), "--all-files", "--quick"]) == 0
+    queued_line(capsys.readouterr().out)
 
 
 def test_the_exit_code_says_whether_a_persona_failed(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -991,6 +1013,7 @@ def orchestrator_for(
     execute: FakeExecute,
     *,
     limits: Limits = LIMITS,
+    has_key: Callable[[], bool] = lambda: True,
 ) -> Iterator[ServedInThread]:
     """An orchestrator in a thread of its own, and the settings that lead the command line to
     it, with a run waited for looked at every hundredth of a second."""
@@ -999,7 +1022,7 @@ def orchestrator_for(
     monkeypatch.setenv("FOOTFALL_WORKSPACES", str(workspaces))
     monkeypatch.setenv("FOOTFALL_RESULTS", str(tmp_path / "results"))
     monkeypatch.setattr(orchestrator_client, "POLL_SECONDS", 0.01)
-    with served_in_thread(workspaces, execute, limits=limits) as served:
+    with served_in_thread(workspaces, execute, limits=limits, has_key=has_key) as served:
         monkeypatch.setenv("FOOTFALL_ORCHESTRATOR_SOCKET", str(served.socket))
         yield served
 

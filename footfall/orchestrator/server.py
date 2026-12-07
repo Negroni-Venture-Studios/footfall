@@ -87,6 +87,11 @@ MAX_REQUEST: Final = 64 * 1024
 MAX_CONNECTIONS: Final = 64
 RUNS_LISTED: Final = 50
 SWEEP_EVERY = 3600.0  # seconds between sweeps; read when used, so that a test can shorten it
+NO_KEY: Final = (
+    "the orchestrator has no Anthropic API key; set ANTHROPIC_API_KEY for it, "
+    "or start a quick run or one with a fake: model"
+)
+
 _READ_TIMEOUT: Final = 30.0
 _DISCARD_LIMIT: Final = 1024 * 1024
 _MAX_ERROR: Final = 4000
@@ -209,6 +214,11 @@ class _Checked:
     devices: dict[str, str]
 
 
+def _key_in_environment() -> bool:
+    """Whether this process's environment holds an Anthropic API key."""
+    return bool(os.environ.get("ANTHROPIC_API_KEY"))
+
+
 class Orchestrator:
     """The five operations, on the queue of runs and the run database.
 
@@ -217,8 +227,16 @@ class Orchestrator:
     started has its event until the run ends.
     """
 
-    def __init__(self, limits: Limits, *, workspaces: Path, execute: Execute) -> None:
+    def __init__(
+        self,
+        limits: Limits,
+        *,
+        workspaces: Path,
+        execute: Execute,
+        has_key: Callable[[], bool] = _key_in_environment,
+    ) -> None:
         self._limits = limits
+        self._has_key = has_key
         self._workspaces = workspaces
         self._execute = execute
         self._cancels: dict[str, asyncio.Event] = {}
@@ -284,6 +302,12 @@ class Orchestrator:
             model_from_spec(model)
         except (PersonaError, ModelSpecError) as error:
             raise Refused(str(error)) from None
+        if (
+            fields["mode"] == Run.Mode.FULL
+            and not model.startswith("fake:")
+            and not self._has_key()
+        ):
+            raise Refused(NO_KEY)
         workspace = self._workspaces / fields["run_id"]
         try:
             info = workspace.lstat()
@@ -705,7 +729,12 @@ async def run_service(
             proxy_container=proxy_container,
         )
 
-    orchestrator = Orchestrator(limits, workspaces=workspaces, execute=go)
+    orchestrator = Orchestrator(
+        limits,
+        workspaces=workspaces,
+        execute=go,
+        has_key=lambda: bool(environ.get("ANTHROPIC_API_KEY")),
+    )
     await recover(orchestrator.queue, runner, workspaces)
     await _sweep_once(limits, results)
     async with listening(orchestrator, socket_path, callers=callers) as server:

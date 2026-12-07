@@ -7,6 +7,7 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 ### Added
 
 - The runner accepts requests only from the orchestrator.
+- The orchestrator refuses a full run when it has no Anthropic API key. `footfall run` and `footfall test` then exit 1 with the orchestrator's message.
 - `footfall test <folder>` queues a run of the AI testers against an app in a local folder and prints a table of their results.
 - Each tester writes a report with its screenshots and the steps it took. Footfall writes a summary of each run in `summary.json`.
 - `footfall orchestrator` starts the service that queues runs and keeps them in a SQLite database.

@@ -9,7 +9,6 @@ come from `footfall.__main__`, which parses the command line and picks the comma
 
 import argparse
 import asyncio
-import os
 import signal
 import sys
 from collections.abc import Callable, Coroutine, Mapping, Sequence
@@ -169,15 +168,6 @@ def _client(settings: RunSettings) -> OrchestratorClient:
     return OrchestratorClient(settings.orchestrator_socket)
 
 
-def _no_key(command: str, model: str) -> bool:
-    """Whether a run of a real model is asked for with no API key: the orchestrator, which
-    shares the command line's environment, would have none to call it with."""
-    if model.startswith("fake:") or os.environ.get("ANTHROPIC_API_KEY"):
-        return False
-    say(command)("set ANTHROPIC_API_KEY, or try Footfall without one with --model fake:<script>")
-    return True
-
-
 def _progress(command: str) -> Callable[[RunStatus], None]:
     """Say on standard error each state a run waited for moves to, after the first, which the
     run's place in the queue has already said."""
@@ -231,14 +221,10 @@ def _submit(
 
 
 def _test(args: argparse.Namespace, settings: RunSettings) -> int:
-    if _no_key("test", args.model):
-        return 2
     return _submit(args, settings, wait=True, out=args.out)
 
 
 def _run(args: argparse.Namespace, settings: RunSettings) -> int:
-    if not args.quick and _no_key("run", args.model):
-        return 2
     return _submit(args, settings, wait=args.wait, out=None)
 
 

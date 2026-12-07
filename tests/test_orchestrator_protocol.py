@@ -35,6 +35,7 @@ from footfall.orchestrator.queue import RESTARTED
 from footfall.orchestrator.run import CANCELLED, FAILED_FIRST, DatabaseOpenError
 from footfall.orchestrator.server import (
     MAX_REQUEST,
+    NO_KEY,
     OPERATIONS,
     WEB_OPERATIONS,
     day_spend,
@@ -43,6 +44,7 @@ from footfall.orchestrator.server import (
 )
 from footfall.orchestrator.settings import Limits, LimitsError
 from footfall.runs.models import Charge, Run, RunPersona
+from footfall.tester.model import DEFAULT_MODEL
 from footfall.tester.report import OBSERVATIONS
 from tests.folders import two_pages
 from tests.orchestrator_fakes import (
@@ -328,6 +330,62 @@ async def test_start_refuses_a_run_id_that_already_has_a_row(
         await live.client.start(**start_fields(run, personas=["one-handed"]))
     assert (await row(run)).persona_ids == ["low-vision", "skims"]
     assert live.orchestrator.queue.place(run) == 1
+
+
+async def test_a_full_run_with_no_key_is_refused_and_leaves_nothing(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    run = run_id(14)
+    workspace_for(workspaces, run, tmp_path)
+    async with serving(workspaces, FakeExecute(), has_key=lambda: False) as live:
+        with pytest.raises(OrchestratorRefused, match="no Anthropic API key") as caught:
+            await live.client.start(**start_fields(run, model=DEFAULT_MODEL))
+        assert str(caught.value) == NO_KEY
+        assert not await Run.objects.filter(id=run).aexists()
+        assert live.orchestrator.queue.place(run) is None
+
+
+async def test_a_full_run_of_a_real_model_with_a_key_is_queued(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    run = run_id(15)
+    workspace_for(workspaces, run, tmp_path)
+    async with serving(workspaces, FakeExecute(), serve_queue=False) as live:
+        await live.client.start(**start_fields(run, model=DEFAULT_MODEL))
+        assert live.orchestrator.queue.place(run) == 1
+
+
+async def test_with_no_key_a_quick_run_and_a_fake_model_still_start(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    quick, fake = run_id(16), run_id(17)
+    for run in (quick, fake):
+        workspace_for(workspaces, run, tmp_path)
+    async with serving(workspaces, FakeExecute(), serve_queue=False, has_key=lambda: False) as live:
+        await live.client.start(**start_fields(quick, mode="quick", model=DEFAULT_MODEL))
+        await live.client.start(**start_fields(fake, model=FINISHES))
+        assert live.orchestrator.queue.place(quick) == 1
+        assert live.orchestrator.queue.place(fake) == 2
+
+
+async def test_a_bad_model_is_refused_before_the_key_is_looked_for(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    run = run_id(18)
+    workspace_for(workspaces, run, tmp_path)
+    async with serving(workspaces, FakeExecute(), has_key=lambda: False) as live:
+        with pytest.raises(OrchestratorRefused) as caught:
+            await live.client.start(**start_fields(run, model="no-such-model"))
+        assert str(caught.value) != NO_KEY
+
+
+def test_the_default_check_reads_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "not-a-real-key-7731")
+    assert server._key_in_environment()
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "")
+    assert not server._key_in_environment()
+    monkeypatch.delenv("ANTHROPIC_API_KEY")
+    assert not server._key_in_environment()
 
 
 async def test_a_full_queue_refuses_and_leaves_no_row(workspaces: Path, tmp_path: Path) -> None:
@@ -908,6 +966,23 @@ async def test_the_service_opens_its_database_and_recovers_before_it_answers(
     assert call["proxy_container"] == "proxy-7731"
     assert call["day"].ceiling_usd == 50.0
     assert isinstance(call["cancelled"], asyncio.Event)
+
+
+@pytest.mark.parametrize("environ", [{}, {"ANTHROPIC_API_KEY": "not-a-real-key-7731"}])
+async def test_the_service_has_a_key_when_its_environment_has_one(
+    tmp_path: Path, async_database: Path, short: Path, environ: dict[str, str]
+) -> None:
+    run = run_id(28)
+    address = short / "o.sock"
+    async with service(tmp_path, address, database=async_database, environ=environ):
+        # After the service starts, which clears the folder of workspaces no run owns.
+        workspace_for(tmp_path / "workspaces", run, tmp_path)
+        start = OrchestratorClient(address).start(**start_fields(run, model=DEFAULT_MODEL))
+        if environ:
+            assert (await start).run_id == run
+        else:
+            with pytest.raises(OrchestratorRefused, match="no Anthropic API key"):
+                await start
 
 
 async def test_a_database_that_cannot_be_opened_stops_the_service(
