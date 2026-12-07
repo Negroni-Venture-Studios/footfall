@@ -54,7 +54,9 @@ def through_proxy(host: str, port: int) -> str:
             if status != b"200":
                 return REFUSED
             if port == 443:
-                with ssl.create_default_context().wrap_socket(s, server_hostname=host):
+                context = ssl.create_default_context()
+                context.minimum_version = ssl.TLSVersion.TLSv1_2
+                with context.wrap_socket(s, server_hostname=host):
                     pass  # the handshake finished
     except (OSError, ValueError):  # ssl.SSLError is an OSError
         return REFUSED

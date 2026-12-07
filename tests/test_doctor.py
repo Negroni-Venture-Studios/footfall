@@ -17,6 +17,7 @@ import pytest
 from footfall.browsers import BrowserConnectError
 from footfall.orchestrator import doctor
 from footfall.orchestrator.doctor import SANDBOX_NAMES, Check, sandbox_checks
+from footfall.proxy.tls import server_name
 from tests.orchestrator_fakes import RecordingRunner, json_server
 
 SOUND = {
@@ -498,7 +499,18 @@ class TunnelProxy:
                 self.request += chunk
             connection.sendall(self.reply)
             with contextlib.suppress(OSError):
-                self.tunnel = connection.recv(4096)
+                self.tunnel = self.one_record(connection)
+
+    @staticmethod
+    def one_record(connection: socket.socket) -> bytes:
+        """The first TLS record the client sends, whole, or what came before it closed."""
+        data = b""
+        while len(data) < 5 or len(data) < 5 + int.from_bytes(data[3:5], "big"):
+            chunk = connection.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        return data
 
     def close(self) -> None:
         self.thread.join(timeout=10)
@@ -535,8 +547,8 @@ def test_the_probe_starts_a_tls_handshake_with_the_host_through_the_tunnel(
     proxy = tunnel_proxy(ESTABLISHED)
     probe_module.through_proxy("example.com", 443)
     proxy.close()
-    assert proxy.tunnel[:1] == b"\x16"  # a TLS handshake record
-    assert b"example.com" in proxy.tunnel  # the server name the proxy checks
+    # A TLS ClientHello naming the host, read the way the proxy reads it.
+    assert server_name(proxy.tunnel) == "example.com"
 
 
 def test_a_refused_connect_is_refused_and_sends_nothing_through(
