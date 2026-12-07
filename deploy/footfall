@@ -82,7 +82,7 @@ prepare_folders() {
 
 # Asks the metadata service for a path. It sets meta_code to the HTTP status
 # and meta_body to the answer. Only the body of a 200 is ever shown, and only
-# in the address checks above.
+# in the address checks below.
 metadata() {
     meta_out=$(curl --silent --show-error --max-time 5 --write-out '\n%{http_code}' \
         "$METADATA/$1") ||
@@ -181,8 +181,9 @@ cmd_setup() {
         die 1 "That is not a host name. Use a name such as footfall.example.com, with no scheme and no path."
 
     metadata interfaces/public/0/ipv4/address
-    [ "$meta_code" = 200 ] && [ -n "$meta_body" ] ||
+    if [ "$meta_code" != 200 ] || [ -z "$meta_body" ]; then
         die 1 "The metadata service gave no IPv4 address for this droplet (answer $meta_code)."
+    fi
     v4=$meta_body
     metadata interfaces/public/0/ipv6/address
     v6=
@@ -190,11 +191,24 @@ cmd_setup() {
         # Only a 404 means the droplet has no IPv6 address.
         404) ;;
         200)
+            # Only a literal IPv6 address goes to getent, which would also
+            # resolve a host name or an IPv4 address. Only the first 64
+            # characters of the first line are shown if it is refused.
+            shown=$(printf '%s\n' "$meta_body" | head -n 1)
+            shown=$(printf '%.64s' "$shown")
+            case $meta_body in
+                '' | *[!0-9A-Fa-f:]*) die 1 "The metadata service gave an IPv6 address that could not be read: $shown" ;;
+                *:*:*) ;;
+                *) die 1 "The metadata service gave an IPv6 address that could not be read: $shown" ;;
+            esac
             # The metadata service writes the address in full and in capitals.
             # getent gives the form that DNS answers are compared in.
             v6=$(getent ahostsv6 "$meta_body" 2>/dev/null | awk 'NR == 1 { print tolower($1) }')
-            [ -n "$v6" ] ||
-                die 1 "The metadata service gave an IPv6 address that could not be read: $meta_body"
+            case $v6 in
+                '' | ::ffff:*)
+                    die 1 "The metadata service gave an IPv6 address that could not be read: $shown"
+                    ;;
+            esac
             ;;
         *) die 1 "The metadata service answered $meta_code for the droplet's IPv6 address." ;;
     esac

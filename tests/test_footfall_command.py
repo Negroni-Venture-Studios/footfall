@@ -64,15 +64,13 @@ printf '%s\\n%s' "$body" "$code"
     "getent": """\
 family=$1
 name=$2
-case $name in
-  *:*)
-    # A literal address: glibc answers with the canonical form.
-    canonical=$(awk -v n="$name" '$1 == n { print $2 }' "$FAKE_LITERALS")
-    [ -n "$canonical" ] || exit 2
-    for kind in STREAM DGRAM RAW; do printf '%-15s %s\\n' "$canonical" "$kind"; done
-    exit 0
-    ;;
-esac
+# A literal address, or a name the test lists: glibc answers with the canonical form.
+canonical=$(awk -v n="$name" '$1 == n { print $2 }' "$FAKE_LITERALS")
+if [ -n "$canonical" ]; then
+  for kind in STREAM DGRAM RAW; do printf '%-15s %s\\n' "$canonical" "$kind"; done
+  exit 0
+fi
+case $name in *:*) exit 2 ;; esac
 answers=$(awk -v n="$name" '$1 == n { print $2 }' "$FAKE_DNS")
 [ -n "$answers" ] || exit 2
 v4=$(echo "$answers" | grep -v : || true)
@@ -338,6 +336,21 @@ def test_setup_refuses_an_ipv6_address_that_getent_cannot_read(host: Host) -> No
     result = host.run("setup", stdin="footfall.example\n", meta_v6="2001:XYZ::1", v6=None)
     assert result.returncode == 1
     assert "metadata service" in result.stderr
+    assert not host.path("footfall.env").exists()
+    assert "compose" not in host.log()
+
+
+@pytest.mark.parametrize(
+    "body", ["localhost", "192.0.2.1", "::ffff:192.0.2.1", "2001:db8::10\nextra", "x" * 300, "1:2"]
+)
+def test_an_ipv6_body_that_is_not_an_ipv6_literal_is_refused(host: Host, body: str) -> None:
+    host.install_previous(env=False)
+    # The fake getent would turn any of these into ::1, as glibc does for a name or a literal.
+    result = host.run("setup", stdin="footfall.example\n", v6="::1", meta_v6=body)
+    assert result.returncode == 1
+    assert "metadata service" in result.stderr
+    assert "x" * 65 not in result.stderr
+    assert "extra" not in result.stderr
     assert not host.path("footfall.env").exists()
     assert "compose" not in host.log()
 
