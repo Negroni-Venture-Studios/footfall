@@ -20,7 +20,7 @@ from typing import Any
 
 import pytest
 
-from footfall.hosts import HostError, resolve_public
+from footfall.hosts import HostError, parse_addresses, resolve_public
 from footfall.proxy.policy import Policy
 from footfall.proxy.server import KINDS, MAX_HEAD, ProxyServer, _DecisionLog, _look_up
 from tests.tls_hellos import (
@@ -316,6 +316,32 @@ async def test_private_resolution_403(live: Live) -> None:
     assert status(reply) == 403
     assert live.connects == []
     assert live.policy.reached(RUN) == []
+
+
+async def test_a_manifest_that_lists_the_instances_own_domain_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def lookup(host: str, port: int) -> list[str]:
+        return {"footfall.example.com": ["1.1.1.1"], ALLOWED: ["8.8.4.4"]}[host]
+
+    monkeypatch.setattr("footfall.proxy.server.pooled_resolver", lambda pool: lookup)
+    async with running(real_resolve=True, own=parse_addresses("1.1.1.1")) as live:
+        live.policy.allow(CLIENT, RUN, ["footfall.example.com", ALLOWED])
+        reply = await exchange(live.port, get("footfall.example.com:443", method="CONNECT"))
+        assert status(reply) == 403
+        assert b"public" in reply
+        assert b"1.1.1.1" not in reply
+        assert live.connects == []
+        # Another public host still gets through to the dial.
+        # The test's dial goes to the real address, which the socket guard blocks, but the
+        # address the proxy chose is on record.
+        async with tunnel(live.port, f"{ALLOWED}:443") as t:
+            assert t.reply.startswith(b"HTTP/1.1 200")
+            t.writer.write(real_client_hello(ALLOWED))
+            await t.writer.drain()
+            async with asyncio.timeout(TIMEOUT):
+                await t.reader.read()
+        assert live.connects == [("8.8.4.4", 443)]
 
 
 async def test_metadata_address_refused_by_the_real_resolution() -> None:

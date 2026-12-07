@@ -1,5 +1,6 @@
 """Host-name rules and the public-address check."""
 
+import ipaddress
 import socket
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -9,7 +10,10 @@ import pytest
 
 from footfall.hosts import (
     HostError,
+    Resolver,
     is_public_address,
+    own_addresses,
+    parse_addresses,
     pooled_resolver,
     resolve_public,
     system_resolver,
@@ -220,3 +224,76 @@ def test_address_forms_are_refused_without_asking_libc(
     monkeypatch.setattr("socket.inet_aton", accepts_nothing)
     with pytest.raises(HostError):
         validate_host_name(name)
+
+
+def fake(names: dict[str, list[str]]) -> Resolver:
+    async def resolver(host: str, port: int) -> list[str]:
+        if host not in names:
+            raise OSError("no such host")
+        return names[host]
+
+    return resolver
+
+
+async def test_a_host_that_resolves_to_the_servers_own_address_is_refused() -> None:
+    own = parse_addresses("1.1.1.1")
+    answer = fake({"footfall.example.com": ["1.1.1.1"]})
+    with pytest.raises(HostError, match="this server's own address"):
+        await resolve_public("footfall.example.com", 443, answer, own=own)
+
+
+async def test_the_servers_address_is_refused_wherever_it_comes_in_the_answer() -> None:
+    own = parse_addresses("2606:4700:4700::1111")
+    answer = {"mixed.example.com": ["8.8.4.4", "2606:4700:4700::1111"]}
+    with pytest.raises(HostError, match="this server's own address"):
+        await resolve_public("mixed.example.com", 443, fake(answer), own=own)
+
+
+async def test_the_mapped_form_of_the_servers_address_is_refused() -> None:
+    own = parse_addresses("1.1.1.1")
+    answer = fake({"mapped.example.com": ["::ffff:1.1.1.1"]})
+    with pytest.raises(HostError, match="this server's own address"):
+        await resolve_public("mapped.example.com", 443, answer, own=own)
+
+
+async def test_a_scoped_form_of_the_servers_address_is_refused() -> None:
+    own = parse_addresses("2606:4700:4700::1111")
+    answer = fake({"scoped.example.com": ["2606:4700:4700::1111%eth0"]})
+    with pytest.raises(HostError, match="this server's own address"):
+        await resolve_public("scoped.example.com", 443, answer, own=own)
+
+
+async def test_other_public_hosts_still_resolve() -> None:
+    own = parse_addresses("1.1.1.1")
+    answer = fake({"dns.example.com": ["8.8.4.4"]})
+    assert await resolve_public("dns.example.com", 443, answer, own=own) == "8.8.4.4"
+
+
+def test_parse_addresses() -> None:
+    assert parse_addresses("") == frozenset()
+    assert parse_addresses(" 1.1.1.1, 2606:4700:4700::1111 ") == {
+        ipaddress.ip_address("1.1.1.1"),
+        ipaddress.ip_address("2606:4700:4700::1111"),
+    }
+    assert parse_addresses("::ffff:1.1.1.1") == {ipaddress.ip_address("1.1.1.1")}
+    for bad in ("1.1.1", "footfall.example.com", "1.1.1.1,,8.8.4.4"):
+        with pytest.raises(HostError, match="is not an IP address"):
+            parse_addresses(bad)
+
+
+async def test_own_addresses_adds_every_address_the_domain_resolves_to() -> None:
+    answer = {"footfall.example.com": ["1.1.1.1", "2606:4700:4700::1111"]}
+    found = await own_addresses("footfall.example.com", parse_addresses("8.8.4.4"), fake(answer))
+    assert found == parse_addresses("1.1.1.1, 2606:4700:4700::1111, 8.8.4.4")
+
+
+async def test_own_addresses_refuses_a_domain_that_does_not_resolve() -> None:
+    with pytest.raises(
+        HostError, match=r"FOOTFALL_DOMAIN, nowhere\.example\.com, does not resolve"
+    ):
+        await own_addresses("nowhere.example.com", frozenset(), fake({}))
+
+
+async def test_own_addresses_without_a_domain_is_the_listed_addresses() -> None:
+    listed = parse_addresses("8.8.4.4")
+    assert await own_addresses(None, listed, fake({})) == listed

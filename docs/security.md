@@ -24,7 +24,7 @@ Each run has a Docker network of its own with no route to the internet. Your ser
 
 The app reaches the internet only through the egress proxy. The proxy lets each container reach only the hosts listed in the run's manifest. It allows only ports 80 and 443. During the install step it also allows `pypi.org`, `files.pythonhosted.org`, and `registry.npmjs.org`. A manifest lists hosts by name, never by address. The proxy connects only to public addresses. It connects to the address it checked and does not look the name up again.
 
-The proxy counts your server's own public addresses as public. A run whose manifest lists your server's own domain can reach whatever your server serves there on ports 80 and 443. Keep anything an app under test must not reach off those ports. Making the proxy refuse your server's own addresses is [issue #11](https://github.com/Negroni-Venture-Studios/footfall/issues/11).
+The proxy also refuses your server's own addresses: those in `FOOTFALL_SERVER_ADDRESSES` and every address that `FOOTFALL_DOMAIN` resolves to when the proxy starts. A manifest that lists your server's own domain gets a refusal, so a run cannot reach Footfall through its public address. Set both in the proxy's environment.
 
 Traffic to the manifest's hosts leaves from your server's own address. A service that trusts that address trusts every app you test.
 

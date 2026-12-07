@@ -71,7 +71,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Final, Literal
 
-from footfall.hosts import HostError, pooled_resolver, resolve_public, validate_host_name
+from footfall.hosts import HostError, IPAddress, pooled_resolver, resolve_public, validate_host_name
 from footfall.proxy.policy import (
     INVALID_HOST,
     NOT_ON_LIST,
@@ -679,10 +679,13 @@ async def _awaited[T](awaitable: Awaitable[T]) -> T:
     return await awaitable
 
 
-async def _look_up(pool: ThreadPoolExecutor, host: str, port: int) -> str:
-    """Resolve `host` with the system resolver on a run's pool, to public addresses only."""
+async def _look_up(
+    pool: ThreadPoolExecutor, host: str, port: int, own: frozenset[IPAddress] = frozenset()
+) -> str:
+    """Resolve `host` with the system resolver on a run's pool, to public addresses only and
+    none of the server's `own`."""
     try:
-        return await resolve_public(host, port, resolver=pooled_resolver(pool))
+        return await resolve_public(host, port, resolver=pooled_resolver(pool), own=own)
     except RuntimeError:
         # The pool was shut down, as its run was revoked, before this lookup was queued.
         raise HostError(f"{host} was not looked up, as its run has ended") from None
@@ -703,9 +706,9 @@ class ProxyServer:
     `resolve` turns a checked name into the one public address to connect to; it raises
     HostError for a name that does not resolve to public addresses only. By default it is
     `resolve_public` on the system resolver, run for each run on a pool of `lookup_threads`
-    threads of the run's own. `open_upstream` connects to an address and port. Tests replace
-    both, so that they stay on loopback. `port` is the port each run's listener opens, on the
-    address `listen` is given.
+    threads of the run's own, and it refuses every address in `own`, the server's own.
+    `open_upstream` connects to an address and port. Tests replace both, so that they stay on
+    loopback. `port` is the port each run's listener opens, on the address `listen` is given.
 
     The connection bounds: `max_connections` in all, `max_per_client` for one address, and
     `max_per_run` open at once for one run, so that a run cannot starve the others. The clients
@@ -748,6 +751,7 @@ class ProxyServer:
         refusal_window: float = 60.0,
         lookup_threads: int = 16,
         open_upstream: Opener = _open_upstream,
+        own: frozenset[IPAddress] = frozenset(),
     ) -> None:
         if idle_timeout <= 0 or unknown_poll <= 0 or unknown_wait < 0:
             raise ValueError(
@@ -773,6 +777,7 @@ class ProxyServer:
         self._port = port
         self._listeners: dict[str, tuple[str, asyncio.Server]] = {}  # address -> run, server
         self._listening = asyncio.Lock()
+        self._own = own
         self._resolve = resolve  # None: the system resolver, on each run's own pool
         self._lookup_threads = lookup_threads
         self._lookup_pools: dict[str, ThreadPoolExecutor] = {}  # by run
@@ -1077,7 +1082,7 @@ class ProxyServer:
         if self._resolve is not None:
             lookup = asyncio.create_task(_awaited(self._resolve(host, port)))
         else:
-            lookup = asyncio.create_task(_look_up(self._lookup_pool(run_id), host, port))
+            lookup = asyncio.create_task(_look_up(self._lookup_pool(run_id), host, port, self._own))
         self._lookups[key] = lookup
         lookup.add_done_callback(functools.partial(self._looked_up, key))
         return lookup

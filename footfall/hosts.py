@@ -15,8 +15,11 @@ from concurrent.futures import Executor
 
 __all__ = [
     "HostError",
+    "IPAddress",
     "Resolver",
     "is_public_address",
+    "own_addresses",
+    "parse_addresses",
     "pooled_resolver",
     "resolve_public",
     "system_resolver",
@@ -29,6 +32,7 @@ class HostError(ValueError):
 
 
 type Resolver = Callable[[str, int], Awaitable[list[str]]]
+type IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 
 _LABEL = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")
 _MAX_NAME = 253
@@ -152,12 +156,67 @@ def pooled_resolver(executor: Executor) -> Resolver:
     return resolve
 
 
-async def resolve_public(host: str, port: int, resolver: Resolver = system_resolver) -> str:
+def _canonical(address: str) -> IPAddress | None:
+    """An address without its scope, and an IPv4-mapped one as the IPv4 address inside it.
+    Unparseable text gives None."""
+    try:
+        ip = ipaddress.ip_address(address.split("%", 1)[0])
+    except ValueError:
+        return None
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped
+    return ip
+
+
+def parse_addresses(text: str) -> frozenset[IPAddress]:
+    """The IP addresses in comma-separated text, an IPv4-mapped one as its IPv4 address.
+
+    Empty text gives an empty set. Anything that is not an IP address raises `HostError`.
+    """
+    if not text.strip():
+        return frozenset()
+    found: set[IPAddress] = set()
+    for item in text.split(","):
+        ip = _canonical(item.strip()) if "%" not in item else None
+        if ip is None:
+            raise HostError(f"{item.strip()!r} is not an IP address")
+        found.add(ip)
+    return frozenset(found)
+
+
+async def own_addresses(
+    domain: str | None, listed: frozenset[IPAddress], resolver: Resolver = system_resolver
+) -> frozenset[IPAddress]:
+    """The listed addresses and every address `domain` resolves to on port 443.
+
+    Raises `HostError` if the domain does not resolve.
+    """
+    if domain is None:
+        return listed
+    try:
+        answer = await resolver(domain, 443)
+    except OSError:
+        answer = []
+    found = {ip for ip in map(_canonical, answer) if ip is not None}
+    if not found:
+        raise HostError(f"FOOTFALL_DOMAIN, {domain}, does not resolve")
+    return listed | found
+
+
+async def resolve_public(
+    host: str,
+    port: int,
+    resolver: Resolver = system_resolver,
+    *,
+    own: frozenset[IPAddress] = frozenset(),
+) -> str:
     """Resolve a host and return its first address, only if every address is public.
 
-    Raises `HostError` if the name does not resolve, or if any address it resolves to is
-    not public. The caller connects to the address returned, so a name that resolves
-    differently a moment later cannot slip past (DNS rebinding).
+    Raises `HostError` if the name does not resolve, if any address it resolves to is not
+    public, or if any is one of `own`, the server's own addresses, so that a sandboxed app
+    cannot reach Footfall through its public address. The caller connects to the address
+    returned, so a name that resolves differently a moment later cannot slip past (DNS
+    rebinding).
     """
     try:
         addresses = await resolver(host, port)
@@ -166,6 +225,8 @@ async def resolve_public(host: str, port: int, resolver: Resolver = system_resol
     if not addresses:
         raise HostError(f"{host} does not resolve")
     for address in addresses:
+        if _canonical(address) in own:
+            raise HostError(f"{host} resolves to {address}, which is this server's own address")
         if not is_public_address(address):
             raise HostError(f"{host} resolves to {address}, which is not a public address")
     return addresses[0].split("%", 1)[0]

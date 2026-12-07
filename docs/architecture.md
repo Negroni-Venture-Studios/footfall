@@ -94,7 +94,7 @@ The runner fails closed when it stops a run. If it cannot remove a container or 
 
 The proxy takes plain HTTP to port 80 and `CONNECT` to port 443. It gets its allow lists from the runner over a control socket. The proxy answers only root on that socket. Only the runner runs as root. No other part of Footfall can change a list.
 
-An allow list belongs to one container's address on a run's network. It holds exact host names. It cannot hold a wildcard or an address. The proxy looks each name up itself and connects only to public addresses. It refuses a name if any of its addresses is not public. That includes the metadata address `169.254.169.254`.
+An allow list belongs to one container's address on a run's network. It holds exact host names. It cannot hold a wildcard or an address. The proxy looks each name up itself and connects only to public addresses. It refuses a name if any of its addresses is not public. That includes the metadata address `169.254.169.254`. It also refuses a name if any of its addresses is one of your server's own, so a run cannot reach Footfall through its public address. Those are the addresses in `FOOTFALL_SERVER_ADDRESSES` and every address that `FOOTFALL_DOMAIN` resolves to when the proxy starts. The proxy will not start if `FOOTFALL_DOMAIN` does not resolve.
 
 The proxy keeps an allowed name from leading to another site on the same server. It sends a plain HTTP request upstream with its Host header set to the name it checked. For `CONNECT` it reads the client's first TLS message before it connects. It closes the connection unless that message asks for the allowed host by name. The proxy refuses Encrypted Client Hello because it hides that name.
 
@@ -191,6 +191,8 @@ Footfall reads its settings from the environment. Set each in the environment of
 | `FOOTFALL_DISK_BUDGET_MIB` | 8192 | The most disk a run may use, in MiB |
 | `FOOTFALL_RUN_LIFETIME_MINUTES` | 90 | How many minutes a run may last |
 | `FOOTFALL_PROXY_CONNECTIONS_PER_RUN` | 256 | The most connections a run may hold open through the proxy |
+| `FOOTFALL_DOMAIN` | none | The domain your server answers on. The proxy refuses every address it resolves to |
+| `FOOTFALL_SERVER_ADDRESSES` | none | A comma-separated list of your server's own IP addresses, which the proxy refuses |
 | `FOOTFALL_DATABASE` | `/var/lib/footfall/footfall.sqlite3` | The run database |
 | `FOOTFALL_RESULTS` | `/var/lib/footfall/results` | The folder for each run's files |
 | `FOOTFALL_WORKSPACES` | `/var/lib/footfall/workspaces` | The folder for the copies of the folders under test |

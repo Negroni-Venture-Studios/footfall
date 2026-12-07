@@ -26,7 +26,8 @@ from django.db import DatabaseError, OperationalError
 
 import footfall.__main__ as cli
 import footfall.commands as commands
-from footfall.__main__ import ALL_FILES_WARNING, RUNC_WARNING, Settings, main
+from footfall.__main__ import ALL_FILES_WARNING, RUNC_WARNING, Settings, SettingsError, main
+from footfall.hosts import parse_addresses
 from footfall.manifest import ManifestError
 from footfall.orchestrator import client as orchestrator_client
 from footfall.orchestrator.client import OrchestratorClient, OrchestratorRefused, RunStatus
@@ -113,7 +114,66 @@ def test_settings_have_the_documented_defaults() -> None:
         proxy_connections_per_run=256,
         database=Path("/var/lib/footfall/footfall.sqlite3"),
         results=Path("/var/lib/footfall/results"),
+        domain=None,
+        server_addresses=frozenset(),
     )
+
+
+def test_the_domain_and_the_servers_addresses_are_settings() -> None:
+    settings = Settings.from_env(
+        {"FOOTFALL_DOMAIN": "Footfall.Example.com", "FOOTFALL_SERVER_ADDRESSES": "1.1.1.1"}
+    )
+    assert settings.domain == "footfall.example.com"
+    assert settings.server_addresses == parse_addresses("1.1.1.1")
+    assert Settings.from_env({}).domain is None
+    assert Settings.from_env({}).server_addresses == frozenset()
+    for env in ({"FOOTFALL_DOMAIN": "1.1.1.1"}, {"FOOTFALL_SERVER_ADDRESSES": "nowhere"}):
+        with pytest.raises(SettingsError, match=next(iter(env))):
+            Settings.from_env(env)
+
+
+def test_the_proxy_will_not_start_when_its_domain_does_not_resolve(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    async def nowhere(host: str, port: int) -> list[str]:
+        raise OSError("no such host")
+
+    monkeypatch.setattr("footfall.hosts.system_resolver", nowhere)
+    monkeypatch.setenv("FOOTFALL_DOMAIN", "nowhere.example.com")
+    assert main(["proxy"]) == 2
+    assert (
+        "footfall proxy: FOOTFALL_DOMAIN, nowhere.example.com, does not resolve"
+        in capsys.readouterr().err
+    )
+
+
+async def test_the_proxy_refuses_the_servers_own_addresses(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def resolver(host: str, port: int) -> list[str]:
+        return ["1.1.1.1", "2606:4700:4700::1111"]
+
+    made: list[dict[str, Any]] = []
+    real = ProxyServer
+
+    def proxy(policy: Policy, **options: Any) -> ProxyServer:
+        made.append(options)
+        return real(policy, **options)
+
+    async def serve_control(*args: Any, **options: Any) -> None:
+        return None
+
+    monkeypatch.setattr("footfall.hosts.system_resolver", resolver)
+    monkeypatch.setattr(cli, "ProxyServer", proxy)
+    monkeypatch.setattr(cli, "serve_control", serve_control)
+    caplog.set_level(logging.INFO, logger="footfall.__main__")
+    settings = Settings.from_env(
+        {"FOOTFALL_DOMAIN": "footfall.example.com", "FOOTFALL_SERVER_ADDRESSES": "8.8.4.4"}
+    )
+    await cli.run_proxy(settings)
+    assert made[0]["own"] == parse_addresses("1.1.1.1, 2606:4700:4700::1111, 8.8.4.4")
+    assert "refuses 3 of the server's own addresses" in caplog.text
+    assert "1.1.1.1" not in caplog.text
 
 
 def test_settings_come_from_the_environment() -> None:

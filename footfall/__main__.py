@@ -50,6 +50,8 @@ Settings come from the environment:
 | `FOOTFALL_MAX_QUEUED_RUNS` | `20` |
 | `FOOTFALL_DAILY_SPEND_USD` | `50` |
 | `FOOTFALL_RETENTION_DAYS` | `14` |
+| `FOOTFALL_DOMAIN` | none |
+| `FOOTFALL_SERVER_ADDRESSES` | none |
 
 `FOOTFALL_ORCHESTRATOR_SOCKET` is where the orchestrator answers, mode 0600, so that only its
 own user can ask it anything; the commands above find it there. `FOOTFALL_RUNTIME=runc`
@@ -75,7 +77,10 @@ start, while quick runs still go. `FOOTFALL_RETENTION_DAYS` is how long a run is
 its results, after it ends. `FOOTFALL_RUNS` must belong to root and be writable by root
 alone, as must every folder above it, or the runner will not start. The runner sees the
 folders above it only as its own container shows them, so on the host, where Docker finds
-the folder, each folder above it must be root's alone too.
+the folder, each folder above it must be root's alone too. `FOOTFALL_DOMAIN` is the domain
+Footfall answers on and `FOOTFALL_SERVER_ADDRESSES` a comma-separated list of the server's other
+IP addresses. The egress proxy refuses a host that resolves to any of them, or to an address the
+domain resolves to when the proxy starts, and will not start if the domain does not resolve.
 """
 
 import argparse
@@ -91,6 +96,7 @@ from typing import Final, TextIO
 
 from django.db import Error as DatabaseError
 
+import footfall.hosts
 from footfall.actions import no_legacy_commands
 from footfall.commands import (
     ALL_FILES_WARNING,
@@ -100,6 +106,7 @@ from footfall.commands import (
     say,
     until_stopped,
 )
+from footfall.hosts import HostError, IPAddress, own_addresses, parse_addresses, validate_host_name
 from footfall.orchestrator.run import PROXY_PORT, RUNC_WARNING, DatabaseOpenError
 from footfall.orchestrator.server import run_service
 from footfall.orchestrator.settings import LimitsError
@@ -195,6 +202,8 @@ class Settings:
     proxy_connections_per_run: int  # open at once, through the egress proxy
     database: Path
     results: Path
+    domain: str | None = None
+    server_addresses: frozenset[IPAddress] = frozenset()
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> "Settings":
@@ -225,6 +234,21 @@ class Settings:
                 )
             return int(value)
 
+        def domain() -> str | None:
+            value = env.get("FOOTFALL_DOMAIN")
+            if not value:
+                return None
+            try:
+                return validate_host_name(value)
+            except HostError as error:
+                raise SettingsError(f"FOOTFALL_DOMAIN is not a domain name: {error}") from None
+
+        def addresses() -> frozenset[IPAddress]:
+            try:
+                return parse_addresses(env.get("FOOTFALL_SERVER_ADDRESSES", ""))
+            except HostError as error:
+                raise SettingsError(f"FOOTFALL_SERVER_ADDRESSES: {error}") from None
+
         runtime = get("FOOTFALL_RUNTIME")
         if runtime not in RUNTIMES:
             raise SettingsError(f"FOOTFALL_RUNTIME must be runsc or runc, not {runtime!r}")
@@ -251,6 +275,8 @@ class Settings:
             ),
             database=path("FOOTFALL_DATABASE"),
             results=path("FOOTFALL_RESULTS"),
+            domain=domain(),
+            server_addresses=addresses(),
         )
 
 
@@ -311,7 +337,13 @@ async def run_proxy(settings: Settings, *, port: int = PROXY_PORT, allowed_uid: 
     socket, its address on each run's network, and it listens there on `port` for that run.
     The control socket answers only `allowed_uid`, root, which is the runner's user.
     """
-    proxy = ProxyServer(Policy(), port=port, max_per_run=settings.proxy_connections_per_run)
+    own = await own_addresses(
+        settings.domain, settings.server_addresses, resolver=footfall.hosts.system_resolver
+    )
+    logging.getLogger(__name__).info("the proxy refuses %d of the server's own addresses", len(own))
+    proxy = ProxyServer(
+        Policy(), port=port, max_per_run=settings.proxy_connections_per_run, own=own
+    )
     try:
         await serve_control(proxy, settings.proxy_control, allowed_uid=allowed_uid)
     finally:
@@ -511,6 +543,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _STOPPED
     except RunnerSetupError as error:
         print(f"footfall runner: {error}", file=sys.stderr)
+        return 2
+    except HostError as error:
+        print(f"footfall proxy: {error}", file=sys.stderr)
         return 2
     return 0
 
