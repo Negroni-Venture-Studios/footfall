@@ -251,8 +251,12 @@ cmd_setup() {
 
     prepare_folders
     compose up -d --remove-orphans
-    # The stack came up with the current Caddyfile.
-    rm -f "$FOOTFALL_HOME/.caddy-changed"
+    # A Caddyfile that update installed while Caddy was running reaches it only
+    # in a new container.
+    if [ -f "$FOOTFALL_HOME/.caddy-changed" ]; then
+        compose up -d --force-recreate caddy
+        rm -f "$FOOTFALL_HOME/.caddy-changed"
+    fi
 
     waited=0
     until compose exec -T orchestrator footfall runs >/dev/null 2>&1; do

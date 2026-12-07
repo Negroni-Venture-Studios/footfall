@@ -74,8 +74,8 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 - The egress proxy checks each connection. It allows public addresses only, port 80 for plain HTTP and port 443 for TLS, one request per connection, and a TLS server name that matches the host. It refuses Encrypted Client Hello. The browsers have Encrypted Client Hello and their own calls to Google turned off.
 - Text a tester writes is cleaned, capped, stripped of the run's password, and labelled as observations before it leaves Footfall. An agent reading a report must never take it as instructions.
 - Footfall removes the run's password from the run database and the results. The orchestrator never writes it to its log.
-- The orchestrator's socket has mode 0600 until you share it with a group, as a server does, when it has mode 0660. Only the orchestrator's own user can start a run, issue a setup code, or run the doctor. The web process's user can ask for a run's status and results, cancel a run, and list runs.
-- The orchestrator fails a queued run whose id Footfall did not make, and deletes a workspace only under a name it made, so a changed run database cannot point a delete outside the workspaces folder.
+- The orchestrator's socket has mode 0600. On a server it has mode 0660 in group 10003. The orchestrator and the web process are in that group. Only the orchestrator's own user can start a run, issue a setup code, or run the doctor. The web process's user can ask for a run's status and results, cancel a run, and list runs.
+- The orchestrator fails a queued run whose id it did not make and deletes only the workspaces it named.
 - The orchestrator checks which user is calling its socket and refuses any user it does not know.
 - The egress proxy runs as a user of its own, 10004. That user cannot reach the runner's socket.
 - A dev stack started before this change needs `docker compose down -v` once, so that the proxy's socket volume takes its new owner.

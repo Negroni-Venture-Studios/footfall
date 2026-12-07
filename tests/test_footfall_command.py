@@ -1068,9 +1068,20 @@ def test_a_caddy_recreate_that_failed_happens_on_the_next_update(host: Host) -> 
     assert not (host.home / ".caddy-changed").exists()
 
 
-def test_setup_clears_the_marker_when_the_stack_is_up(host: Host) -> None:
+def test_setup_recreates_caddy_and_clears_the_marker(host: Host) -> None:
     host.install_previous(env=False)
     (host.home / ".caddy-changed").write_text("")
     result = host.setup()
     assert result.returncode == 0, result.stderr
+    log = host.log()
+    up = host.compose("up -d --remove-orphans")
+    recreate = host.compose("up -d --force-recreate caddy")
+    assert log.index(up) < log.index(recreate)
     assert not (host.home / ".caddy-changed").exists()
+
+
+def test_setup_without_the_marker_leaves_caddy_alone(host: Host) -> None:
+    host.install_previous(env=False)
+    result = host.setup()
+    assert result.returncode == 0, result.stderr
+    assert "--force-recreate" not in host.log()
