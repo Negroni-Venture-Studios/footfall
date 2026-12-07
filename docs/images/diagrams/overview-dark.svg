@@ -41,7 +41,7 @@ text { font-family: Geist, sans-serif; font-size: 14px; fill: var(--text); }
 .on-action { fill: var(--on-action); font-weight: 600; }
 </style>
 <title id="t">Footfall on one droplet. The parts that hold secrets never touch the code under test. The parts that touch it hold nothing.</title>
-<desc id="d">Agents and people reach Footfall through Caddy. The web process serves the pages, sign-in, the MCP endpoint and live updates. The orchestrator runs the queue, clones repositories, runs the testers and merges their findings. It alone talks to the Anthropic API and fetches code from GitHub. The web process and the orchestrator share the database and screenshots. Only the runner holds the Docker socket. For each run it starts an app container for every persona and one browser container. All of them run under gVisor and hold no secrets. The orchestrator drives the browsers through Playwright and the browsers reach the app. Anything else either container fetches goes through the egress proxy. The proxy allows only the hosts the run's manifest names.</desc>
+<desc id="d">Agents and people reach Footfall through Caddy. The web process serves the pages, sign-in, the MCP endpoint and live updates. The orchestrator runs the queue, clones repositories, runs the testers and merges their findings. It alone talks to the Anthropic API and fetches code from GitHub. The web process and the orchestrator each have a database of their own. The orchestrator writes the screenshots and the web process reads them. Only the runner holds the Docker socket. For each run it starts an app container for every persona and one browser container. All of them run under gVisor and hold no secrets. The orchestrator drives the browsers through Playwright and the browsers reach the app. Anything else either container fetches goes through the egress proxy. The proxy allows only the hosts the run's manifest names.</desc>
 <defs>
   <marker id="tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="arrow"/></marker>
   <marker id="tip-accent" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="arrow-accent"/></marker>
@@ -75,11 +75,21 @@ text { font-family: Geist, sans-serif; font-size: 14px; fill: var(--text); }
 <text class="label" x="406" y="280">queue, clone,</text>
 <text class="label" x="406" y="296">testers, merge</text>
 
-<!-- Database, drawn as a cylinder -->
+<!-- Each database beside its process, and the screenshots, drawn as cylinders -->
+<path class="box" d="M228,96 v58 a62,12 0 0 0 124,0 v-58"/>
+<ellipse class="box" cx="290" cy="96" rx="62" ry="12"/>
+<text class="title" x="242" y="134">Web database</text>
+<text class="label" x="242" y="154">sessions</text>
+
+<path class="box" d="M228,282 v58 a62,12 0 0 0 124,0 v-58"/>
+<ellipse class="box" cx="290" cy="282" rx="62" ry="12"/>
+<text class="title" x="242" y="320">Run database</text>
+<text class="label" x="242" y="340">runs and findings</text>
+
 <path class="box" d="M610,104 v58 a80,14 0 0 0 160,0 v-58"/>
 <ellipse class="box" cx="690" cy="104" rx="80" ry="14"/>
-<text class="title" x="630" y="142">Database</text>
-<text class="label" x="630" y="162">and screenshots</text>
+<text class="title" x="630" y="142">Screenshots</text>
+<text class="label" x="630" y="162">files on a volume</text>
 
 <rect class="key" x="610" y="258" width="160" height="64" rx="8"/>
 <text class="title" x="626" y="284">Runner</text>
@@ -119,15 +129,17 @@ text { font-family: Geist, sans-serif; font-size: 14px; fill: var(--text); }
 <!-- Callers to Caddy to web -->
 <path class="line-accent" d="M180,172 H205 V204 H230" marker-end="url(#tip-accent)"/>
 <path class="line-accent" d="M180,268 H205 V228 H230" marker-end="url(#tip-accent)"/>
-<path class="line-accent" d="M350,216 H370 V134 H390" marker-end="url(#tip-accent)"/>
+<path class="line-accent" d="M350,216 H370 V156 H390" marker-end="url(#tip-accent)"/>
 
 <!-- Web and orchestrator -->
 <path class="line" d="M475,174 V228" marker-start="url(#tip)" marker-end="url(#tip)"/>
 <text class="small" x="465" y="205" text-anchor="end">local socket</text>
+<path class="line" d="M390,120 H354" marker-end="url(#tip)"/>
 <path class="line" d="M560,134 H608" marker-end="url(#tip)"/>
 <path class="line" d="M545,230 V196 H660 V178" marker-end="url(#tip)"/>
 
 <!-- Orchestrator to runner and the outside -->
+<path class="line" d="M390,298 H354" marker-end="url(#tip)"/>
 <path class="line" d="M560,290 H608" marker-end="url(#tip)"/>
 <path class="line" d="M560,238 H800 V212 H818" marker-end="url(#tip)"/>
 <path class="line" d="M800,238 V294 H818" marker-end="url(#tip)"/>
