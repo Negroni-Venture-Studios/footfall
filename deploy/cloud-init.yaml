@@ -31,9 +31,10 @@ swap:
   size: 2147483648
   maxsize: 2147483648
 
-# Cloud-init runs every step below in one shell script, so a failed step stops the ones after
-# it. The firewall, ssh and the disk limit come first so a failed install cannot leave them
-# undone. Each step is safe to run twice.
+# Cloud-init joins every step below into one shell script. The first step's `set -e` stays in
+# force for the whole script, which is why a failed step stops the ones after it. Keep it. The
+# firewall, ssh and the disk limit come first so a failed install cannot leave them undone.
+# Each step is safe to run twice.
 runcmd:
   # The firewall. Docker's published ports bypass it, and only Caddy publishes any.
   - |
@@ -59,7 +60,7 @@ runcmd:
     fi
     mkdir -p /var/lib/footfall-runs
     if ! grep -qF "/var/lib/footfall-runs.ext4 /var/lib/footfall-runs " /etc/fstab; then
-      echo "/var/lib/footfall-runs.ext4 /var/lib/footfall-runs ext4 loop,nodev,nosuid 0 2" >> /etc/fstab
+      echo "/var/lib/footfall-runs.ext4 /var/lib/footfall-runs ext4 loop,nodev,nosuid 0 0" >> /etc/fstab
     fi
     mountpoint -q /var/lib/footfall-runs || mount /var/lib/footfall-runs
     chown root:root /var/lib/footfall-runs

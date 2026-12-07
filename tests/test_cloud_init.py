@@ -14,7 +14,7 @@ def test_it_is_cloud_config() -> None:
 def test_it_makes_the_32_gib_disk_limit_for_runs() -> None:
     assert "fallocate -l 32G /var/lib/footfall-runs.ext4" in TEXT
     assert "mkfs.ext4 -q -F /var/lib/footfall-runs.ext4" in TEXT
-    fstab = "/var/lib/footfall-runs.ext4 /var/lib/footfall-runs ext4 loop,nodev,nosuid 0 2"
+    fstab = "/var/lib/footfall-runs.ext4 /var/lib/footfall-runs ext4 loop,nodev,nosuid 0 0"
     assert fstab in TEXT
     assert "noexec" not in TEXT
     assert "chown root:root /var/lib/footfall-runs\n" in TEXT

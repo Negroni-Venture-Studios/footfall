@@ -234,7 +234,7 @@ def _key_in_environment() -> bool:
 
 
 class Orchestrator:
-    """The five operations, on the queue of runs and the run database.
+    """The seven operations, on the queue of runs and the run database.
 
     `execute` runs one run, given its id and the event that cancels it; the service gives it
     `footfall.orchestrator.run.execute` with the runner and the day's spend. Each run it has

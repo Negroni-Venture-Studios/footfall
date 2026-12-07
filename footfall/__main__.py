@@ -32,8 +32,8 @@ prints a line for each; it exits 1 when one fails, and is refused while a run is
 `footfall runner` serves the runner, the one process that holds the Docker socket, on its
 Unix socket. `footfall proxy` serves the egress proxy and its control socket. `footfall web`
 serves the web process under Uvicorn on port 8000, for Caddy; it will not start without
-`FOOTFALL_DOMAIN` and a `FOOTFALL_SECRET_KEY` of at least 50 characters, which only it reads
-and never prints. The development compose file, `deploy/dev/compose.yaml`, runs the
+`FOOTFALL_DOMAIN` and a `FOOTFALL_SECRET_KEY` of at least 50 characters, at least five of them
+distinct, which only it reads and never prints. The development compose file, `deploy/dev/compose.yaml`, runs the
 others together.
 
 Settings come from the environment:
@@ -93,8 +93,8 @@ folders above it only as its own container shows them, so on the host, where Doc
 the folder, each folder above it must be root's alone too. `FOOTFALL_BROWSERS_IMAGE`,
 `FOOTFALL_PYTHON_IMAGE` and `FOOTFALL_NODE_IMAGE` name the images the runner starts for a
 run's browsers and for an app on Python or on Node. Each is a Docker image reference:
-lower-case path components, an optional `:tag`, an optional `@sha256:` digest, and no
-registry port. The runner will not start on a value that is not one. `FOOTFALL_DOMAIN` is
+lower-case path components, a repository name of at most 255 characters, an optional `:tag`,
+an optional `@sha256:` digest, and no registry port. The runner will not start on a value that is not one. `FOOTFALL_DOMAIN` is
 the domain your server answers on, and it must resolve to the server itself.
 `FOOTFALL_SERVER_ADDRESSES` is a comma-separated list of your server's own IP addresses. The
 egress proxy refuses a host that resolves to an address in `FOOTFALL_SERVER_ADDRESSES` or to
