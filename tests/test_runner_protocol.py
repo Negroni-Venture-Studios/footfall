@@ -434,11 +434,17 @@ async def test_a_caller_whose_user_cannot_be_read_is_refused_by_the_runner(
 ) -> None:
     monkeypatch.setattr(runner_server, "peer_uid", lambda sock: None)
     async with running(tmp_path) as live:
-        reply = await exchange(
-            live.socket, b'{"op": "status", "run_id": "r_abcdefghijklmnopqrstuvwxyz"}\n'
-        )
+        reader, writer = await asyncio.open_unix_connection(str(live.socket))
+        try:
+            async with asyncio.timeout(1):
+                reply = json.loads(await reader.readline())  # nothing was written
+        finally:
+            writer.close()
+            await writer.wait_closed()
         assert reply["ok"] is False
         assert reply["error"] == f"this socket answers only user {os.getuid()}"
+        assert live.harness.engine.live == {}
+        assert live.harness.engine.networks == {}
 
 
 def test_the_runner_answers_the_orchestrators_user_unless_told_otherwise() -> None:
