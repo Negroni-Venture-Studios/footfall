@@ -355,8 +355,9 @@ def _doctor(args: argparse.Namespace, settings: RunSettings) -> int:
     except OrchestratorError as error:
         return _refused("doctor", error)
     for check in checks:
-        name = _line(check.name)
-        print(f"ok    {name}" if check.passed else f"FAIL  {name}: {_line(check.detail)}")
+        label = "ok   " if check.passed else "FAIL "
+        detail = _line(check.detail)
+        print(f"{label} {_line(check.name)}" + (f": {detail}" if detail else ""))
     return 0 if all(check.passed for check in checks) else 1
 
 

@@ -1628,7 +1628,15 @@ def test_doctor_prints_a_line_for_each_check_and_exits_0_when_all_passed(
 ) -> None:
     _with_doctor(monkeypatch, [Check("Alpha", True, "fine"), Check("Beta", True, "fine")])
     assert main(["doctor"]) == 0
-    assert capsys.readouterr().out == "ok    Alpha\nok    Beta\n"
+    assert capsys.readouterr().out == "ok    Alpha: fine\nok    Beta: fine\n"
+
+
+def test_doctor_prints_a_passing_check_with_no_detail_as_its_name_alone(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _with_doctor(monkeypatch, [Check("Alpha", True, ""), Check("Beta", False, "")])
+    assert main(["doctor"]) == 1
+    assert capsys.readouterr().out == "ok    Alpha\nFAIL  Beta\n"
 
 
 def test_doctor_prints_the_detail_of_a_failure_and_exits_1(
@@ -1636,7 +1644,7 @@ def test_doctor_prints_the_detail_of_a_failure_and_exits_1(
 ) -> None:
     _with_doctor(monkeypatch, [Check("Alpha", True, "fine"), Check("Beta", False, "it broke")])
     assert main(["doctor"]) == 1
-    assert capsys.readouterr().out == "ok    Alpha\nFAIL  Beta: it broke\n"
+    assert capsys.readouterr().out == "ok    Alpha: fine\nFAIL  Beta: it broke\n"
 
 
 def test_doctor_cleans_what_it_prints(

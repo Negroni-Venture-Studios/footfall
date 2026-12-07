@@ -1,7 +1,9 @@
 #!/bin/sh
-# The footfall command for the host. Root runs `footfall setup` and
-# `footfall update --build` on the droplet. `footfall version` reports what is
-# installed. Every other command goes to the orchestrator's container.
+# The footfall command for the host. Root runs `footfall setup`,
+# `footfall update --build`, `footfall version`, and `footfall doctor` on the
+# droplet. `footfall version` reports what is installed, and `footfall doctor`
+# makes the host's four checks before it asks the orchestrator's container for
+# the sandbox's. Every other command goes to the orchestrator's container.
 #
 # POSIX sh, so that dash on Ubuntu runs it as the tests do. CI checks it with
 # `shellcheck --shell=sh`. Nothing here prints the setup code or the secret key
@@ -195,7 +197,9 @@ cmd_setup() {
             # Only a literal IPv6 address goes to getent, which would also
             # resolve a host name or an IPv4 address. Only the first 64
             # characters of the first line are shown if it is refused.
-            shown=$(printf '%s\n' "$meta_body" | head -n 1)
+            # Only printable characters are kept, so that a terminal escape in
+            # the body cannot reach the operator's terminal.
+            shown=$(printf '%s\n' "$meta_body" | head -n 1 | tr -cd '[:print:]')
             shown=$(printf '%.64s' "$shown")
             case $meta_body in
                 '' | *[!0-9A-Fa-f:]*) die 1 "The metadata service gave an IPv6 address that could not be read: $shown" ;;
@@ -214,9 +218,17 @@ cmd_setup() {
         *) die 1 "The metadata service answered $meta_code for the droplet's IPv6 address." ;;
     esac
 
+    answers_a=$(resolved ahostsv4 "$domain" 0)
+    answers_aaaa=$(resolved ahostsv6 "$domain" 1)
+    # getent reads /etc/hosts before DNS. DigitalOcean's images list the droplet's
+    # host name there as 127.0.1.1, so a droplet named for its domain answers with
+    # a loopback address here, whatever its DNS records say.
+    if printf '%s\n%s\n' "$answers_a" "$answers_aaaa" | grep -Eq '^(127\.|::1$)'; then
+        die 1 "/etc/hosts lists $domain as a loopback address because this droplet's host name, $(hostname), is the domain. Remove $domain from that line of /etc/hosts, or give the droplet another name, and run footfall setup again."
+    fi
     failed=0
-    check_family A "$v4" "$(resolved ahostsv4 "$domain" 0)" || failed=1
-    check_family AAAA "$v6" "$(resolved ahostsv6 "$domain" 1)" || failed=1
+    check_family A "$v4" "$answers_a" || failed=1
+    check_family AAAA "$v6" "$answers_aaaa" || failed=1
     [ "$failed" -eq 0 ] ||
         die 1 "Fix the DNS records for $domain, wait for them to spread, and run footfall setup again."
 
@@ -337,6 +349,10 @@ cmd_update() {
     done
     chmod 0755 "$FOOTFALL_BIN/footfall.new"
     chown root:root "$FOOTFALL_BIN/footfall.new"
+    caddy_changed=1
+    if cmp -s "$home/Caddyfile.new" "$home/Caddyfile"; then
+        caddy_changed=0
+    fi
     for name in compose.yaml Caddyfile version.env; do
         mv "$home/$name.new" "$home/$name"
     done
@@ -347,12 +363,18 @@ cmd_update() {
     if [ -f "$home/footfall.env" ]; then
         prepare_folders
         compose up -d --remove-orphans
+        # Caddy bind-mounts the one file, which `mv` replaced with a new inode, and its
+        # Caddyfile turns the admin API off. Only a new container reads the new file.
+        if [ "$caddy_changed" -eq 1 ]; then
+            compose up -d --force-recreate caddy
+        fi
     fi
     printf 'Footfall %s at %s is installed.\n' "$ref" "$commit"
 }
 
 cmd_version() {
     COMMAND=version
+    require_root
     file=$FOOTFALL_HOME/version.env
     [ -f "$file" ] || die 1 "Footfall is not installed."
     tag=$(read_var "$file" FOOTFALL_VERSION)
@@ -364,13 +386,18 @@ cmd_version() {
 }
 
 # Prints one check as the orchestrator prints its own, and notes a failure.
-# Arguments: ok or fail, the check's name, and what went wrong.
+# Arguments: ok or fail, the check's name, and its detail, which may be empty.
 report() {
     if [ "$1" = ok ]; then
-        printf 'ok    %s\n' "$2"
+        label='ok    '
     else
-        printf 'FAIL  %s: %s\n' "$2" "$3"
+        label='FAIL  '
         doctor_failed=1
+    fi
+    if [ -n "$3" ]; then
+        printf '%s%s: %s\n' "$label" "$2" "$3"
+    else
+        printf '%s%s\n' "$label" "$2"
     fi
 }
 
@@ -412,14 +439,16 @@ check_root_disk() {
 check_memory_limits() {
     name='Every service has a memory limit'
     unlimited=
+    limits=
     for container in footfall-caddy footfall-web footfall-orchestrator footfall-runner footfall-proxy; do
         limit=$(docker inspect --format '{{.HostConfig.Memory}}' "$container" 2>/dev/null) || limit=
         case $limit in
             '' | *[!0-9]* | 0) unlimited="$unlimited $container" ;;
+            *) limits="$limits, $container $((limit / 1048576)) MiB" ;;
         esac
     done
     if [ -z "$unlimited" ]; then
-        report ok "$name" "all five have one"
+        report ok "$name" "${limits#, }"
     else
         report fail "$name" "no memory limit on:$unlimited"
     fi

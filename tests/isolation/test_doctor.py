@@ -18,7 +18,8 @@ pytestmark = pytest.mark.isolation
 def test_footfall_doctor_passes_every_sandbox_check_under_gvisor(proxy_log: ProxyLog) -> None:
     done = footfall("doctor", timeout=600)
     assert done.returncode == 0, done.stdout[-4000:] + done.stderr[-4000:]
-    assert done.stdout.splitlines() == [f"ok    {name}" for name in SANDBOX_NAMES]
+    lines = done.stdout.splitlines()
+    assert [line.split(": ")[0] for line in lines] == [f"ok    {name}" for name in SANDBOX_NAMES]
     # The check run's workspace is gone, which the orchestrator deletes as the run ends.
     assert [p.name for p in WORKSPACES.iterdir() if p.name.startswith("r_")] == []
     # The proxy let the probe through to example.com, and to no other host.

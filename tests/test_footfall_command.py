@@ -42,6 +42,7 @@ PRELUDE = '#!/bin/sh\nprintf \'%s %s\\n\' "${0##*/}" "$*" >> "$FAKE_LOG"\n'
 FAKES = {
     "id": '[ "$1" = "-u" ] && echo "${FAKE_UID:-0}"\n',
     "chown": "exit 0\n",
+    "hostname": 'echo "${FAKE_HOSTNAME:-footfall.example}"\n',
     # The mount of the runs' disk, as `findmnt --noheadings --output FSTYPE,SIZE,AVAIL` prints it.
     "findmnt": """\
 [ -z "${FAKE_NO_MOUNT:-}" ] || exit 1
@@ -380,7 +381,8 @@ def test_an_ipv6_body_that_is_not_an_ipv6_literal_is_refused(host: Host, body: s
 
 
 def test_a_mapped_ipv4_address_from_getent_is_refused_as_the_droplets_ipv6(host: Host) -> None:
-    """All hex and colons, so it passes the literal check. getent prints it in mapped form."""
+    """All hex and colons, so it passes the literal check. The fake getent echoes a listed
+    literal in the form the test gives; it does not print glibc's `::ffff:192.0.2.1`."""
     host.install_previous(env=False)
     result = host.run(
         "setup", stdin="footfall.example\n", v6="::ffff:c000:201", meta_v6="::ffff:c000:201"
@@ -845,12 +847,23 @@ def test_the_exit_status_of_the_orchestrator_command_comes_back(host: Host) -> N
 
 
 HOST_LINES = [
-    "ok    The disk limit for runs is mounted",
-    "ok    The server's disk has room",
-    "ok    Every service has a memory limit",
-    "ok    Footfall answers with a valid certificate",
+    "ok    The disk limit for runs is mounted: ext4, 8G, 7.6G left",
+    "ok    The server's disk has room: 40 GiB free",
+    "ok    Every service has a memory limit: footfall-caddy 512 MiB, footfall-web 512 MiB, "
+    "footfall-orchestrator 512 MiB, footfall-runner 512 MiB, footfall-proxy 512 MiB",
+    "ok    Footfall answers with a valid certificate: https://footfall.example/health answered ok",
 ]
 SANDBOX_LINE = "ok    gVisor runs the test containers"
+
+
+def test_a_host_check_that_passes_prints_its_detail_after_its_name(host: Host) -> None:
+    host.install_previous()
+    lines = host.run("doctor").stdout.splitlines()
+    assert lines[0].startswith("ok    The disk limit for runs is mounted: ")
+    assert "8G" in lines[0]
+    assert "7.6G left" in lines[0]
+    assert "512 MiB" in lines[2]
+    assert lines[2].count("MiB") == 5
 
 
 def test_doctor_prints_the_hosts_four_lines_then_the_orchestrators(host: Host) -> None:
@@ -957,3 +970,81 @@ def test_the_script_has_no_dashes_for_prose() -> None:
     text = SCRIPT.read_text()
     assert chr(0x2014) not in text
     assert chr(0x2013) not in text
+
+
+def test_setup_says_so_when_the_domain_is_the_droplets_host_name(host: Host) -> None:
+    host.install_previous(env=False)
+    result = host.run(
+        "setup",
+        stdin="footfall.example\n",
+        dns_v4=["127.0.1.1"],
+        dns_v6=[],
+        env={"FAKE_HOSTNAME": "mine"},
+    )
+    assert result.returncode == 1
+    assert "/etc/hosts" in result.stderr
+    assert "host name, mine," in result.stderr
+    assert "Remove footfall.example from that line" in result.stderr
+    assert "another name" in result.stderr
+    assert "127.0.1.1" not in result.stderr
+    assert "A record" not in result.stderr
+    assert not host.path("footfall.env").exists()
+    assert "compose" not in host.log()
+
+
+def test_setup_says_so_when_the_domain_resolves_to_ipv6_loopback(host: Host) -> None:
+    host.install_previous(env=False)
+    result = host.run("setup", stdin="footfall.example\n", dns_v4=[], dns_v6=["::1"])
+    assert result.returncode == 1
+    assert "/etc/hosts" in result.stderr
+    assert "AAAA record" not in result.stderr
+
+
+def test_a_refused_metadata_body_reaches_standard_error_without_escapes(host: Host) -> None:
+    host.install_previous(env=False)
+    (host.tmp / "literals").write_text("")
+    result = host.run(
+        "setup", stdin="footfall.example\n", meta_v6="zz\x1b]0;owned\x07\x1b[31mred", v6=None
+    )
+    assert result.returncode == 1
+    assert "metadata service" in result.stderr
+    assert "\x1b" not in result.stderr
+    assert "\x07" not in result.stderr
+    assert "red" in result.stderr
+
+
+def test_update_recreates_caddy_when_the_caddyfile_changed(host: Host) -> None:
+    host.install_previous()
+    result = host.run("update", "--build", env={"FOOTFALL_REF": "main"})
+    assert result.returncode == 0, result.stderr
+    log = host.log()
+    up = host.compose("up -d --remove-orphans")
+    again = host.compose("up -d --force-recreate caddy")
+    assert again in log
+    assert log.index(up) < log.index(again)
+
+
+def test_update_leaves_caddy_alone_when_the_caddyfile_is_the_same(host: Host) -> None:
+    host.install_previous()
+    host.path("Caddyfile").write_bytes((ROOT / "deploy" / "Caddyfile").read_bytes())
+    result = host.run("update", "--build", env={"FOOTFALL_REF": "main"})
+    assert result.returncode == 0, result.stderr
+    assert host.compose("up -d --remove-orphans") in host.log()
+    assert "--force-recreate" not in host.log()
+
+
+def test_update_recreates_nothing_before_setup_has_made_footfall_env(host: Host) -> None:
+    host.install_previous(env=False)
+    result = host.run("update", "--build", env={"FOOTFALL_REF": "main"})
+    assert result.returncode == 0, result.stderr
+    assert "--force-recreate" not in host.log()
+    assert "up -d" not in host.log()
+
+
+def test_version_refuses_without_root_and_touches_nothing(host: Host) -> None:
+    host.install_previous()
+    result = host.run("version", uid=1000)
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr == "footfall version: Run this as root, for example with sudo.\n"
+    assert host.lines("docker") == []
