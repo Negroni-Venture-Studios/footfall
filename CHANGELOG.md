@@ -6,6 +6,7 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 
 ### Added
 
+- `deploy/compose.yaml` runs Caddy, the web process, the orchestrator, the runner, and the egress proxy, each with a memory limit.
 - The first-run page at `/setup` accepts the setup code.
 - `footfall web` serves the web process under Uvicorn, with a health check at `/health`.
 - `footfall setup-code` prints a one-time setup code for the first-run page. Footfall keeps only its hash.

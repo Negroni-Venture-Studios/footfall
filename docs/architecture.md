@@ -1,16 +1,18 @@
 # How Footfall works
 
-Footfall runs on one Linux machine as three containers: the runner, the egress proxy, and the orchestrator. The orchestrator is a service that queues runs and keeps them in a database. For each run the runner starts a copy of the app for every persona, one more for the scripted checks, and one browsers container. [docs/design.md](design.md) says why Footfall is built this way and what later phases add. [AGENTS.md](../AGENTS.md) holds the rules for changing it.
+Footfall runs on one Linux machine as five services: Caddy, the web process, the orchestrator, the runner, and the egress proxy. The orchestrator is a service that queues runs and keeps them in a database. For each run the runner starts a copy of the app for every persona, one more for the scripted checks, and one browsers container. [docs/design.md](design.md) says why Footfall is built this way and what later phases add. [AGENTS.md](../AGENTS.md) holds the rules for changing it.
 
-## Three containers
+## Five services
 
-Docker Compose starts all three from [`deploy/dev/compose.yaml`](../deploy/dev/compose.yaml). They run the `footfall:dev` image. [images/README.md](../images/README.md) says how to build it.
+Docker Compose starts the development stack from [`deploy/dev/compose.yaml`](../deploy/dev/compose.yaml). It has three services, the runner, the egress proxy, and the orchestrator, from the `footfall:dev` image. [images/README.md](../images/README.md) says how to build it. A server runs all five from [`deploy/compose.yaml`](../deploy/compose.yaml), with the images of one released version.
 
+- **Caddy** is the only service with ports on the host: 80 and 443. It gets the certificate for your domain, serves HTTPS, and passes every request to the web process. It answers no other host name and has no admin endpoint. It runs as a user of its own.
+- **The web process** runs `footfall web`, which serves the pages. It reads the run database and the results, and it reaches the orchestrator over the orchestrator's Unix socket. It is on an internal network with Caddy and nothing else, so it cannot reach the internet. It holds Django's secret key.
+- **The orchestrator** runs `footfall orchestrator`, the service that keeps the queue and the run database. It reaches the Anthropic API over Docker's default bridge. The runner connects it to each run's network so that it can drive the browsers. It listens on no port.
 - **The runner** is the only part of Footfall that talks to Docker. It runs as root because it holds the Docker socket and gives each run's files to the containers' user. It has no network. The orchestrator asks it to start and stop things over a Unix socket.
-- **The egress proxy** is the only route from a run to the internet. It runs as a user of its own, outside the runner's group, so it cannot reach the runner's socket. It sits on Docker's default bridge. The runner also connects it to each run's network.
-- **The orchestrator** runs `footfall orchestrator`, the service that keeps the queue and the run database. It is the only container that holds the Anthropic API key. It reaches the API over Docker's default bridge. The runner connects it to each run's network so that it can drive the browsers. It listens on no port.
+- **The egress proxy** is the only route from a run to the internet. It runs as a user of its own, outside the runner's group, so it cannot reach the runner's socket. It sits on Docker's default bridge. The runner also connects it to each run's network. It refuses your server's own addresses.
 
-All three drop every Linux capability and have a read-only root. The runner adds back `CHOWN` to give each run's files to the containers' user. It adds `DAC_OVERRIDE` to read the workspaces and to measure folders a container has locked down. It adds `FOWNER` to set the modes of files it does not own.
+Each service has a memory limit: 1 GiB for the orchestrator, 512 MiB for the web process, and 256 MiB for each of the others. Its swap limit is the same, so the server's swap does not stretch it. All five drop every Linux capability and have a read-only root. The runner adds back `CHOWN` to give each run's files to the containers' user. It adds `DAC_OVERRIDE` to read the workspaces and to measure folders a container has locked down. It adds `FOWNER` to set the modes of files it does not own. Caddy adds back `NET_BIND_SERVICE`, because the capability is set on its binary, and binds ports 80 and 443 through a sysctl.
 
 ## The commands
 

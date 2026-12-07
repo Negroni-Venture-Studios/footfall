@@ -59,3 +59,14 @@ updates:
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
       - dependency-name: "node"
         update-types: ["version-update:semver-major"]
+
+  # The Caddy image in deploy/compose.yaml, pinned by digest.
+  - package-ecosystem: "docker-compose"
+    directory: "/deploy"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    commit-message:
+      prefix: "image"
+    labels: ["dependencies"]
+    open-pull-requests-limit: 5

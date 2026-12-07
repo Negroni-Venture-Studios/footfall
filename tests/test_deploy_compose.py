@@ -1,0 +1,190 @@
+"""The production compose file: what each service may hold and reach, since CI cannot run it.
+
+The file is read as text, a block for each service, so that no YAML library is needed.
+"""
+
+import re
+from pathlib import Path
+
+import pytest
+
+from tests.compose_text import listed, services
+
+ROOT = Path(__file__).resolve().parent.parent
+COMPOSE = (ROOT / "deploy" / "compose.yaml").read_text()
+CADDYFILE = (ROOT / "deploy" / "Caddyfile").read_text()
+BLOCKS = services(COMPOSE)
+SERVICES = ("caddy", "web", "orchestrator", "runner", "proxy")
+LIMITS = {
+    "caddy": "256m",
+    "web": "512m",
+    "orchestrator": "1g",
+    "runner": "256m",
+    "proxy": "256m",
+}
+REGISTRY = "ghcr.io/negroni-venture-studios"
+
+
+def test_five_services_in_order() -> None:
+    assert tuple(BLOCKS) == SERVICES
+
+
+def test_every_service_has_a_memory_limit() -> None:
+    for name, block in BLOCKS.items():  # a service added later fails here too
+        assert f"    mem_limit: {LIMITS.get(name, 'missing')}" in block, name
+        assert f"    memswap_limit: {LIMITS[name]}" in block, name
+
+
+@pytest.mark.parametrize("name", SERVICES)
+def test_every_service_is_hardened(name: str) -> None:
+    block = BLOCKS[name]
+    assert "    read_only: true" in block
+    assert "    tmpfs:\n      - /tmp" in block
+    assert "    cap_drop:\n      - ALL" in block
+    assert "    security_opt:\n      - no-new-privileges:true" in block
+    assert "    logging: *logging" in block
+    assert "    init: true" in block
+    assert "    restart: unless-stopped" in block
+    assert f"    container_name: footfall-{name}\n" in block + "\n"
+    assert "    privileged:" not in block
+    assert 'max-size: "10m"' in COMPOSE
+
+
+def test_only_caddy_publishes_ports() -> None:
+    assert listed(BLOCKS["caddy"], "ports") == ['"80:80"', '"443:443"', '"443:443/udp"']
+    assert all("ports:" not in BLOCKS[name] for name in SERVICES if name != "caddy")
+
+
+def test_caddy_binds_low_ports_by_sysctl_and_the_runner_alone_adds_others() -> None:
+    assert "net.ipv4.ip_unprivileged_port_start: 0" in BLOCKS["caddy"]
+    # The image's binary carries a file capability the kernel will not exec without it.
+    assert listed(BLOCKS["caddy"], "cap_add") == ["NET_BIND_SERVICE"]
+    assert listed(BLOCKS["runner"], "cap_add") == ["CHOWN", "DAC_OVERRIDE", "FOWNER"]
+    for name in ("web", "orchestrator", "proxy"):
+        assert listed(BLOCKS[name], "cap_add") == [], name
+
+
+def test_each_service_runs_as_its_own_user() -> None:
+    users = {
+        "caddy": "10005:10005",
+        "web": "10002:10002",
+        "orchestrator": "10001:10001",
+        "runner": "0:10001",
+        "proxy": "10004:10004",
+    }
+    for name, user in users.items():
+        assert f'    user: "{user}"' in BLOCKS[name], name
+    assert listed(BLOCKS["web"], "group_add") == ['"10003"']
+    assert listed(BLOCKS["orchestrator"], "group_add") == ['"10003"']
+    assert all("group_add" not in BLOCKS[name] for name in ("caddy", "runner", "proxy"))
+
+
+def sources(name: str) -> list[str]:
+    return [mount.split(":")[0] for mount in listed(BLOCKS[name], "volumes")]
+
+
+def test_only_the_orchestrator_and_the_runner_mount_the_runners_socket() -> None:
+    for name in SERVICES:
+        assert ("runner-socket" in sources(name)) == (name in {"orchestrator", "runner"}), name
+
+
+def test_only_the_orchestrator_and_the_web_process_mount_the_orchestrators_socket() -> None:
+    for name in SERVICES:
+        assert ("orchestrator-socket" in sources(name)) == (name in {"orchestrator", "web"}), name
+
+
+def test_only_the_runner_holds_the_docker_socket() -> None:
+    assert "/var/run/docker.sock:/var/run/docker.sock" in listed(BLOCKS["runner"], "volumes")
+    for name in SERVICES:
+        if name != "runner":
+            assert "docker.sock" not in BLOCKS[name], name
+    assert "docker.sock" not in COMPOSE.replace("/var/run/docker.sock:/var/run/docker.sock", "")
+
+
+def test_each_service_mounts_exactly_what_it_needs() -> None:
+    assert listed(BLOCKS["caddy"], "volumes") == [
+        "./Caddyfile:/etc/caddy/Caddyfile:ro",
+        "/var/lib/footfall-caddy/data:/data",
+        "/var/lib/footfall-caddy/config:/config",
+    ]
+    assert listed(BLOCKS["web"], "volumes") == [
+        "/var/lib/footfall/data:/var/lib/footfall/data",
+        "/var/lib/footfall/results:/var/lib/footfall/results:ro",
+        "orchestrator-socket:/run/footfall-orchestrator",
+    ]
+    assert listed(BLOCKS["orchestrator"], "volumes") == [
+        "/var/lib/footfall/data:/var/lib/footfall/data",
+        "/var/lib/footfall/results:/var/lib/footfall/results",
+        "/var/lib/footfall/workspaces:/var/lib/footfall/workspaces",
+        "runner-socket:/run/footfall",
+        "orchestrator-socket:/run/footfall-orchestrator",
+    ]
+    assert listed(BLOCKS["runner"], "volumes") == [
+        "/var/run/docker.sock:/var/run/docker.sock",
+        "/var/lib/footfall-runs:/var/lib/footfall-runs",
+        "/var/lib/footfall/workspaces:/var/lib/footfall/workspaces:ro",
+        "runner-socket:/run/footfall",
+        "proxy-control:/run/footfall-proxy",
+    ]
+    assert listed(BLOCKS["proxy"], "volumes") == ["proxy-control:/run/footfall-proxy"]
+    top = COMPOSE.split("\nvolumes:\n", 1)[1]
+    assert re.findall(r"^  ([a-z-]+):", top, re.MULTILINE) == [
+        "runner-socket",
+        "proxy-control",
+        "orchestrator-socket",
+    ]
+
+
+def test_each_service_gets_only_its_own_settings() -> None:
+    assert [n for n in SERVICES if "FOOTFALL_SECRET_KEY" in BLOCKS[n]] == ["web"]
+    assert [n for n in SERVICES if "FOOTFALL_SERVER_ADDRESSES" in BLOCKS[n]] == ["proxy"]
+    assert [n for n in SERVICES if "FOOTFALL_DOMAIN" in BLOCKS[n]] == ["caddy", "web", "proxy"]
+    for text in ("ANTHROPIC_API_KEY", "FOOTFALL_RUNTIME", "env_file"):
+        assert text not in COMPOSE
+    for setting in ("FOOTFALL_SECRET_KEY", "FOOTFALL_SERVER_ADDRESSES", "FOOTFALL_DOMAIN"):
+        assert f"${{{setting}:?}}" in COMPOSE
+    assert "/repo" not in COMPOSE
+
+
+def test_the_runner_names_the_versioned_images_and_the_databases_are_in_the_data_folder() -> None:
+    runner = BLOCKS["runner"]
+    for variable, image in {
+        "FOOTFALL_BROWSERS_IMAGE": "footfall-browsers",
+        "FOOTFALL_PYTHON_IMAGE": "footfall-python3.13",
+        "FOOTFALL_NODE_IMAGE": "footfall-node26",
+    }.items():
+        assert f"{variable}: {REGISTRY}/{image}:${{FOOTFALL_VERSION:?}}" in runner
+    for name in ("web", "orchestrator"):
+        assert "FOOTFALL_DATABASE=/var/lib/footfall/data/footfall.sqlite3" in BLOCKS[name]
+    assert '    command: ["web"]' in BLOCKS["web"]
+
+
+def test_every_image_is_a_release_or_pinned_by_digest() -> None:
+    images = re.findall(r"^    image: (\S+)$", COMPOSE, re.MULTILINE)
+    assert len(images) == 5
+    for name in ("web", "orchestrator", "runner", "proxy"):
+        assert f"    image: {REGISTRY}/footfall:${{FOOTFALL_VERSION:?}}\n" in BLOCKS[name] + "\n"
+    assert re.fullmatch(r"caddy:2\.\d+\.\d+-alpine@sha256:[0-9a-f]{64}", images[0])
+    assert "latest" not in COMPOSE
+
+
+def test_the_networks_keep_the_web_process_off_the_internet() -> None:
+    assert listed(BLOCKS["caddy"], "networks") == ["edge", "front"]
+    assert listed(BLOCKS["web"], "networks") == ["front"]
+    assert "    network_mode: none" in BLOCKS["runner"]
+    for name in ("orchestrator", "proxy"):
+        assert "    network_mode: bridge" in BLOCKS[name], name
+    networks = COMPOSE.split("\nnetworks:\n", 1)[1].split("\nvolumes:\n", 1)[0]
+    assert re.findall(r"^  edge: \{\}$", networks, re.MULTILINE)
+    assert "  front:\n    internal: true" in networks
+
+
+def test_caddy_has_no_admin_endpoint_and_proxies_to_the_web_process() -> None:
+    assert "admin off" in CADDYFILE
+    assert re.search(r"^\{\$FOOTFALL_DOMAIN\} \{\n\treverse_proxy web:8000\n\}$", CADDYFILE, re.M)
+    assert CADDYFILE.count("reverse_proxy") == 1
+
+
+def test_the_header_does_not_name_a_service_setting() -> None:
+    header = COMPOSE.split("\nname:", 1)[0].split("\nx-logging:", 1)[0]
+    assert "FOOTFALL_RUNTIME" not in header

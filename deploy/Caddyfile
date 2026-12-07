@@ -1,0 +1,11 @@
+# Footfall's front door. Caddy gets a certificate for the domain from Let's
+# Encrypt, serves HTTPS, and passes every request to the web process, which
+# sets the security headers. It answers no other host name. The admin
+# endpoint is off, so nothing can reconfigure it while it runs.
+{
+	admin off
+}
+
+{$FOOTFALL_DOMAIN} {
+	reverse_proxy web:8000
+}

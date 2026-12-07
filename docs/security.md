@@ -72,10 +72,12 @@ All the runs on the server share a second ceiling of $50 a day. The day starts a
 
 ## What each container holds
 
-The runner, the orchestrator, and the egress proxy run Footfall's own code on Docker's default runtime. The runner starts every container of a run under gVisor.
+Caddy, the web process, the runner, the orchestrator, and the egress proxy run on Docker's default runtime. The runner starts every container of a run under gVisor.
 
 | Container | Holds | Can reach |
 |---|---|---|
+| Caddy | Your domain's certificate and its key. It runs as a user of its own | The internet, on ports 80 and 443, and the web process |
+| Web process | Django's secret key, the run database, and the results, which it cannot change | Caddy, and the orchestrator's socket. It has no route to the internet |
 | Runner | Docker's socket, as root, and every run's files | Docker and the proxy's control socket. It has no network |
 | Orchestrator | Your API key, the repository it tests, the run database, which it shares with group 10003, the results, and each run's throwaway account | The internet and your server, directly; each run's network; the runner's socket |
 | Egress proxy | The allow lists. It runs as a user of its own, which cannot reach the runner's socket | Public addresses on ports 80 and 443. It listens only on runs' networks |
@@ -103,7 +105,7 @@ Anyone who can change a tested repository's manifest can add hosts its runs may 
 
 The runner measures a run's disk use by walking its folders. An app can hide what it writes from the walk. It can delete a file it still holds open and go on writing to it. Put `/var/lib/footfall-runs` on a file system of its own. A run that fills it then cannot fill your server's own disk. A hard limit for each run from the host is [issue #4](https://github.com/Negroni-Venture-Studios/footfall/issues/4).
 
-Footfall's own three containers have no memory limits. One that grows without limit can take all of your server's memory. Adding limits is [issue #13](https://github.com/Negroni-Venture-Studios/footfall/issues/13).
+On a server, each of Footfall's five services has a memory limit, and its swap limit is the same. The development stack's three containers have none. One that grows without limit there can take all of your machine's memory. Adding limits to it is [issue #13](https://github.com/Negroni-Venture-Studios/footfall/issues/13).
 
 Footfall removes the throwaway password wherever it appears whole in what it keeps or prints. It removes it from the reports, the step traces, the run database, the results, and the app's output in a failed run's reason. The isolation tests run a seed step that prints the password. They check that the commands' error output and the results show a marker in its place. The isolation workflow then checks the logs of the proxy, the runner, and the orchestrator the same way. A screenshot can still show the password when the app shows what was typed. Hiding it in screenshots is [issue #7](https://github.com/Negroni-Venture-Studios/footfall/issues/7).
 
