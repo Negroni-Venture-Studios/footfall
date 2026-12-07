@@ -16,7 +16,7 @@ Each service has a memory limit: 1 GiB for the orchestrator, 512 MiB for the web
 
 ## The commands
 
-You run Footfall's commands in the orchestrator's container with `docker compose exec orchestrator footfall`. They run as the orchestrator's own user. They reach the service over its Unix socket. Only that user can reach the socket because its mode is 0600. The orchestrator also asks the kernel which user is calling and refuses any user it does not know.
+You run Footfall's commands in the orchestrator's container with `docker compose exec orchestrator footfall`. They run as the orchestrator's own user. They reach the service over its Unix socket. Without a shared group the socket's mode is 0600, so only that user can reach it. On a server the socket is 0660 in the shared group 10003, so that the web process (user 10002) can connect too. The orchestrator asks the kernel which user is calling and refuses any user it does not know. It answers the web process's user only the operations in `WEB_OPERATIONS`: `status`, `results`, `cancel`, and `runs`.
 
 | Command | What it does |
 |---|---|
@@ -29,6 +29,27 @@ You run Footfall's commands in the orchestrator's container with `docker compose
 | `footfall test <folder>` | Queues a run, waits for it to end, prints its table, and copies its files into `--out` |
 
 `footfall run --wait` waits for the run to end and then prints its table. A line after the table says how many problems the scripted checks found. When they found any, the line includes the command that lists them. While it waits it prints each new state on standard error. `footfall run --quick` runs the scripted checks alone and needs no API key. `footfall run --quick --wait` prints that line alone. `footfall test` also waits for the run and prints the same table. It prints the run's place in the queue and the line on the scripted checks on standard error. It exits with 1 when a persona failed.
+
+### The command on the host
+
+On the server, `/usr/local/bin/footfall` is a shell script that wraps those commands. Root runs `setup` and `update`. Each takes a lock on `/opt/footfall/.lock`, so two cannot run together.
+
+| Command | What it does |
+|---|---|
+| `footfall setup` | Asks for the domain name and checks that its A record, and its AAAA record when the droplet has an IPv6 address, point at the droplet and nowhere else. It writes `footfall.env` with the domain, the server's addresses, and a secret key, which it keeps on later runs. It then prepares the folders below, starts the stack, and prints a setup code for the first-run page |
+| `FOOTFALL_REF=<branch> footfall update --build` | Clones the branch, builds the four images, and only when all four build replaces `compose.yaml`, `Caddyfile`, `version.env`, and the script itself. A failed build changes nothing. When `footfall.env` exists it restarts the stack. `version.env` names the images `build-` and the first 12 characters of the commit |
+| `footfall version` | Prints the branch, the commit, and the id of each of the four images |
+| anything else | Runs in the orchestrator's container, for example `footfall runs` |
+
+The stack keeps its files in these folders. The data folder is setgid, so that the files SQLite makes in it join the shared group.
+
+| Folder | Owner | Mode |
+|---|---|---|
+| `/var/lib/footfall` | `root:root` | 0755 |
+| `/var/lib/footfall/workspaces` | `10001:10001` | 0750 |
+| `/var/lib/footfall/data` | `10001:10003` | 2770 |
+| `/var/lib/footfall/results` | `10001:10003` | 2750 |
+| `/var/lib/footfall-caddy`, with `data` and `config` in it | `10005:10005` | 0700 |
 
 ## A run's stages
 
