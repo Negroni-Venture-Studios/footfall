@@ -163,6 +163,3 @@ class SetupCode(models.Model):
     created_at = models.DateTimeField()
     wrong_tries = models.PositiveSmallIntegerField(default=0)
     used_at = models.DateTimeField(null=True)
-
-    def __repr__(self) -> str:
-        return f"<SetupCode created_at={self.created_at!r} wrong_tries={self.wrong_tries}>"

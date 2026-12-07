@@ -82,3 +82,16 @@ def test_a_new_code_replaces_the_old_one() -> None:
 
 def test_with_no_code_issued_every_try_is_closed() -> None:
     assert check("ABCD-EFGH-JKMN", NOW) is Outcome.CLOSED
+
+
+def test_an_expired_code_is_closed_and_counts_no_wrong_try() -> None:
+    issue(NOW)
+    assert check("2222-2222-2222", NOW + LIFETIME) is Outcome.CLOSED
+    assert SetupCode.objects.get().wrong_tries == 0
+
+
+def test_a_used_code_is_closed_and_counts_no_wrong_try() -> None:
+    code = issue(NOW)
+    assert check(code, NOW) is Outcome.ACCEPTED
+    assert check("2222-2222-2222", NOW) is Outcome.CLOSED
+    assert SetupCode.objects.get().wrong_tries == 0

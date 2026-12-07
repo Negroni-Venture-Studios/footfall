@@ -46,8 +46,9 @@ def issue(now: datetime) -> str:
 
 
 def check(typed: str, now: datetime) -> Outcome:
-    """Compare what was typed with the code. The database opens a transaction as a writer, so
-    two tries at once cannot both read the same count of wrong tries."""
+    """Compare what was typed with the code. `now` must be timezone-aware. The database
+    opens a transaction as a writer, so two tries at once cannot both read the same count
+    of wrong tries."""
     cleaned = "".join(c for c in typed.upper() if not c.isspace() and c != "-")
     with transaction.atomic():
         row = SetupCode.objects.first()
