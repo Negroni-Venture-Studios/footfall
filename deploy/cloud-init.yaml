@@ -52,8 +52,8 @@ runcmd:
     set -e
     if [ ! -e /var/lib/footfall-runs.ext4 ]; then
       fallocate -l 32G /var/lib/footfall-runs.ext4
-      chmod 0600 /var/lib/footfall-runs.ext4
     fi
+    chmod 0600 /var/lib/footfall-runs.ext4
     if [ "$(blkid -o value -s TYPE /var/lib/footfall-runs.ext4 || true)" != "ext4" ]; then
       mkfs.ext4 -q -F /var/lib/footfall-runs.ext4
     fi

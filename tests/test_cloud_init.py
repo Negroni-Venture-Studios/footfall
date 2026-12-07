@@ -19,21 +19,38 @@ def test_it_makes_the_32_gib_disk_limit_for_runs() -> None:
     assert "noexec" not in TEXT
     assert "chown root:root /var/lib/footfall-runs\n" in TEXT
     assert "chmod 0700 /var/lib/footfall-runs\n" in TEXT
-    assert "chmod 0600 /var/lib/footfall-runs.ext4" in TEXT
 
 
 def test_the_disk_is_formatted_only_when_it_holds_no_ext4() -> None:
-    assert "blkid -o value -s TYPE /var/lib/footfall-runs.ext4" in TEXT
-    assert TEXT.index("blkid") < TEXT.index("mkfs.ext4")
+    guard = (
+        '    if [ "$(blkid -o value -s TYPE /var/lib/footfall-runs.ext4 || true)"'
+        ' != "ext4" ]; then\n'
+        "      mkfs.ext4 -q -F /var/lib/footfall-runs.ext4\n"
+        "    fi\n"
+    )
+    assert guard in TEXT
+    assert TEXT.count("mkfs.ext4") == 1
+
+
+def test_the_backing_file_is_made_private_on_every_run() -> None:
+    """A first run that died after fallocate must not leave the file with its default mode."""
+    create, after = TEXT.split("    if [ ! -e /var/lib/footfall-runs.ext4 ]; then\n", 1)[1].split(
+        "\n    fi\n", 1
+    )
+    assert "fallocate -l 32G /var/lib/footfall-runs.ext4" in create
+    assert "chmod 0600" not in create
+    assert "    chmod 0600 /var/lib/footfall-runs.ext4\n" in after
+    assert after.index("chmod 0600") < after.index("mkfs.ext4")
 
 
 def test_the_firewall_and_disk_come_before_the_installs() -> None:
     """One failed install stops the steps after it, so the safeguards run first."""
     firewall = TEXT.index("ufw --force enable")
+    ssh = TEXT.index("systemctl try-reload-or-restart ssh")
     disk = TEXT.index("mkfs.ext4")
     docker = TEXT.index("download.docker.com")
     gvisor = TEXT.index("runsc install")
-    assert firewall < disk < docker < gvisor
+    assert firewall < ssh < disk < docker < gvisor
 
 
 def test_it_adds_2_gib_of_swap() -> None:
