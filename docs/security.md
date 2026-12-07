@@ -58,7 +58,7 @@ The orchestrator deletes a run's copy of the tested folder when the run ends. Af
 
 ## The orchestrator's socket
 
-The commands reach the orchestrator over a Unix socket. The socket has mode 0600 in a folder of mode 0700. Both belong to the orchestrator's user. `docker compose exec orchestrator` runs the commands as that user. The orchestrator also asks the kernel which user is calling. It accepts requests from its own user and, for four operations, from the web process's user. Those four are status, results, cancel, and runs. It refuses any other user before it reads a word. Only the orchestrator's own user can start a run. The orchestrator refuses a request over 64 KiB or one with a field it does not expect before anything runs.
+The commands reach the orchestrator over a Unix socket. The socket has mode 0600 in a folder of mode 0700. Both belong to the orchestrator's user. `docker compose exec orchestrator` runs the commands as that user. The orchestrator also asks the kernel which user is calling. It answers its own user for every operation. It answers user 10002, the user the web process runs as, for four: status, results, cancel, and runs. It refuses any other user before it reads a word. Only the orchestrator's own user can start a run. The orchestrator refuses a request over 64 KiB or one with a field it does not expect before anything runs.
 
 ## Your API key and your spend
 

@@ -6,11 +6,6 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 
 ### Added
 
-- The egress proxy runs as a user of its own, 10004. That user cannot reach the runner's socket.
-- Remove a dev stack's `footfall-dev_proxy-control` volume once, with the stack down, so that the proxy's new user can make its socket.
-- The egress proxy refuses the addresses in `FOOTFALL_SERVER_ADDRESSES` and every address that `FOOTFALL_DOMAIN` resolves to.
-- The runner accepts requests only from the orchestrator.
-- The orchestrator refuses a full run when it has no Anthropic API key. `footfall run` and `footfall test` then exit 1 with the orchestrator's message.
 - `footfall test <folder>` queues a run of the AI testers against an app in a local folder and prints a table of their results.
 - Each tester writes a report with its screenshots and the steps it took. Footfall writes a summary of each run in `summary.json`.
 - `footfall orchestrator` starts the service that queues runs and keeps them in a SQLite database.
@@ -72,5 +67,10 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 - Footfall removes the run's password from the run database and the results. The orchestrator never writes it to its log.
 - The orchestrator's socket has mode 0600. Only the orchestrator's own user can start or read a run.
 - The orchestrator checks which user is calling its socket and refuses any user it does not know.
+- The egress proxy runs as a user of its own, 10004. That user cannot reach the runner's socket.
+- A dev stack started before this change needs `docker compose down -v` once, so that the proxy's socket volume takes its new owner.
+- The egress proxy refuses the addresses in `FOOTFALL_SERVER_ADDRESSES` and every address that `FOOTFALL_DOMAIN` resolves to.
+- The runner accepts requests only from the orchestrator.
+- The orchestrator refuses a full run when it has no Anthropic API key. `footfall run` and `footfall test` then exit 1 with the orchestrator's message.
 - Footfall puts each finding on one line of the merge's prompt and labels the prompt as observations.
 - `docs/security.md` says what Footfall protects against and what it cannot, for anyone who runs it.
