@@ -33,7 +33,14 @@ from footfall.orchestrator.client import (
 )
 from footfall.orchestrator.queue import RESTARTED
 from footfall.orchestrator.run import CANCELLED, FAILED_FIRST, DatabaseOpenError
-from footfall.orchestrator.server import MAX_REQUEST, day_spend, run_service
+from footfall.orchestrator.server import (
+    MAX_REQUEST,
+    OPERATIONS,
+    WEB_OPERATIONS,
+    day_spend,
+    default_callers,
+    run_service,
+)
 from footfall.orchestrator.settings import Limits, LimitsError
 from footfall.runs.models import Charge, Run, RunPersona
 from footfall.tester.report import OBSERVATIONS
@@ -610,6 +617,57 @@ def _twelve() -> list[str]:
         "long-labels",
         "unusual-text",
     ]
+
+
+# ---------------------------------------------------------------- who is calling
+
+
+async def test_a_user_it_does_not_know_is_refused_before_it_writes_anything(
+    workspaces: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING, logger=server.LOG.name)
+    callers = {os.getuid() + 1: OPERATIONS}
+    async with serving(workspaces, FakeExecute(), serve_queue=False, callers=callers) as live:
+        reader, writer = await asyncio.open_unix_connection(str(live.socket))
+        try:
+            async with asyncio.timeout(1):
+                line = await reader.readline()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+        assert json.loads(line) == {
+            "ok": False,
+            "error": f"this socket does not answer user {os.getuid()}",
+        }
+        assert live.orchestrator.running() == []
+    assert [r.getMessage() for r in caplog.records] == [
+        f"refused a connection from user {os.getuid()}"
+    ]
+
+
+async def test_a_caller_whose_user_cannot_be_read_is_refused(
+    workspaces: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(server, "peer_uid", lambda sock: None)
+    async with serving(workspaces, FakeExecute(), serve_queue=False) as live:
+        reply = await request(live.socket, "runs")
+    assert reply == {"ok": False, "error": "this socket does not answer an unknown user"}
+
+
+async def test_the_web_user_may_read_runs_but_not_start_one(workspaces: Path) -> None:
+    callers = {os.getuid(): WEB_OPERATIONS}
+    async with serving(workspaces, FakeExecute(), serve_queue=False, callers=callers) as live:
+        fields = start_fields(run_id(0))
+        start_reply = await request(live.socket, "start", **fields)
+        runs_reply = await request(live.socket, "runs")
+    assert start_reply == {"ok": False, "error": f"user {os.getuid()} may not ask for start"}
+    assert runs_reply["ok"] is True
+
+
+def test_the_default_callers_are_the_orchestrators_own_user_and_the_web_process() -> None:
+    assert default_callers() == {os.geteuid(): OPERATIONS, 10002: WEB_OPERATIONS}
+    assert {"start", "status", "results", "cancel", "runs"} == OPERATIONS
+    assert "start" not in WEB_OPERATIONS
 
 
 # ---------------------------------------------------------------- the socket

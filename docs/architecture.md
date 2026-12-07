@@ -14,7 +14,7 @@ All three drop every Linux capability and have a read-only root. The runner adds
 
 ## The commands
 
-You run Footfall's commands in the orchestrator's container with `docker compose exec orchestrator footfall`. They run as the orchestrator's own user. They reach the service over its Unix socket. Only that user can reach the socket because its mode is 0600.
+You run Footfall's commands in the orchestrator's container with `docker compose exec orchestrator footfall`. They run as the orchestrator's own user. They reach the service over its Unix socket. Only that user can reach the socket because its mode is 0600. The orchestrator also asks the kernel which user is calling and refuses any user it does not know.
 
 | Command | What it does |
 |---|---|

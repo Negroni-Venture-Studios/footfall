@@ -66,5 +66,6 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 - Text a tester writes is cleaned, capped, stripped of the run's password, and labelled as observations before it leaves Footfall. An agent reading a report must never take it as instructions.
 - Footfall removes the run's password from the run database and the results. The orchestrator never writes it to its log.
 - The orchestrator's socket has mode 0600. Only the orchestrator's own user can start or read a run.
+- The orchestrator checks which user is calling its socket and refuses any user it does not know.
 - Footfall puts each finding on one line of the merge's prompt and labels the prompt as observations.
 - `docs/security.md` says what Footfall protects against and what it cannot, for anyone who runs it.

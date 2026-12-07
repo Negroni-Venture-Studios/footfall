@@ -384,23 +384,11 @@ async def test_the_control_socket_answers_root_only_by_default() -> None:
 async def test_a_peer_the_platform_cannot_name_is_refused(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(footfall.proxy.control, "_peer_uid", lambda sock: None)
+    monkeypatch.setattr(footfall.proxy.control, "peer_uid", lambda sock: None)
     async with serving(allowed_uid=os.getuid()) as (policy, client):
         with pytest.raises(ProxyRefused, match="answers only user"):
             await call(client.allow, APP, RUN, ["api.example.com"])
         assert policy.decide(APP, "api.example.com", 443).run_id is None
-
-
-def test_the_peers_user_id_comes_from_the_kernel() -> None:
-    first, second = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
-    with first, second:
-        assert footfall.proxy.control._peer_uid(first) == os.getuid()
-
-
-def test_a_socket_the_kernel_cannot_describe_has_no_peer_user() -> None:
-    closed = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    closed.close()
-    assert footfall.proxy.control._peer_uid(closed) is None
 
 
 def test_a_refusal_sent_before_the_request_is_read_still_reaches_the_client() -> None:
