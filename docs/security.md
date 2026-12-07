@@ -12,7 +12,7 @@ The app's install step, its seed step, and every copy of it run in containers un
 
 The code runs as an unprivileged user with no Linux capabilities and cannot gain any. It cannot write to its own image. The runner limits each container's memory, CPU, and processes. It stops a run that uses more than 8 GiB of disk or lasts longer than 90 minutes.
 
-Only the runner holds Docker's socket. It starts containers only with the settings in [`footfall/runner/spec.py`](../footfall/runner/spec.py). A function there sizes the browsers container by the run's number of personas, from 1 to 32. Nothing else in a tested repository can change a container's settings.
+Only the runner holds Docker's socket. Its own socket answers only the orchestrator's user, so no other process on the server can ask it to start a container. It starts containers only with the settings in [`footfall/runner/spec.py`](../footfall/runner/spec.py). A function there sizes the browsers container by the run's number of personas, from 1 to 32. Nothing else in a tested repository can change a container's settings.
 
 By default `footfall run` and `footfall test` copy only the files git tracks. `--untracked` adds the untracked files git does not ignore. `--all-files` copies everything. A `.env` that git ignores then reaches the app. A secret committed to the repository always reaches it.
 

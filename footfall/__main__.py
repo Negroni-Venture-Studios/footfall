@@ -103,6 +103,7 @@ from footfall.commands import (
 from footfall.orchestrator.run import PROXY_PORT, RUNC_WARNING, DatabaseOpenError
 from footfall.orchestrator.server import run_service
 from footfall.orchestrator.settings import LimitsError
+from footfall.peers import ORCHESTRATOR_UID
 from footfall.proxy.control import ProxyControlClient, serve_control
 from footfall.proxy.policy import Policy
 from footfall.proxy.server import ProxyServer
@@ -260,7 +261,8 @@ async def run_runner(settings: Settings) -> None:
     """Remove what an earlier runner left, then serve the runner on its socket until stopped.
 
     The socket's mode is 0660 and its group is the runner's own, so a runner started as
-    "0:10001" can be reached by the orchestrator's user, 10001, and by nobody else.
+    "0:10001" can be reached by the orchestrator's user, 10001, and by nobody else. The runner
+    answers that user alone.
     """
     service = RunnerService(
         DockerEngine(),
@@ -279,9 +281,12 @@ async def run_runner(settings: Settings) -> None:
     await asyncio.to_thread(service.sweep)
     group = os.getegid()
     logging.getLogger(__name__).info(
-        "the runner is serving %s for group %d", settings.runner_socket, group
+        "the runner is serving %s for group %d and answers only user %d",
+        settings.runner_socket,
+        group,
+        ORCHESTRATOR_UID,
     )
-    await serve(service, settings.runner_socket, group=group)
+    await serve(service, settings.runner_socket, group=group, allowed_uid=ORCHESTRATOR_UID)
 
 
 async def run_orchestrator(settings: Settings) -> None:
