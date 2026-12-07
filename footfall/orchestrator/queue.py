@@ -11,11 +11,12 @@ deletes every workspace but those of the runs it queues again.
 """
 
 import asyncio
+import contextlib
 import logging
 import shutil
 import stat
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Final
@@ -57,6 +58,7 @@ class Queue:
         self._waiting: deque[tuple[str, int]] = deque()
         self._free = limits.personas_at_once
         self._changed = asyncio.Event()
+        self._holds = 0
 
     def submit(self, run_id: str, slots: int) -> int:
         """Add a run that needs `slots` and return its place, from 1. Raises `QueueFull` when
@@ -78,6 +80,23 @@ class Queue:
         self._waiting.append((run_id, slots))
         self._changed.set()
         return len(self._waiting)
+
+    @contextlib.asynccontextmanager
+    async def held(self) -> AsyncIterator[None]:
+        """Start no run while the hold lasts, however many slots are free. Runs submitted
+        meanwhile wait, and start when the last hold ends, however it ends. Entering the hold
+        awaits nothing, so a caller that checks the runs under way just before entering
+        it cannot be overtaken by a start."""
+        self._holds += 1
+        try:
+            yield
+        finally:
+            self._holds -= 1
+            self._changed.set()
+
+    def active(self) -> bool:
+        """Whether a run the queue has started has not yet ended."""
+        return self._free < self._limits.personas_at_once
 
     def place(self, run_id: str) -> int | None:
         """The run's place in the queue, from 1, or None when it is not waiting."""
@@ -104,7 +123,7 @@ class Queue:
         try:
             while True:
                 self._changed.clear()
-                while self._waiting and self._waiting[0][1] <= self._free:
+                while not self._holds and self._waiting and self._waiting[0][1] <= self._free:
                     run_id, slots = self._waiting.popleft()
                     self._free -= slots
                     task = asyncio.create_task(self._run(run_id, slots))

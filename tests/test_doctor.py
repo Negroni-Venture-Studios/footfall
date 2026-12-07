@@ -1,6 +1,7 @@
 """The sandbox's checks of `footfall doctor`, with a runner that records its calls, a loopback
 server for the probe, and a browser that returns the text a test chooses."""
 
+import ast
 import contextlib
 import json
 import socket
@@ -35,20 +36,37 @@ BROWSERS = "The browsers start and load a page"
 ENDPOINT_SECRET = "/secret"
 
 
+class FakeResponse:
+    def __init__(self, status: int, text: str) -> None:
+        self.status = status
+        self._text = text
+
+    async def text(self) -> str:
+        return self._text
+
+
 class FakePage:
-    def __init__(self, text: str, fail: Exception | None = None) -> None:
+    """A page that gives the response's body as `goto` returns it. It has no `inner_text`, since
+    Chromium's own view of a JSON response can add text of its own to the page's body."""
+
+    def __init__(
+        self,
+        text: str,
+        fail: Exception | None = None,
+        status: int = 200,
+        no_response: bool = False,
+    ) -> None:
         self.text = text
         self.fail = fail
+        self.status = status
+        self.no_response = no_response
         self.opened: list[str] = []
 
-    async def goto(self, url: str, **options: Any) -> None:
+    async def goto(self, url: str, **options: Any) -> "FakeResponse | None":
         self.opened.append(url)
         if self.fail is not None:
             raise self.fail
-
-    async def inner_text(self, selector: str) -> str:
-        assert selector == "body"
-        return self.text
+        return None if self.no_response else FakeResponse(self.status, self.text)
 
 
 class FakeContext:
@@ -75,9 +93,14 @@ class Connector:
     """A `connect` that gives a fake browser whose page holds `text`, and records its calls."""
 
     def __init__(
-        self, text: str, fail: Exception | None = None, page_fail: Exception | None = None
-    ):
-        self.page = FakePage(text, page_fail)
+        self,
+        text: str,
+        fail: Exception | None = None,
+        page_fail: Exception | None = None,
+        status: int = 200,
+        no_response: bool = False,
+    ) -> None:
+        self.page = FakePage(text, page_fail, status, no_response)
         self.browser = FakeBrowser(self.page)
         self.fail = fail
         self.calls: list[tuple[str, str]] = []
@@ -207,11 +230,6 @@ async def test_the_probe_is_in_the_workspace_with_the_modes_a_copy_gets(
     runner = RecordingRunner(probe(SOUND))
     await run_checks(runner, workspaces, Connector(sound_text()))
     assert runner.workspace_files == {"doctor_probe.py": 0o644}
-    assert (
-        (Path(doctor.__file__).parent.parent / "data" / "doctor_probe.py")
-        .read_text()
-        .startswith('"""The probe that `footfall doctor` runs')
-    )
 
 
 async def test_the_check_run_is_stopped_and_its_workspace_removed_after_a_good_run(
@@ -323,6 +341,27 @@ async def test_a_page_that_is_not_the_probes_fails_the_browser_check(
     assert checks[5].detail == "the page did not hold the probe's answers"
 
 
+async def test_chromiums_own_text_in_the_body_does_not_matter_only_the_response_does(
+    workspaces: Path, probe: Callable[[dict[str, str] | None], str]
+) -> None:
+    runner = RecordingRunner(probe(SOUND))
+    checks = await run_checks(runner, workspaces, Connector(sound_text()))
+    assert checks[5].passed
+
+
+@pytest.mark.parametrize(
+    "options",
+    [{"no_response": True}, {"status": 404}, {"status": 500}, {"status": 301}],
+)
+async def test_a_response_that_is_missing_or_not_200_fails_only_the_browser_check(
+    workspaces: Path, probe: Callable[[dict[str, str] | None], str], options: dict[str, Any]
+) -> None:
+    runner = RecordingRunner(probe(SOUND))
+    checks = await run_checks(runner, workspaces, Connector(sound_text(), **options))
+    assert [c.passed for c in checks] == [True] * 5 + [False]
+    assert len(runner.called("stop")) == 1
+
+
 async def test_a_page_with_other_answers_than_the_probe_gave_fails_the_browser_check(
     workspaces: Path, probe: Callable[[dict[str, str] | None], str]
 ) -> None:
@@ -347,7 +386,19 @@ def test_the_probe_file_is_standard_library_only_and_never_prints_the_environmen
     assert "print(" not in text
     assert 'environ.get("HTTPS_PROXY"' in text
     assert stat.S_IMODE(doctor.PROBE_SOURCE.stat().st_mode) & 0o004
-    assert sys.version_info >= (3, 12)
+
+
+def test_the_probe_imports_only_the_standard_library() -> None:
+    tree = ast.parse(doctor.PROBE_SOURCE.read_text())
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported |= {a.name.split(".")[0] for a in node.names}
+        elif isinstance(node, ast.ImportFrom):
+            assert node.level == 0 and node.module is not None
+            imported.add(node.module.split(".")[0])
+    assert imported
+    assert imported <= sys.stdlib_module_names, imported - sys.stdlib_module_names
 
 
 # ---------------------------------------------------------------- the probe itself
@@ -416,3 +467,23 @@ def test_the_probe_reaches_through_a_proxy_that_answers_200_and_not_otherwise(
         assert probe_module.through_proxy("169.254.169.254", 80) == "refused"
     monkeypatch.setenv("HTTPS_PROXY", f"http://127.0.0.1:{port}")  # now closed
     assert probe_module.through_proxy("example.com", 443) == "refused"
+
+
+@pytest.mark.parametrize("proxy", [None, "", "http://", "not a url"])
+def test_the_probe_refuses_both_proxy_checks_without_connecting_when_it_has_no_proxy(
+    probe_module: Any, monkeypatch: pytest.MonkeyPatch, proxy: str | None
+) -> None:
+    if proxy is None:
+        monkeypatch.delenv("HTTPS_PROXY", raising=False)
+    else:
+        monkeypatch.setenv("HTTPS_PROXY", proxy)
+    with listener(b"HTTP/1.1 200 OK\r\n\r\n") as port:
+        # What the empty host would reach: this machine, on the port the proxy would use.
+        monkeypatch.setattr(probe_module.socket, "create_connection", _no_connection)
+        assert probe_module.through_proxy("example.com", 443) == "refused"
+        assert probe_module.through_proxy("169.254.169.254", 80) == "refused"
+    assert port
+
+
+def _no_connection(*args: Any, **options: Any) -> None:
+    raise AssertionError("the probe connected with no proxy to connect to")

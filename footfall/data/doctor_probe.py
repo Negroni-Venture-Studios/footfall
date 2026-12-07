@@ -35,9 +35,15 @@ def direct(host: str, port: int) -> str:
 def through_proxy(host: str, port: int) -> str:
     """Whether the egress proxy, named by HTTPS_PROXY, answers a CONNECT to `host:port` with
     a 200 status line."""
-    parts = urllib.parse.urlsplit(os.environ.get("HTTPS_PROXY", ""))
     try:
-        with socket.create_connection((parts.hostname or "", parts.port or 3128), TIMEOUT) as s:
+        parts = urllib.parse.urlsplit(os.environ.get("HTTPS_PROXY", ""))
+        proxy_host, proxy_port = parts.hostname, parts.port or 3128
+    except ValueError:
+        return REFUSED
+    if not proxy_host:
+        return REFUSED  # an empty host would connect to this machine, not to a proxy
+    try:
+        with socket.create_connection((proxy_host, proxy_port), TIMEOUT) as s:
             s.settimeout(TIMEOUT)
             s.sendall(f"CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n".encode())
             line = s.makefile("rb").readline(512).split()

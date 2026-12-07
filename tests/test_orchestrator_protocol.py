@@ -1560,3 +1560,50 @@ async def test_a_doctor_that_fails_leaves_the_next_one_free_to_run(workspaces: P
         second = await request(live.socket, "doctor")
     assert first["ok"] is False
     assert second["ok"] is True
+
+
+async def test_a_run_submitted_during_the_doctor_waits_and_starts_after_it(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    gate = asyncio.Event()
+    entered = asyncio.Event()
+
+    async def slow() -> list[Check]:
+        entered.set()
+        await gate.wait()
+        return DOCTOR_CHECKS
+
+    execute = FakeExecute()
+    async with serving(workspaces, execute, doctor=slow) as live:
+        doctoring = asyncio.create_task(request(live.socket, "doctor"))
+        await entered.wait()
+        run = run_id(41)
+        workspace_for(workspaces, run, tmp_path)
+        await live.client.start(**start_fields(run))
+        await settle()
+        assert execute.started == []
+        assert live.orchestrator.queue.place(run) == 1
+        gate.set()
+        assert (await doctoring)["ok"] is True
+
+        async def started() -> bool:
+            return execute.started == [run]
+
+        await eventually(started)
+
+
+async def test_the_hold_ends_when_the_doctor_raises(workspaces: Path, tmp_path: Path) -> None:
+    async def broken() -> list[Check]:
+        raise RuntimeError("it broke")
+
+    execute = FakeExecute()
+    async with serving(workspaces, execute, doctor=broken) as live:
+        assert (await request(live.socket, "doctor"))["ok"] is False
+        run = run_id(42)
+        workspace_for(workspaces, run, tmp_path)
+        await live.client.start(**start_fields(run))
+
+        async def started() -> bool:
+            return execute.started == [run]
+
+        await eventually(started)

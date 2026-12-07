@@ -139,8 +139,14 @@ async def _open_page(
         stack.push_async_callback(_close, browser)
         context = await browser.new_context(service_workers="block")
         page = await context.new_page()
-        await page.goto(f"http://{address}/", timeout=PAGE_TIMEOUT_MS)
-        return await page.inner_text("body")
+        # The body comes from the response, not the page: Chromium's view of a JSON response
+        # adds text of its own to the page's body.
+        response = await page.goto(f"http://{address}/", timeout=PAGE_TIMEOUT_MS)
+        if response is None:
+            raise OSError("the browser got no response from the probe")
+        if response.status != 200:
+            raise OSError(f"the probe answered the browser with {response.status}")
+        return await response.text()
 
 
 def _write_probe(workspace: Path) -> None:

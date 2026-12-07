@@ -286,14 +286,17 @@ class Orchestrator:
     async def doctor(self) -> list[dict[str, Any]]:
         """Run the sandbox's checks and return each as a name, whether it passed, and a detail.
         Refused while a run is running, which the check run would compete with for the
-        machine, and while another doctor is."""
-        if self.running():
+        machine, and while another doctor is. Runs queued meanwhile wait for it to end."""
+        if self.running() or self.queue.active():
             raise Refused("a run is under way. Run footfall doctor when it ends.")
         if self._doctoring:
             raise Refused("footfall doctor is already running. Wait for it to end.")
+        # Nothing awaits between the check above and the hold, so no run slips in. A run
+        # queued meanwhile waits, and starts when the doctor ends.
         self._doctoring = True
         try:
-            checks = await self._doctor()
+            async with self.queue.held():
+                checks = await self._doctor()
         finally:
             self._doctoring = False
         return [{"name": c.name, "passed": c.passed, "detail": c.detail} for c in checks]

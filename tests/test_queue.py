@@ -124,6 +124,60 @@ async def test_a_run_submitted_to_an_idle_queue_starts() -> None:
     await _stop(serving)
 
 
+async def test_a_run_submitted_while_the_queue_is_held_starts_only_when_the_hold_ends() -> None:
+    gates = Gates()
+    queue = Queue(LIMITS, gates.start)
+    serving = await _serving(queue)
+    async with queue.held():
+        queue.submit(_id(0), 1)
+        await _settle()
+        assert gates.started == []
+        assert queue.place(_id(0)) == 1
+    await _settle()
+    assert gates.started == [_id(0)]
+    await _stop(serving)
+
+
+async def test_a_hold_is_released_when_its_body_raises_or_is_cancelled() -> None:
+    gates = Gates()
+    queue = Queue(LIMITS, gates.start)
+    serving = await _serving(queue)
+    with pytest.raises(RuntimeError):
+        async with queue.held():
+            raise RuntimeError("the body failed")
+    queue.submit(_id(0), 1)
+    await _settle()
+    assert gates.started == [_id(0)]
+
+    async def hold() -> None:
+        async with queue.held():
+            await asyncio.Event().wait()
+
+    task = asyncio.create_task(hold())
+    await _settle()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    queue.submit(_id(1), 1)
+    await _settle()
+    assert gates.started == [_id(0), _id(1)]
+    await _stop(serving)
+
+
+async def test_two_holds_keep_the_queue_held_until_both_end() -> None:
+    gates = Gates()
+    queue = Queue(LIMITS, gates.start)
+    serving = await _serving(queue)
+    async with queue.held():
+        async with queue.held():
+            queue.submit(_id(0), 1)
+        await _settle()
+        assert gates.started == []
+    await _settle()
+    assert gates.started == [_id(0)]
+    await _stop(serving)
+
+
 def test_the_queue_refuses_a_run_past_its_limit() -> None:
     queue = Queue(Limits(12, 12, 2, 50.0, 14), Gates().start)
     queue.submit(_id(0), 1)
