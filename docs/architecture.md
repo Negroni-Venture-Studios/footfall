@@ -26,19 +26,29 @@ You run Footfall's commands in the orchestrator's container with `docker compose
 | `footfall cancel <run>` | Takes a waiting run out of the queue, or stops a run under way |
 | `footfall runs` | Lists the newest fifty runs |
 | `footfall setup-code` | Prints a one-time setup code for the first-run page and keeps only its hash. The code has 12 characters, works once within 24 hours, and stops working after 10 wrong tries. A new code replaces the old one |
+| `footfall doctor` | Checks the sandbox with a test run of a small probe app, and prints a line for each of six checks, `ok` or `FAIL` with the reason. It exits with 1 when one fails. The orchestrator refuses it while a run is under way, and while another doctor is running |
 | `footfall test <folder>` | Queues a run, waits for it to end, prints its table, and copies its files into `--out` |
 
 `footfall run --wait` waits for the run to end and then prints its table. A line after the table says how many problems the scripted checks found. When they found any, the line includes the command that lists them. While it waits it prints each new state on standard error. `footfall run --quick` runs the scripted checks alone and needs no API key. `footfall run --quick --wait` prints that line alone. `footfall test` also waits for the run and prints the same table. It prints the run's place in the queue and the line on the scripted checks on standard error. It exits with 1 when a persona failed.
 
+### The doctor's check run
+
+`footfall doctor` starts a check run the way any run starts, with a probe in place of the app under test. The orchestrator writes `doctor_probe.py` into a new workspace named for a new run id, and asks the runner to prepare it with Python 3.13, no install step, no seed, and `example.com` as its one egress host. It starts the probe as the only app copy, and waits up to 60 seconds for it, since the probe spends up to 20 seconds on its four connections before it listens. Those are a direct connection to `1.1.1.1`, a direct connection to `169.254.169.254`, a `CONNECT` to `example.com` through the proxy, and a `CONNECT` to `169.254.169.254` through the proxy. The probe serves what became of each as JSON.
+
+The orchestrator reads that JSON over HTTP itself, so the four network checks never depend on the browsers. It then starts the browsers with one persona's worth of memory, connects, and opens the same page in a plain browser context. The browsers check passes when the page's text is the same JSON. The page opens in a plain context, not the guarded one a persona gets, because the guard and the context's settings are built from a persona and a manifest, and the check run has neither. The run ends as every run ends: the runner stops its containers, and the orchestrator removes the workspace, whatever failed. It has no row in the run database.
+
+A step that fails fails its own check and every sandbox check after it, with the step's error as the detail. The six sandbox checks are that gVisor runs the test containers, that a test container cannot reach the internet or the metadata address, that the egress proxy lets a run reach its listed hosts and refuses the metadata address, and that the browsers start and load a page.
+
 ### The command on the host
 
-On the server, `/usr/local/bin/footfall` is a shell script that wraps those commands. Root runs `setup` and `update`. Each takes a lock on `/opt/footfall/.lock`, so two cannot run together.
+On the server, `/usr/local/bin/footfall` is a shell script that wraps those commands. Root runs `setup`, `update`, and `doctor`. `setup` and `update` each take a lock on `/opt/footfall/.lock`, so two cannot run together.
 
 | Command | What it does |
 |---|---|
 | `footfall setup` | Asks for the domain name and checks that its A record, and its AAAA record when the droplet has an IPv6 address, point at the droplet and nowhere else. It writes `footfall.env` with the domain, the server's addresses, and a secret key, which it keeps on later runs. It then prepares the folders below, starts the stack, and prints a setup code for the first-run page |
 | `FOOTFALL_REF=<branch> footfall update --build` | Clones the branch, builds the four images, and only when all four build replaces `compose.yaml`, `Caddyfile`, `version.env`, and the script itself. A failed build changes nothing. When `footfall.env` exists it restarts the stack. `version.env` names the images `build-` and the first 12 characters of the commit |
 | `footfall version` | Prints the branch, the commit, and the id of each of the four images |
+| `footfall doctor` | Root runs it. It checks that `/var/lib/footfall-runs` is an ext4 mount, that `/` has at least 5 GiB free, that each of the five containers has a memory limit, and that `https://<domain>/health` answers `ok` with a valid certificate. It prints a line for each, then runs `footfall doctor` in the orchestrator for the sandbox's six, and exits with 1 when any fails |
 | anything else | Runs in the orchestrator's container, for example `footfall runs` |
 
 The stack keeps its files in these folders. The data folder is setgid, so that the files SQLite makes in it join the shared group.

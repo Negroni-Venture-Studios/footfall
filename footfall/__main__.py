@@ -8,6 +8,7 @@
     footfall cancel <run>
     footfall runs
     footfall setup-code
+    footfall doctor
     footfall test <folder> [--personas ids] [--brief name] [--focus text] [--model spec]
                            [--out dir] [--cost-ceiling dollars] [--untracked | --all-files]
     footfall orchestrator
@@ -23,9 +24,11 @@ prints its table. It copies only the files git tracks, unless `--untracked` adds
 untracked files git does not ignore or `--all-files` copies every file. `--quick` runs the
 scripted checks alone. `footfall status`, `footfall results`, `footfall cancel` and
 `footfall runs` ask the orchestrator about a run, or the newest fifty. `footfall setup-code`
-prints a new one-time setup code for the first-run page, and keeps only its hash. `footfall test` is
-`footfall run --wait` with phase 1's table, and the results written to `--out`; its standard
-output is phase 1's, with the run's place in the queue on standard error.
+prints a new one-time setup code for the first-run page, and keeps only its hash.
+`footfall doctor` runs the sandbox's checks, through a check run that starts like any other, and
+prints a line for each; it exits 1 when one fails, and is refused while a run is under way.
+`footfall test` is `footfall run --wait` with phase 1's table, and the results written to
+`--out`; its standard output is phase 1's, with the run's place in the queue on standard error.
 `footfall runner` serves the runner, the one process that holds the Docker socket, on its
 Unix socket. `footfall proxy` serves the egress proxy and its control socket. `footfall web`
 serves the web process under Uvicorn on port 8000, for Caddy; it will not start without
@@ -586,6 +589,7 @@ def _parser() -> argparse.ArgumentParser:
     cancel.add_argument("run", type=_run_id, help="the run's id")
     commands.add_parser("runs", help="list the newest fifty runs")
     commands.add_parser("setup-code", help="print a one-time setup code for the first-run page")
+    commands.add_parser("doctor", help="check the sandbox, with a test run of a small probe app")
     test = commands.add_parser(
         "test",
         help="test a local folder with AI personas",

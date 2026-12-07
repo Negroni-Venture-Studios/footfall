@@ -36,6 +36,7 @@ Usage: footfall <command>
   setup                    Set the domain and start Footfall (root)
   update --build           Build FOOTFALL_REF from GitHub and install it (root)
   version                  Show what is installed
+  doctor                   Check the disk and memory limits, the certificate, and the sandbox (root)
   <anything else>          Runs in the orchestrator, for example: footfall runs
 USAGE
     exit 2
@@ -362,6 +363,99 @@ cmd_version() {
     done
 }
 
+# Prints one check as the orchestrator prints its own, and notes a failure.
+# Arguments: ok or fail, the check's name, and what went wrong.
+report() {
+    if [ "$1" = ok ]; then
+        printf 'ok    %s\n' "$2"
+    else
+        printf 'FAIL  %s: %s\n' "$2" "$3"
+        doctor_failed=1
+    fi
+}
+
+# The host's four checks, which only the host can make.
+check_runs_disk() {
+    name='The disk limit for runs is mounted'
+    mounted=$(findmnt --noheadings --output FSTYPE,SIZE,AVAIL \
+        --mountpoint /var/lib/footfall-runs 2>/dev/null) || mounted=
+    fstype=
+    size=
+    avail=
+    read -r fstype size avail <<EOF || true
+$mounted
+EOF
+    if [ -z "$mounted" ]; then
+        report fail "$name" "nothing is mounted at /var/lib/footfall-runs"
+    elif [ "$fstype" != ext4 ]; then
+        report fail "$name" "/var/lib/footfall-runs is $fstype, not ext4 ($size, $avail left)"
+    else
+        report ok "$name" "ext4, $size, $avail left"
+    fi
+}
+
+check_root_disk() {
+    name="The server's disk has room"
+    kib=$(df -P -k / 2>/dev/null | awk 'NR == 2 { print $4 }')
+    case $kib in
+        '' | *[!0-9]*) report fail "$name" "could not read the free space on /" ;;
+        *)
+            if [ "$kib" -ge 5242880 ]; then
+                report ok "$name" "$((kib / 1048576)) GiB free"
+            else
+                report fail "$name" "/ has $((kib / 1048576)) GiB free, and needs at least 5"
+            fi
+            ;;
+    esac
+}
+
+check_memory_limits() {
+    name='Every service has a memory limit'
+    unlimited=
+    for container in footfall-caddy footfall-web footfall-orchestrator footfall-runner footfall-proxy; do
+        limit=$(docker inspect --format '{{.HostConfig.Memory}}' "$container" 2>/dev/null) || limit=
+        case $limit in
+            '' | *[!0-9]* | 0) unlimited="$unlimited $container" ;;
+        esac
+    done
+    if [ -z "$unlimited" ]; then
+        report ok "$name" "all five have one"
+    else
+        report fail "$name" "no memory limit on:$unlimited"
+    fi
+}
+
+check_certificate() {
+    name='Footfall answers with a valid certificate'
+    answer=$(curl --fail --silent --show-error --max-time 10 "https://$1/health" 2>&1) ||
+        answer="no answer from https://$1/health"
+    if [ "$answer" = ok ]; then
+        report ok "$name" "https://$1/health answered ok"
+    else
+        report fail "$name" "$(printf '%.200s' "$answer" | tr '\n' ' ')"
+    fi
+}
+
+cmd_doctor() {
+    COMMAND=doctor
+    require_root
+    env_file=$FOOTFALL_HOME/footfall.env
+    [ -f "$env_file" ] || die 1 "Footfall is not set up. Run sudo footfall setup first."
+    domain=$(read_var "$env_file" FOOTFALL_DOMAIN)
+    [ -n "$domain" ] || die 1 "footfall.env names no domain. Run sudo footfall setup first."
+
+    doctor_failed=0
+    check_runs_disk
+    check_root_disk
+    check_memory_limits
+    check_certificate "$domain"
+    # The sandbox's checks run in the orchestrator, which starts a check run.
+    if ! compose exec -T orchestrator footfall doctor; then
+        doctor_failed=1
+    fi
+    [ "$doctor_failed" -eq 0 ] || exit 1
+}
+
 cmd_other() {
     COMMAND=$1
     if [ -t 0 ]; then
@@ -385,6 +479,10 @@ main() {
         version)
             shift
             cmd_version "$@"
+            ;;
+        doctor)
+            shift
+            cmd_doctor "$@"
             ;;
         *) cmd_other "$@" ;;
     esac

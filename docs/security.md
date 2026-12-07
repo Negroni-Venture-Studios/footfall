@@ -56,9 +56,17 @@ Footfall deletes a run and its files 14 days after the run ends. You can change 
 
 The orchestrator deletes a run's copy of the tested folder when the run ends. After a restart it deletes the copies left by the runs that were under way.
 
+## What footfall doctor proves
+
+`footfall doctor` tests the sandbox as a run meets it, not as it is configured. It starts a probe in a test container, with the settings every app container gets, and the probe tries four connections from inside. A sound sandbox refuses a direct connection to `1.1.1.1` and one to the metadata address `169.254.169.254`, since a run's network has no route out. It passes a `CONNECT` to `example.com` through the egress proxy, because the check run lists that host, and it refuses a `CONNECT` to the metadata address. The doctor also reports whether the runner started the container under gVisor, and whether the browsers loaded the probe's page.
+
+A pass shows the sandbox kept those four connections apart at the moment of the check. It does not show that gVisor has no flaw, or that the proxy refuses every address it should. The isolation tests cover far more. The doctor is there to catch a server set up wrongly: a runtime that fell back to `runc`, a missing network rule, a proxy that is down, or browsers that cannot start. It never needs a secret: the probe gets none, and it reaches the internet only through the proxy and only to `example.com`.
+
+On the host, the doctor also checks that the disk for runs is a mount of its own, that your server's disk has room, that each service has a memory limit, and that the certificate is valid.
+
 ## The orchestrator's socket
 
-The commands reach the orchestrator over a Unix socket. The socket has mode 0660 in a folder of mode 0750. Both belong to the orchestrator's user and to group 10003, `footfall-shared`. Only the orchestrator's user and the web process's user, 10002, are in that group. `docker compose exec orchestrator` runs the commands as the orchestrator's user. The orchestrator also asks the kernel which user is calling. It answers its own user for every operation. It answers user 10002, the user the web process runs as, for four: status, results, cancel, and runs. It refuses any other user before it reads a word. Only the orchestrator's own user can start a run. The orchestrator refuses a request over 64 KiB or one with a field it does not expect before anything runs. The run database is shared with the same group, in mode 0660. The folder that holds it must be setgid in group 10003, so that the `-wal` and `-shm` files SQLite makes join the group too. The deployment's data folder is.
+The commands reach the orchestrator over a Unix socket. The socket has mode 0660 in a folder of mode 0750. Both belong to the orchestrator's user and to group 10003, `footfall-shared`. Only the orchestrator's user and the web process's user, 10002, are in that group. `docker compose exec orchestrator` runs the commands as the orchestrator's user. The orchestrator also asks the kernel which user is calling. It answers its own user for every operation. It answers user 10002, the user the web process runs as, for four: status, results, cancel, and runs. Only the orchestrator's own user can start a run, issue a setup code, or run the doctor. It refuses any other user before it reads a word. Only the orchestrator's own user can start a run. The orchestrator refuses a request over 64 KiB or one with a field it does not expect before anything runs. The run database is shared with the same group, in mode 0660. The folder that holds it must be setgid in group 10003, so that the `-wal` and `-shm` files SQLite makes join the group too. The deployment's data folder is.
 
 ## Your API key and your spend
 

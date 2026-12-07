@@ -32,6 +32,7 @@ from footfall.hosts import parse_addresses
 from footfall.manifest import ManifestError
 from footfall.orchestrator import client as orchestrator_client
 from footfall.orchestrator.client import OrchestratorClient, OrchestratorRefused, RunStatus
+from footfall.orchestrator.doctor import Check
 from footfall.orchestrator.run import DatabaseOpenError
 from footfall.orchestrator.server import NO_KEY
 from footfall.orchestrator.settings import Limits, LimitsError
@@ -1613,6 +1614,50 @@ def test_setup_code_fails_when_the_orchestrator_is_not_running(
     captured = capsys.readouterr()
     assert captured.out == ""
     assert captured.err.startswith("footfall setup-code: ")
+
+
+def _with_doctor(monkeypatch: pytest.MonkeyPatch, checks: list[Check]) -> None:
+    async def doctor(self: OrchestratorClient) -> list[Check]:
+        return checks
+
+    monkeypatch.setattr(OrchestratorClient, "doctor", doctor)
+
+
+def test_doctor_prints_a_line_for_each_check_and_exits_0_when_all_passed(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _with_doctor(monkeypatch, [Check("Alpha", True, "fine"), Check("Beta", True, "fine")])
+    assert main(["doctor"]) == 0
+    assert capsys.readouterr().out == "ok    Alpha\nok    Beta\n"
+
+
+def test_doctor_prints_the_detail_of_a_failure_and_exits_1(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _with_doctor(monkeypatch, [Check("Alpha", True, "fine"), Check("Beta", False, "it broke")])
+    assert main(["doctor"]) == 1
+    assert capsys.readouterr().out == "ok    Alpha\nFAIL  Beta: it broke\n"
+
+
+def test_doctor_cleans_what_it_prints(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _with_doctor(monkeypatch, [Check("Beta", False, "line one\n##[error]two\x1b[31m")])
+    assert main(["doctor"]) == 1
+    out = capsys.readouterr().out
+    assert out.count("\n") == 1
+    assert "\x1b" not in out
+    assert "##[" not in out
+
+
+def test_doctor_fails_when_the_orchestrator_is_not_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("FOOTFALL_ORCHESTRATOR_SOCKET", str(tmp_path / "none.sock"))
+    assert main(["doctor"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith("footfall doctor: ")
 
 
 def test_status_prints_the_apps_last_output_inert() -> None:

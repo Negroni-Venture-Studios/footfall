@@ -16,6 +16,8 @@ and lets each ask only for its own ops.
     {"op": "results", "run_id": "r_..."}
     {"op": "cancel", "run_id": "r_..."}
     {"op": "runs"}
+    {"op": "setup_code"}
+    {"op": "doctor"}
 
     {"ok": true, "result": ...}
     {"ok": false, "error": "..."}
@@ -51,6 +53,7 @@ from django.utils import timezone
 # Importing footfall.db configures Django, which the models need before they are imported.
 from footfall import db
 from footfall.manifest import ManifestError, load_brief, load_manifest
+from footfall.orchestrator.doctor import Check, sandbox_checks
 from footfall.orchestrator.queue import Queue, QueueFull, recover, remove_workspace, sweep
 from footfall.orchestrator.records import end_persona_rows, results_of, when
 from footfall.orchestrator.run import (
@@ -154,6 +157,7 @@ _OPS: Final[Mapping[str, Mapping[str, tuple[Callable[[object], bool], str]]]] = 
     "cancel": {"run_id": _RUN},
     "runs": {},
     "setup_code": {},
+    "doctor": {},
 }
 
 OPERATIONS: Final = frozenset(_OPS)
@@ -220,6 +224,10 @@ class _Checked:
     devices: dict[str, str]
 
 
+async def _no_doctor() -> list[Check]:
+    raise Refused("this orchestrator has no sandbox checks to run")
+
+
 def _key_in_environment() -> bool:
     """Whether this process's environment holds an Anthropic API key."""
     return bool(os.environ.get("ANTHROPIC_API_KEY"))
@@ -240,8 +248,11 @@ class Orchestrator:
         workspaces: Path,
         execute: Execute,
         has_key: Callable[[], bool] = _key_in_environment,
+        doctor: Callable[[], Awaitable[list[Check]]] = _no_doctor,
     ) -> None:
         self._limits = limits
+        self._doctor = doctor
+        self._doctoring = False
         self._has_key = has_key
         self._workspaces = workspaces
         self._execute = execute
@@ -267,8 +278,25 @@ class Orchestrator:
                 return await self.cancel(fields["run_id"])
             case "setup_code":
                 return {"code": await sync_to_async(issue)(datetime.now(UTC))}
+            case "doctor":
+                return await self.doctor()
             case _:
                 return await sync_to_async(_newest)()
+
+    async def doctor(self) -> list[dict[str, Any]]:
+        """Run the sandbox's checks and return each as a name, whether it passed, and a detail.
+        Refused while a run is running, which the check run would compete with for the
+        machine, and while another doctor is."""
+        if self.running():
+            raise Refused("a run is under way. Run footfall doctor when it ends.")
+        if self._doctoring:
+            raise Refused("footfall doctor is already running. Wait for it to end.")
+        self._doctoring = True
+        try:
+            checks = await self._doctor()
+        finally:
+            self._doctoring = False
+        return [{"name": c.name, "passed": c.passed, "detail": c.detail} for c in checks]
 
     async def start(self, fields: Mapping[str, Any]) -> dict[str, Any]:
         """Make the run's row, and a row for each persona of a full run, and queue it. Every
@@ -760,6 +788,7 @@ async def run_service(
         workspaces=workspaces,
         execute=go,
         has_key=lambda: bool(environ.get("ANTHROPIC_API_KEY")),
+        doctor=functools.partial(sandbox_checks, runner, workspaces),
     )
     await recover(orchestrator.queue, runner, workspaces)
     await _sweep_once(limits, results)

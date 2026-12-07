@@ -42,6 +42,16 @@ PRELUDE = '#!/bin/sh\nprintf \'%s %s\\n\' "${0##*/}" "$*" >> "$FAKE_LOG"\n'
 FAKES = {
     "id": '[ "$1" = "-u" ] && echo "${FAKE_UID:-0}"\n',
     "chown": "exit 0\n",
+    # The mount of the runs' disk, as `findmnt --noheadings --output FSTYPE,SIZE,AVAIL` prints it.
+    "findmnt": """\
+[ -z "${FAKE_NO_MOUNT:-}" ] || exit 1
+printf '%s %s %s\\n' "${FAKE_FSTYPE:-ext4}" 8G 7.6G
+""",
+    # `df -P -k /`: a header and a line, with the free kibibytes in the fourth column.
+    "df": """\
+printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\\n'
+printf '/dev/vda1 62914560 1000 %s 3%% /\\n' "${FAKE_FREE_KIB:-41943040}"
+""",
     "install": "exit 0\n",
     "sleep": "exit 0\n",
     "flock": '[ -z "${FAKE_LOCK_HELD:-}" ]\n',
@@ -49,6 +59,11 @@ FAKES = {
     "curl": """\
 for url; do :; done
 case $url in
+  */health)
+    [ -z "${FAKE_CERTIFICATE_BAD:-}" ] || { echo 'curl: (60) certificate problem' >&2; exit 60; }
+    printf 'ok'
+    exit 0
+    ;;
   */ipv4/address) body=${FAKE_V4:-}; code=${FAKE_V4_STATUS:-} ;;
   */ipv6/address) body=${FAKE_V6:-}; code=${FAKE_V6_STATUS:-} ;;
   *) body=; code=404 ;;
@@ -124,8 +139,17 @@ case $1 in
       *) exit 1 ;;
     esac
     ;;
+  inspect)
+    for name; do :; done
+    if [ "$name" = "${FAKE_NO_MEMORY_LIMIT:-}" ]; then echo 0; exit 0; fi
+    echo 536870912
+    ;;
   compose)
     case "$*" in
+      *"exec -T orchestrator footfall doctor")
+        echo 'ok    gVisor runs the test containers'
+        [ -z "${FAKE_SANDBOX_FAILS:-}" ] || { echo 'FAIL  The browsers start: no'; exit 1; }
+        ;;
       *"exec -T orchestrator footfall runs") [ -z "${FAKE_ORCHESTRATOR_DOWN:-}" ] ;;
       *"exec -T orchestrator footfall setup-code") echo "$FAKE_CODE" ;;
     esac
@@ -818,6 +842,106 @@ def test_the_exit_status_of_the_orchestrator_command_comes_back(host: Host) -> N
     host.install_previous()
     result = host.run("runs", orchestrator_down=True)
     assert result.returncode == 1
+
+
+HOST_LINES = [
+    "ok    The disk limit for runs is mounted",
+    "ok    The server's disk has room",
+    "ok    Every service has a memory limit",
+    "ok    Footfall answers with a valid certificate",
+]
+SANDBOX_LINE = "ok    gVisor runs the test containers"
+
+
+def test_doctor_prints_the_hosts_four_lines_then_the_orchestrators(host: Host) -> None:
+    host.install_previous()
+    result = host.run("doctor")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [*HOST_LINES, SANDBOX_LINE]
+    assert host.lines("docker")[-1] == host.compose("exec -T orchestrator footfall doctor")
+
+
+def test_doctor_asks_for_each_of_the_five_containers_and_the_health_page(host: Host) -> None:
+    host.install_previous()
+    host.run("doctor")
+    inspected = [line.split()[-1] for line in host.lines("docker") if " inspect " in line]
+    assert inspected == [
+        "footfall-caddy",
+        "footfall-web",
+        "footfall-orchestrator",
+        "footfall-runner",
+        "footfall-proxy",
+    ]
+    assert f"--max-time 10 https://{DOMAIN}/health" in host.log()
+    assert (
+        "findmnt --noheadings --output FSTYPE,SIZE,AVAIL --mountpoint /var/lib/footfall-runs"
+        in (host.log())
+    )
+
+
+def test_doctor_exits_1_when_the_proxy_has_no_memory_limit_and_still_runs_the_rest(
+    host: Host,
+) -> None:
+    host.install_previous()
+    result = host.run("doctor", env={"FAKE_NO_MEMORY_LIMIT": "footfall-proxy"})
+    assert result.returncode == 1
+    assert result.stdout.splitlines() == [
+        HOST_LINES[0],
+        HOST_LINES[1],
+        "FAIL  Every service has a memory limit: no memory limit on: footfall-proxy",
+        HOST_LINES[3],
+        SANDBOX_LINE,
+    ]
+
+
+@pytest.mark.parametrize(
+    ("env", "line"),
+    [
+        ({"FAKE_NO_MOUNT": "1"}, 0),
+        ({"FAKE_FSTYPE": "xfs"}, 0),
+        ({"FAKE_FREE_KIB": "5242879"}, 1),
+        ({"FAKE_CERTIFICATE_BAD": "1"}, 3),
+    ],
+)
+def test_doctor_fails_each_host_check_on_its_own(
+    host: Host, env: dict[str, str], line: int
+) -> None:
+    host.install_previous()
+    result = host.run("doctor", env=env)
+    lines = result.stdout.splitlines()
+    assert result.returncode == 1
+    assert lines[line].startswith("FAIL  ")
+    assert [x for x in lines if x.startswith("FAIL")] == [lines[line]]
+
+
+def test_doctor_passes_exactly_five_gib_free(host: Host) -> None:
+    host.install_previous()
+    assert host.run("doctor", env={"FAKE_FREE_KIB": "5242880"}).returncode == 0
+
+
+def test_doctor_exits_1_when_the_sandbox_checks_fail(host: Host) -> None:
+    host.install_previous()
+    result = host.run("doctor", env={"FAKE_SANDBOX_FAILS": "1"})
+    assert result.returncode == 1
+    assert result.stdout.splitlines()[:4] == HOST_LINES
+
+
+def test_doctor_refuses_without_root_and_touches_nothing(host: Host) -> None:
+    host.install_previous()
+    result = host.run("doctor", uid=1000)
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr == "footfall doctor: Run this as root, for example with sudo.\n"
+    assert host.lines("docker") == []
+    assert host.lines("curl") == []
+
+
+def test_doctor_needs_the_domain_that_setup_writes(host: Host) -> None:
+    host.install_previous(env=False)
+    result = host.run("doctor")
+    assert result.returncode == 1
+    assert "sudo footfall setup" in result.stderr
+    assert host.lines("docker") == []
 
 
 def test_no_command_prints_the_usage(host: Host) -> None:

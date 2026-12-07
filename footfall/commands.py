@@ -349,6 +349,17 @@ def _setup_code(args: argparse.Namespace, settings: RunSettings) -> int:
     return 0
 
 
+def _doctor(args: argparse.Namespace, settings: RunSettings) -> int:
+    try:
+        checks = until_stopped(_client(settings).doctor())
+    except OrchestratorError as error:
+        return _refused("doctor", error)
+    for check in checks:
+        name = _line(check.name)
+        print(f"ok    {name}" if check.passed else f"FAIL  {name}: {_line(check.detail)}")
+    return 0 if all(check.passed for check in checks) else 1
+
+
 COMMANDS: Final[Mapping[str, Callable[[argparse.Namespace, RunSettings], int]]] = {
     "run": _run,
     "status": _status,
@@ -356,5 +367,6 @@ COMMANDS: Final[Mapping[str, Callable[[argparse.Namespace, RunSettings], int]]] 
     "cancel": _cancel,
     "runs": _runs,
     "setup-code": _setup_code,
+    "doctor": _doctor,
     "test": _test,
 }
