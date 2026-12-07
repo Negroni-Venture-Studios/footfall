@@ -1772,6 +1772,9 @@ def test_the_images_default_to_the_development_tags() -> None:
         "a//b",
         "a..b",
         "img:dev\n",
+        "a" * 256,
+        "a" * 256 + ":v",
+        "a" * 256 + "@sha256:" + "0" * 64,
     ],
 )
 @pytest.mark.parametrize(
@@ -1784,7 +1787,17 @@ def test_an_image_that_is_not_a_reference_is_refused(name: str, value: str) -> N
 
 @pytest.mark.parametrize(
     "value",
-    ["img", "a/b-c/d_e:1.2", "a__b", "a.b--c", "img:" + "a" * 128, "img:_x@sha256:" + "0" * 64],
+    [
+        "img",
+        "a/b-c/d_e:1.2",
+        "a__b",
+        "a.b--c",
+        "img:" + "a" * 128,
+        "img:Dev_1",
+        "a" * 255,
+        "a" * 255 + ":v",
+        "img:_x@sha256:" + "0" * 64,
+    ],
 )
 def test_a_docker_image_reference_is_accepted(value: str) -> None:
     assert Settings.from_env({"FOOTFALL_NODE_IMAGE": value}).node_image == value

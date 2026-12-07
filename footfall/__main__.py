@@ -83,10 +83,10 @@ alone, as must every folder above it, or the runner will not start. The runner s
 folders above it only as its own container shows them, so on the host, where Docker finds
 the folder, each folder above it must be root's alone too. `FOOTFALL_BROWSERS_IMAGE`,
 `FOOTFALL_PYTHON_IMAGE` and `FOOTFALL_NODE_IMAGE` name the images the runner starts for a
-run's browsers and for an app on Python or on Node. Each is a Docker image reference: lower-case
-path components, an optional `:tag`, an optional `@sha256:` digest, and no registry port. The
-runner will not start on a value that is not one. `FOOTFALL_DOMAIN` is the domain
-your server answers on, and it must resolve to the server itself.
+run's browsers and for an app on Python or on Node. Each is a Docker image reference:
+lower-case path components, an optional `:tag`, an optional `@sha256:` digest, and no
+registry port. The runner will not start on a value that is not one. `FOOTFALL_DOMAIN` is
+the domain your server answers on, and it must resolve to the server itself.
 `FOOTFALL_SERVER_ADDRESSES` is a comma-separated list of your server's own IP addresses. The
 egress proxy refuses a host that resolves to an address in `FOOTFALL_SERVER_ADDRESSES` or to
 any address that `FOOTFALL_DOMAIN` resolved to when the proxy started. It will not start if
@@ -153,6 +153,7 @@ _IMAGE: Final = re.compile(
     rf"{_IMAGE_COMPONENT}(?:/{_IMAGE_COMPONENT})*"
     r"(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?(?:@sha256:[0-9a-f]{64})?"
 )
+_MOST_REPOSITORY: Final = 255  # Docker's limit on a repository name, before any tag or digest
 _CONTAINER_NAME: Final = re.compile(r"[a-z0-9][a-z0-9.-]{0,62}")
 _MIB: Final = 1024**2
 _MOST_MIB: Final = 16 * 1024**2  # 16 TiB, far beyond any disk a run could have
@@ -249,7 +250,10 @@ class Settings:
         def image(name: str) -> str:
             # Set but empty is an error too: what the runner starts is never a guess.
             value = env[name] if name in env else _DEFAULTS[name]
-            if not _IMAGE.fullmatch(value):
+            if (
+                not _IMAGE.fullmatch(value)
+                or len(value.split("@")[0].split(":")[0]) > _MOST_REPOSITORY
+            ):
                 raise SettingsError(
                     f"{name} must be a Docker image reference such as "
                     f"ghcr.io/owner/name:tag, not {value!r}"
