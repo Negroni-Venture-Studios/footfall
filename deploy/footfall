@@ -3,7 +3,8 @@
 # `footfall update --build`, `footfall version`, and `footfall doctor` on the
 # droplet. `footfall version` reports what is installed, and `footfall doctor`
 # makes the host's four checks before it asks the orchestrator's container for
-# the sandbox's. Every other command goes to the orchestrator's container.
+# the sandbox's. `setup-code` goes to the web process's container, which keeps
+# the setup code, and every other command to the orchestrator's.
 #
 # POSIX sh, so that dash on Ubuntu runs it as the tests do. CI checks it with
 # `shellcheck --shell=sh`. Nothing here prints the setup code or the secret key
@@ -39,6 +40,7 @@ Usage: footfall <command>
   update --build           Build FOOTFALL_REF from GitHub and install it (root)
   version                  Show what is installed
   doctor                   Check the disk and memory limits, the certificate, and the sandbox (root)
+  setup-code               Print a new setup code for the first-run page
   <anything else>          Runs in the orchestrator, for example: footfall runs
 USAGE
     exit 2
@@ -67,8 +69,10 @@ read_var() {
     sed -n "s/^$2=//p" "$1" | head -n 1
 }
 
-# The folders the stack keeps its files in. The data folder is setgid, so that
-# the files SQLite makes in it (-wal and -shm) join the shared group 10003.
+# The folders the stack keeps its files in. The run database's folder is the
+# orchestrator's alone and the web database's the web process's alone. The
+# results folder is setgid in the shared group 10003, which the web process
+# reads it through.
 make_folder() {
     install -d -o "$1" -g "$2" -m "$3" "$4"
 }
@@ -76,7 +80,8 @@ make_folder() {
 prepare_folders() {
     make_folder root root 0755 /var/lib/footfall
     make_folder 10001 10001 0750 /var/lib/footfall/workspaces
-    make_folder 10001 10003 2770 /var/lib/footfall/data
+    make_folder 10001 10001 0700 /var/lib/footfall/data
+    make_folder 10002 10002 0700 /var/lib/footfall/web
     make_folder 10001 10003 2750 /var/lib/footfall/results
     make_folder 10005 10005 0700 /var/lib/footfall-caddy
     make_folder 10005 10005 0700 /var/lib/footfall-caddy/data
@@ -258,17 +263,24 @@ cmd_setup() {
         rm -f "$FOOTFALL_HOME/.caddy-changed"
     fi
 
+    # The web process makes and migrates its database as it starts, and until
+    # then it has no setup code to give. What it says meanwhile is not shown.
     waited=0
-    until compose exec -T orchestrator footfall runs >/dev/null 2>&1; do
+    code=
+    while :; do
+        if ! compose exec -T orchestrator footfall runs >/dev/null 2>&1; then
+            late="The orchestrator did not answer within 60 seconds. Look at its log with: docker logs footfall-orchestrator"
+        elif code=$(compose exec -T web footfall setup-code 2>/dev/null); then
+            break
+        else
+            late="The web process gave no setup code within 60 seconds. Look at its log with: docker logs footfall-web"
+        fi
         waited=$((waited + 1))
         if [ "$waited" -gt 60 ]; then
-            die 1 "The orchestrator did not answer within 60 seconds. Look at its log with: docker logs footfall-orchestrator"
+            die 1 "$late"
         fi
         sleep 1
     done
-
-    code=$(compose exec -T orchestrator footfall setup-code) ||
-        die 1 "Could not make a setup code."
     printf 'Open https://%s/setup and type this setup code. It works once, within 24 hours.\n\n    %s\n' \
         "$domain" "$code"
 }
@@ -495,10 +507,15 @@ cmd_doctor() {
 
 cmd_other() {
     COMMAND=$1
+    # The web process keeps the setup code, in a database of its own.
+    service=orchestrator
+    if [ "$1" = setup-code ]; then
+        service=web
+    fi
     if [ -t 0 ]; then
-        compose exec orchestrator footfall "$@"
+        compose exec "$service" footfall "$@"
     else
-        compose exec -T orchestrator footfall "$@"
+        compose exec -T "$service" footfall "$@"
     fi
 }
 

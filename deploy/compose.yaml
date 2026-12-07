@@ -59,16 +59,20 @@ services:
     command: ["web"]
     restart: unless-stopped
     # A user of its own, in the shared group 10003 for the orchestrator's
-    # socket. A numeric user drops the image's groups, so group_add names it.
+    # socket and the results. A numeric user drops the image's groups, so
+    # group_add names it.
     user: "10002:10002"
     group_add:
       - "10003"
     environment:
       - FOOTFALL_DOMAIN=${FOOTFALL_DOMAIN:?}
       - FOOTFALL_SECRET_KEY=${FOOTFALL_SECRET_KEY:?}
-      - FOOTFALL_DATABASE=/var/lib/footfall/data/footfall.sqlite3
+      - FOOTFALL_WEB_DATABASE=/var/lib/footfall/web/footfall-web.sqlite3
+    # Its own database's folder, which no other service mounts. The run
+    # database is the orchestrator's alone, and reached only through its
+    # socket.
     volumes:
-      - /var/lib/footfall/data:/var/lib/footfall/data
+      - /var/lib/footfall/web:/var/lib/footfall/web
       - /var/lib/footfall/results:/var/lib/footfall/results:ro
       - orchestrator-socket:/run/footfall-orchestrator
     # The internal network reaches Caddy and nothing else.

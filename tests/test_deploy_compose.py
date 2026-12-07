@@ -109,7 +109,7 @@ def test_each_service_mounts_exactly_what_it_needs() -> None:
         "/var/lib/footfall-caddy/config:/config",
     ]
     assert listed(BLOCKS["web"], "volumes") == [
-        "/var/lib/footfall/data:/var/lib/footfall/data",
+        "/var/lib/footfall/web:/var/lib/footfall/web",
         "/var/lib/footfall/results:/var/lib/footfall/results:ro",
         "orchestrator-socket:/run/footfall-orchestrator",
     ]
@@ -147,7 +147,7 @@ def test_each_service_gets_only_its_own_settings() -> None:
     assert "/repo" not in COMPOSE
 
 
-def test_the_runner_names_the_versioned_images_and_the_databases_are_in_the_data_folder() -> None:
+def test_the_runner_names_the_versioned_images() -> None:
     runner = BLOCKS["runner"]
     for variable, image in {
         "FOOTFALL_BROWSERS_IMAGE": "footfall-browsers",
@@ -155,9 +155,23 @@ def test_the_runner_names_the_versioned_images_and_the_databases_are_in_the_data
         "FOOTFALL_NODE_IMAGE": "footfall-node26",
     }.items():
         assert f"{variable}: {REGISTRY}/{image}:${{FOOTFALL_VERSION:?}}" in runner
-    for name in ("web", "orchestrator"):
-        assert "FOOTFALL_DATABASE=/var/lib/footfall/data/footfall.sqlite3" in BLOCKS[name]
+
+
+def test_each_database_is_in_a_folder_only_its_process_mounts() -> None:
+    assert listed(BLOCKS["web"], "environment") == [
+        "FOOTFALL_DOMAIN=${FOOTFALL_DOMAIN:?}",
+        "FOOTFALL_SECRET_KEY=${FOOTFALL_SECRET_KEY:?}",
+        "FOOTFALL_WEB_DATABASE=/var/lib/footfall/web/footfall-web.sqlite3",
+    ]
     assert '    command: ["web"]' in BLOCKS["web"]
+    assert (
+        "      - FOOTFALL_DATABASE=/var/lib/footfall/data/footfall.sqlite3"
+        in BLOCKS["orchestrator"]
+    )
+    assert [n for n in SERVICES if "FOOTFALL_DATABASE" in BLOCKS[n]] == ["orchestrator"]
+    assert [n for n in SERVICES if "FOOTFALL_WEB_DATABASE" in BLOCKS[n]] == ["web"]
+    assert [n for n in SERVICES if "/var/lib/footfall/data" in BLOCKS[n]] == ["orchestrator"]
+    assert [n for n in SERVICES if "/var/lib/footfall/web" in BLOCKS[n]] == ["web"]
 
 
 def test_every_image_is_a_release_or_pinned_by_digest() -> None:

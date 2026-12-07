@@ -153,7 +153,16 @@ case $1 in
         [ -z "${FAKE_SANDBOX_FAILS:-}" ] || { echo 'FAIL  The browsers start: no'; exit 1; }
         ;;
       *"exec -T orchestrator footfall runs") [ -z "${FAKE_ORCHESTRATOR_DOWN:-}" ] ;;
-      *"exec -T orchestrator footfall setup-code") echo "$FAKE_CODE" ;;
+      *"exec -T web footfall setup-code" | *"exec web footfall setup-code")
+        # The web process makes its database as it starts: FAKE_WEB_NOT_READY tries fail first.
+        tries=$(cat "$FAKE_LOG.web-tries" 2>/dev/null || echo 0)
+        echo $((tries + 1)) > "$FAKE_LOG.web-tries"
+        if [ "$tries" -lt "${FAKE_WEB_NOT_READY:-0}" ]; then
+          echo 'footfall setup-code: the web database is not ready yet' >&2
+          exit 1
+        fi
+        echo "$FAKE_CODE"
+        ;;
     esac
     ;;
 esac
@@ -592,7 +601,8 @@ def test_setup_makes_the_folders_with_their_owners_and_modes(host: Host) -> None
     assert host.lines("install") == [
         "install -d -o root -g root -m 0755 /var/lib/footfall",
         "install -d -o 10001 -g 10001 -m 0750 /var/lib/footfall/workspaces",
-        "install -d -o 10001 -g 10003 -m 2770 /var/lib/footfall/data",
+        "install -d -o 10001 -g 10001 -m 0700 /var/lib/footfall/data",
+        "install -d -o 10002 -g 10002 -m 0700 /var/lib/footfall/web",
         "install -d -o 10001 -g 10003 -m 2750 /var/lib/footfall/results",
         "install -d -o 10005 -g 10005 -m 0700 /var/lib/footfall-caddy",
         "install -d -o 10005 -g 10005 -m 0700 /var/lib/footfall-caddy/data",
@@ -603,7 +613,8 @@ def test_setup_makes_the_folders_with_their_owners_and_modes(host: Host) -> None
 def test_setup_starts_the_stack_after_the_folders_and_waits_for_the_orchestrator(
     host: Host,
 ) -> None:
-    host.setup()
+    result = host.setup()
+    assert result.returncode == 0, result.stderr
     log = host.log()
     up = host.compose("up -d --remove-orphans")
     assert up in log
@@ -612,9 +623,30 @@ def test_setup_starts_the_stack_after_the_folders_and_waits_for_the_orchestrator
     )
     assert log.index(up) < log.index(host.compose("exec -T orchestrator footfall runs"))
     assert log.index(host.compose("exec -T orchestrator footfall runs")) < log.index(
-        host.compose("exec -T orchestrator footfall setup-code")
+        host.compose("exec -T web footfall setup-code")
     )
+    assert "exec -T orchestrator footfall setup-code" not in log
     assert host.lines("sleep") == []
+
+
+def test_setup_asks_the_web_process_again_until_it_gives_a_code(host: Host) -> None:
+    result = host.setup(env={"FAKE_WEB_NOT_READY": "3"})
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.count(CODE) == 1
+    assert host.lines("docker").count(host.compose("exec -T web footfall setup-code")) == 4
+    assert len(host.lines("sleep")) == 3
+    # While it waits, what the web container says goes nowhere.
+    assert "not ready" not in result.stderr
+
+
+def test_setup_waits_up_to_60_seconds_for_a_setup_code(host: Host) -> None:
+    result = host.setup(env={"FAKE_WEB_NOT_READY": "1000"})
+    assert result.returncode == 1
+    assert "The web process gave no setup code within 60 seconds." in result.stderr
+    assert "docker logs footfall-web" in result.stderr
+    assert len(host.lines("sleep")) == 60
+    assert host.lines("docker").count(host.compose("exec -T web footfall setup-code")) == 61
+    assert CODE not in result.stdout + result.stderr
 
 
 def test_setup_waits_up_to_60_seconds_for_the_orchestrator(host: Host) -> None:
@@ -747,7 +779,7 @@ def test_update_builds_the_four_images_and_installs_the_files(host: Host) -> Non
     for leftover in (host.home.glob("*.new"), host.bin.glob("*.new")):
         assert list(leftover) == []
     # footfall.env was there, so the folders are prepared and the stack goes up
-    assert len(host.lines("install")) == 7
+    assert len(host.lines("install")) == 8
     assert host.compose("up -d --remove-orphans") in host.log()
     assert host.path("footfall.env").read_text().count("\n") == 3
 
@@ -821,6 +853,26 @@ def test_any_other_command_goes_to_the_orchestrator(host: Host) -> None:
     assert "compose --project-name footfall" in host.log()
     assert "exec -T orchestrator footfall runs" in host.log()
     assert host.lines("docker") == [host.compose("exec -T orchestrator footfall runs")]
+
+
+def test_setup_code_goes_to_the_web_process(host: Host) -> None:
+    host.install_previous()
+    result = host.run("setup-code")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == CODE + "\n"
+    assert host.lines("docker") == [host.compose("exec -T web footfall setup-code")]
+
+
+def test_a_terminal_keeps_its_tty_for_the_web_process(host: Host) -> None:
+    host.install_previous()
+    master, slave = pty.openpty()
+    try:
+        result = host.run("setup-code", stdin_fd=slave)
+    finally:
+        os.close(master)
+        os.close(slave)
+    assert result.returncode == 0, result.stderr
+    assert host.lines("docker") == [host.compose("exec web footfall setup-code")]
 
 
 def test_the_arguments_of_another_command_reach_the_orchestrator_unchanged(host: Host) -> None:
@@ -964,6 +1016,7 @@ def test_no_command_prints_the_usage(host: Host) -> None:
     assert "Usage: footfall <command>" in result.stderr
     assert "setup" in result.stderr
     assert "update --build" in result.stderr
+    assert "setup-code" in result.stderr
     assert host.log() == ""
 
 
