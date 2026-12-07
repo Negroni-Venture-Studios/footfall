@@ -4,7 +4,7 @@ Footfall builds four images. They are tagged `dev` when built locally. The base 
 
 ## footfall
 
-`footfall` is Footfall's own image and is built from the repository root. The runner, the egress proxy, and the orchestrator all start from it and Docker Compose runs them. It has a locked install without development dependencies, precompiled bytecode for a read-only root file system, and an unprivileged user with uid 10001. It also has git from its Debian release. `footfall run` and `footfall test` use git to copy only the files git tracks. The egress proxy runs as a user of its own, `footfall-proxy` (uid 10004), which is not in the runner's group.
+`footfall` is Footfall's own image and is built from the repository root. The runner, the egress proxy, and the orchestrator all start from it and Docker Compose runs them. It has a locked install without development dependencies, precompiled bytecode for a read-only root file system, and an unprivileged user with uid 10001. A second user, `footfall-web` (uid 10002), is for the web process. Both are in the group `footfall-shared` (gid 10003), which owns the orchestrator's socket and the run database. It also has git from its Debian release. `footfall run` and `footfall test` use git to copy only the files git tracks. The egress proxy runs as a user of its own, `footfall-proxy` (uid 10004), which is in neither the runner's group nor the shared one.
 
 ## python3.13
 

@@ -5,7 +5,8 @@ Each connection carries one request and one reply, each a JSON object on one lin
 runner's socket (`footfall.runner.server`). A request is at most 64 KiB and names an op and
 exactly that op's fields, each of the right type; anything else is refused before anything
 runs. The socket's mode is 0600, in a folder of mode 0700 when the orchestrator makes it, so
-only the orchestrator's own user can open it. The kernel also says which user is calling.
+only the orchestrator's own user can open it; given a group, as 0660 and 0750 in that group,
+so that the group's members can too. The kernel also says which user is calling.
 The orchestrator answers only users it knows, refuses any other before it reads the request,
 and lets each ask only for its own ops.
 
@@ -97,6 +98,8 @@ _DISCARD_LIMIT: Final = 1024 * 1024
 _MAX_ERROR: Final = 4000
 _SOCKET_MODE: Final = 0o600
 _FOLDER_MODE: Final = 0o700
+_SHARED_SOCKET_MODE: Final = 0o660
+_SHARED_FOLDER_MODE: Final = 0o750
 
 
 def _is_run_id(value: object) -> bool:
@@ -566,11 +569,20 @@ async def _handle(
             await writer.wait_closed()
 
 
-def _bind(path: Path) -> socket.socket:
+def _bind(path: Path, group: int | None = None) -> socket.socket:
     """Bind a Unix socket at `path` with mode 0600, replacing a stale socket but nothing else,
-    in a folder of mode 0700 when the folder has to be made."""
-    with contextlib.suppress(FileExistsError):
+    in a folder of mode 0700 when the folder has to be made.
+
+    With `group`, the socket is given to that group before it is opened to it, as mode 0660,
+    and a folder that had to be made is given to the group as mode 0750."""
+    try:
         path.parent.mkdir(mode=_FOLDER_MODE)  # private from the moment it exists
+    except FileExistsError:
+        pass
+    else:
+        if group is not None:
+            os.chown(path.parent, -1, group, follow_symlinks=False)
+            path.parent.chmod(_SHARED_FOLDER_MODE)
     with contextlib.suppress(FileNotFoundError):
         if not stat.S_ISSOCK(path.lstat().st_mode):
             raise FileExistsError(f"{path} exists and is not a socket")
@@ -583,7 +595,11 @@ def _bind(path: Path) -> socket.socket:
             sock.bind(str(path))
         finally:
             os.umask(previous)
-        path.chmod(_SOCKET_MODE)
+        if group is not None:
+            os.chown(path, -1, group, follow_symlinks=False)
+            path.chmod(_SHARED_SOCKET_MODE)
+        else:
+            path.chmod(_SOCKET_MODE)
     except BaseException:
         sock.close()
         raise
@@ -596,13 +612,15 @@ async def listening(
     socket_path: Path,
     *,
     callers: Mapping[int, frozenset[str]] | None = None,
+    group: int | None = None,
 ) -> AsyncIterator[asyncio.Server]:
     """Answer requests on `socket_path` while the context lasts. The kernel says who is
     calling. A user not in `callers`, which maps each user to the ops it may ask for, is
-    refused before its request is read. `callers` defaults to `default_callers()`. On the way
-    out it stops accepting, ends the requests still being answered, and removes its socket."""
+    refused before its request is read. `callers` defaults to `default_callers()`. With `group`,
+    the socket is shared with that group. On the way out it stops accepting, ends the requests
+    still being answered, and removes its socket."""
     allowed = default_callers() if callers is None else dict(callers)
-    sock = _bind(socket_path)
+    sock = _bind(socket_path, group)
     inode = socket_path.lstat().st_ino
     gate = asyncio.Semaphore(MAX_CONNECTIONS)
     handlers: set[asyncio.Task[Any]] = set()
@@ -632,9 +650,10 @@ async def serve(
     socket_path: Path,
     *,
     callers: Mapping[int, frozenset[str]] | None = None,
+    group: int | None = None,
 ) -> None:
     """Answer requests on `socket_path` until cancelled."""
-    async with listening(orchestrator, socket_path, callers=callers):
+    async with listening(orchestrator, socket_path, callers=callers, group=group):
         await asyncio.Event().wait()
 
 
@@ -700,13 +719,15 @@ async def run_service(
     budget: Budget | None = None,
     clock: Callable[[], datetime] = _now,
     callers: Mapping[int, frozenset[str]] | None = None,
+    socket_group: int | None = None,
 ) -> None:
     """Serve runs until cancelled.
 
     In order: open the run database, read the limits, start the day's spend from today's
     charges, fail the runs a restart left in progress, queue the queued ones again and delete
     every other workspace, sweep the old runs, then answer on `socket_path`, start runs as
-    the queue allows, and sweep once an hour. Raises DatabaseOpenError when the database
+    the queue allows, and sweep once an hour. A `socket_group` shares the
+    socket with that group. Raises DatabaseOpenError when the database
     cannot be opened, and LimitsError for a limit it cannot use. Cancelled, it stops
     accepting, fails the runs under way, each of which stops its containers as it ends, and
     removes its socket.
@@ -738,7 +759,7 @@ async def run_service(
     )
     await recover(orchestrator.queue, runner, workspaces)
     await _sweep_once(limits, results)
-    async with listening(orchestrator, socket_path, callers=callers) as server:
+    async with listening(orchestrator, socket_path, callers=callers, group=socket_group) as server:
         LOG.info("the orchestrator is serving %s", socket_path)
         background = [
             asyncio.create_task(orchestrator.queue.serve()),

@@ -53,6 +53,25 @@ def test_every_from_is_pinned_by_digest() -> None:
     assert untagged == [], "write the tag before the digest so Dependabot can update it"
 
 
+def test_the_footfall_image_makes_the_shared_group_and_both_users() -> None:
+    text = (ROOT / "images" / "footfall" / "Dockerfile").read_text()
+    for line in (
+        "groupadd --system --gid 10002 footfall-web",
+        "groupadd --system --gid 10003 footfall-shared",
+        "useradd --system --uid 10001 --gid footfall --groups footfall-shared"
+        " --home-dir /var/lib/footfall --shell /usr/sbin/nologin footfall",
+        "useradd --system --uid 10002 --gid footfall-web --groups footfall-shared"
+        " --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin footfall-web",
+        "install --directory --owner footfall --group footfall-shared --mode 0750"
+        " /var/lib/footfall",
+        "install --directory --owner footfall --group footfall-shared --mode 0750"
+        " /run/footfall-orchestrator",
+    ):
+        assert re.search(rf"(^|&& ){re.escape(line)}( \\|$)", text, re.M), line
+    # The proxy's user stays out of both groups.
+    assert "footfall-proxy --groups" not in text
+
+
 @pytest.mark.parametrize("name", ["python", "node"])
 def test_runtime_images_run_as_10010(name: str) -> None:
     text = (ROOT / "images" / name / "Dockerfile").read_text()

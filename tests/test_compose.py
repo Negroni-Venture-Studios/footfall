@@ -199,8 +199,11 @@ def test_the_image_makes_the_socket_folders() -> None:
         "useradd --system --uid 10004 --gid footfall-proxy --no-create-home"
         " --home-dir /nonexistent --shell /usr/sbin/nologin footfall-proxy \\"
     ) in dockerfile
-    # The orchestrator's own: its user's alone, and the user that runs the commands.
-    assert "--owner footfall --group footfall --mode 0700 /run/footfall-orchestrator" in dockerfile
+    # The orchestrator's own: its user's, shared with the web process through group 10003.
+    assert (
+        "--owner footfall --group footfall-shared --mode 0750 /run/footfall-orchestrator"
+        in dockerfile
+    )
 
 
 TEST_OVERLAY = (ROOT / "deploy" / "dev" / "compose.test.yaml").read_text()

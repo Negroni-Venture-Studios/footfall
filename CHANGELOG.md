@@ -57,6 +57,7 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 
 ### Security
 
+- The orchestrator's socket and the run database are shared with group 10003, which holds the orchestrator and the web process.
 - Each app and its browsers run in their own containers under gVisor. A container has no capabilities, a read-only root, limits on memory, processes, and disk, and a network of its own.
 - Nothing secret goes into a container except a password Footfall makes up for each run. The step that sets up the app's data creates an account with it. The testers use it to sign in.
 - Footfall copies only the files git tracks unless you ask for more. `--untracked` adds the untracked files git does not ignore and names each one first. `--all-files` copies everything and is needed outside git.

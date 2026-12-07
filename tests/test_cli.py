@@ -34,7 +34,7 @@ from footfall.orchestrator.client import OrchestratorClient, OrchestratorRefused
 from footfall.orchestrator.run import DatabaseOpenError
 from footfall.orchestrator.server import NO_KEY
 from footfall.orchestrator.settings import Limits, LimitsError
-from footfall.peers import ORCHESTRATOR_UID
+from footfall.peers import ORCHESTRATOR_UID, shared_group
 from footfall.proxy.control import ProxyControlClient
 from footfall.proxy.policy import Policy
 from footfall.proxy.server import ProxyServer
@@ -618,7 +618,25 @@ async def test_the_orchestrator_serves_with_its_settings(
         "results": Path("/data/results-3318"),
         "workspaces": Path("/data/workspaces-3318"),
         "proxy_container": "proxy-3318",
+        "socket_group": shared_group(),
     }
+
+
+async def test_the_orchestrator_shares_its_socket_only_as_a_member_of_the_shared_group(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    given: list[dict[str, Any]] = []
+
+    async def service(**options: Any) -> None:
+        given.append(options)
+
+    monkeypatch.setattr(cli, "run_service", service)
+    settings = Settings.from_env({})
+    monkeypatch.setattr(os, "getgroups", lambda: [10001, 10003])
+    await cli.run_orchestrator(settings)
+    monkeypatch.setattr(os, "getgroups", lambda: [10001])
+    await cli.run_orchestrator(settings)
+    assert [options["socket_group"] for options in given] == [10003, None]
 
 
 def test_the_docstring_lists_every_setting() -> None:

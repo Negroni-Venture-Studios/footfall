@@ -4,14 +4,18 @@ The orchestrator, the runner, and the egress proxy's control socket all use it t
 whom to answer.
 """
 
+import os
 import socket
 import struct
 from typing import Final
 
-__all__ = ["ORCHESTRATOR_UID", "WEB_UID", "peer_uid"]
+__all__ = ["ORCHESTRATOR_UID", "SHARED_GID", "WEB_UID", "peer_uid", "shared_group"]
 
 ORCHESTRATOR_UID: Final = 10001
 WEB_UID: Final = 10002
+# The group that only the orchestrator and the web process are in. It owns the orchestrator's
+# socket and the run database.
+SHARED_GID: Final = 10003
 
 # What the kernel reports of a Unix socket's peer: struct ucred on Linux (pid, uid, gid), and
 # struct xucred on macOS and the BSDs (a version, which is 0, the uid, then the groups).
@@ -39,3 +43,8 @@ def peer_uid(sock: socket.socket) -> int | None:
     except (OSError, struct.error):
         return None
     return None
+
+
+def shared_group() -> int | None:
+    """`SHARED_GID` when this process is in that group, else None."""
+    return SHARED_GID if SHARED_GID in os.getgroups() else None

@@ -54,9 +54,11 @@ Settings come from the environment:
 | `FOOTFALL_SERVER_ADDRESSES` | none |
 
 `FOOTFALL_ORCHESTRATOR_SOCKET` is where the orchestrator answers, mode 0600, so that only its
-own user can ask it anything; the commands above find it there. `FOOTFALL_RUNTIME=runc`
-starts containers without gVisor, for development on a machine that lacks it, and every
-command then prints a warning. `FOOTFALL_DISK_BUDGET_MIB` is the most disk, in MiB, that the
+own user can ask it anything; the commands above find it there. An orchestrator that is in
+group 10003, which the web process is in too, shares the socket with it as mode 0660.
+`FOOTFALL_RUNTIME=runc` starts containers without gVisor, for development on a machine that
+lacks it, and every command then prints a warning. `FOOTFALL_DISK_BUDGET_MIB` is the most
+disk, in MiB, that the
 runner lets one run use, counting every copy of its app. `FOOTFALL_RUN_LIFETIME_MINUTES` is
 the longest a run may last before the runner stops it, whether or not its caller is still
 there. `FOOTFALL_RUN_COST_CEILING_USD`, which `--cost-ceiling` overrides, is the most a run
@@ -112,7 +114,7 @@ from footfall.hosts import HostError, IPAddress, own_addresses, parse_addresses,
 from footfall.orchestrator.run import PROXY_PORT, RUNC_WARNING, DatabaseOpenError
 from footfall.orchestrator.server import run_service
 from footfall.orchestrator.settings import LimitsError
-from footfall.peers import ORCHESTRATOR_UID
+from footfall.peers import ORCHESTRATOR_UID, shared_group
 from footfall.proxy.control import ProxyControlClient, serve_control
 from footfall.proxy.policy import Policy
 from footfall.proxy.server import ProxyServer
@@ -335,6 +337,7 @@ async def run_orchestrator(settings: Settings) -> None:
         results=settings.results,
         workspaces=settings.workspaces,
         proxy_container=settings.proxy_container,
+        socket_group=shared_group(),
     )
 
 

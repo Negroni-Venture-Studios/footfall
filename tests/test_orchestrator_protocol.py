@@ -43,6 +43,7 @@ from footfall.orchestrator.server import (
     run_service,
 )
 from footfall.orchestrator.settings import Limits, LimitsError
+from footfall.peers import shared_group
 from footfall.runs.models import Charge, Run, RunPersona
 from footfall.tester.model import DEFAULT_MODEL
 from footfall.tester.report import OBSERVATIONS
@@ -770,6 +771,36 @@ async def test_the_socket_is_the_orchestrators_alone(workspaces: Path) -> None:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
         assert not path.exists()
+
+
+async def test_a_socket_with_a_group_is_shared_with_that_group(workspaces: Path) -> None:
+    others = [g for g in os.getgroups() if g != os.getegid()]
+    if not others:
+        pytest.skip("the test process is in no group but its own")
+    orchestrator = server.Orchestrator(LIMITS, workspaces=workspaces, execute=FakeExecute())
+    with tempfile.TemporaryDirectory(prefix="ff") as directory:
+        path = Path(directory) / "orchestrator" / "o.sock"
+        async with server.listening(orchestrator, path, group=others[0]):
+            assert stat.S_IMODE(path.stat().st_mode) == 0o660
+            assert path.stat().st_gid == others[0]
+            assert stat.S_IMODE(path.parent.stat().st_mode) == 0o750
+            assert path.parent.stat().st_gid == others[0]
+
+
+async def test_a_socket_without_a_group_stays_the_orchestrators_alone(workspaces: Path) -> None:
+    orchestrator = server.Orchestrator(LIMITS, workspaces=workspaces, execute=FakeExecute())
+    with tempfile.TemporaryDirectory(prefix="ff") as directory:
+        path = Path(directory) / "orchestrator" / "o.sock"
+        async with server.listening(orchestrator, path):
+            assert stat.S_IMODE(path.stat().st_mode) == 0o600
+            assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+
+
+def test_shared_group_is_10003_only_for_a_member(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(os, "getgroups", lambda: [10001, 10003])
+    assert shared_group() == 10003
+    monkeypatch.setattr(os, "getgroups", lambda: [10001])
+    assert shared_group() is None
 
 
 @pytest.mark.usefixtures("no_umask")

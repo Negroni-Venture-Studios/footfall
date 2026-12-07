@@ -58,7 +58,7 @@ The orchestrator deletes a run's copy of the tested folder when the run ends. Af
 
 ## The orchestrator's socket
 
-The commands reach the orchestrator over a Unix socket. The socket has mode 0600 in a folder of mode 0700. Both belong to the orchestrator's user. `docker compose exec orchestrator` runs the commands as that user. The orchestrator also asks the kernel which user is calling. It answers its own user for every operation. It answers user 10002, the user the web process runs as, for four: status, results, cancel, and runs. It refuses any other user before it reads a word. Only the orchestrator's own user can start a run. The orchestrator refuses a request over 64 KiB or one with a field it does not expect before anything runs.
+The commands reach the orchestrator over a Unix socket. The socket has mode 0660 in a folder of mode 0750. Both belong to the orchestrator's user and to group 10003, `footfall-shared`. Only the orchestrator's user and the web process's user, 10002, are in that group. `docker compose exec orchestrator` runs the commands as the orchestrator's user. The orchestrator also asks the kernel which user is calling. It answers its own user for every operation. It answers user 10002, the user the web process runs as, for four: status, results, cancel, and runs. It refuses any other user before it reads a word. Only the orchestrator's own user can start a run. The orchestrator refuses a request over 64 KiB or one with a field it does not expect before anything runs. The run database is shared with the same group, in mode 0660.
 
 ## Your API key and your spend
 
@@ -77,7 +77,7 @@ The runner, the orchestrator, and the egress proxy run Footfall's own code on Do
 | Container | Holds | Can reach |
 |---|---|---|
 | Runner | Docker's socket, as root, and every run's files | Docker and the proxy's control socket. It has no network |
-| Orchestrator | Your API key, the repository it tests, the run database, the results, and each run's throwaway account | The internet and your server, directly; each run's network; the runner's socket |
+| Orchestrator | Your API key, the repository it tests, the run database, which it shares with group 10003, the results, and each run's throwaway account | The internet and your server, directly; each run's network; the runner's socket |
 | Egress proxy | The allow lists. It runs as a user of its own, which cannot reach the runner's socket | Public addresses on ports 80 and 443. It listens only on runs' networks |
 | Install | The app's files | The run's other containers; the package registries and the manifest's hosts through the proxy |
 | Seed | The app's files and the throwaway password | The run's other containers; the manifest's hosts through the proxy |
