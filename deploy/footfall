@@ -80,6 +80,17 @@ prepare_folders() {
     make_folder 10005 10005 0700 /var/lib/footfall-caddy/config
 }
 
+# Asks the metadata service for a path. It sets meta_code to the HTTP status
+# and meta_body to the answer. Only the body of a 200 is ever shown, and only
+# in the address checks above.
+metadata() {
+    meta_out=$(curl --silent --show-error --max-time 5 --write-out '\n%{http_code}' \
+        "$METADATA/$1") ||
+        die 1 "Could not reach the metadata service at $METADATA."
+    meta_code=$(printf '%s\n' "$meta_out" | tail -n 1)
+    meta_body=$(printf '%s\n' "$meta_out" | sed '$d')
+}
+
 # A host name of at least two labels, each 1 to 63 letters, digits, or hyphens
 # that neither starts nor ends with a hyphen. The caller has lower-cased it.
 valid_domain() {
@@ -164,22 +175,29 @@ cmd_setup() {
     printf 'Domain name for Footfall%s: ' "$hint" >&2
     answer=
     IFS= read -r answer || true
-    domain=$(printf '%s' "$answer" | tr -d '\r' | tr 'A-Z' 'a-z')
+    domain=$(printf '%s' "$answer" | tr -d '\r' | tr '[:upper:]' '[:lower:]')
     [ -n "$domain" ] || domain=$current
     valid_domain "$domain" ||
         die 1 "That is not a host name. Use a name such as footfall.example.com, with no scheme and no path."
 
-    v4=$(curl --silent --fail --max-time 10 "$METADATA/interfaces/public/0/ipv4/address") ||
-        die 1 "Could not read the droplet's IPv4 address from the metadata service."
-    [ -n "$v4" ] || die 1 "The metadata service gave no IPv4 address for this droplet."
-    if v6=$(curl --silent --fail --max-time 10 "$METADATA/interfaces/public/0/ipv6/address"); then
-        v6=$(printf '%s' "$v6" | tr 'A-Z' 'a-z')
-    else
-        status=$?
-        # A droplet without IPv6 answers 404, which curl reports as 22.
-        [ "$status" -eq 22 ] || die 1 "Could not read the droplet's IPv6 address from the metadata service."
-        v6=
-    fi
+    metadata interfaces/public/0/ipv4/address
+    [ "$meta_code" = 200 ] && [ -n "$meta_body" ] ||
+        die 1 "The metadata service gave no IPv4 address for this droplet (answer $meta_code)."
+    v4=$meta_body
+    metadata interfaces/public/0/ipv6/address
+    v6=
+    case $meta_code in
+        # Only a 404 means the droplet has no IPv6 address.
+        404) ;;
+        200)
+            # The metadata service writes the address in full and in capitals.
+            # getent gives the form that DNS answers are compared in.
+            v6=$(getent ahostsv6 "$meta_body" 2>/dev/null | awk 'NR == 1 { print tolower($1) }')
+            [ -n "$v6" ] ||
+                die 1 "The metadata service gave an IPv6 address that could not be read: $meta_body"
+            ;;
+        *) die 1 "The metadata service answered $meta_code for the droplet's IPv6 address." ;;
+    esac
 
     failed=0
     check_family A "$v4" "$(resolved ahostsv4 "$domain" 0)" || failed=1

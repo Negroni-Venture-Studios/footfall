@@ -45,19 +45,34 @@ FAKES = {
     "install": "exit 0\n",
     "sleep": "exit 0\n",
     "flock": '[ -z "${FAKE_LOCK_HELD:-}" ]\n',
+    # curl without -f exits 0 on any answer and prints the status after the body.
     "curl": """\
 for url; do :; done
 case $url in
-  */ipv4/address) [ -n "${FAKE_V4:-}" ] || exit 22; echo "$FAKE_V4" ;;
-  */ipv6/address) [ -n "${FAKE_V6:-}" ] || exit 22; echo "$FAKE_V6" ;;
-  *) exit 22 ;;
+  */ipv4/address) body=${FAKE_V4:-}; code=${FAKE_V4_STATUS:-} ;;
+  */ipv6/address) body=${FAKE_V6:-}; code=${FAKE_V6_STATUS:-} ;;
+  *) body=; code=404 ;;
 esac
+if [ -z "$code" ]; then
+  if [ -n "$body" ]; then code=200; else code=404; fi
+fi
+[ "$code" = 200 ] || body=
+printf '%s\\n%s' "$body" "$code"
 """,
     # `getent ahosts*` prints each address three times. A name it does not know prints nothing
     # and exits 2. glibc answers ahostsv6 for a name with only A records with mapped addresses.
     "getent": """\
 family=$1
 name=$2
+case $name in
+  *:*)
+    # A literal address: glibc answers with the canonical form.
+    canonical=$(awk -v n="$name" '$1 == n { print $2 }' "$FAKE_LITERALS")
+    [ -n "$canonical" ] || exit 2
+    for kind in STREAM DGRAM RAW; do printf '%-15s %s\\n' "$canonical" "$kind"; done
+    exit 0
+    ;;
+esac
 answers=$(awk -v n="$name" '$1 == n { print $2 }' "$FAKE_DNS")
 [ -n "$answers" ] || exit 2
 v4=$(echo "$answers" | grep -v : || true)
@@ -86,8 +101,9 @@ case $1 in
     [ -z "${FAKE_CLONE_FAILS:-}" ] || exit 128
     cp "$FAKE_DEPLOY/compose.yaml" "$FAKE_DEPLOY/Caddyfile" \\
       "$FAKE_DEPLOY/footfall" "$target/deploy/"
+    [ -z "${FAKE_MISSING_DEPLOY:-}" ] || rm -f "$target/deploy/$FAKE_MISSING_DEPLOY"
     ;;
-  -C) echo "$FAKE_COMMIT" ;;
+  -C) [ -z "${FAKE_REVPARSE_FAILS:-}" ] || exit 128; echo "$FAKE_COMMIT" ;;
 esac
 """,
     "docker": """\
@@ -203,6 +219,8 @@ class Host:
         stdin: str = "",
         v4: str | None = V4,
         v6: str | None = V6,
+        meta_v6: str | None = None,
+        v6_status: str = "",
         dns_v4: list[str] | None = None,
         dns_v6: list[str] | None = None,
         env: Mapping[str, str] | None = None,
@@ -219,6 +237,8 @@ class Host:
         )
         dns = self.tmp / "dns"
         dns.write_text("".join(f"{domain} {address}\n" for address in answers))
+        literals = self.tmp / "literals"
+        literals.write_text(f"{meta_v6 or v6} {v6}\n" if v6 else "")
         deploy = self.tmp / "deploy"
         if not deploy.exists():
             deploy.mkdir()
@@ -232,7 +252,9 @@ class Host:
             "FAKE_LOG": str(self.logfile),
             "FAKE_UID": str(uid),
             "FAKE_V4": v4 or "",
-            "FAKE_V6": v6 or "",
+            "FAKE_V6": meta_v6 or v6 or "",
+            "FAKE_V6_STATUS": v6_status,
+            "FAKE_LITERALS": str(literals),
             "FAKE_DNS": str(dns),
             "FAKE_DEPLOY": str(deploy),
             "FAKE_COMMIT": COMMIT,
@@ -296,6 +318,49 @@ def test_setup_reads_the_addresses_from_the_metadata_service(host: Host) -> None
     base = "http://169.254.169.254/metadata/v1/interfaces/public/0"
     assert any(line.endswith(f"{base}/ipv4/address") for line in host.lines("curl"))
     assert any(line.endswith(f"{base}/ipv6/address") for line in host.lines("curl"))
+
+
+def test_setup_compares_the_metadata_ipv6_address_in_its_canonical_form(host: Host) -> None:
+    """DigitalOcean gives the address in full and in capitals. DNS answers are compressed."""
+    result = host.setup(
+        v6="2001:db8::10",
+        meta_v6="2001:0DB8:0000:0000:0000:0000:0000:0010",
+        dns_v6=["2001:db8::10"],
+    )
+    assert result.returncode == 0, result.stderr
+    assert host.env_file()["FOOTFALL_SERVER_ADDRESSES"] == "192.0.2.10,2001:db8::10"
+    assert "getent ahostsv6 2001:0DB8:0000:0000:0000:0000:0000:0010" in host.log()
+
+
+def test_setup_refuses_an_ipv6_address_that_getent_cannot_read(host: Host) -> None:
+    host.install_previous(env=False)
+    (host.tmp / "literals").write_text("")
+    result = host.run("setup", stdin="footfall.example\n", meta_v6="2001:XYZ::1", v6=None)
+    assert result.returncode == 1
+    assert "metadata service" in result.stderr
+    assert not host.path("footfall.env").exists()
+    assert "compose" not in host.log()
+
+
+@pytest.mark.parametrize("status", ["500", "503", "403"])
+def test_only_a_404_means_the_droplet_has_no_ipv6(host: Host, status: str) -> None:
+    result = host.setup(v6_status=status, dns_v4=[V4], dns_v6=[])
+    assert result.returncode == 1
+    assert "metadata service" in result.stderr
+    assert status in result.stderr
+    assert not host.path("footfall.env").exists()
+    assert "compose" not in host.log()
+
+
+def test_a_metadata_service_that_cannot_be_reached_stops_setup(host: Host) -> None:
+    host.install_previous(env=False)
+    broken = host.fakes / "curl"
+    broken.write_text(PRELUDE + "exit 7\n")
+    result = host.run("setup", stdin="footfall.example\n")
+    assert result.returncode == 1
+    assert "metadata service" in result.stderr
+    assert not host.path("footfall.env").exists()
+    assert "compose" not in host.log()
 
 
 def test_setup_with_only_an_ipv4_address_writes_it_alone(host: Host) -> None:
@@ -579,6 +644,31 @@ def test_a_failed_clone_replaces_nothing(host: Host) -> None:
     assert "The build failed. Nothing was changed." in result.stderr
     assert host.snapshot() == before
     assert host.lines("docker") == []
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        {"FAKE_REVPARSE_FAILS": "1"},
+        {"FAKE_COMMIT": "9f3c1a7"},
+        {"FAKE_COMMIT": "9F3C1A7BE2D4056A8B1E7C3D5F9A0B2C4E6D8F13"},
+        {"FAKE_COMMIT": COMMIT + "0"},
+        {"FAKE_COMMIT": ""},
+        {"FAKE_MISSING_DEPLOY": "compose.yaml"},
+        {"FAKE_MISSING_DEPLOY": "Caddyfile"},
+        {"FAKE_MISSING_DEPLOY": "footfall"},
+    ],
+)
+def test_a_clone_that_cannot_be_trusted_replaces_nothing(host: Host, env: dict[str, str]) -> None:
+    host.install_previous()
+    before = host.snapshot()
+    result = host.run("update", "--build", env={"FOOTFALL_REF": "main", **env})
+    assert result.returncode == 1
+    assert "The build failed. Nothing was changed." in result.stderr
+    assert host.snapshot() == before
+    assert not host.path("src.new").exists()
+    assert not [x for x in host.lines("docker") if x.startswith("docker build")]
+    assert "up -d" not in host.log()
 
 
 def test_update_builds_the_four_images_and_installs_the_files(host: Host) -> None:
