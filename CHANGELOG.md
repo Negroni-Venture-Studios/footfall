@@ -6,6 +6,7 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 
 ### Added
 
+- The egress proxy runs as a user of its own, 10004. That user cannot reach the runner's socket.
 - The egress proxy refuses the addresses in `FOOTFALL_SERVER_ADDRESSES` and every address that `FOOTFALL_DOMAIN` resolves to.
 - The runner accepts requests only from the orchestrator.
 - The orchestrator refuses a full run when it has no Anthropic API key. `footfall run` and `footfall test` then exit 1 with the orchestrator's message.

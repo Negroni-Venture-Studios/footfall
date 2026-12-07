@@ -78,7 +78,7 @@ The runner, the orchestrator, and the egress proxy run Footfall's own code on Do
 |---|---|---|
 | Runner | Docker's socket, as root, and every run's files | Docker and the proxy's control socket. It has no network |
 | Orchestrator | Your API key, the repository it tests, the run database, the results, and each run's throwaway account | The internet and your server, directly; each run's network; the runner's socket |
-| Egress proxy | The allow lists | Public addresses on ports 80 and 443. It listens only on runs' networks |
+| Egress proxy | The allow lists. It runs as a user of its own, which cannot reach the runner's socket | Public addresses on ports 80 and 443. It listens only on runs' networks |
 | Install | The app's files | The run's other containers; the package registries and the manifest's hosts through the proxy |
 | Seed | The app's files and the throwaway password | The run's other containers; the manifest's hosts through the proxy |
 | Each app copy | The seeded app | The run's other containers; the manifest's hosts through the proxy |

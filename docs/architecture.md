@@ -7,7 +7,7 @@ Footfall runs on one Linux machine as three containers: the runner, the egress p
 Docker Compose starts all three from [`deploy/dev/compose.yaml`](../deploy/dev/compose.yaml). They run the `footfall:dev` image. [images/README.md](../images/README.md) says how to build it.
 
 - **The runner** is the only part of Footfall that talks to Docker. It runs as root because it holds the Docker socket and gives each run's files to the containers' user. It has no network. The orchestrator asks it to start and stop things over a Unix socket.
-- **The egress proxy** is the only route from a run to the internet. It sits on Docker's default bridge. The runner also connects it to each run's network.
+- **The egress proxy** is the only route from a run to the internet. It runs as a user of its own, outside the runner's group, so it cannot reach the runner's socket. It sits on Docker's default bridge. The runner also connects it to each run's network.
 - **The orchestrator** runs `footfall orchestrator`, the service that keeps the queue and the run database. It is the only container that holds the Anthropic API key. It reaches the API over Docker's default bridge. The runner connects it to each run's network so that it can drive the browsers. It listens on no port.
 
 All three drop every Linux capability and have a read-only root. The runner adds back `CHOWN` to give each run's files to the containers' user. It adds `DAC_OVERRIDE` to read the workspaces and to measure folders a container has locked down. It adds `FOWNER` to set the modes of files it does not own.
