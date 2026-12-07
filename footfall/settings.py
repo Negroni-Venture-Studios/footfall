@@ -60,6 +60,7 @@ SECURE_HSTS_SECONDS: Final = 31536000
 SECURE_REFERRER_POLICY: Final = "same-origin"
 X_FRAME_OPTIONS: Final = "DENY"
 CSRF_COOKIE_SECURE: Final = True
+CSRF_FAILURE_VIEW: Final = "footfall.web.views.csrf_failure"
 CSRF_COOKIE_HTTPONLY: Final = True
 SESSION_COOKIE_SECURE: Final = True
 SECURE_CSP: Final = {

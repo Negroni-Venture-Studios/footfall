@@ -1,6 +1,7 @@
 """The web process: its health check, its settings and the socket it answers on."""
 
 import asyncio
+import re
 import socket
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
@@ -9,7 +10,10 @@ import pytest
 import uvicorn
 from django.db import connections
 from django.test import Client, override_settings
+from django.utils import timezone
 
+from footfall.runs.models import SetupCode
+from footfall.setup_code import issue
 from footfall.web.server import WEB_PORT, web_config
 from tests.conftest import UNUSED_DATABASE
 
@@ -151,3 +155,181 @@ async def test_the_web_process_answers_on_its_socket(serving: int) -> None:
     assert head.startswith(b"HTTP/1.1 200")
     assert body == b"ok\n"
     assert b"server:" not in head.lower()
+
+
+WRONG_CODE = "2222-2222-2222"
+
+
+def every_page(client: Client) -> list[str]:
+    """The form, the accepted page, the closed page, and the CSRF page, each reached as a
+    deployer would reach it."""
+    pages = [client.get("/setup").content.decode()]
+    pages.append(client.post("/setup", {"code": WRONG_CODE}).content.decode())  # closed: no code
+    code = issue(timezone.now())
+    pages.append(client.post("/setup", {"code": "  "}).content.decode())
+    pages.append(client.post("/setup", {"code": WRONG_CODE}).content.decode())
+    pages.append(client.post("/setup", {"code": code}).content.decode())
+    checking = Client(enforce_csrf_checks=True, HTTP_HOST=DOMAIN, HTTP_X_FORWARDED_PROTO="https")
+    pages.append(checking.post("/setup", {"code": code}).content.decode())
+    return pages
+
+
+def test_the_root_redirects_to_setup(client: Client) -> None:
+    response = client.get("/")
+    assert response.status_code == 302
+    assert response["Location"] == "/setup"
+
+
+def test_the_form_asks_for_the_setup_code(client: Client) -> None:
+    response = client.get("/setup")
+    assert response.status_code == 200
+    body = response.content.decode()
+    assert "Set up Footfall" in body
+    assert 'name="code"' in body
+    assert "csrfmiddlewaretoken" in body
+    assert "Setup code" in body
+    assert "Continue" in body
+    assert "sudo footfall setup" in body
+    assert 'lang="en-GB"' in body
+    for attribute in (
+        'autocomplete="off"',
+        'autocapitalize="characters"',
+        'spellcheck="false"',
+        'maxlength="32"',
+    ):
+        assert attribute in body
+
+
+def test_the_right_code_is_accepted(client: Client) -> None:
+    code = issue(timezone.now())
+    response = client.post("/setup", {"code": code})
+    assert response.status_code == 200
+    assert "Setup code accepted" in response.content.decode()
+    assert SetupCode.objects.get().used_at is not None
+
+
+def test_a_wrong_code_shows_the_form_again(client: Client) -> None:
+    issue(timezone.now())
+    response = client.post("/setup", {"code": WRONG_CODE})
+    assert response.status_code == 400
+    body = response.content.decode()
+    assert "That code is wrong." in body
+    assert WRONG_CODE not in body  # the field is not refilled
+    assert SetupCode.objects.get().wrong_tries == 1
+
+
+def test_an_empty_code_is_not_a_try(client: Client) -> None:
+    issue(timezone.now())
+    response = client.post("/setup", {"code": "  "})
+    assert response.status_code == 400
+    assert "Type the setup code." in response.content.decode()
+    assert SetupCode.objects.get().wrong_tries == 0
+
+
+def test_a_missing_field_is_not_a_try(client: Client) -> None:
+    issue(timezone.now())
+    response = client.post("/setup", {})
+    assert response.status_code == 400
+    assert "Type the setup code." in response.content.decode()
+    assert SetupCode.objects.get().wrong_tries == 0
+
+
+def test_a_closed_code_says_so(client: Client) -> None:
+    response = client.post("/setup", {"code": WRONG_CODE})
+    assert response.status_code == 403
+    body = response.content.decode()
+    assert "This setup code no longer works" in body
+    assert "sudo footfall setup" in body
+
+
+def test_setup_takes_only_get_and_post(client: Client) -> None:
+    assert client.put("/setup").status_code == 405
+
+
+def test_a_post_without_the_cookie_explains_itself() -> None:
+    checking = Client(enforce_csrf_checks=True, HTTP_HOST=DOMAIN, HTTP_X_FORWARDED_PROTO="https")
+    response = checking.post("/setup", {"code": WRONG_CODE})
+    assert response.status_code == 403
+    body = response.content.decode()
+    assert "Your browser did not send this page" in body
+    assert "Allow cookies for this site and try again." in body
+
+
+def test_the_pages_carry_the_security_headers(client: Client) -> None:
+    response = client.get("/setup")
+    assert response["Content-Security-Policy"] == (
+        "default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; "
+        "base-uri 'none'; frame-ancestors 'none'"
+    )
+    assert response["Strict-Transport-Security"] == "max-age=31536000"
+    assert response["X-Frame-Options"] == "DENY"
+    assert response["Referrer-Policy"] == "same-origin"
+    assert response["X-Content-Type-Options"] == "nosniff"
+    cookie = response.cookies["csrftoken"]
+    assert cookie["secure"] and cookie["httponly"] and cookie["samesite"] == "Lax"
+
+
+def test_no_page_has_a_script_or_an_inline_style(client: Client) -> None:
+    pages = every_page(client)
+    assert len(pages) == 6
+    for body in pages:
+        assert "<script" not in body
+        assert " style=" not in body
+        assert 'rel="stylesheet" href="/static/footfall.css"' in body
+        assert "Footfall" in body
+
+
+def test_the_stylesheet_is_served_and_cached(client: Client) -> None:
+    response = client.get("/static/footfall.css")
+    assert response.status_code == 200
+    assert response["Content-Type"].startswith("text/css")
+    assert response["Cache-Control"] == "public, max-age=3600"
+    assert b"color-scheme: dark" in response.content
+
+
+def test_the_stylesheet_takes_only_get_and_head(client: Client) -> None:
+    assert client.post("/static/footfall.css").status_code == 405
+
+
+def test_the_setup_code_is_never_logged(client: Client, caplog: pytest.LogCaptureFixture) -> None:
+    code = issue(timezone.now())
+    with caplog.at_level("DEBUG"):
+        client.post("/setup", {"code": code})
+    assert code.replace("-", "") not in caplog.text.replace("-", "")
+
+
+STYLESHEET = Path(__file__).parent.parent / "footfall" / "web" / "static" / "footfall.css"
+
+
+def colour(token: str, scheme: str) -> tuple[int, int, int]:
+    """One token's colour in a scheme, read from its light-dark() pair in the stylesheet."""
+    found = re.search(
+        rf"{re.escape(token)}:\s*light-dark\(\s*(#[0-9a-fA-F]{{6}})\s*,\s*(#[0-9a-fA-F]{{6}})\s*\)",
+        STYLESHEET.read_text(),
+    )
+    assert found, f"{token} is not a light-dark() pair of hex colours"
+    hexed = found.group(1 if scheme == "light" else 2)
+    return int(hexed[1:3], 16), int(hexed[3:5], 16), int(hexed[5:7], 16)
+
+
+def luminance(rgb: tuple[int, int, int]) -> float:
+    def linear(channel: int) -> float:
+        value = channel / 255
+        return value / 12.92 if value <= 0.03928 else ((value + 0.055) / 1.055) ** 2.4
+
+    red, green, blue = (linear(c) for c in rgb)
+    return 0.2126 * red + 0.7152 * green + 0.0722 * blue
+
+
+def contrast(first: tuple[int, int, int], second: tuple[int, int, int]) -> float:
+    lighter, darker = sorted((luminance(first), luminance(second)), reverse=True)
+    return (lighter + 0.05) / (darker + 0.05)
+
+
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+@pytest.mark.parametrize(
+    ("text", "background"),
+    [("--text", "--surface"), ("--text-muted", "--surface"), ("--on-accent", "--accent")],
+)
+def test_text_is_readable_in_both_themes(scheme: str, text: str, background: str) -> None:
+    assert contrast(colour(text, scheme), colour(background, scheme)) >= 4.5
