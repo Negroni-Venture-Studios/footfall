@@ -142,8 +142,8 @@ def locked_playwright_version() -> str:
 def bundled_driver_version() -> str:
     """The Playwright release of the driver inside the installed Python package.
 
-    playwright-python numbers its releases apart from Playwright's own: its 1.65.2 bundles
-    Playwright 1.65.1. `playwright --version` prints the Python package's number. The
+    playwright-python numbers its releases apart from Playwright's own: its 1.65.3 bundles
+    Playwright 1.65.2. `playwright --version` prints the Python package's number. The
     driver's version is in its own package.json.
     """
     package = importlib.resources.files("playwright").joinpath("driver", "package", "package.json")
