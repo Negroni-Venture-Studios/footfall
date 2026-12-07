@@ -18,21 +18,23 @@ _UCRED: Final = struct.Struct("iII")
 _XUCRED_HEAD: Final = struct.Struct("=II")
 _XUCRED_SIZE: Final = 76
 _SOL_LOCAL: Final = 0
+_NO_CREDENTIALS: Final = 0xFFFFFFFF  # (uid_t)-1
 
 
 def peer_uid(sock: socket.socket) -> int | None:
     """The user id of the process at the other end of a Unix socket, as the kernel reports it,
-    or None if this platform, or the socket, cannot say."""
+    or None if this platform, or the socket, cannot say. A uid of 4294967295, the value the
+    kernel reports when a socket has no peer credentials, is also None."""
     try:
         peercred = getattr(socket, "SO_PEERCRED", None)
         if peercred is not None:
             _, uid, _ = _UCRED.unpack(sock.getsockopt(socket.SOL_SOCKET, peercred, _UCRED.size))
-            return int(uid)
+            return None if uid == _NO_CREDENTIALS else int(uid)
         local_peercred = getattr(socket, "LOCAL_PEERCRED", None)
         if local_peercred is not None:
             raw = sock.getsockopt(_SOL_LOCAL, local_peercred, _XUCRED_SIZE)
             version, uid = _XUCRED_HEAD.unpack_from(raw)
-            return int(uid) if version == 0 else None
+            return int(uid) if version == 0 and uid != _NO_CREDENTIALS else None
     except (OSError, struct.error):
         return None
     return None

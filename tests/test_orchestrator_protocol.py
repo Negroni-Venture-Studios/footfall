@@ -650,8 +650,21 @@ async def test_a_caller_whose_user_cannot_be_read_is_refused(
 ) -> None:
     monkeypatch.setattr(server, "peer_uid", lambda sock: None)
     async with serving(workspaces, FakeExecute(), serve_queue=False) as live:
-        reply = await request(live.socket, "runs")
-    assert reply == {"ok": False, "error": "this socket does not answer an unknown user"}
+        reader, writer = await asyncio.open_unix_connection(str(live.socket))
+        try:
+            async with asyncio.timeout(1):
+                line = await reader.readline()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+    assert json.loads(line) == {
+        "ok": False,
+        "error": "this socket does not answer an unknown user",
+    }
+
+
+async def row_count() -> int:
+    return await Run.objects.acount()
 
 
 async def test_the_web_user_may_read_runs_but_not_start_one(workspaces: Path) -> None:
@@ -660,6 +673,9 @@ async def test_the_web_user_may_read_runs_but_not_start_one(workspaces: Path) ->
         fields = start_fields(run_id(0))
         start_reply = await request(live.socket, "start", **fields)
         runs_reply = await request(live.socket, "runs")
+        assert live.orchestrator.running() == []
+        assert live.orchestrator.queue.place(run_id(0)) is None
+        assert await row_count() == 0
     assert start_reply == {"ok": False, "error": f"user {os.getuid()} may not ask for start"}
     assert runs_reply["ok"] is True
 

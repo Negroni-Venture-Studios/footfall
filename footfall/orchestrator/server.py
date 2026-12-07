@@ -153,7 +153,9 @@ WEB_OPERATIONS: Final = frozenset({"status", "results", "cancel", "runs"})
 def default_callers() -> dict[int, frozenset[str]]:
     """Who may ask for what: the orchestrator's own user for every operation, and the web
     process's user for the four that read and cancel runs."""
-    return {os.geteuid(): OPERATIONS, WEB_UID: WEB_OPERATIONS}
+    # The orchestrator's own user comes last, so that it keeps every operation even if it
+    # shares the web user's id.
+    return {WEB_UID: WEB_OPERATIONS, os.geteuid(): OPERATIONS}
 
 
 class Refused(Exception):
