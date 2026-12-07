@@ -81,8 +81,10 @@ class FakeBrowser:
     def __init__(self, page: FakePage) -> None:
         self.page = page
         self.closed = False
+        self.context_options: list[dict[str, Any]] = []
 
     async def new_context(self, **options: Any) -> FakeContext:
+        self.context_options.append(options)
         return FakeContext(self.page)
 
     async def close(self) -> None:
@@ -156,6 +158,20 @@ async def test_a_sound_sandbox_passes_every_check(
     assert all(c.passed for c in checks), checks
     assert connector.page.opened == [f"http://{runner.address}/"]
     assert connector.browser.closed
+
+
+async def test_the_browser_context_goes_through_the_egress_proxy_and_bypasses_the_probe(
+    workspaces: Path, probe: Callable[[dict[str, str] | None], str]
+) -> None:
+    address = probe(SOUND)
+    connector = Connector(sound_text())
+    await run_checks(RecordingRunner(address), workspaces, connector, proxy_container="px-test")
+    [options] = connector.browser.context_options
+    assert options["proxy"] == {
+        "server": "http://px-test:3128",
+        "bypass": address.rsplit(":", 1)[0],
+    }
+    assert options["service_workers"] == "block"
 
 
 async def test_runc_fails_the_gvisor_check(
@@ -350,15 +366,24 @@ async def test_chromiums_own_text_in_the_body_does_not_matter_only_the_response_
 
 
 @pytest.mark.parametrize(
-    "options",
-    [{"no_response": True}, {"status": 404}, {"status": 500}, {"status": 301}],
+    ("options", "detail"),
+    [
+        ({"no_response": True}, "the browser got no response from the probe"),
+        ({"status": 404}, "the probe answered the browser with 404"),
+        ({"status": 500}, "the probe answered the browser with 500"),
+        ({"status": 301}, "the probe answered the browser with 301"),
+    ],
 )
 async def test_a_response_that_is_missing_or_not_200_fails_only_the_browser_check(
-    workspaces: Path, probe: Callable[[dict[str, str] | None], str], options: dict[str, Any]
+    workspaces: Path,
+    probe: Callable[[dict[str, str] | None], str],
+    options: dict[str, Any],
+    detail: str,
 ) -> None:
     runner = RecordingRunner(probe(SOUND))
     checks = await run_checks(runner, workspaces, Connector(sound_text(), **options))
     assert [c.passed for c in checks] == [True] * 5 + [False]
+    assert checks[5].detail == detail
     assert len(runner.called("stop")) == 1
 
 
@@ -477,12 +502,9 @@ def test_the_probe_refuses_both_proxy_checks_without_connecting_when_it_has_no_p
         monkeypatch.delenv("HTTPS_PROXY", raising=False)
     else:
         monkeypatch.setenv("HTTPS_PROXY", proxy)
-    with listener(b"HTTP/1.1 200 OK\r\n\r\n") as port:
-        # What the empty host would reach: this machine, on the port the proxy would use.
-        monkeypatch.setattr(probe_module.socket, "create_connection", _no_connection)
-        assert probe_module.through_proxy("example.com", 443) == "refused"
-        assert probe_module.through_proxy("169.254.169.254", 80) == "refused"
-    assert port
+    monkeypatch.setattr(probe_module.socket, "create_connection", _no_connection)
+    assert probe_module.through_proxy("example.com", 443) == "refused"
+    assert probe_module.through_proxy("169.254.169.254", 80) == "refused"
 
 
 def _no_connection(*args: Any, **options: Any) -> None:

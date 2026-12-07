@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 from asgiref.sync import sync_to_async
 
-from footfall.orchestrator.queue import Queue, QueueFull, recover, sweep
+from footfall.orchestrator.queue import Queue, QueueFull, recover, remove_workspace, sweep
 from footfall.orchestrator.run import FAILED_FIRST
 from footfall.orchestrator.settings import Limits, load_limits
 from footfall.runs.models import Charge, Finding, FindingGroup, Run, RunPersona, Step
@@ -736,3 +736,68 @@ def test_a_persona_limit_the_browsers_cannot_size_is_refused_and_the_most_they_c
     assert load_limits({**both, "FOOTFALL_MAX_PERSONAS_PER_RUN": "32"}).personas_per_run == 32
     with pytest.raises(ValueError, match=r"FOOTFALL_MAX_PERSONAS_PER_RUN.*32.*'33'"):
         load_limits({**both, "FOOTFALL_MAX_PERSONAS_PER_RUN": "33"})
+
+
+def _forged_row(run_id: str) -> Run:
+    return Run.objects.create(
+        id=run_id,
+        state="queued",
+        mode="full",
+        app_name="shop",
+        source="/work/shop",
+        brief="Buy a mug.",
+        model="a-model",
+        persona_ids=["p0"],
+        cost_ceiling_usd=3,
+    )
+
+
+async def test_a_queued_row_with_a_climbing_id_is_failed_and_touches_no_sibling_folder(
+    async_database: Path, tmp_path: Path
+) -> None:
+    root = tmp_path / "workspaces"
+    root.mkdir()
+    sibling = _workspace(tmp_path, "results")
+    await sync_to_async(_forged_row)("../results")
+    recorder = Recorder()
+    await recover(recorder.queue, FakeRunner(), root)
+    row = await Run.objects.aget(id="../results")
+    assert row.state == "failed"
+    assert recorder.queue.place("../results") is None
+    assert (sibling / "app" / ".env").is_file()
+
+
+async def test_a_queued_row_with_an_absolute_id_is_failed_the_same_way(
+    async_database: Path, tmp_path: Path
+) -> None:
+    root = tmp_path / "workspaces"
+    root.mkdir()
+    victim = _workspace(tmp_path, "victim")
+    await sync_to_async(_forged_row)(str(victim))
+    recorder = Recorder()
+    await recover(recorder.queue, FakeRunner(), root)
+    row = await Run.objects.aget(id=str(victim))
+    assert row.state == "failed"
+    assert recorder.queue.place(str(victim)) is None
+    assert (victim / "app" / ".env").is_file()
+
+
+def test_remove_workspace_refuses_a_name_that_is_not_a_run_id(tmp_path: Path) -> None:
+    root = tmp_path / "workspaces"
+    root.mkdir()
+    sibling = _workspace(tmp_path, "results")
+    assert remove_workspace(root, "../results") is False
+    assert remove_workspace(root, str(sibling)) is False
+    assert remove_workspace(root, "not-a-run") is False
+    assert (sibling / "app" / ".env").is_file()
+
+
+def test_remove_workspace_removes_a_real_run_folder_and_no_link(tmp_path: Path) -> None:
+    root = tmp_path / "workspaces"
+    folder = _workspace(root, _id(0))
+    outside = _workspace(tmp_path, "outside")
+    (root / _id(1)).symlink_to(outside, target_is_directory=True)
+    assert remove_workspace(root, _id(0)) is True
+    assert remove_workspace(root, _id(1)) is False
+    assert not folder.exists()
+    assert (outside / "app" / ".env").is_file()

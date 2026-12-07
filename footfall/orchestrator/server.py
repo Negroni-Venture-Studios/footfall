@@ -382,7 +382,7 @@ class Orchestrator:
         state as it stands."""
         if self.queue.cancel(run_id):
             await sync_to_async(_cancel_queued)(run_id)
-            await asyncio.to_thread(remove_workspace, self._workspaces / run_id)
+            await asyncio.to_thread(remove_workspace, self._workspaces, run_id)
             LOG.info("run %s was cancelled while it was queued", run_id)
             return {"run_id": run_id, "state": Run.State.CANCELLED}
         state = await sync_to_async(_state_of)(run_id)
@@ -423,7 +423,7 @@ class Orchestrator:
             await sync_to_async(_fail_row)(run_id, why)
         except DatabaseError as error:
             LOG.error("could not record that run %s failed (%s)", run_id, type(error).__name__)
-        await asyncio.to_thread(remove_workspace, self._workspaces / run_id)
+        await asyncio.to_thread(remove_workspace, self._workspaces, run_id)
 
 
 def _make(fields: Mapping[str, Any], checked: _Checked) -> None:
@@ -791,7 +791,9 @@ async def run_service(
         workspaces=workspaces,
         execute=go,
         has_key=lambda: bool(environ.get("ANTHROPIC_API_KEY")),
-        doctor=functools.partial(sandbox_checks, runner, workspaces),
+        doctor=functools.partial(
+            sandbox_checks, runner, workspaces, proxy_container=proxy_container
+        ),
     )
     await recover(orchestrator.queue, runner, workspaces)
     await _sweep_once(limits, results)

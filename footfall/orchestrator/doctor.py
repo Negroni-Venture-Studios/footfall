@@ -30,7 +30,13 @@ from playwright.async_api import Browser, async_playwright
 
 from footfall.browsers import connect_run_server
 from footfall.orchestrator.queue import remove_workspace
-from footfall.orchestrator.run import ConnectBrowser, Runner, wait_ready
+from footfall.orchestrator.run import (
+    DEFAULT_PROXY_CONTAINER,
+    PROXY_PORT,
+    ConnectBrowser,
+    Runner,
+    wait_ready,
+)
 from footfall.runs.models import new_run_id
 
 __all__ = ["SANDBOX_NAMES", "Check", "sandbox_checks"]
@@ -127,7 +133,11 @@ async def _close(browser: Browser) -> None:
 
 
 async def _open_page(
-    runner: Runner, run_id: str, address: str, connect: ConnectBrowser | None
+    runner: Runner,
+    run_id: str,
+    address: str,
+    connect: ConnectBrowser | None,
+    proxy_container: str,
 ) -> str:
     """Start the browsers, connect, and return the text of the probe's page."""
     async with contextlib.AsyncExitStack() as stack:
@@ -137,7 +147,15 @@ async def _open_page(
         endpoint = await runner.start_browsers(run_id, [], 1)
         browser = await connect("chromium", endpoint)
         stack.push_async_callback(_close, browser)
-        context = await browser.new_context(service_workers="block")
+        # As a run's contexts are: every host but the probe's goes to the egress proxy. The
+        # browsers container's own environment would send the probe's port there as well.
+        context = await browser.new_context(
+            service_workers="block",
+            proxy={
+                "server": f"http://{proxy_container}:{PROXY_PORT}",
+                "bypass": address.rsplit(":", 1)[0],
+            },
+        )
         page = await context.new_page()
         # The body comes from the response, not the page: Chromium's view of a JSON response
         # adds text of its own to the page's body.
@@ -164,11 +182,13 @@ async def sandbox_checks(
     connect: ConnectBrowser | None = None,
     read: ReadProbe = read_probe,
     ready_timeout: float = READY_TIMEOUT,
+    proxy_container: str = DEFAULT_PROXY_CONTAINER,
 ) -> list[Check]:
     """Start a check run and report the sandbox's six checks, in `SANDBOX_NAMES`' order.
 
     The run's containers are stopped and its workspace removed whatever happens. `connect`
-    makes a browser connection; None opens Playwright, as a run does.
+    makes a browser connection; None opens Playwright, as a run does. `proxy_container` is the
+    egress proxy's name on the run's network.
     """
     run_id = new_run_id()
     workspace = workspaces / run_id
@@ -198,7 +218,7 @@ async def sandbox_checks(
             elif step == 2:
                 answers = await read(address)
             else:
-                page_text = await _open_page(runner, run_id, address, connect)
+                page_text = await _open_page(runner, run_id, address, connect, proxy_container)
     except Exception as error:  # noqa: BLE001  # whatever a step raises is its check's detail
         broken = (step, _said(error))
     finally:
@@ -206,7 +226,7 @@ async def sandbox_checks(
             await runner.stop(run_id)
         except Exception as error:  # noqa: BLE001  # logged by class: a message can quote a path
             LOG.warning("the check run %s could not be stopped (%s)", run_id, type(error).__name__)
-        remove_workspace(workspace)
+        remove_workspace(workspaces, run_id)
     return _report(runtime, answers, page_text, broken)
 
 
