@@ -355,6 +355,18 @@ def test_an_ipv6_body_that_is_not_an_ipv6_literal_is_refused(host: Host, body: s
     assert "compose" not in host.log()
 
 
+def test_a_mapped_ipv4_address_from_getent_is_refused_as_the_droplets_ipv6(host: Host) -> None:
+    """All hex and colons, so it passes the literal check. getent prints it in mapped form."""
+    host.install_previous(env=False)
+    result = host.run(
+        "setup", stdin="footfall.example\n", v6="::ffff:c000:201", meta_v6="::ffff:c000:201"
+    )
+    assert result.returncode == 1
+    assert "metadata service" in result.stderr
+    assert not host.path("footfall.env").exists()
+    assert "compose" not in host.log()
+
+
 @pytest.mark.parametrize("status", ["500", "503", "403"])
 def test_only_a_404_means_the_droplet_has_no_ipv6(host: Host, status: str) -> None:
     result = host.setup(v6_status=status, dns_v4=[V4], dns_v6=[])
