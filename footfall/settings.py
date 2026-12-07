@@ -41,9 +41,10 @@ DATABASES: dict[str, dict[str, Any]] = {
 # ---------------------------------------------------------------- the web process
 
 # The web process's own database, which `footfall web` makes and migrates before it serves.
-WEB_DATABASE: Final = (
-    os.environ.get("FOOTFALL_WEB_DATABASE") or "/var/lib/footfall/web/footfall-web.sqlite3"
-)
+# `footfall.__main__` takes its default from here, so that the file it migrates is the file
+# every request opens. Importing this module configures nothing.
+WEB_DATABASE_DEFAULT: Final = "/var/lib/footfall/web/footfall-web.sqlite3"
+WEB_DATABASE: Final = os.environ.get("FOOTFALL_WEB_DATABASE") or WEB_DATABASE_DEFAULT
 
 _DOMAIN: Final = os.environ.get("FOOTFALL_DOMAIN", "").strip().lower()
 

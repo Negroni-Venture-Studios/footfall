@@ -144,6 +144,7 @@ from footfall.runner.engine import DockerEngine
 from footfall.runner.server import serve
 from footfall.runner.service import RunnerService, RunnerSetupError
 from footfall.runs.models import RUN_ID_PATTERN
+from footfall.settings import WEB_DATABASE_DEFAULT
 from footfall.spend import MOST_DOLLARS, is_cost_ceiling
 from footfall.tester.model import DEFAULT_MODEL
 from footfall.tester.report import strip_invisible
@@ -202,7 +203,7 @@ _DEFAULTS: Final = {
     "FOOTFALL_DATABASE": "/var/lib/footfall/footfall.sqlite3",
     "FOOTFALL_RESULTS": "/var/lib/footfall/results",
     # A folder of its own, which only the web process mounts.
-    "FOOTFALL_WEB_DATABASE": "/var/lib/footfall/web/footfall-web.sqlite3",
+    "FOOTFALL_WEB_DATABASE": WEB_DATABASE_DEFAULT,
 }
 
 

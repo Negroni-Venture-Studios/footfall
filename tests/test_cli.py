@@ -4,6 +4,7 @@
 import asyncio
 import contextlib
 import hashlib
+import importlib
 import io
 import json
 import logging
@@ -28,6 +29,7 @@ from django.db import DatabaseError, OperationalError
 
 import footfall.__main__ as cli
 import footfall.commands as commands
+import footfall.settings
 from footfall.__main__ import ALL_FILES_WARNING, RUNC_WARNING, Settings, SettingsError, main
 from footfall.hosts import parse_addresses
 from footfall.manifest import ManifestError
@@ -125,6 +127,21 @@ def test_settings_have_the_documented_defaults() -> None:
         domain=None,
         server_addresses=frozenset(),
     )
+
+
+def test_footfall_web_migrates_the_file_every_request_opens_by_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`footfall web` makes and migrates `Settings.web_database`, and the application opens
+    the Django setting `WEB_DATABASE`. Without `FOOTFALL_WEB_DATABASE` both are the default, or
+    every request would open a file that was never made and `/health` would answer 503."""
+    monkeypatch.delenv("FOOTFALL_WEB_DATABASE")
+    try:
+        opened = importlib.reload(footfall.settings).WEB_DATABASE
+    finally:
+        monkeypatch.undo()
+        importlib.reload(footfall.settings)
+    assert Settings.from_env({}).web_database == Path(opened)
 
 
 def test_the_domain_and_the_servers_addresses_are_settings() -> None:
