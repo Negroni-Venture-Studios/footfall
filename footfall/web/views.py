@@ -48,25 +48,32 @@ def root(request: HttpRequest) -> HttpResponseRedirect:
     return HttpResponseRedirect("/setup")
 
 
+def _page(
+    request: HttpRequest, template: str, context: dict[str, str] | None = None, status: int = 200
+) -> HttpResponse:
+    """A page that no cache keeps: it carries a CSRF token or says where the setup stands."""
+    response = render(request, template, context, status=status)
+    response["Cache-Control"] = "no-store"
+    return response
+
+
 @require_http_methods(["GET", "POST"])
 def setup(request: HttpRequest) -> HttpResponse:
     """The first-run page. What was typed is never logged and never put back in the form. A
     closed code gets one page whatever the reason, so the page says nothing about which."""
     if request.method == "GET":
-        return render(request, "footfall/setup.html")
+        return _page(request, "footfall/setup.html")
     typed = request.POST.get("code", "")
     if not typed.strip():  # not a try: `check` would count it as a wrong one
-        return render(request, "footfall/setup.html", {"error": "Type the setup code."}, status=400)
+        return _page(request, "footfall/setup.html", {"error": "Type the setup code."}, status=400)
     match check(typed, timezone.now()):
         case Outcome.ACCEPTED:
-            return render(request, "footfall/accepted.html")
+            return _page(request, "footfall/accepted.html")
         case Outcome.WRONG:
-            return render(
-                request, "footfall/setup.html", {"error": "That code is wrong."}, status=400
-            )
+            return _page(request, "footfall/setup.html", {"error": "That code is wrong."}, 400)
         case Outcome.CLOSED:
-            return render(request, "footfall/closed.html", status=403)
+            return _page(request, "footfall/closed.html", status=403)
 
 
 def csrf_failure(request: HttpRequest, reason: str = "") -> HttpResponse:
-    return render(request, "footfall/csrf.html", status=403)
+    return _page(request, "footfall/csrf.html", status=403)

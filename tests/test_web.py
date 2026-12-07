@@ -329,7 +329,58 @@ def contrast(first: tuple[int, int, int], second: tuple[int, int, int]) -> float
 @pytest.mark.parametrize("scheme", ["light", "dark"])
 @pytest.mark.parametrize(
     ("text", "background"),
-    [("--text", "--surface"), ("--text-muted", "--surface"), ("--on-accent", "--accent")],
+    [
+        ("--text", "--surface"),
+        ("--text-muted", "--surface"),
+        ("--on-accent", "--accent"),
+        ("--error", "--surface"),
+        ("--on-accent", "--accent-hover"),
+        ("--text", "--raised"),
+    ],
 )
 def test_text_is_readable_in_both_themes(scheme: str, text: str, background: str) -> None:
     assert contrast(colour(text, scheme), colour(background, scheme)) >= 4.5
+
+
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+def test_the_input_border_is_visible_in_both_themes(scheme: str) -> None:
+    assert contrast(colour("--border", scheme), colour("--surface", scheme)) >= 3
+
+
+def test_the_error_is_tied_to_the_field(client: Client) -> None:
+    issue(timezone.now())
+    body = client.post("/setup", {"code": WRONG_CODE}).content.decode()
+    assert 'id="code-error"' in body
+    assert 'aria-describedby="code-error"' in body
+    assert 'aria-invalid="true"' in body
+
+
+def test_a_form_without_an_error_has_no_error_attributes(client: Client) -> None:
+    body = client.get("/setup").content.decode()
+    assert "code-error" not in body
+    assert "aria-invalid" not in body
+    assert "aria-describedby" not in body
+
+
+def test_a_code_in_the_address_is_not_taken(client: Client) -> None:
+    code = issue(timezone.now())
+    response = client.get("/setup", {"code": code})
+    assert response.status_code == 200
+    assert "Set up Footfall" in response.content.decode()
+    row = SetupCode.objects.get()
+    assert row.used_at is None
+    assert row.wrong_tries == 0
+
+
+def test_no_setup_page_is_cached(client: Client) -> None:
+    checking = Client(enforce_csrf_checks=True, HTTP_HOST=DOMAIN, HTTP_X_FORWARDED_PROTO="https")
+    assert client.post("/setup", {"code": WRONG_CODE})["Cache-Control"] == "no-store"  # closed
+    code = issue(timezone.now())
+    responses = [
+        client.get("/setup"),
+        client.post("/setup", {"code": " "}),
+        client.post("/setup", {"code": WRONG_CODE}),
+        checking.post("/setup", {"code": code}),
+        client.post("/setup", {"code": code}),
+    ]
+    assert [r["Cache-Control"] for r in responses] == ["no-store"] * 5
