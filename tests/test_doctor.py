@@ -8,6 +8,7 @@ import socket
 import stat
 import sys
 import threading
+import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -468,6 +469,8 @@ def test_the_probe_reaches_a_listening_address_and_is_refused_by_a_closed_one(
 ) -> None:
     with listener() as port:
         assert probe_module.direct("127.0.0.1", port) == "reached"
+        # The listener's thread is waiting for the next connection when it closes.
+        time.sleep(0.1)
     assert probe_module.direct("127.0.0.1", port) == "refused"
 
 
