@@ -109,7 +109,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, TextIO
 
-import uvicorn
 from django.db import Error as DatabaseError
 
 import footfall.hosts
@@ -138,7 +137,6 @@ from footfall.runs.models import RUN_ID_PATTERN
 from footfall.spend import MOST_DOLLARS, is_cost_ceiling
 from footfall.tester.model import DEFAULT_MODEL
 from footfall.tester.report import strip_invisible
-from footfall.web.server import web_config
 
 __all__ = [
     "ALL_FILES_WARNING",
@@ -413,6 +411,7 @@ def _proxy(settings: Settings) -> int:
 
 
 MIN_SECRET_KEY_LENGTH = 50
+MIN_SECRET_KEY_DISTINCT = 5
 
 
 def _web(settings: Settings) -> int:
@@ -422,13 +421,20 @@ def _web(settings: Settings) -> int:
             "footfall web: FOOTFALL_DOMAIN must be set to the domain Caddy serves", file=sys.stderr
         )
         return 2
-    if len(os.environ.get("FOOTFALL_SECRET_KEY", "")) < MIN_SECRET_KEY_LENGTH:
+    key = os.environ.get("FOOTFALL_SECRET_KEY", "")
+    if len(key) < MIN_SECRET_KEY_LENGTH or len(set(key)) < MIN_SECRET_KEY_DISTINCT:
+        # Django's own rule for a deployment's key.
         print(
             f"footfall web: FOOTFALL_SECRET_KEY must be set, to at least {MIN_SECRET_KEY_LENGTH} "
-            "characters",
+            f"characters with at least {MIN_SECRET_KEY_DISTINCT} different ones",
             file=sys.stderr,
         )
         return 2
+    # Imported here so that no other command loads Uvicorn.
+    import uvicorn
+
+    from footfall.web.server import web_config
+
     asyncio.run(uvicorn.Server(web_config()).serve())
     return 0
 

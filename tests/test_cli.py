@@ -1873,8 +1873,20 @@ def test_the_web_process_will_not_start_without_a_domain(
 def test_the_web_process_will_not_start_on_a_short_secret_key(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    key = "q7Zx" * 12 + "9"  # 49 characters
+    key = "q7Zx9" * 9 + "q7Zx"  # 49 characters, five different ones
     assert len(key) == 49
+    monkeypatch.setenv("FOOTFALL_DOMAIN", "footfall.example")
+    monkeypatch.setenv("FOOTFALL_SECRET_KEY", key)
+    assert main(["web"]) == 2
+    captured = capsys.readouterr()
+    assert "FOOTFALL_SECRET_KEY" in captured.err
+    assert key not in captured.out + captured.err
+
+
+def test_the_web_process_will_not_start_on_a_key_of_one_character(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    key = "x" * 50
     monkeypatch.setenv("FOOTFALL_DOMAIN", "footfall.example")
     monkeypatch.setenv("FOOTFALL_SECRET_KEY", key)
     assert main(["web"]) == 2
@@ -1893,6 +1905,6 @@ def test_the_web_process_serves_its_config_when_both_are_set(
 
     monkeypatch.setattr("uvicorn.Server.serve", serve)
     monkeypatch.setenv("FOOTFALL_DOMAIN", "footfall.example")
-    monkeypatch.setenv("FOOTFALL_SECRET_KEY", "q7Zx" * 13)
+    monkeypatch.setenv("FOOTFALL_SECRET_KEY", "q7Zx9" * 10)
     assert main(["web"]) == 0
     assert [(config.host, config.port) for config in served] == [("0.0.0.0", 8000)]  # noqa: S104

@@ -56,8 +56,34 @@ def test_the_web_process_never_makes_the_database(client: Client, tmp_path: Path
     assert not missing.exists()
 
 
-def test_the_health_check_takes_no_post(client: Client) -> None:
-    assert client.post("/health").status_code == 405
+def test_the_health_check_takes_no_other_method(client: Client) -> None:
+    checking = Client(enforce_csrf_checks=True, HTTP_HOST=DOMAIN, HTTP_X_FORWARDED_PROTO="https")
+    assert checking.post("/health").status_code == 405
+    assert checking.delete("/health").status_code == 405
+
+
+def test_the_unready_health_check_answers_a_head_request(client: Client, tmp_path: Path) -> None:
+    use_database(f"file:{tmp_path / 'never-made.sqlite3'}?mode=rw")
+    response = client.head("/health")
+    assert response.status_code == 503
+    assert response["Cache-Control"] == "no-store"
+
+
+def test_a_path_with_a_hash_and_a_percent_reaches_its_own_file(
+    client: Client, tmp_path: Path
+) -> None:
+    from footfall import db
+    from footfall.web.asgi import read_write_uri
+
+    odd = tmp_path / "a#b%25c?d.sqlite3"
+    db.setup(odd)  # migrated; the `database` fixture's reset follows
+    use_database(read_write_uri(str(odd)))
+    assert client.get("/health").status_code == 200
+    assert sorted(
+        path.name
+        for path in tmp_path.iterdir()
+        if "sqlite3" in path.name and not path.name.endswith(("-wal", "-shm"))
+    ) == sorted([odd.name, "footfall.sqlite3"])
 
 
 def test_a_request_for_another_host_is_refused(client: Client) -> None:

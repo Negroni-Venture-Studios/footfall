@@ -2,11 +2,13 @@
 
 from django.db import DatabaseError, connection
 from django.http import HttpRequest, HttpResponse
+from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 
 TEXT = "text/plain; charset=utf-8"
 
 
+@csrf_exempt  # it acts on no method, so CSRF protects nothing, and a POST is 405, not 403
 @require_http_methods(["GET", "HEAD"])
 def health(request: HttpRequest) -> HttpResponse:
     """Say whether the run database is there and migrated, which is the orchestrator's doing:
