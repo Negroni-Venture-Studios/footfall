@@ -3,8 +3,8 @@
 Each connection carries one request and one reply, each a JSON object on one line. A request is
 at most 64 KiB and names an op and exactly that op's fields, each of the right type; anything
 else is refused before the service sees it. The service's methods block, so each request runs
-in a thread of its own. The socket's mode is 0660, so only the runner's user and group can use
-it.
+in a thread of its own. The socket's mode is 0660, so only the runner's user and group can
+connect, and the runner answers only one user, the orchestrator's, whoever else may connect.
 At most `MAX_CONNECTIONS` connections are served at once, every request alike, and `stop` and
 `status` run in a small pool of threads of their own, so that once read they never wait for a
 thread behind long preparations.
@@ -29,6 +29,7 @@ from concurrent.futures import Executor, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Final
 
+from footfall.peers import ORCHESTRATOR_UID, peer_uid
 from footfall.runner.service import RunnerError, RunnerService
 from footfall.runner.spec import MAX_PERSONAS, MIN_PERSONAS
 
@@ -218,13 +219,22 @@ async def _reply(
 async def _handle(
     service: RunnerService,
     control: Executor,
+    allowed_uid: int,
     gate: asyncio.Semaphore,
     reader: asyncio.StreamReader,
     writer: asyncio.StreamWriter,
 ) -> None:
     try:
         async with gate:
-            reply = await _reply(service, control, reader)
+            uid = peer_uid(writer.get_extra_info("socket"))
+            if uid is None or uid != allowed_uid:
+                if uid is None:
+                    logger.warning("refused a connection from an unknown user")
+                else:
+                    logger.warning("refused a connection from user %d", uid)
+                reply = _failure(f"this socket answers only user {allowed_uid}")
+            else:
+                reply = await _reply(service, control, reader)
             writer.write(json.dumps(reply).encode() + b"\n")
             await writer.drain()
     except ConnectionError:
@@ -276,11 +286,18 @@ def _raise_file_limit() -> None:
         logger.warning("could not raise the open-file limit from %s", soft)
 
 
-async def serve(service: RunnerService, socket_path: Path, *, group: int | None = None) -> None:
+async def serve(
+    service: RunnerService,
+    socket_path: Path,
+    *,
+    group: int | None = None,
+    allowed_uid: int = ORCHESTRATOR_UID,
+) -> None:
     """Answer requests on `socket_path` until cancelled, and watch the runs meanwhile.
 
     `group`, when given, is the group the socket belongs to: the group of the orchestrator's
-    user, which may then connect.
+    user, which may then connect. Only `allowed_uid`, the orchestrator's user, is answered; a
+    caller of any other user, or whose user cannot be read, is refused before it writes anything.
     """
     _raise_file_limit()
     sock = _bind(socket_path, group)
@@ -293,7 +310,9 @@ async def serve(service: RunnerService, socket_path: Path, *, group: int | None 
     gate = asyncio.Semaphore(MAX_CONNECTIONS)
     try:
         server = await asyncio.start_unix_server(
-            functools.partial(_handle, service, control, gate), sock=sock, limit=MAX_REQUEST
+            functools.partial(_handle, service, control, allowed_uid, gate),
+            sock=sock,
+            limit=MAX_REQUEST,
         )
         watcher.start()
         async with server:

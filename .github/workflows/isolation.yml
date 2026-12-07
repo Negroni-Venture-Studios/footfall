@@ -107,7 +107,7 @@ jobs:
         run: |
           sudo install -d -o 10001 -g 10001 -m 0750 /var/lib/footfall /var/lib/footfall/workspaces
           sudo install -d -o root -g root -m 0700 /var/lib/footfall-runs
-          sudo install -d -o 10001 -g 10001 -m 0755 /var/lib/footfall/test-logs
+          sudo install -d -o 10004 -g 10004 -m 0755 /var/lib/footfall/test-logs
       - name: Listen on every address of the host
         # An app container must not reach the host. This gives the tests a port that
         # certainly answers on each of the host's addresses, to try.

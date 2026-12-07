@@ -47,12 +47,16 @@ RUN apt-get update \
 # and mode from here: the runner's socket, which the orchestrator's group may
 # reach, the proxy's control socket, which only the proxy's user and root may
 # reach, and the orchestrator's own, which only its user and root may reach. The
-# commands that `docker compose exec` runs are that user too.
+# commands that `docker compose exec` runs are that user too. The proxy has a
+# user and group of its own, outside the runner's group, so that it cannot reach
+# the runner's socket.
 RUN groupadd --system --gid 10001 footfall \
+ && groupadd --system --gid 10004 footfall-proxy \
  && useradd --system --uid 10001 --gid footfall --home-dir /var/lib/footfall --shell /usr/sbin/nologin footfall \
+ && useradd --system --uid 10004 --gid footfall-proxy --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin footfall-proxy \
  && install --directory --owner footfall --group footfall --mode 0700 /var/lib/footfall \
  && install --directory --owner root --group footfall --mode 0750 /run/footfall \
- && install --directory --owner footfall --group footfall --mode 0700 /run/footfall-proxy \
+ && install --directory --owner footfall-proxy --group footfall-proxy --mode 0700 /run/footfall-proxy \
  && install --directory --owner footfall --group footfall --mode 0700 /run/footfall-orchestrator
 
 COPY --from=build --chown=root:root /app /app

@@ -12,7 +12,7 @@ The app's install step, its seed step, and every copy of it run in containers un
 
 The code runs as an unprivileged user with no Linux capabilities and cannot gain any. It cannot write to its own image. The runner limits each container's memory, CPU, and processes. It stops a run that uses more than 8 GiB of disk or lasts longer than 90 minutes.
 
-Only the runner holds Docker's socket. It starts containers only with the settings in [`footfall/runner/spec.py`](../footfall/runner/spec.py). A function there sizes the browsers container by the run's number of personas, from 1 to 32. Nothing else in a tested repository can change a container's settings.
+Only the runner holds Docker's socket. Its own socket answers only the orchestrator's user, so no other process on the server can ask it to start a container. It starts containers only with the settings in [`footfall/runner/spec.py`](../footfall/runner/spec.py). A function there sizes the browsers container by the run's number of personas, from 1 to 32. Nothing else in a tested repository can change a container's settings.
 
 By default `footfall run` and `footfall test` copy only the files git tracks. `--untracked` adds the untracked files git does not ignore. `--all-files` copies everything. A `.env` that git ignores then reaches the app. A secret committed to the repository always reaches it.
 
@@ -24,7 +24,7 @@ Each run has a Docker network of its own with no route to the internet. Your ser
 
 The app reaches the internet only through the egress proxy. The proxy lets each container reach only the hosts listed in the run's manifest. It allows only ports 80 and 443. During the install step it also allows `pypi.org`, `files.pythonhosted.org`, and `registry.npmjs.org`. A manifest lists hosts by name, never by address. The proxy connects only to public addresses. It connects to the address it checked and does not look the name up again.
 
-The proxy counts your server's own public addresses as public. A run whose manifest lists your server's own domain can reach whatever your server serves there on ports 80 and 443. Keep anything an app under test must not reach off those ports. Making the proxy refuse your server's own addresses is [issue #11](https://github.com/Negroni-Venture-Studios/footfall/issues/11).
+The proxy refuses the addresses in `FOOTFALL_SERVER_ADDRESSES` and every address that `FOOTFALL_DOMAIN` resolves to when the proxy starts. A manifest that lists your server's own domain gets a refusal, so a run cannot reach Footfall through its public address. Set both in the proxy's environment. With neither set, the proxy refuses nothing beyond the private ranges, and a run whose manifest lists your server's own domain can reach whatever your server serves there on ports 80 and 443.
 
 Traffic to the manifest's hosts leaves from your server's own address. A service that trusts that address trusts every app you test.
 
@@ -58,11 +58,13 @@ The orchestrator deletes a run's copy of the tested folder when the run ends. Af
 
 ## The orchestrator's socket
 
-The commands reach the orchestrator over a Unix socket. The socket has mode 0600 in a folder of mode 0700. Both belong to the orchestrator's user. `docker compose exec orchestrator` runs the commands as that user. Only that user can start or read a run. The orchestrator refuses a request over 64 KiB or one with a field it does not expect before anything runs.
+The commands reach the orchestrator over a Unix socket. The socket has mode 0600 in a folder of mode 0700. Both belong to the orchestrator's user. `docker compose exec orchestrator` runs the commands as that user. The orchestrator also asks the kernel which user is calling. It answers its own user for every operation. It answers user 10002, the user the web process runs as, for four: status, results, cancel, and runs. It refuses any other user before it reads a word. Only the orchestrator's own user can start a run. The orchestrator refuses a request over 64 KiB or one with a field it does not expect before anything runs.
 
 ## Your API key and your spend
 
 Only the orchestrator's container holds your Anthropic API key. Footfall never logs it. Make the key in an Anthropic Console workspace with a spend limit.
+
+The orchestrator checks for the key itself, before it records or queues the run. A full run of a real model with no key is refused, and `footfall run` or `footfall test` prints the orchestrator's message and exits 1. A quick run and a run of a `fake:` model need no key.
 
 Footfall starts no new turn once a run has spent $12. A run can go over by one turn for each persona still running. The merge's single call can take a run over too, but Footfall skips the merge once the ceiling is reached. You can change the ceiling with `FOOTFALL_RUN_COST_CEILING_USD`, or for one run with `footfall run --cost-ceiling`. A tested repository cannot raise it.
 
@@ -76,7 +78,7 @@ The runner, the orchestrator, and the egress proxy run Footfall's own code on Do
 |---|---|---|
 | Runner | Docker's socket, as root, and every run's files | Docker and the proxy's control socket. It has no network |
 | Orchestrator | Your API key, the repository it tests, the run database, the results, and each run's throwaway account | The internet and your server, directly; each run's network; the runner's socket |
-| Egress proxy | The allow lists | Public addresses on ports 80 and 443. It listens only on runs' networks |
+| Egress proxy | The allow lists. It runs as a user of its own, which cannot reach the runner's socket | Public addresses on ports 80 and 443. It listens only on runs' networks |
 | Install | The app's files | The run's other containers; the package registries and the manifest's hosts through the proxy |
 | Seed | The app's files and the throwaway password | The run's other containers; the manifest's hosts through the proxy |
 | Each app copy | The seeded app | The run's other containers; the manifest's hosts through the proxy |

@@ -15,7 +15,7 @@ import stat
 import tempfile
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path, PurePosixPath
@@ -26,16 +26,20 @@ from django.db import DatabaseError, OperationalError
 
 import footfall.__main__ as cli
 import footfall.commands as commands
-from footfall.__main__ import ALL_FILES_WARNING, RUNC_WARNING, Settings, main
+from footfall.__main__ import ALL_FILES_WARNING, RUNC_WARNING, Settings, SettingsError, main
+from footfall.hosts import parse_addresses
 from footfall.manifest import ManifestError
 from footfall.orchestrator import client as orchestrator_client
 from footfall.orchestrator.client import OrchestratorClient, OrchestratorRefused, RunStatus
 from footfall.orchestrator.run import DatabaseOpenError
+from footfall.orchestrator.server import NO_KEY
 from footfall.orchestrator.settings import Limits, LimitsError
+from footfall.peers import ORCHESTRATOR_UID
 from footfall.proxy.control import ProxyControlClient
 from footfall.proxy.policy import Policy
 from footfall.proxy.server import ProxyServer
 from footfall.runner.client import RunnerClient
+from footfall.runner.server import serve as real_serve
 from footfall.runner.service import RunnerService
 from footfall.runs.models import Charge, Run, RunPersona
 from footfall.runs.models import Finding as FindingRow
@@ -110,7 +114,66 @@ def test_settings_have_the_documented_defaults() -> None:
         proxy_connections_per_run=256,
         database=Path("/var/lib/footfall/footfall.sqlite3"),
         results=Path("/var/lib/footfall/results"),
+        domain=None,
+        server_addresses=frozenset(),
     )
+
+
+def test_the_domain_and_the_servers_addresses_are_settings() -> None:
+    settings = Settings.from_env(
+        {"FOOTFALL_DOMAIN": "Footfall.Example.com", "FOOTFALL_SERVER_ADDRESSES": "1.1.1.1"}
+    )
+    assert settings.domain == "footfall.example.com"
+    assert settings.server_addresses == parse_addresses("1.1.1.1")
+    assert Settings.from_env({}).domain is None
+    assert Settings.from_env({}).server_addresses == frozenset()
+    for env in ({"FOOTFALL_DOMAIN": "1.1.1.1"}, {"FOOTFALL_SERVER_ADDRESSES": "nowhere"}):
+        with pytest.raises(SettingsError, match=next(iter(env))):
+            Settings.from_env(env)
+
+
+def test_the_proxy_will_not_start_when_its_domain_does_not_resolve(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    async def nowhere(host: str, port: int) -> list[str]:
+        raise OSError("no such host")
+
+    monkeypatch.setattr("footfall.hosts.system_resolver", nowhere)
+    monkeypatch.setenv("FOOTFALL_DOMAIN", "nowhere.example.com")
+    assert main(["proxy"]) == 2
+    assert (
+        "footfall proxy: FOOTFALL_DOMAIN, nowhere.example.com, does not resolve"
+        in capsys.readouterr().err
+    )
+
+
+async def test_the_proxy_refuses_the_servers_own_addresses(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def resolver(host: str, port: int) -> list[str]:
+        return ["1.1.1.1", "2606:4700:4700::1111"]
+
+    made: list[dict[str, Any]] = []
+    real = ProxyServer
+
+    def proxy(policy: Policy, **options: Any) -> ProxyServer:
+        made.append(options)
+        return real(policy, **options)
+
+    async def serve_control(*args: Any, **options: Any) -> None:
+        return None
+
+    monkeypatch.setattr("footfall.hosts.system_resolver", resolver)
+    monkeypatch.setattr(cli, "ProxyServer", proxy)
+    monkeypatch.setattr(cli, "serve_control", serve_control)
+    caplog.set_level(logging.INFO, logger="footfall.__main__")
+    settings = Settings.from_env(
+        {"FOOTFALL_DOMAIN": "footfall.example.com", "FOOTFALL_SERVER_ADDRESSES": "8.8.4.4"}
+    )
+    await cli.run_proxy(settings)
+    assert made[0]["own"] == parse_addresses("1.1.1.1, 2606:4700:4700::1111, 8.8.4.4")
+    assert "refuses 3 addresses as the server's own" in caplog.text
+    assert "1.1.1.1" not in caplog.text
 
 
 def test_settings_come_from_the_environment() -> None:
@@ -242,7 +305,6 @@ def test_cli_test_arguments(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 
 
 
 def test_cli_test_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test-not-a-real-key")  # gitleaks:allow
     recorder = Recorder()
     monkeypatch.setattr(commands, "submit_folder", recorder)
     assert main(["test", "app"]) == 0
@@ -284,20 +346,21 @@ def test_a_bad_cost_ceiling_flag_is_a_setting_error(
     assert recorder.calls == []
 
 
+@pytest.mark.parametrize("command", ["run", "test"])
 def test_all_files_copies_every_file_with_a_warning(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], command: str
 ) -> None:
     recorder = Recorder()
     monkeypatch.setattr(commands, "submit_folder", recorder)
-    assert main(["test", "app", "--model", "fake:s.json", "--all-files"]) == 0
+    assert main([command, "app", "--model", "fake:s.json", "--all-files"]) == 0
     ((_, _, options),) = recorder.calls
     assert options["all_files"] is True
     printed = capsys.readouterr()
-    assert ALL_FILES_WARNING in printed.err
+    assert ALL_FILES_WARNING.replace("footfall test:", f"footfall {command}:") in printed.err
     assert ".env" in ALL_FILES_WARNING
-    assert main(["test", "app", "--model", "fake:s.json"]) == 0
+    assert main([command, "app", "--model", "fake:s.json"]) == 0
     assert recorder.calls[1][2]["all_files"] is False
-    assert ALL_FILES_WARNING not in capsys.readouterr().err
+    assert "warning: --all-files" not in capsys.readouterr().err
 
 
 def test_untracked_copies_untracked_files_too(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -334,28 +397,51 @@ def test_the_help_says_what_is_copied(capsys: pytest.CaptureFixture[str]) -> Non
     assert "refuses a sparse checkout without --all-files" in shown
 
 
-def test_a_real_model_needs_the_api_key(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    recorder = Recorder()
-    monkeypatch.setattr(commands, "submit_folder", recorder)
-    assert main(["test", "app"]) == 2
-    assert "ANTHROPIC_API_KEY" in capsys.readouterr().err
-    assert recorder.calls == []
+def test_the_command_line_no_longer_checks_for_the_key_itself() -> None:
+    assert not hasattr(commands, "_no_key")
 
 
-def test_run_needs_the_api_key_for_a_real_model_and_not_for_a_quick_run(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+def test_a_command_with_no_key_still_asks_the_orchestrator(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     recorder = Recorder()
     monkeypatch.setattr(commands, "submit_folder", recorder)
-    assert main(["run", "app"]) == 2
-    assert "footfall run: set ANTHROPIC_API_KEY" in capsys.readouterr().err
-    assert recorder.calls == []
-    assert main(["run", "app", "--quick", "--all-files"]) == 0
-    ((_, _, options),) = recorder.calls
-    assert (options["quick"], options["wait"], options["out"]) == (True, False, None)
-    assert "footfall run: warning: --all-files" in capsys.readouterr().err
+    assert main(["test", "app"]) == 0
+    assert main(["run", "app"]) == 0
+    assert len(recorder.calls) == 2
+
+
+@pytest.mark.usefixtures("database")
+@pytest.mark.parametrize("command", ["run", "test"])
+def test_a_full_run_with_no_key_shows_the_orchestrators_refusal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    command: str,
+) -> None:
+    folder = two_pages(tmp_path)
+    with orchestrator_for(tmp_path, monkeypatch, FakeExecute(), has_key=lambda: False) as served:
+        assert main([command, str(folder), "--all-files"]) == 1
+
+        async def none() -> bool:
+            return not await Run.objects.aexists()
+
+        assert served.call(none)
+    printed = capsys.readouterr()
+    assert printed.err.splitlines()[-1] == f"footfall {command}: {NO_KEY}"
+    assert printed.out == ""
+    assert list((tmp_path / "workspaces").iterdir()) == []
+
+
+@pytest.mark.usefixtures("database")
+def test_a_quick_run_with_no_key_is_queued(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    folder = two_pages(tmp_path)
+    with orchestrator_for(tmp_path, monkeypatch, FakeExecute(), has_key=lambda: False):
+        assert main(["run", str(folder), "--all-files", "--quick"]) == 0
+    queued_line(capsys.readouterr().out)
 
 
 def test_the_exit_code_says_whether_a_persona_failed(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -797,6 +883,14 @@ async def test_the_runner_socket_is_for_the_runner_and_its_group(
         return service
 
     monkeypatch.setattr(cli, "RunnerService", recording)
+    given: list[int] = []
+
+    async def serving(*args: Any, allowed_uid: int, **options: Any) -> None:
+        # The runner answers the orchestrator's user; here, the test's own user stands in.
+        given.append(allowed_uid)
+        await real_serve(*args, allowed_uid=os.getuid(), **options)
+
+    monkeypatch.setattr(cli, "serve", serving)
     (tmp_path / "workspaces").mkdir()
     folder = short_dir()
     # The runner gives its socket to its own group, which for a runner started as "0:10001"
@@ -853,6 +947,7 @@ async def test_the_runner_socket_is_for_the_runner_and_its_group(
     assert options["disk_budget"] == 77 * 1024**2
     assert options["lifetime"] == 90 * 60
     assert swept == [False]  # swept once, before the socket was there to answer
+    assert given == [ORCHESTRATOR_UID]
     assert options["browsers_image"] == "footfall-browsers:dev"
     assert options["images"] == {
         "python3.13": "footfall-python3.13:dev",
@@ -991,6 +1086,7 @@ def orchestrator_for(
     execute: FakeExecute,
     *,
     limits: Limits = LIMITS,
+    has_key: Callable[[], bool] = lambda: True,
 ) -> Iterator[ServedInThread]:
     """An orchestrator in a thread of its own, and the settings that lead the command line to
     it, with a run waited for looked at every hundredth of a second."""
@@ -999,7 +1095,7 @@ def orchestrator_for(
     monkeypatch.setenv("FOOTFALL_WORKSPACES", str(workspaces))
     monkeypatch.setenv("FOOTFALL_RESULTS", str(tmp_path / "results"))
     monkeypatch.setattr(orchestrator_client, "POLL_SECONDS", 0.01)
-    with served_in_thread(workspaces, execute, limits=limits) as served:
+    with served_in_thread(workspaces, execute, limits=limits, has_key=has_key) as served:
         monkeypatch.setenv("FOOTFALL_ORCHESTRATOR_SOCKET", str(served.socket))
         yield served
 

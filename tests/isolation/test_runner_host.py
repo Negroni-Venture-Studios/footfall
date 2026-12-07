@@ -3,7 +3,8 @@
 The isolation workflow runs this file on the host, with `FOOTFALL_ISOLATION_HOST=1`, after the
 tests in the orchestrator and before the check that no run left anything behind. It drives the
 runner as the orchestrator does, by running a few lines of Python in the orchestrator's own
-container, and looks at the runner and the proxy with `docker exec`, as their root user.
+container, and looks at the runner and the proxy with `docker exec`, which runs as each
+container's own user: root for the runner and 10004 for the proxy.
 """
 
 import json

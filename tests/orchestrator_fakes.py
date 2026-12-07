@@ -11,7 +11,7 @@ import contextlib
 import shutil
 import tempfile
 import threading
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -142,13 +142,17 @@ async def serving(
     limits: Limits = LIMITS,
     serve_queue: bool = True,
     socket: Path | None = None,
+    callers: Mapping[int, frozenset[str]] | None = None,
+    has_key: Callable[[], bool] = lambda: True,
 ) -> AsyncIterator[Live]:
     """An orchestrator on a socket of its own, at `socket` or in a temporary folder, its queue
-    served unless `serve_queue` is false, so that every run it takes stays queued."""
-    orchestrator = Orchestrator(limits, workspaces=workspaces, execute=execute)
+    served unless `serve_queue` is false, so that every run it takes stays queued. `callers` is
+    who may ask for what; the default is the server's own. `has_key` says whether the
+    orchestrator has an API key; the default has one."""
+    orchestrator = Orchestrator(limits, workspaces=workspaces, execute=execute, has_key=has_key)
     with tempfile.TemporaryDirectory(prefix="ff") as directory:
         path = socket or Path(directory) / "o.sock"
-        tasks = [asyncio.create_task(serve(orchestrator, path))]
+        tasks = [asyncio.create_task(serve(orchestrator, path, callers=callers))]
         if serve_queue:
             tasks.append(asyncio.create_task(orchestrator.queue.serve()))
         try:
@@ -171,10 +175,12 @@ class ServedInThread:
         execute: Callable[[str, asyncio.Event], Awaitable[None]],
         *,
         limits: Limits = LIMITS,
+        has_key: Callable[[], bool] = lambda: True,
     ) -> None:
         self.workspaces = workspaces
         self.execute = execute
         self.limits = limits
+        self.has_key = has_key
         self.directory = Path(tempfile.mkdtemp(prefix="ff"))
         self.socket = self.directory / "o.sock"
         self.orchestrator: Orchestrator | None = None
@@ -192,7 +198,11 @@ class ServedInThread:
         self._stop = asyncio.Event()
         try:
             async with serving(
-                self.workspaces, self.execute, limits=self.limits, socket=self.socket
+                self.workspaces,
+                self.execute,
+                limits=self.limits,
+                socket=self.socket,
+                has_key=self.has_key,
             ) as live:
                 self.orchestrator = live.orchestrator
                 self._ready.set()
@@ -230,6 +240,7 @@ def served_in_thread(
     execute: Callable[[str, asyncio.Event], Awaitable[None]],
     *,
     limits: Limits = LIMITS,
+    has_key: Callable[[], bool] = lambda: True,
 ) -> Iterator[ServedInThread]:
-    with ServedInThread(workspaces, execute, limits=limits) as served:
+    with ServedInThread(workspaces, execute, limits=limits, has_key=has_key) as served:
         yield served

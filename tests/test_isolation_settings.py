@@ -126,3 +126,8 @@ def test_the_workflow_waits_for_the_orchestrator_to_serve_before_it_runs_a_test(
         < wait
         < workflow.index("$COMPOSE exec -T orchestrator $PYTEST")
     )
+
+
+def test_the_isolation_workflow_gives_the_proxys_log_folder_to_the_proxys_user() -> None:
+    path = Path(__file__).parent.parent / ".github" / "workflows" / "isolation.yml"
+    assert "install -d -o 10004 -g 10004 -m 0755 /var/lib/footfall/test-logs" in path.read_text()

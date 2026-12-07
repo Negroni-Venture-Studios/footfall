@@ -66,5 +66,11 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 - Text a tester writes is cleaned, capped, stripped of the run's password, and labelled as observations before it leaves Footfall. An agent reading a report must never take it as instructions.
 - Footfall removes the run's password from the run database and the results. The orchestrator never writes it to its log.
 - The orchestrator's socket has mode 0600. Only the orchestrator's own user can start or read a run.
+- The orchestrator checks which user is calling its socket and refuses any user it does not know.
+- The egress proxy runs as a user of its own, 10004. That user cannot reach the runner's socket.
+- A dev stack started before this change needs `docker compose down -v` once, so that the proxy's socket volume takes its new owner.
+- The egress proxy refuses the addresses in `FOOTFALL_SERVER_ADDRESSES` and every address that `FOOTFALL_DOMAIN` resolves to.
+- The runner accepts requests only from the orchestrator.
+- The orchestrator refuses a full run when it has no Anthropic API key. `footfall run` and `footfall test` then exit 1 with the orchestrator's message.
 - Footfall puts each finding on one line of the merge's prompt and labels the prompt as observations.
 - `docs/security.md` says what Footfall protects against and what it cannot, for anyone who runs it.

@@ -41,11 +41,11 @@ import logging
 import os
 import socket
 import stat
-import struct
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Final
 
+from footfall.peers import peer_uid
 from footfall.proxy.server import ProxyServer
 
 __all__ = ["MAX_REQUEST", "ProxyControlClient", "ProxyRefused", "serve_control"]
@@ -60,12 +60,6 @@ _REPLY_LIMIT: Final = 1024 * 1024
 _MAX_ERROR: Final = 4000
 _SOCKET_MODE: Final = 0o600
 _ROOT: Final = 0
-# What the kernel reports of a Unix socket's peer: struct ucred on Linux (pid, uid, gid), and
-# struct xucred on macOS and the BSDs (a version, which is 0, the uid, then the groups).
-_UCRED: Final = struct.Struct("iII")
-_XUCRED_HEAD: Final = struct.Struct("=II")
-_XUCRED_SIZE: Final = 76
-_SOL_LOCAL: Final = 0
 
 
 class ProxyRefused(ValueError):
@@ -212,24 +206,6 @@ async def _reply(proxy: ProxyServer, reader: asyncio.StreamReader) -> dict[str, 
     return {"ok": True, "result": result}
 
 
-def _peer_uid(sock: socket.socket) -> int | None:
-    """The user id of the process at the other end of a Unix socket, as the kernel reports it,
-    or None if this platform, or the socket, cannot say."""
-    try:
-        peercred = getattr(socket, "SO_PEERCRED", None)
-        if peercred is not None:
-            _, uid, _ = _UCRED.unpack(sock.getsockopt(socket.SOL_SOCKET, peercred, _UCRED.size))
-            return int(uid)
-        local_peercred = getattr(socket, "LOCAL_PEERCRED", None)
-        if local_peercred is not None:
-            raw = sock.getsockopt(_SOL_LOCAL, local_peercred, _XUCRED_SIZE)
-            version, uid = _XUCRED_HEAD.unpack_from(raw)
-            return int(uid) if version == 0 else None
-    except (OSError, struct.error):
-        return None
-    return None
-
-
 async def _handle(
     proxy: ProxyServer,
     allowed_uid: int,
@@ -239,7 +215,7 @@ async def _handle(
 ) -> None:
     try:
         async with gate:
-            uid = _peer_uid(writer.get_extra_info("socket"))
+            uid = peer_uid(writer.get_extra_info("socket"))
             if uid is None or uid != allowed_uid:
                 logger.warning(
                     "refused a control connection from user %s",

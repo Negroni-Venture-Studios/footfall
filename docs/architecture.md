@@ -7,14 +7,14 @@ Footfall runs on one Linux machine as three containers: the runner, the egress p
 Docker Compose starts all three from [`deploy/dev/compose.yaml`](../deploy/dev/compose.yaml). They run the `footfall:dev` image. [images/README.md](../images/README.md) says how to build it.
 
 - **The runner** is the only part of Footfall that talks to Docker. It runs as root because it holds the Docker socket and gives each run's files to the containers' user. It has no network. The orchestrator asks it to start and stop things over a Unix socket.
-- **The egress proxy** is the only route from a run to the internet. It sits on Docker's default bridge. The runner also connects it to each run's network.
+- **The egress proxy** is the only route from a run to the internet. It runs as a user of its own, outside the runner's group, so it cannot reach the runner's socket. It sits on Docker's default bridge. The runner also connects it to each run's network.
 - **The orchestrator** runs `footfall orchestrator`, the service that keeps the queue and the run database. It is the only container that holds the Anthropic API key. It reaches the API over Docker's default bridge. The runner connects it to each run's network so that it can drive the browsers. It listens on no port.
 
 All three drop every Linux capability and have a read-only root. The runner adds back `CHOWN` to give each run's files to the containers' user. It adds `DAC_OVERRIDE` to read the workspaces and to measure folders a container has locked down. It adds `FOWNER` to set the modes of files it does not own.
 
 ## The commands
 
-You run Footfall's commands in the orchestrator's container with `docker compose exec orchestrator footfall`. They run as the orchestrator's own user. They reach the service over its Unix socket. Only that user can reach the socket because its mode is 0600.
+You run Footfall's commands in the orchestrator's container with `docker compose exec orchestrator footfall`. They run as the orchestrator's own user. They reach the service over its Unix socket. Only that user can reach the socket because its mode is 0600. The orchestrator also asks the kernel which user is calling and refuses any user it does not know.
 
 | Command | What it does |
 |---|---|
@@ -71,7 +71,7 @@ The orchestrator deletes a run and its files 14 days after the run ends. It look
 
 ## The runner
 
-The runner checks everything the orchestrator sends it before anything starts. The orchestrator sends only a run id, a workspace path, a runtime, copy names, commands, a port, host names, the throwaway account, and the number of personas. The runner takes every container's settings from [`footfall/runner/spec.py`](../footfall/runner/spec.py). A function there sizes the browsers container's memory and CPUs by the run's number of personas, from 1 to 32. Nothing else in a request, a manifest, or a brief can change a container's settings.
+The runner's socket answers only the orchestrator's user. It reads the caller's user from the kernel and refuses any other, or one it cannot read, before it reads a request. The runner checks everything the orchestrator sends it before anything starts. The orchestrator sends only a run id, a workspace path, a runtime, copy names, commands, a port, host names, the throwaway account, and the number of personas. The runner takes every container's settings from [`footfall/runner/spec.py`](../footfall/runner/spec.py). A function there sizes the browsers container's memory and CPUs by the run's number of personas, from 1 to 32. Nothing else in a request, a manifest, or a brief can change a container's settings.
 
 The runner starts each container under [gVisor](https://gvisor.dev/). gVisor puts its own user-space kernel between the code under test and the host's kernel. For development on a Mac `FOOTFALL_RUNTIME=runc` runs them on Docker's default runtime instead. Inside, the code runs as an unprivileged user on a read-only root. It has no capabilities and cannot gain any. Its scratch areas hold 256 MiB each and cannot run programs.
 
@@ -94,7 +94,7 @@ The runner fails closed when it stops a run. If it cannot remove a container or 
 
 The proxy takes plain HTTP to port 80 and `CONNECT` to port 443. It gets its allow lists from the runner over a control socket. The proxy answers only root on that socket. Only the runner runs as root. No other part of Footfall can change a list.
 
-An allow list belongs to one container's address on a run's network. It holds exact host names. It cannot hold a wildcard or an address. The proxy looks each name up itself and connects only to public addresses. It refuses a name if any of its addresses is not public. That includes the metadata address `169.254.169.254`.
+An allow list belongs to one container's address on a run's network. It holds exact host names. It cannot hold a wildcard or an address. The proxy looks each name up itself and connects only to public addresses. It refuses a name if any of its addresses is not public. That includes the metadata address `169.254.169.254`. It also refuses a name if any of its addresses is one of your server's own, so a run cannot reach Footfall through its public address. Those are the addresses in `FOOTFALL_SERVER_ADDRESSES` and every address that `FOOTFALL_DOMAIN` resolves to when the proxy starts. The proxy will not start if `FOOTFALL_DOMAIN` does not resolve.
 
 The proxy keeps an allowed name from leading to another site on the same server. It sends a plain HTTP request upstream with its Host header set to the name it checked. For `CONNECT` it reads the client's first TLS message before it connects. It closes the connection unless that message asks for the allowed host by name. The proxy refuses Encrypted Client Hello because it hides that name.
 
@@ -191,6 +191,8 @@ Footfall reads its settings from the environment. Set each in the environment of
 | `FOOTFALL_DISK_BUDGET_MIB` | 8192 | The most disk a run may use, in MiB |
 | `FOOTFALL_RUN_LIFETIME_MINUTES` | 90 | How many minutes a run may last |
 | `FOOTFALL_PROXY_CONNECTIONS_PER_RUN` | 256 | The most connections a run may hold open through the proxy |
+| `FOOTFALL_DOMAIN` | none | The domain your server answers on. It must resolve to the server itself, not to a CDN or another proxy in front of it, because the proxy refuses every address it resolves to |
+| `FOOTFALL_SERVER_ADDRESSES` | none | A comma-separated list of your server's own IP addresses, which the proxy refuses |
 | `FOOTFALL_DATABASE` | `/var/lib/footfall/footfall.sqlite3` | The run database |
 | `FOOTFALL_RESULTS` | `/var/lib/footfall/results` | The folder for each run's files |
 | `FOOTFALL_WORKSPACES` | `/var/lib/footfall/workspaces` | The folder for the copies of the folders under test |

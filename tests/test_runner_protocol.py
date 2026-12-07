@@ -2,7 +2,9 @@
 
 import asyncio
 import contextlib
+import inspect
 import json
+import os
 import resource
 import socket
 import stat
@@ -16,6 +18,7 @@ from typing import Any
 
 import pytest
 
+from footfall.runner import server as runner_server
 from footfall.runner.client import RunnerClient
 from footfall.runner.server import MAX_REQUEST, serve
 from footfall.runner.service import DISK_REASON, RunnerError
@@ -33,13 +36,16 @@ class Live:
 
 
 @contextlib.asynccontextmanager
-async def running(tmp_path: Path, **settings: Any) -> AsyncIterator[Live]:
+async def running(
+    tmp_path: Path, *, allowed_uid: int | None = None, **settings: Any
+) -> AsyncIterator[Live]:
     # pytest's tmp_path is too deep for a Unix socket path (about 100 bytes at most on macOS),
     # so the socket lives in a short temporary directory of its own.
     harness = make_harness(tmp_path, **settings)
     with tempfile.TemporaryDirectory(prefix="ff") as directory:
         path = Path(directory) / "r.sock"
-        task = asyncio.create_task(serve(harness.service, path))
+        uid = os.getuid() if allowed_uid is None else allowed_uid
+        task = asyncio.create_task(serve(harness.service, path, allowed_uid=uid))
         try:
             for _ in range(500):
                 if path.exists() or task.done():
@@ -258,14 +264,14 @@ async def test_serve_replaces_a_stale_socket_but_not_a_file(tmp_path: Path) -> N
         path = Path(directory) / "r.sock"
         path.write_text("not a socket\n")
         with pytest.raises(FileExistsError):
-            await serve(harness.service, path)
+            await serve(harness.service, path, allowed_uid=os.getuid())
         assert path.read_text() == "not a socket\n"
 
         path.unlink()
         stale = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         stale.bind(str(path))
         stale.close()  # leaves the socket file behind, as a crashed runner would
-        task = asyncio.create_task(serve(harness.service, path))
+        task = asyncio.create_task(serve(harness.service, path, allowed_uid=os.getuid()))
         try:
             client = RunnerClient(path)
             for _ in range(500):
@@ -400,3 +406,46 @@ async def test_serve_starts_when_the_file_limit_cannot_be_raised(
     monkeypatch.setattr(resource, "setrlimit", refuse)
     async with running(tmp_path) as live:
         assert await live.client.status(RUN) is None
+
+
+async def test_a_user_other_than_the_orchestrators_is_refused_before_it_writes_anything(
+    tmp_path: Path,
+) -> None:
+    other = os.getuid() + 1
+    async with running(tmp_path, allowed_uid=other) as live:
+        reader, writer = await asyncio.open_unix_connection(str(live.socket))
+        try:
+            async with asyncio.timeout(5):
+                reply = json.loads(await reader.readline())  # nothing was written
+        finally:
+            writer.close()
+            await writer.wait_closed()
+        assert reply == {
+            "ok": False,
+            "error": f"this socket answers only user {other}",
+            "log_tail": "",
+        }
+        assert live.harness.engine.live == {}
+        assert live.harness.engine.networks == {}
+
+
+async def test_a_caller_whose_user_cannot_be_read_is_refused_by_the_runner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(runner_server, "peer_uid", lambda sock: None)
+    async with running(tmp_path) as live:
+        reader, writer = await asyncio.open_unix_connection(str(live.socket))
+        try:
+            async with asyncio.timeout(1):
+                reply = json.loads(await reader.readline())  # nothing was written
+        finally:
+            writer.close()
+            await writer.wait_closed()
+        assert reply["ok"] is False
+        assert reply["error"] == f"this socket answers only user {os.getuid()}"
+        assert live.harness.engine.live == {}
+        assert live.harness.engine.networks == {}
+
+
+def test_the_runner_answers_the_orchestrators_user_unless_told_otherwise() -> None:
+    assert inspect.signature(serve).parameters["allowed_uid"].default == 10001

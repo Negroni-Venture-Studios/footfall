@@ -50,6 +50,8 @@ Settings come from the environment:
 | `FOOTFALL_MAX_QUEUED_RUNS` | `20` |
 | `FOOTFALL_DAILY_SPEND_USD` | `50` |
 | `FOOTFALL_RETENTION_DAYS` | `14` |
+| `FOOTFALL_DOMAIN` | none |
+| `FOOTFALL_SERVER_ADDRESSES` | none |
 
 `FOOTFALL_ORCHESTRATOR_SOCKET` is where the orchestrator answers, mode 0600, so that only its
 own user can ask it anything; the commands above find it there. `FOOTFALL_RUNTIME=runc`
@@ -75,7 +77,12 @@ start, while quick runs still go. `FOOTFALL_RETENTION_DAYS` is how long a run is
 its results, after it ends. `FOOTFALL_RUNS` must belong to root and be writable by root
 alone, as must every folder above it, or the runner will not start. The runner sees the
 folders above it only as its own container shows them, so on the host, where Docker finds
-the folder, each folder above it must be root's alone too.
+the folder, each folder above it must be root's alone too. `FOOTFALL_DOMAIN` is the domain
+your server answers on, and it must resolve to the server itself. `FOOTFALL_SERVER_ADDRESSES`
+is a comma-separated list of your server's own IP addresses. The egress proxy refuses a host
+that resolves to an address in `FOOTFALL_SERVER_ADDRESSES` or to any address that
+`FOOTFALL_DOMAIN` resolved to when the proxy started. It will not start if the domain does not
+resolve.
 """
 
 import argparse
@@ -91,6 +98,7 @@ from typing import Final, TextIO
 
 from django.db import Error as DatabaseError
 
+import footfall.hosts
 from footfall.actions import no_legacy_commands
 from footfall.commands import (
     ALL_FILES_WARNING,
@@ -100,9 +108,11 @@ from footfall.commands import (
     say,
     until_stopped,
 )
+from footfall.hosts import HostError, IPAddress, own_addresses, parse_addresses, validate_host_name
 from footfall.orchestrator.run import PROXY_PORT, RUNC_WARNING, DatabaseOpenError
 from footfall.orchestrator.server import run_service
 from footfall.orchestrator.settings import LimitsError
+from footfall.peers import ORCHESTRATOR_UID
 from footfall.proxy.control import ProxyControlClient, serve_control
 from footfall.proxy.policy import Policy
 from footfall.proxy.server import ProxyServer
@@ -194,6 +204,8 @@ class Settings:
     proxy_connections_per_run: int  # open at once, through the egress proxy
     database: Path
     results: Path
+    domain: str | None = None
+    server_addresses: frozenset[IPAddress] = frozenset()
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> "Settings":
@@ -224,6 +236,27 @@ class Settings:
                 )
             return int(value)
 
+        def domain() -> str | None:
+            value = env.get("FOOTFALL_DOMAIN")
+            if not value:
+                return None
+            try:
+                return validate_host_name(value)
+            except HostError:
+                raise SettingsError(
+                    f"FOOTFALL_DOMAIN must be a domain name, not {value!r}"
+                ) from None
+
+        def addresses() -> frozenset[IPAddress]:
+            value = env.get("FOOTFALL_SERVER_ADDRESSES", "")
+            try:
+                return parse_addresses(value)
+            except HostError as error:
+                raise SettingsError(
+                    f"FOOTFALL_SERVER_ADDRESSES must be IP addresses separated by commas, "
+                    f"not {value!r}: {error}"
+                ) from None
+
         runtime = get("FOOTFALL_RUNTIME")
         if runtime not in RUNTIMES:
             raise SettingsError(f"FOOTFALL_RUNTIME must be runsc or runc, not {runtime!r}")
@@ -250,6 +283,8 @@ class Settings:
             ),
             database=path("FOOTFALL_DATABASE"),
             results=path("FOOTFALL_RESULTS"),
+            domain=domain(),
+            server_addresses=addresses(),
         )
 
 
@@ -260,7 +295,8 @@ async def run_runner(settings: Settings) -> None:
     """Remove what an earlier runner left, then serve the runner on its socket until stopped.
 
     The socket's mode is 0660 and its group is the runner's own, so a runner started as
-    "0:10001" can be reached by the orchestrator's user, 10001, and by nobody else.
+    "0:10001" can be reached by the orchestrator's user, 10001, and by nobody else. The runner
+    answers that user alone.
     """
     service = RunnerService(
         DockerEngine(),
@@ -279,9 +315,12 @@ async def run_runner(settings: Settings) -> None:
     await asyncio.to_thread(service.sweep)
     group = os.getegid()
     logging.getLogger(__name__).info(
-        "the runner is serving %s for group %d", settings.runner_socket, group
+        "the runner is serving %s for group %d and answers only user %d",
+        settings.runner_socket,
+        group,
+        ORCHESTRATOR_UID,
     )
-    await serve(service, settings.runner_socket, group=group)
+    await serve(service, settings.runner_socket, group=group, allowed_uid=ORCHESTRATOR_UID)
 
 
 async def run_orchestrator(settings: Settings) -> None:
@@ -306,11 +345,26 @@ async def run_proxy(settings: Settings, *, port: int = PROXY_PORT, allowed_uid: 
     socket, its address on each run's network, and it listens there on `port` for that run.
     The control socket answers only `allowed_uid`, root, which is the runner's user.
     """
-    proxy = ProxyServer(Policy(), port=port, max_per_run=settings.proxy_connections_per_run)
+    own = await own_addresses(
+        settings.domain, settings.server_addresses, resolver=footfall.hosts.system_resolver
+    )
+    logging.getLogger(__name__).info("the proxy refuses %d addresses as the server's own", len(own))
+    proxy = ProxyServer(
+        Policy(), port=port, max_per_run=settings.proxy_connections_per_run, own=own
+    )
     try:
         await serve_control(proxy, settings.proxy_control, allowed_uid=allowed_uid)
     finally:
         await proxy.close()
+
+
+def _proxy(settings: Settings) -> int:
+    try:
+        until_stopped(run_proxy(settings))
+    except HostError as error:
+        print(f"footfall proxy: {error}", file=sys.stderr)
+        return 2
+    return 0
 
 
 def _orchestrator(settings: Settings) -> int:
@@ -501,7 +555,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             return COMMANDS[args.command](args, settings)
         if args.command == "orchestrator":
             return _orchestrator(settings)
-        until_stopped(run_runner(settings) if args.command == "runner" else run_proxy(settings))
+        if args.command == "proxy":
+            return _proxy(settings)
+        until_stopped(run_runner(settings))
     except (KeyboardInterrupt, asyncio.CancelledError):
         return _STOPPED
     except RunnerSetupError as error:

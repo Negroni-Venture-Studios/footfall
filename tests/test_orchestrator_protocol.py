@@ -33,9 +33,18 @@ from footfall.orchestrator.client import (
 )
 from footfall.orchestrator.queue import RESTARTED
 from footfall.orchestrator.run import CANCELLED, FAILED_FIRST, DatabaseOpenError
-from footfall.orchestrator.server import MAX_REQUEST, day_spend, run_service
+from footfall.orchestrator.server import (
+    MAX_REQUEST,
+    NO_KEY,
+    OPERATIONS,
+    WEB_OPERATIONS,
+    day_spend,
+    default_callers,
+    run_service,
+)
 from footfall.orchestrator.settings import Limits, LimitsError
 from footfall.runs.models import Charge, Run, RunPersona
+from footfall.tester.model import DEFAULT_MODEL
 from footfall.tester.report import OBSERVATIONS
 from tests.folders import two_pages
 from tests.orchestrator_fakes import (
@@ -321,6 +330,62 @@ async def test_start_refuses_a_run_id_that_already_has_a_row(
         await live.client.start(**start_fields(run, personas=["one-handed"]))
     assert (await row(run)).persona_ids == ["low-vision", "skims"]
     assert live.orchestrator.queue.place(run) == 1
+
+
+async def test_a_full_run_with_no_key_is_refused_and_leaves_nothing(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    run = run_id(14)
+    workspace_for(workspaces, run, tmp_path)
+    async with serving(workspaces, FakeExecute(), has_key=lambda: False) as live:
+        with pytest.raises(OrchestratorRefused, match="no Anthropic API key") as caught:
+            await live.client.start(**start_fields(run, model=DEFAULT_MODEL))
+        assert str(caught.value) == NO_KEY
+        assert not await Run.objects.filter(id=run).aexists()
+        assert live.orchestrator.queue.place(run) is None
+
+
+async def test_a_full_run_of_a_real_model_with_a_key_is_queued(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    run = run_id(15)
+    workspace_for(workspaces, run, tmp_path)
+    async with serving(workspaces, FakeExecute(), serve_queue=False) as live:
+        await live.client.start(**start_fields(run, model=DEFAULT_MODEL))
+        assert live.orchestrator.queue.place(run) == 1
+
+
+async def test_with_no_key_a_quick_run_and_a_fake_model_still_start(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    quick, fake = run_id(16), run_id(17)
+    for run in (quick, fake):
+        workspace_for(workspaces, run, tmp_path)
+    async with serving(workspaces, FakeExecute(), serve_queue=False, has_key=lambda: False) as live:
+        await live.client.start(**start_fields(quick, mode="quick", model=DEFAULT_MODEL))
+        await live.client.start(**start_fields(fake, model=FINISHES))
+        assert live.orchestrator.queue.place(quick) == 1
+        assert live.orchestrator.queue.place(fake) == 2
+
+
+async def test_a_bad_model_is_refused_before_the_key_is_looked_for(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    run = run_id(18)
+    workspace_for(workspaces, run, tmp_path)
+    async with serving(workspaces, FakeExecute(), has_key=lambda: False) as live:
+        with pytest.raises(OrchestratorRefused) as caught:
+            await live.client.start(**start_fields(run, model="no-such-model"))
+        assert str(caught.value) != NO_KEY
+
+
+def test_the_default_check_reads_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "not-a-real-key-7731")
+    assert server._key_in_environment()
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "")
+    assert not server._key_in_environment()
+    monkeypatch.delenv("ANTHROPIC_API_KEY")
+    assert not server._key_in_environment()
 
 
 async def test_a_full_queue_refuses_and_leaves_no_row(workspaces: Path, tmp_path: Path) -> None:
@@ -612,6 +677,79 @@ def _twelve() -> list[str]:
     ]
 
 
+# ---------------------------------------------------------------- who is calling
+
+
+async def test_a_user_it_does_not_know_is_refused_before_it_writes_anything(
+    workspaces: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING, logger=server.LOG.name)
+    callers = {os.getuid() + 1: OPERATIONS}
+    async with serving(workspaces, FakeExecute(), serve_queue=False, callers=callers) as live:
+        reader, writer = await asyncio.open_unix_connection(str(live.socket))
+        try:
+            async with asyncio.timeout(1):
+                line = await reader.readline()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+        assert json.loads(line) == {
+            "ok": False,
+            "error": f"this socket does not answer user {os.getuid()}",
+        }
+        assert live.orchestrator.running() == []
+    assert [r.getMessage() for r in caplog.records] == [
+        f"refused a connection from user {os.getuid()}"
+    ]
+
+
+async def test_a_caller_whose_user_cannot_be_read_is_refused(
+    workspaces: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(server, "peer_uid", lambda sock: None)
+    async with serving(workspaces, FakeExecute(), serve_queue=False) as live:
+        reader, writer = await asyncio.open_unix_connection(str(live.socket))
+        try:
+            async with asyncio.timeout(1):
+                line = await reader.readline()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+    assert json.loads(line) == {
+        "ok": False,
+        "error": "this socket does not answer an unknown user",
+    }
+
+
+async def row_count() -> int:
+    return await Run.objects.acount()
+
+
+async def test_the_web_user_may_read_runs_but_not_start_one(
+    workspaces: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING, logger=server.LOG.name)
+    callers = {os.getuid(): WEB_OPERATIONS}
+    async with serving(workspaces, FakeExecute(), serve_queue=False, callers=callers) as live:
+        fields = start_fields(run_id(0))
+        start_reply = await request(live.socket, "start", **fields)
+        runs_reply = await request(live.socket, "runs")
+        assert live.orchestrator.running() == []
+        assert live.orchestrator.queue.place(run_id(0)) is None
+        assert await row_count() == 0
+    assert start_reply == {"ok": False, "error": f"user {os.getuid()} may not ask for start"}
+    assert runs_reply["ok"] is True
+    assert [r.getMessage() for r in caplog.records] == [
+        f"refused user {os.getuid()} the operation start"
+    ]
+
+
+def test_the_default_callers_are_the_orchestrators_own_user_and_the_web_process() -> None:
+    assert default_callers() == {os.geteuid(): OPERATIONS, 10002: WEB_OPERATIONS}
+    assert {"start", "status", "results", "cancel", "runs"} == OPERATIONS
+    assert {"status", "results", "cancel", "runs"} == WEB_OPERATIONS
+
+
 # ---------------------------------------------------------------- the socket
 
 
@@ -834,6 +972,23 @@ async def test_the_service_opens_its_database_and_recovers_before_it_answers(
     assert call["proxy_container"] == "proxy-7731"
     assert call["day"].ceiling_usd == 50.0
     assert isinstance(call["cancelled"], asyncio.Event)
+
+
+@pytest.mark.parametrize("environ", [{}, {"ANTHROPIC_API_KEY": "not-a-real-key-7731"}])
+async def test_the_service_has_a_key_when_its_environment_has_one(
+    tmp_path: Path, async_database: Path, short: Path, environ: dict[str, str]
+) -> None:
+    run = run_id(28)
+    address = short / "o.sock"
+    async with service(tmp_path, address, database=async_database, environ=environ):
+        # After the service starts, which clears the folder of workspaces no run owns.
+        workspace_for(tmp_path / "workspaces", run, tmp_path)
+        start = OrchestratorClient(address).start(**start_fields(run, model=DEFAULT_MODEL))
+        if environ:
+            assert (await start).run_id == run
+        else:
+            with pytest.raises(OrchestratorRefused, match="no Anthropic API key"):
+                await start
 
 
 async def test_a_database_that_cannot_be_opened_stops_the_service(

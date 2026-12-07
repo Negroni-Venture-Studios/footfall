@@ -47,6 +47,11 @@ services:
     container_name: footfall-proxy
     command: ["proxy"]
     restart: unless-stopped
+    # A user and group of its own, not the orchestrator's 10001, so that it is
+    # outside the runner's group and cannot reach the runner's socket. The
+    # image's working folder is the orchestrator's alone, so it starts in /.
+    user: "10004:10004"
+    working_dir: /
     environment:
       FOOTFALL_PROXY_CONTROL: /run/footfall-proxy/proxy.sock
       FOOTFALL_RUNTIME: ${FOOTFALL_RUNTIME:-runsc}

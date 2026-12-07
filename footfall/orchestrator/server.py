@@ -5,7 +5,9 @@ Each connection carries one request and one reply, each a JSON object on one lin
 runner's socket (`footfall.runner.server`). A request is at most 64 KiB and names an op and
 exactly that op's fields, each of the right type; anything else is refused before anything
 runs. The socket's mode is 0600, in a folder of mode 0700 when the orchestrator makes it, so
-only the orchestrator's own user can use it.
+only the orchestrator's own user can open it. The kernel also says which user is calling.
+The orchestrator answers only users it knows, refuses any other before it reads the request,
+and lets each ask only for its own ops.
 
     {"op": "start", "run_id": "r_...", "source": "...", "mode": "full", "personas": [...],
      "brief": "default", "focus": null, "model": "...", "cost_ceiling_usd": 12}
@@ -59,6 +61,7 @@ from footfall.orchestrator.run import (
     log_failure,
 )
 from footfall.orchestrator.settings import Limits, load_limits
+from footfall.peers import WEB_UID, peer_uid
 from footfall.personas import PersonaError, load_devices, load_personas, select
 from footfall.runs.models import RUN_ID_PATTERN, Charge, Run, RunPersona
 from footfall.spend import MOST_DOLLARS, DaySpend, is_cost_ceiling
@@ -67,9 +70,12 @@ from footfall.tester.model import ModelSpecError, model_from_spec
 
 __all__ = [
     "MAX_REQUEST",
+    "OPERATIONS",
+    "WEB_OPERATIONS",
     "Orchestrator",
     "Refused",
     "day_spend",
+    "default_callers",
     "listening",
     "run_service",
     "serve",
@@ -81,6 +87,11 @@ MAX_REQUEST: Final = 64 * 1024
 MAX_CONNECTIONS: Final = 64
 RUNS_LISTED: Final = 50
 SWEEP_EVERY = 3600.0  # seconds between sweeps; read when used, so that a test can shorten it
+NO_KEY: Final = (
+    "the orchestrator has no Anthropic API key; set ANTHROPIC_API_KEY for it, "
+    "or start a quick run or one with a fake: model"
+)
+
 _READ_TIMEOUT: Final = 30.0
 _DISCARD_LIMIT: Final = 1024 * 1024
 _MAX_ERROR: Final = 4000
@@ -140,6 +151,17 @@ _OPS: Final[Mapping[str, Mapping[str, tuple[Callable[[object], bool], str]]]] = 
     "runs": {},
 }
 
+OPERATIONS: Final = frozenset(_OPS)
+WEB_OPERATIONS: Final = frozenset({"status", "results", "cancel", "runs"})
+
+
+def default_callers() -> dict[int, frozenset[str]]:
+    """Who may ask for what: the orchestrator's own user for every operation, and the web
+    process's user for the four that read and cancel runs."""
+    # The orchestrator's own user comes last, so that it keeps every operation even if it
+    # shares the web user's id.
+    return {WEB_UID: WEB_OPERATIONS, os.geteuid(): OPERATIONS}
+
 
 class Refused(Exception):
     """A request the orchestrator will not carry out. Its message says why."""
@@ -150,8 +172,9 @@ def _show(value: object) -> str:
     return text if len(text) <= 40 else f"{text[:37]}..."
 
 
-def _parse(line: bytes) -> tuple[str, dict[str, Any]]:
-    """Return a request's op and fields, or raise Refused saying what is wrong with it."""
+def _parse(line: bytes, uid: int, allowed: frozenset[str]) -> tuple[str, dict[str, Any]]:
+    """Return a request's op and fields, or raise Refused saying what is wrong with it,
+    including an op that user `uid`, who may ask only for `allowed`, may not ask for."""
     try:
         request = json.loads(line)
     except (ValueError, RecursionError) as error:
@@ -161,6 +184,9 @@ def _parse(line: bytes) -> tuple[str, dict[str, Any]]:
     op = request.pop("op", None)
     if not isinstance(op, str) or op not in _OPS:
         raise Refused(f"unknown op: {_show(op)}")
+    if op not in allowed:
+        LOG.warning("refused user %d the operation %s", uid, op)
+        raise Refused(f"user {uid} may not ask for {op}")
     fields = _OPS[op]
     for name in request:
         if name not in fields:
@@ -189,6 +215,11 @@ class _Checked:
     devices: dict[str, str]
 
 
+def _key_in_environment() -> bool:
+    """Whether this process's environment holds an Anthropic API key."""
+    return bool(os.environ.get("ANTHROPIC_API_KEY"))
+
+
 class Orchestrator:
     """The five operations, on the queue of runs and the run database.
 
@@ -197,8 +228,16 @@ class Orchestrator:
     started has its event until the run ends.
     """
 
-    def __init__(self, limits: Limits, *, workspaces: Path, execute: Execute) -> None:
+    def __init__(
+        self,
+        limits: Limits,
+        *,
+        workspaces: Path,
+        execute: Execute,
+        has_key: Callable[[], bool] = _key_in_environment,
+    ) -> None:
         self._limits = limits
+        self._has_key = has_key
         self._workspaces = workspaces
         self._execute = execute
         self._cancels: dict[str, asyncio.Event] = {}
@@ -264,6 +303,12 @@ class Orchestrator:
             model_from_spec(model)
         except (PersonaError, ModelSpecError) as error:
             raise Refused(str(error)) from None
+        if (
+            fields["mode"] == Run.Mode.FULL
+            and not model.startswith("fake:")
+            and not self._has_key()
+        ):
+            raise Refused(NO_KEY)
         workspace = self._workspaces / fields["run_id"]
         try:
             info = workspace.lstat()
@@ -454,7 +499,9 @@ async def _discard_line(reader: asyncio.StreamReader) -> None:
                 remaining -= len(chunk)
 
 
-async def _reply(orchestrator: Orchestrator, reader: asyncio.StreamReader) -> dict[str, Any]:
+async def _reply(
+    orchestrator: Orchestrator, reader: asyncio.StreamReader, uid: int, allowed: frozenset[str]
+) -> dict[str, Any]:
     try:
         async with asyncio.timeout(_READ_TIMEOUT):
             line = await reader.readuntil(b"\n")
@@ -466,7 +513,7 @@ async def _reply(orchestrator: Orchestrator, reader: asyncio.StreamReader) -> di
     except TimeoutError:
         return _failure("request did not arrive in time")
     try:
-        op, fields = _parse(line)
+        op, fields = _parse(line, uid, allowed)
     except Refused as refused:
         return _failure(str(refused))
     try:
@@ -487,6 +534,7 @@ async def _reply(orchestrator: Orchestrator, reader: asyncio.StreamReader) -> di
 
 async def _handle(
     orchestrator: Orchestrator,
+    callers: Mapping[int, frozenset[str]],
     gate: asyncio.Semaphore,
     handlers: set[asyncio.Task[Any]],
     reader: asyncio.StreamReader,
@@ -497,7 +545,15 @@ async def _handle(
         handlers.add(task)
     try:
         async with gate:
-            reply = await _reply(orchestrator, reader)
+            uid = peer_uid(writer.get_extra_info("socket"))
+            if uid is None:
+                LOG.warning("refused a connection from an unknown user")
+                reply = _failure("this socket does not answer an unknown user")
+            elif uid not in callers:
+                LOG.warning("refused a connection from user %d", uid)
+                reply = _failure(f"this socket does not answer user {uid}")
+            else:
+                reply = await _reply(orchestrator, reader, uid, callers[uid])
             writer.write(json.dumps(reply).encode() + b"\n")
             await writer.drain()
     except ConnectionError:
@@ -535,16 +591,26 @@ def _bind(path: Path) -> socket.socket:
 
 
 @contextlib.asynccontextmanager
-async def listening(orchestrator: Orchestrator, socket_path: Path) -> AsyncIterator[asyncio.Server]:
-    """Answer requests on `socket_path` while the context lasts. On the way out it stops
-    accepting, ends the requests still being answered, and removes its socket."""
+async def listening(
+    orchestrator: Orchestrator,
+    socket_path: Path,
+    *,
+    callers: Mapping[int, frozenset[str]] | None = None,
+) -> AsyncIterator[asyncio.Server]:
+    """Answer requests on `socket_path` while the context lasts. The kernel says who is
+    calling. A user not in `callers`, which maps each user to the ops it may ask for, is
+    refused before its request is read. `callers` defaults to `default_callers()`. On the way
+    out it stops accepting, ends the requests still being answered, and removes its socket."""
+    allowed = default_callers() if callers is None else dict(callers)
     sock = _bind(socket_path)
     inode = socket_path.lstat().st_ino
     gate = asyncio.Semaphore(MAX_CONNECTIONS)
     handlers: set[asyncio.Task[Any]] = set()
     try:
         server = await asyncio.start_unix_server(
-            functools.partial(_handle, orchestrator, gate, handlers), sock=sock, limit=MAX_REQUEST
+            functools.partial(_handle, orchestrator, allowed, gate, handlers),
+            sock=sock,
+            limit=MAX_REQUEST,
         )
         try:
             yield server
@@ -561,9 +627,14 @@ async def listening(orchestrator: Orchestrator, socket_path: Path) -> AsyncItera
                 socket_path.unlink()
 
 
-async def serve(orchestrator: Orchestrator, socket_path: Path) -> None:
+async def serve(
+    orchestrator: Orchestrator,
+    socket_path: Path,
+    *,
+    callers: Mapping[int, frozenset[str]] | None = None,
+) -> None:
     """Answer requests on `socket_path` until cancelled."""
-    async with listening(orchestrator, socket_path):
+    async with listening(orchestrator, socket_path, callers=callers):
         await asyncio.Event().wait()
 
 
@@ -628,6 +699,7 @@ async def run_service(
     execute: Callable[..., Awaitable[None]] = execute,
     budget: Budget | None = None,
     clock: Callable[[], datetime] = _now,
+    callers: Mapping[int, frozenset[str]] | None = None,
 ) -> None:
     """Serve runs until cancelled.
 
@@ -658,10 +730,15 @@ async def run_service(
             proxy_container=proxy_container,
         )
 
-    orchestrator = Orchestrator(limits, workspaces=workspaces, execute=go)
+    orchestrator = Orchestrator(
+        limits,
+        workspaces=workspaces,
+        execute=go,
+        has_key=lambda: bool(environ.get("ANTHROPIC_API_KEY")),
+    )
     await recover(orchestrator.queue, runner, workspaces)
     await _sweep_once(limits, results)
-    async with listening(orchestrator, socket_path) as server:
+    async with listening(orchestrator, socket_path, callers=callers) as server:
         LOG.info("the orchestrator is serving %s", socket_path)
         background = [
             asyncio.create_task(orchestrator.queue.serve()),
