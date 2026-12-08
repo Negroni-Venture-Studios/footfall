@@ -93,6 +93,12 @@ def test_each_value_is_parsed_by_its_rule(name: str) -> None:
         parse(name, bad, persona_ids=PERSONA_IDS, organisation=True)
 
 
+def test_days_runs_are_kept_run_to_a_hundred_years() -> None:
+    assert parse("retention_days", "36500", persona_ids=PERSONA_IDS, organisation=True) == 36500
+    with pytest.raises(SettingsRefused, match=r"from 1 to 36500, not '36501'"):
+        parse("retention_days", "36501", persona_ids=PERSONA_IDS, organisation=True)
+
+
 def test_a_model_for_a_script_is_refused() -> None:
     with pytest.raises(SettingsRefused, match="model"):
         parse("model", "fake:script.json", persona_ids=PERSONA_IDS, organisation=True)

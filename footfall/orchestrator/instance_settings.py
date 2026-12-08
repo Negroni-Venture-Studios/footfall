@@ -16,7 +16,7 @@ from typing import Final, Literal
 from django.db import transaction
 
 from footfall import audit, db  # noqa: F401  # configures Django before the models import
-from footfall.orchestrator.settings import Limits, dollars, whole_number
+from footfall.orchestrator.settings import MOST_RETENTION_DAYS, Limits, dollars, whole_number
 from footfall.personas import load_devices, load_personas
 from footfall.runner.spec import MAX_PERSONAS
 from footfall.runs.models import AuditEvent, Instance, InstanceSettings
@@ -194,9 +194,10 @@ def parse(
         return None
     match name:
         case "personas_per_run" | "personas_at_once" | "queued_runs" | "retention_days":
+            most = MOST_RETENTION_DAYS if name == "retention_days" else 999999999
             count = whole_number(text)
-            if count is None:
-                raise _refuse(name, f"must be a whole number from 1 to 999999999, not {text!r}.")
+            if count is None or count > most:
+                raise _refuse(name, f"must be a whole number from 1 to {most}, not {text!r}.")
             if name == "personas_per_run" and count > MAX_PERSONAS:
                 raise _refuse(
                     name, f"must be at most {MAX_PERSONAS}, the most the browsers are sized for."

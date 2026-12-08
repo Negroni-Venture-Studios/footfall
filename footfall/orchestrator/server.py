@@ -1245,14 +1245,20 @@ async def _sweep_hourly(limits: Limits, results: Path) -> None:
     not stop the service and the runs under way."""
     while True:
         await asyncio.sleep(SWEEP_EVERY)
-        try:
-            await _sweep_once(limits, results)
-        except Exception as error:  # noqa: BLE001  # any kind, logged by class and frames
-            LOG.warning(
-                "the sweep failed (%s); the next one tries again\n%s",
-                type(error).__name__,
-                "".join(traceback.format_tb(error.__traceback__)),
-            )
+        await _sweep_guarded(limits, results)
+
+
+async def _sweep_guarded(limits: Limits, results: Path) -> None:
+    """One sweep that never raises: a failure for any reason is logged by its class and
+    frames, never its message."""
+    try:
+        await _sweep_once(limits, results)
+    except Exception as error:  # noqa: BLE001  # any kind, logged by class and frames
+        LOG.warning(
+            "the sweep failed (%s); the next one tries again\n%s",
+            type(error).__name__,
+            "".join(traceback.format_tb(error.__traceback__)),
+        )
 
 
 async def run_service(
@@ -1336,7 +1342,7 @@ async def run_service(
     # As Settings has them now, not only the environment's.
     orchestrator.queue.limits = effective_limits
     await recover(orchestrator.queue, runner, workspaces)
-    await _sweep_once(base, results)
+    await _sweep_guarded(base, results)
     async with listening(orchestrator, socket_path, callers=callers, group=socket_group) as server:
         LOG.info("the orchestrator is serving %s", socket_path)
         background = [

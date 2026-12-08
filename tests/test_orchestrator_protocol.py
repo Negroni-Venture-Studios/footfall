@@ -1715,7 +1715,28 @@ async def test_an_hourly_sweep_that_fails_for_any_reason_leaves_the_service_serv
             await eventually(thrice)
             assert await OrchestratorClient(address).runs() == []
     assert "the sweep failed (PermissionError)" in caplog.text
-    assert "sweep" in caplog.text and "_sweep_hourly" in caplog.text  # the frames
+    assert "_sweep_guarded" in caplog.text and "_sweep_once" in caplog.text  # the frames
+    assert "secret-path-marker" not in caplog.text
+
+
+async def test_a_first_sweep_that_fails_does_not_stop_the_service_starting(
+    tmp_path: Path,
+    async_database: Path,
+    short: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    address = short / "o.sock"
+    message = "overflow at /var/lib/secret-" + "path-marker"
+
+    async def sweep(retention_days: int, results: Path, now: datetime) -> int:
+        raise OverflowError(message)
+
+    monkeypatch.setattr(server, "sweep", sweep)
+    with caplog.at_level(logging.WARNING):
+        async with service(tmp_path, address, database=async_database):
+            assert await OrchestratorClient(address).runs() == []
+    assert "the sweep failed (OverflowError)" in caplog.text
     assert "secret-path-marker" not in caplog.text
 
 

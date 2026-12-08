@@ -381,6 +381,12 @@ def test_limits_say_which_values_the_environment_set() -> None:
     assert load_limits(environ).from_environment == {"retention_days", "run_ceiling_usd"}
 
 
+def test_days_runs_are_kept_in_the_environment_run_to_a_hundred_years() -> None:
+    assert load_limits({"FOOTFALL_RETENTION_DAYS": "36500"}).retention_days == 36500
+    with pytest.raises(LimitsError, match=r"FOOTFALL_RETENTION_DAYS.*36500.*'36501'"):
+        load_limits({"FOOTFALL_RETENTION_DAYS": "36501"})
+
+
 def test_a_limit_that_is_not_a_whole_number_stops_the_service() -> None:
     with pytest.raises(ValueError, match=r"FOOTFALL_MAX_PERSONAS_AT_ONCE.*1\.5"):
         load_limits({"FOOTFALL_MAX_PERSONAS_AT_ONCE": "1.5"})
@@ -751,6 +757,14 @@ async def test_the_sweep_cuts_off_at_exactly_the_retention_period(
     await sync_to_async(_row)(1, "finished", finished_at=NOW - timedelta(days=14))
     assert await sweep(14, tmp_path, NOW) == 1
     assert [r.id async for r in Run.objects.all()] == [_id(1)]
+
+
+async def test_a_cutoff_before_the_calendar_begins_keeps_every_run(
+    async_database: Path, tmp_path: Path
+) -> None:
+    await sync_to_async(_row)(0, "finished", finished_at=NOW - timedelta(days=9000))
+    assert await sweep(999999999, tmp_path / "results", NOW) == 0
+    assert [r.id async for r in Run.objects.all()] == [_id(0)]
 
 
 def _children(run: Run) -> None:

@@ -14,6 +14,8 @@ from typing import Final
 from footfall.runner.spec import MAX_PERSONAS
 from footfall.spend import is_cost_ceiling
 
+# A hundred years: far past any use, and well inside what a date can hold.
+MOST_RETENTION_DAYS: Final = 36500
 _WHOLE: Final = re.compile(r"[0-9]{1,9}")
 _DOLLARS: Final = re.compile(r"[0-9]+(\.[0-9]+)?")
 
@@ -56,11 +58,11 @@ def load_limits(environ: Mapping[str, str]) -> Limits:
 
     given: set[str] = set()
 
-    def whole(attribute: str, name: str, default: int) -> int:
+    def whole(attribute: str, name: str, default: int, most: int = 999999999) -> int:
         value = environ[name] if name in environ else str(default)
         count = whole_number(value)
-        if count is None:
-            raise LimitsError(f"{name} must be a whole number from 1 to 999999999, not {value!r}")
+        if count is None or count > most:
+            raise LimitsError(f"{name} must be a whole number from 1 to {most}, not {value!r}")
         if name in environ:
             given.add(attribute)
         return count
@@ -89,7 +91,7 @@ def load_limits(environ: Mapping[str, str]) -> Limits:
         personas_at_once=whole("personas_at_once", "FOOTFALL_MAX_PERSONAS_AT_ONCE", 12),
         queued_runs=whole("queued_runs", "FOOTFALL_MAX_QUEUED_RUNS", 20),
         day_ceiling_usd=ceiling,
-        retention_days=whole("retention_days", "FOOTFALL_RETENTION_DAYS", 14),
+        retention_days=whole("retention_days", "FOOTFALL_RETENTION_DAYS", 14, MOST_RETENTION_DAYS),
         run_ceiling_usd=Decimal(text).quantize(Decimal("0.01")),
         from_environment=frozenset(given),
     )

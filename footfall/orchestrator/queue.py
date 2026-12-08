@@ -283,7 +283,10 @@ async def recover(queue: Queue, runner: Runner, workspaces: Path) -> None:
 
 
 def _sweep(retention_days: int, results: Path, now: datetime) -> int:
-    cutoff = now - timedelta(days=retention_days)
+    try:
+        cutoff = now - timedelta(days=retention_days)
+    except OverflowError:
+        return 0  # Further back than any date: nothing is old enough to delete.
     old = Run.objects.filter(state__in=Run.OVER, finished_at__lt=cutoff)
     deleted = 0
     for run_id in list(old.values_list("id", flat=True)):
