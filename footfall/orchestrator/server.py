@@ -711,18 +711,22 @@ async def day_spend(ceiling_usd: float, *, clock: Callable[[], datetime] = _now)
 
 
 async def _sweep_once(limits: Limits, results: Path) -> None:
-    """Sweep the old runs and the audit entries past their year. A database that fails is
-    logged by its error's class, and the next sweep tries again."""
+    """Sweep the old runs, then prune the audit entries past their year. Each step that fails
+    is logged by its error's class and never stops the other; the next sweep tries again."""
     try:
         deleted = await sweep(limits.retention_days, results, timezone.now())
-        pruned = await sync_to_async(prune)(timezone.now())
     except DatabaseError as error:
         LOG.warning("the sweep failed (%s); the next one tries again", type(error).__name__)
-        return
-    if deleted:
-        LOG.info("the sweep deleted %d old runs", deleted)
-    if pruned:
-        LOG.info("the sweep pruned %d old audit entries", pruned)
+    else:
+        if deleted:
+            LOG.info("the sweep deleted %d old runs", deleted)
+    try:
+        pruned = await sync_to_async(prune)(timezone.now())
+    except DatabaseError as error:
+        LOG.warning("the audit prune failed (%s); the next one tries again", type(error).__name__)
+    else:
+        if pruned:
+            LOG.info("the audit prune deleted %d old entries", pruned)
 
 
 async def _sweep_hourly(limits: Limits, results: Path) -> None:

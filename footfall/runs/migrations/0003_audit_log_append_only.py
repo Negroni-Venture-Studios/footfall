@@ -2,6 +2,8 @@
 
 The comparison in the delete trigger is on text. Django keeps an SQLite datetime as
 `YYYY-MM-DD HH:MM:SS[.ffffff]` in UTC, which sorts as the time does.
+
+A later migration that rebuilds `runs_auditevent` drops these triggers; `tests/test_audit.py` fails then.
 """
 
 from django.db import migrations
