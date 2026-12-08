@@ -55,6 +55,22 @@ class AccountsError(Exception):
     message is for the person on the page."""
 
 
+_NONE_THERE: Final = (
+    "there is none, so Footfall refuses GitHub's deliveries and sees a change on GitHub only at "
+    "the hourly check. An App made before Footfall had a webhook has none"
+)
+
+
+def _read_webhook_secret(keys: Path) -> str:
+    """The webhook secret's file as it is, unchanged. Raises KeyFileMissing for a missing
+    file, the KeyFileError that `read_key` raises for one it cannot use, and a KeyFileError
+    for one that is empty or holds white space alone."""
+    text = read_key(keys, WEBHOOK_SECRET)
+    if not text.strip():
+        raise KeyFileError(f"the key file {keys / WEBHOOK_SECRET} is empty")
+    return text
+
+
 def _now() -> datetime:
     return datetime.now(UTC)
 
@@ -455,21 +471,30 @@ class Accounts:
         """The secret that signs GitHub's deliveries, or `None` when there is none to check
         against. A missing file is no secret and no log line. A file that cannot be used is no
         secret too, with an ERROR line that names the file and why, never what it holds. An
-        empty file is one that cannot be used: a signature keyed with nothing can be forged."""
+        empty file, or one of white space alone, is one that cannot be used: a signature keyed
+        with nothing can be forged."""
         try:
-            text = await asyncio.to_thread(read_key, self._keys, WEBHOOK_SECRET)
+            return await asyncio.to_thread(_read_webhook_secret, self._keys)
         except KeyFileMissing:
             return None
         except KeyFileError as error:
-            _log.error("the App's webhook secret could not be read (%s)", error)
+            _log.error("the App's webhook secret could not be used (%s)", error)
             return None
-        if not text:
-            _log.error(
-                "the App's webhook secret could not be used (the key file %s is empty)",
-                self._keys / WEBHOOK_SECRET,
-            )
+
+    async def webhook_state(self) -> tuple[bool, str] | None:
+        """Whether the orchestrator has the webhook secret, and what to tell the operator of
+        it, for the doctor. `None` before the App exists. It agrees with `webhook_secret`: the
+        two read the file the same way, so the doctor never calls a secret fine that refuses
+        every delivery. Nothing it returns holds the secret."""
+        if await sync_to_async(_instance)() is None:
             return None
-        return text
+        try:
+            await asyncio.to_thread(_read_webhook_secret, self._keys)
+        except KeyFileMissing:
+            return False, _NONE_THERE
+        except KeyFileError as error:
+            return False, str(error)
+        return True, "GitHub's deliveries are checked against it"
 
     async def _client_secret(self) -> str:
         try:

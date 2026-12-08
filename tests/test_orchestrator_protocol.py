@@ -24,8 +24,9 @@ from django.db import OperationalError
 from django.utils import timezone
 
 from footfall import workspace as workspace_module
-from footfall.accounts import Accounts
+from footfall.accounts import WEBHOOK_SECRET, Accounts
 from footfall.audit import record
+from footfall.keyfiles import write_key
 from footfall.orchestrator import client as orchestrator_client
 from footfall.orchestrator import server
 from footfall.orchestrator.checks import Deliveries
@@ -1905,6 +1906,92 @@ async def test_the_orchestrators_own_user_gets_the_checks_as_json(workspaces: Pa
         ],
     }
     assert checks == DOCTOR_CHECKS
+
+
+WEBHOOK_CHECK_NAME = "The orchestrator has the GitHub App's webhook secret"
+
+
+async def _doctor_with_app(
+    workspaces: Path, tmp_path: Path, *, secret: str | bool | None = True, mode: int = 0o600
+) -> list[dict[str, Any]]:
+    """The doctor's reply from an orchestrator whose App was made with `secret` as its webhook
+    secret: `True` for the fake's own, `None` for an App that has none, or text to write."""
+    with github_fake() as fake:
+        made = new_app("c0de", organisation=True)
+        if secret is None:
+            made = {**made, "webhook_secret": None}
+        fake.apps["c0de"] = made
+        accounts = Accounts(client_for(fake), tmp_path / "keys")
+        async with serving(
+            workspaces, FakeExecute(), serve_queue=False, doctor=fake_doctor, accounts=accounts
+        ) as live:
+            await live.client.create_app("c0de")
+            if isinstance(secret, str):
+                write_key(tmp_path / "keys", WEBHOOK_SECRET, secret)
+            if (tmp_path / "keys" / WEBHOOK_SECRET).exists():
+                (tmp_path / "keys" / WEBHOOK_SECRET).chmod(mode)
+            reply = await request(live.socket, "doctor")
+    assert reply["ok"] is True
+    result: list[dict[str, Any]] = reply["result"]
+    return result
+
+
+def _as_json(checks: list[Check]) -> list[dict[str, Any]]:
+    return [{"name": c.name, "passed": c.passed, "detail": c.detail} for c in checks]
+
+
+async def test_the_doctor_says_the_orchestrator_has_the_webhook_secret(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    result = await _doctor_with_app(workspaces, tmp_path)
+    assert result == [
+        *_as_json(DOCTOR_CHECKS),
+        {
+            "name": "The orchestrator has the GitHub App's webhook secret",
+            "passed": True,
+            "detail": "GitHub's deliveries are checked against it",
+        },
+    ]
+
+
+async def test_the_doctor_fails_without_a_webhook_secret(workspaces: Path, tmp_path: Path) -> None:
+    result = await _doctor_with_app(workspaces, tmp_path, secret=None)
+    assert result[:2] == _as_json(DOCTOR_CHECKS)
+    assert result[2]["name"] == WEBHOOK_CHECK_NAME
+    assert result[2]["passed"] is False
+    assert result[2]["detail"].startswith("there is none")
+
+
+async def test_the_doctor_names_a_webhook_secret_it_cannot_use(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    result = await _doctor_with_app(workspaces, tmp_path, mode=0o644)
+    assert result[2]["name"] == WEBHOOK_CHECK_NAME
+    assert result[2]["passed"] is False
+    assert "mode 0600" in result[2]["detail"]
+    assert "hook-c0de" not in result[2]["detail"]
+
+
+@pytest.mark.parametrize("held", ["", " \n\t "])
+async def test_the_doctor_fails_a_webhook_secret_that_is_empty(
+    held: str, workspaces: Path, tmp_path: Path
+) -> None:
+    result = await _doctor_with_app(workspaces, tmp_path, secret=held)
+    assert result[2]["passed"] is False
+    assert "is empty" in result[2]["detail"]
+    assert WEBHOOK_SECRET in result[2]["detail"]
+
+
+async def test_the_doctor_says_nothing_of_the_webhook_before_the_app_exists(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    with github_fake() as fake:
+        accounts = Accounts(client_for(fake), tmp_path / "keys")
+        async with serving(
+            workspaces, FakeExecute(), serve_queue=False, doctor=fake_doctor, accounts=accounts
+        ) as live:
+            reply = await request(live.socket, "doctor")
+    assert reply == {"ok": True, "result": _as_json(DOCTOR_CHECKS)}
 
 
 async def test_the_web_user_may_not_ask_for_the_doctor(workspaces: Path) -> None:

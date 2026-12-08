@@ -80,6 +80,17 @@ def callback_url(domain: str) -> str:
     return f"https://{domain}/signin/callback"
 
 
+def app_addresses(domain: str) -> list[tuple[str, str]]:
+    """The App's four addresses on `domain`, each under the label GitHub gives it on the App's
+    page, for an operator who changes the domain and has them to change."""
+    return [
+        ("Homepage URL", f"https://{domain}"),
+        ("Callback URL", callback_url(domain)),
+        ("Setup URL", f"https://{domain}/setup/installed"),
+        ("Webhook URL", webhook_url(domain)),
+    ]
+
+
 def challenge(verifier: str) -> str:
     """The PKCE challenge for a verifier: its SHA-256, base64url without padding (RFC 7636)."""
     digest = hashlib.sha256(verifier.encode("ascii")).digest()

@@ -124,6 +124,21 @@ async def test_an_empty_webhook_secret_file_is_no_secret_and_is_logged(
     assert WEBHOOK_SECRET in errors[0] and "is empty" in errors[0]
 
 
+async def test_a_whitespace_only_webhook_secret_file_is_no_secret_and_is_logged(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    with github_fake() as fake:
+        fake.apps["c0de"] = new_app("c0de", organisation=True)
+        subject = accounts(fake, tmp_path)
+        await subject.create_app("c0de")
+        write_key(tmp_path / "keys", WEBHOOK_SECRET, " \n\t ")
+        assert await subject.webhook_secret() is None
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1
+    assert WEBHOOK_SECRET in errors[0] and "is empty" in errors[0]
+
+
 async def test_a_personal_app_links_to_the_personal_settings(tmp_path: Path) -> None:
     with github_fake() as fake:
         fake.apps["c0de"] = new_app("c0de", organisation=False)

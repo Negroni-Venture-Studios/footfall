@@ -37,6 +37,7 @@ from footfall.personas import PersonaError
 from footfall.setup_code import issue
 from footfall.tester.model import ModelSpecError
 from footfall.tester.report import clean_text, strip_invisible
+from footfall.web.app import app_addresses
 from footfall.workspace import LocalRunError
 
 __all__ = [
@@ -79,6 +80,9 @@ class RunSettings(Protocol):
 
     @property
     def web_database(self) -> Path: ...
+
+    @property
+    def domain(self) -> str | None: ...
 
 
 def until_stopped[T](work: Coroutine[Any, Any, T]) -> T:
@@ -370,6 +374,10 @@ def _setup_code(args: argparse.Namespace, settings: RunSettings) -> int:
             "The GitHub App exists, so there is no setup code. If the domain has changed, "
             f"change the App's addresses on GitHub at {_line(app.settings_url or '')}"
         )
+        if settings.domain is not None:
+            print(f"The App's addresses on {_line(settings.domain)} are:")
+            for label, address in app_addresses(settings.domain):
+                print(f"  {label}: {_line(address)}")
         return APP_EXISTS
     try:
         db.use(settings.web_database)

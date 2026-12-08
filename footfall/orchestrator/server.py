@@ -321,6 +321,9 @@ class _Checked:
     devices: dict[str, str]
 
 
+WEBHOOK_CHECK: Final = "The orchestrator has the GitHub App's webhook secret"
+
+
 async def _no_doctor() -> list[Check]:
     raise Refused("this orchestrator has no sandbox checks to run")
 
@@ -431,6 +434,8 @@ class Orchestrator:
         try:
             async with self.queue.held():
                 checks = await self._doctor()
+                if self._accounts is not None and (webhook := await self._accounts.webhook_state()):
+                    checks = [*checks, Check(WEBHOOK_CHECK, *webhook)]
         finally:
             self._doctoring = False
         return [{"name": c.name, "passed": c.passed, "detail": c.detail} for c in checks]

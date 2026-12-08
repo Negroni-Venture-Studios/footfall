@@ -644,13 +644,20 @@ def test_setup_asks_the_web_process_again_until_it_gives_a_code(host: Host) -> N
 
 
 def test_setup_says_where_to_change_the_apps_addresses_once_the_app_exists(host: Host) -> None:
-    line = (
+    lines = [
         "The GitHub App exists, so there is no setup code. If the domain has changed, change "
-        "the App's addresses on GitHub at https://github.com/settings/apps/footfall-test"
-    )
-    result = host.setup(env={"FAKE_APP_EXISTS": line})
+        "the App's addresses on GitHub at https://github.com/settings/apps/footfall-test",
+        "The App's addresses on footfall.example are:",
+        "  Homepage URL: https://footfall.example",
+        "  Callback URL: https://footfall.example/signin/callback",
+        "  Setup URL: https://footfall.example/setup/installed",
+        "  Webhook URL: https://footfall.example/github/webhook",
+    ]
+    result = host.setup(env={"FAKE_APP_EXISTS": "\n".join(lines)})
     assert result.returncode == 0, result.stderr
-    assert line in result.stdout
+    for line in lines:
+        assert line in result.stdout
+    assert "Webhook URL: https://" in result.stdout
     assert "Open https://" not in result.stdout
     assert "setup code. It works once" not in result.stdout
     assert host.lines("docker").count(host.compose("exec -T web footfall setup-code")) == 1
