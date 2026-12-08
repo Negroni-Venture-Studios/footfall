@@ -2,14 +2,14 @@
 
 from django.urls import path
 
-from footfall.web import views
+from footfall.web import setup, views
 
 urlpatterns = [
     path("", views.root),
-    path("setup", views.setup),
-    path("setup/owner", views.owner),
-    path("setup/app", views.created),
-    path("setup/installed", views.installed),
+    path("setup", setup.setup),
+    path("setup/owner", setup.owner),
+    path("setup/app", setup.created),
+    path("setup/installed", setup.installed),
     path("static/footfall.css", views.stylesheet),
     path("health", views.health),
 ]

@@ -29,7 +29,7 @@ class FakeOrchestrator:
     that operation raise `OrchestratorRefused` with the message."""
 
     app: App = NO_APP
-    creates: App | None = None  # what `create_app` returns, where it differs from `app`
+    creates: App | None = None  # what `create_app` returns, and then what `github` reports
     people: dict[int, PersonAccess] = field(default_factory=dict)
     sign_ins: dict[str, SignIn] = field(default_factory=dict)
     refusals: dict[str, str] = field(default_factory=dict)
@@ -49,7 +49,9 @@ class FakeOrchestrator:
 
     async def create_app(self, code: str) -> App:
         self._call("create_app", code=code)
-        return self.creates or self.app
+        if self.creates is not None:
+            self.app = self.creates
+        return self.app
 
     async def install(self, installation_id: int) -> App:
         self._call("install", installation_id=installation_id)

@@ -30,7 +30,7 @@ from footfall.web.app import manifest
 from footfall.web.models import PersonSession, SetupCode
 from footfall.web.server import WEB_PORT, web_config
 from footfall.web.sessions import PERSON, SessionStore, end_sessions_of
-from footfall.web.views import MANIFEST_STATE, SETUP
+from footfall.web.setup import MANIFEST_STATE, SETUP
 from tests.conftest import UNUSED_DATABASE, UNUSED_WEB_DATABASE
 from tests.web_fakes import FakeOrchestrator
 
@@ -659,7 +659,9 @@ def test_a_personal_app_is_created_on_the_accounts_page(client: Client) -> None:
     assert action.startswith("https://github.com/settings/apps/new?state=")
     assert action != f"https://github.com/settings/apps/new?state={state}"  # a new state each time
     assert parsed == manifest(DOMAIN, organisation=False)
-    assert "members" not in parsed["default_permissions"]  # type: ignore[operator]
+    permissions = parsed["default_permissions"]
+    assert isinstance(permissions, dict)
+    assert "members" not in permissions
 
 
 def test_every_other_page_keeps_the_strict_policy(client: Client) -> None:
@@ -730,12 +732,26 @@ def test_the_manifest_callback_works_once(client: Client, orchestrator: FakeOrch
     assert response.status_code == 302
     assert response["Location"] == "https://github.com/apps/footfall-test/installations/new"
     assert ("create_app", {"code": "c0de"}) in orchestrator.calls
+    # The orchestrator now reports the App as created, so a reload says to start again.
     reload = client.get("/setup/app", {"state": state, "code": "c0de"})
     assert reload.status_code == 400
     assert "Start again from the setup page." in reload.content.decode()
     assert [call for call in orchestrator.calls if call[0] == "create_app"] == [
         ("create_app", {"code": "c0de"})
     ]
+    orchestrator.app = INSTALLED
+    assert client.get("/setup/app", {"state": state, "code": "c0de"}).status_code == 404
+
+
+def test_a_stale_manifest_state_is_dropped_when_the_setup_hour_has_run_out(
+    client: Client,
+) -> None:
+    start_creating(client)
+    session = client.session
+    session[SETUP] = (timezone.now() - timedelta(hours=1, seconds=1)).isoformat()
+    session.save()
+    assert client.get("/setup/app", {"state": "s", "code": "c0de"}).status_code == 400
+    assert MANIFEST_STATE not in client.session
 
 
 def test_the_manifest_state_is_dropped_even_when_the_call_fails(
@@ -780,7 +796,7 @@ def test_a_post_to_setup_is_not_found_once_the_app_exists(
     assert client.post("/setup", {"code": code}).status_code == 404
     assert SetupCode.objects.get().used_at is None
     assert client.post("/setup/owner", {"owner": "personal"}).status_code == 404
-    assert client.get("/setup/app", {"state": "s", "code": "c"}).status_code == 404
+    assert client.get("/setup/app", {"state": "s", "code": "c"}).status_code == 400  # start again
 
 
 def test_the_installation_callback_records_the_installation(
