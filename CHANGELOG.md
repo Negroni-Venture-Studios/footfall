@@ -10,10 +10,11 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 - The `footfall` command on the host runs `setup`, `update --build`, and `version`. It passes `setup-code` to the web process and every other command to the orchestrator.
 - `deploy/cloud-init.yaml` prepares an Ubuntu 24.04 droplet, with a 32 GiB disk limit for runs.
 - `deploy/compose.yaml` runs Caddy, the web process, the orchestrator, the runner, and the egress proxy, each with a memory limit.
-- The first-run page at `/setup` accepts the setup code, then creates the GitHub App from a manifest and sends the deployer to install it.
+- The first-run page creates the instance's GitHub App and has you install it.
+- People sign in with GitHub. Footfall checks each person's access at sign-in and every hour.
+- An append-only audit log in the run database, kept for a year.
 - `footfall web` serves the web process under Uvicorn, with a health check at `/health`.
 - `footfall setup-code` prints a one-time setup code for the first-run page. Footfall keeps only its hash.
-- Once the GitHub App exists, `footfall setup-code` and `footfall setup` give no setup code. They say where to change the App's addresses on GitHub.
 - `footfall test <folder>` queues a run of the AI testers against an app in a local folder and prints a table of their results.
 - Each tester writes a report with its screenshots and the steps it took. Footfall writes a summary of each run in `summary.json`.
 - `footfall orchestrator` starts the service that queues runs and keeps them in a SQLite database.
@@ -60,6 +61,10 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 - `docs/personas.md` describes the personas, their devices, and what the tests expect of them.
 - `FOOTFALL_BROWSERS_IMAGE`, `FOOTFALL_PYTHON_IMAGE`, and `FOOTFALL_NODE_IMAGE` name the images the runner starts.
 - `FOOTFALL_WEB_DATABASE` sets where the web process keeps its own database.
+
+### Changed
+
+- `footfall setup` gives no setup code once the GitHub App exists.
 
 ### Fixed
 

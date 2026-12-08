@@ -7,8 +7,8 @@ Footfall runs on one Linux machine as five services: Caddy, the web process, the
 Docker Compose starts the development stack from [`deploy/dev/compose.yaml`](../deploy/dev/compose.yaml). It has three services, the runner, the egress proxy, and the orchestrator, from the `footfall:dev` image. [images/README.md](../images/README.md) says how to build it. A server runs all five from [`deploy/compose.yaml`](../deploy/compose.yaml), with the images of one version. `footfall update --build` builds them on the server from a branch and tags them `build-` and the first 12 characters of the commit.
 
 - **Caddy** is the only service with ports on the host: 80 and 443. It gets the certificate for your domain, serves HTTPS, and passes every request to the web process. It answers no other host name and has no admin endpoint. It runs as a user of its own.
-- **The web process** runs `footfall web`, which serves the pages. It keeps the setup code in a database of its own. It makes and migrates that database when it starts. It has the results folder mounted read-only. Each run's folder there belongs to the orchestrator's user with mode 0700. The web process cannot open it. It reaches the orchestrator's data only over the orchestrator's Unix socket. It is on an internal network with Caddy and nothing else, so it cannot reach the internet. It holds Django's secret key.
-- **The orchestrator** runs `footfall orchestrator`, the service that keeps the queue and the run database. Only the orchestrator opens the run database. It reaches the Anthropic API over Docker's default bridge. The runner connects it to each run's network so that it can drive the browsers. It listens on no port.
+- **The web process** runs `footfall web`, which serves the pages. It keeps the setup code and the sessions in a database of its own. It makes and migrates that database when it starts. It has the results folder mounted read-only. Each run's folder there belongs to the orchestrator's user with mode 0700. The web process cannot open it. It reaches the orchestrator's data only over the orchestrator's Unix socket. It is on an internal network with Caddy and nothing else. It reaches no address outside the stack. It asks the orchestrator for everything about GitHub. It holds Django's secret key and no GitHub secret.
+- **The orchestrator** runs `footfall orchestrator`, the service that keeps the queue and the run database. Only the orchestrator opens the run database. It makes every call to GitHub. It keeps the GitHub App's private key and client secret in files in the folder `FOOTFALL_KEYS` names. It reaches the Anthropic API and GitHub over Docker's default bridge. The runner connects it to each run's network so that it can drive the browsers. It listens on no port.
 - **The runner** is the only part of Footfall that talks to Docker. It runs as root because it holds the Docker socket and gives each run's files to the containers' user. It has no network. The orchestrator asks it to start and stop things over a Unix socket.
 - **The egress proxy** is the only route from a run to the internet. It runs as a user of its own, outside the runner's group, so it cannot reach the runner's socket. It sits on Docker's default bridge. The runner also connects it to each run's network. It refuses your server's own addresses.
 
@@ -16,7 +16,7 @@ Each service has a memory limit: 1 GiB for the orchestrator, 512 MiB for the web
 
 ## The commands
 
-You run Footfall's commands in the orchestrator's container with `docker compose exec orchestrator footfall`. They run as the orchestrator's own user. They reach the service over its Unix socket. Without a shared group the socket's mode is 0600, so only that user can reach it. On a server the socket is 0660 in the shared group 10003, so that the web process (user 10002) can connect too. The orchestrator asks the kernel which user is calling and refuses any user it does not know. It answers the web process's user only the operations in `WEB_OPERATIONS`: `status`, `results`, `cancel`, and `runs`. `footfall setup-code` runs in the web process's container instead. It runs as the web process's user and writes to the web process's own database.
+You run Footfall's commands in the orchestrator's container with `docker compose exec orchestrator footfall`. They run as the orchestrator's own user. They reach the service over its Unix socket. Without a shared group the socket's mode is 0600, so only that user can reach it. On a server the socket is 0660 in the shared group 10003, so that the web process (user 10002) can connect too. The orchestrator asks the kernel which user is calling and refuses any user it does not know. It answers the web process's user only the operations in `WEB_OPERATIONS`: `status`, `results`, `cancel`, `runs`, `github`, `create_app`, `install`, `sign_in`, `person`, and `audit`. [Signing in](#signing-in) says what the last six do. `footfall setup-code` runs in the web process's container instead. It runs as the web process's user and writes to the web process's own database.
 
 | Command | What it does |
 |---|---|
@@ -25,7 +25,7 @@ You run Footfall's commands in the orchestrator's container with `docker compose
 | `footfall results <run>` | Prints the run's table of personas and how many problems the scripted checks found. For a run that has not finished it says how the run stands and exits with 1. `--json` prints its findings and their groups. `--out` copies its files into a folder once the run has ended |
 | `footfall cancel <run>` | Takes a waiting run out of the queue, or stops a run under way |
 | `footfall runs` | Lists the newest fifty runs |
-| `footfall setup-code` | Prints a one-time setup code for the first-run page and keeps only its hash, in the web process's database. It fails until `footfall web` has made that database. The code has 12 characters, works once within 24 hours, and stops working after 10 wrong tries. A new code replaces the old one |
+| `footfall setup-code` | Prints a one-time setup code for the first-run page and keeps only its hash, in the web process's database. It fails until `footfall web` has made that database. The code has 12 characters, works once within 24 hours, and stops working after 10 wrong tries. A new code replaces the old one. Once the GitHub App exists it gives no code. It says where to change the App's addresses on GitHub and exits with 3 |
 | `footfall doctor` | Checks the sandbox with a test run of a small probe app, and prints a line for each of six checks, `ok` or `FAIL` with the reason. It exits with 1 when one fails. The orchestrator refuses it while a run is under way, and while another doctor is running |
 | `footfall test <folder>` | Queues a run, waits for it to end, prints its table, and copies its files into `--out` |
 
@@ -45,7 +45,7 @@ On the server, `/usr/local/bin/footfall` is a shell script that wraps those comm
 
 | Command | What it does |
 |---|---|
-| `footfall setup` | Asks for the domain name and checks that its A record, and its AAAA record when the droplet has an IPv6 address, point at the droplet and nowhere else. It writes `footfall.env` with the domain, the server's addresses, and a secret key, which it keeps on later runs. It then prepares the folders below and starts the stack. It waits up to 60 seconds for the orchestrator to answer and the web process to give a setup code. It prints the code for the first-run page |
+| `footfall setup` | Asks for the domain name and checks that its A record, and its AAAA record when the droplet has an IPv6 address, point at the droplet and nowhere else. It writes `footfall.env` with the domain, the server's addresses, and a secret key, which it keeps on later runs. It then prepares the folders below and starts the stack. It waits up to 60 seconds for the orchestrator to answer and the web process to give a setup code. It prints the code for the first-run page. Once the GitHub App exists it prints where to change the App's addresses on GitHub instead |
 | `FOOTFALL_REF=<branch> footfall update --build` | Clones the branch, builds the four images, and only when all four build replaces `compose.yaml`, `Caddyfile`, `version.env`, and the script itself. A failed build changes nothing. When `footfall.env` exists it restarts the stack. `version.env` holds `FOOTFALL_VERSION`, which names the images `build-` and the first 12 characters of the commit, and `FOOTFALL_REF` and `FOOTFALL_COMMIT`, which `footfall version` prints |
 | `footfall version` | Prints the branch, the commit, and the id of each of the four images |
 | `footfall doctor` | Checks that `/var/lib/footfall-runs` is an ext4 mount, that `/` has at least 5 GiB free, that each of the five containers has a memory limit, and that `https://<domain>/health` answers `ok` with a valid certificate. It prints a line for each, then runs `footfall doctor` in the orchestrator for the sandbox's six, and exits with 1 when any fails |
@@ -214,6 +214,62 @@ The table that `footfall run --wait`, `footfall results`, and `footfall test` pr
 
 With the development stack the host holds them in `/var/lib/footfall`. The database is `footfall.sqlite3` there, the results are in `results`, and the copies from `footfall test` are in `footfall-results`.
 
+## Signing in
+
+Each instance has a GitHub App of its own. The first-run page creates it. People sign in through it. The orchestrator makes every call to GitHub. The web process asks the orchestrator over its socket. It holds no GitHub secret.
+
+The first-run page at `/setup` creates the App and has the deployer install it.
+
+1. The deployer types the setup code that `footfall setup` printed. The web process checks it against the hash in its own database. It asks the orchestrator to record each use and each wrong try in the audit log.
+2. The deployer chooses who owns the App: an organisation they name, or their own account.
+3. The page posts the App's manifest to GitHub for that owner. The manifest sets the App's permissions and its addresses on the instance. The deployer creates the App there. GitHub sends the browser back to `/setup/app` with a code.
+4. The web process passes the code to the orchestrator. The orchestrator converts it through GitHub's API into the App's id, client id, private key, and client secret. It writes the key and the secret to files in the folder `FOOTFALL_KEYS` names. It records the rest in the run database and the App's creation in the audit log.
+5. The web process sends the deployer to install the App. GitHub sends them back to `/setup/installed` with the installation's id. The orchestrator checks that the installation is of this App and on its owner's account before it records it.
+
+Every setup address answers 404 once the App is installed. `footfall setup` and `footfall setup-code` then give no code. They say where to change the App's addresses on GitHub.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/diagrams/sign-in-dark.svg">
+  <img alt="A person signs in from their browser. Caddy passes every request to the web process. The web process keeps a state and a verifier in the person's session. It sends the browser to GitHub with the state and the verifier's challenge. The person signs in on GitHub and allows the App. GitHub sends the browser back to the web process with a code. The web process passes the code and the verifier to the orchestrator over its socket. The orchestrator sends them to GitHub with the client secret and gets a user token. It asks GitHub once who the person is and then drops the token. It checks the person's access with an installation token. It answers the web process with who the person is and whether they may sign in. No token comes back. The web process starts a session of 12 hours or shows the reason for a refusal. The web process holds Django's secret key and no GitHub secret. The orchestrator holds the App's private key and client secret." src="images/diagrams/sign-in-light.svg">
+</picture>
+
+*The steps of a sign-in with GitHub.*
+
+A sign-in uses the App's user authorisation with PKCE.
+
+1. The web process keeps a random state and a verifier in the person's session. It sends the browser to GitHub with the state and the verifier's SHA-256 challenge.
+2. The person signs in on GitHub and allows the App. GitHub sends the browser back to `/signin/callback` with a code. The web process checks the state. A state works once.
+3. The web process passes the code and the verifier to the orchestrator.
+4. The orchestrator sends the code, the verifier, and the client secret to GitHub for a user token. It calls `GET /user` once with the token for the person's id and login. It then drops the token.
+5. The orchestrator checks the person with an installation token. On an organisation's instance it reads the person's membership and role. An owner of the organisation is an admin. When the instance has a team, only the team's members and the organisation's owners may sign in. On a personal instance only the App's owner may sign in. The orchestrator then lists the installation's repositories and asks for the person's permission on each, eight at once.
+6. The orchestrator keeps the result in the run database and records the sign-in or the refusal in the audit log. It answers the web process with the person's id and login, whether they may sign in, whether they are an admin, and the reason for a refusal.
+7. The web process starts a session of 12 hours. A refused person sees the reason and loses every session they hold.
+
+Footfall knows a person by GitHub's numeric id because a login can change. Each sign-in updates the login. Django keeps the sessions in the web process's own database. A session lasts 12 hours from sign-in and is not extended. Its cookie is `Secure`, `HttpOnly`, and `SameSite=Lax`.
+
+The orchestrator checks each person with an open session again every hour, one at a time. A check that GitHub does not answer keeps the last result. A check that refuses someone ends their access at once. The web process asks the orchestrator about the signed-in person on every page. It ends every session of a person whom the last check refused. When the App is uninstalled or suspended on GitHub, the next check ends everyone's access.
+
+Each secret that a sign-in uses lives in one place.
+
+| Secret | Where it lives |
+|---|---|
+| The App's private key and client secret | Two files in the folder `FOOTFALL_KEYS` names, in the orchestrator's container |
+| An installation token | The orchestrator's memory, until five minutes before it expires |
+| A person's user token | The orchestrator's memory, for one sign-in |
+| The state and the verifier | The person's session, until GitHub sends the browser back |
+| Django's secret key | The web process's environment, from `footfall.env` |
+
+The key folder has mode 0700 and each file mode 0600. Both belong to the orchestrator's user. The orchestrator writes a file through a temporary file and a rename. It refuses a link, or a file or folder that belongs to another user or has another mode. It signs the App's own token with the private key whenever it needs a new installation token. Footfall never logs a code, a token, or a secret.
+
+The audit log is a table in the run database. It records:
+
+- each use of the setup code and each wrong try;
+- the App's creation, its installation, and its removal;
+- each sign-in and each refusal;
+- each loss of access and each change of role.
+
+Triggers in the database refuse to change an entry or to delete one less than a year old. The orchestrator deletes the entries older than 366 days when it starts and every hour. The web process can add only the setup code's two events.
+
 ## Settings
 
 Footfall reads its settings from the environment. Set each in the environment of the container that reads it in `compose.yaml`. Footfall refuses a setting it cannot use and names it. It also refuses a limit that is set but empty.
@@ -233,6 +289,7 @@ Footfall reads its settings from the environment. Set each in the environment of
 | `FOOTFALL_SERVER_ADDRESSES` | none | A comma-separated list of your server's own IP addresses, which the proxy refuses |
 | `FOOTFALL_DATABASE` | `/var/lib/footfall/footfall.sqlite3` | The run database |
 | `FOOTFALL_WEB_DATABASE` | `/var/lib/footfall/web/footfall-web.sqlite3` | The web process's own database |
+| `FOOTFALL_KEYS` | `/var/lib/footfall/data/keys` | The orchestrator's folder for the GitHub App's private key and client secret |
 | `FOOTFALL_RESULTS` | `/var/lib/footfall/results` | The folder for each run's files |
 | `FOOTFALL_WORKSPACES` | `/var/lib/footfall/workspaces` | The folder for the copies of the folders under test |
 | `FOOTFALL_RUNS` | `/var/lib/footfall-runs` | The runner's folder for each run |
