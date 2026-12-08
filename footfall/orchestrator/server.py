@@ -23,6 +23,7 @@ and lets each ask only for its own ops.
     {"op": "sign_in", "code": "...", "verifier": "...", "redirect_uri": "https://..."}
     {"op": "person", "id": 583231}
     {"op": "audit", "action": "setup_code_used"}
+    {"op": "deliver", "event": "...", "delivery": "...", "signature": "sha256=...", "body": "..."}
 
     {"ok": true, "result": ...}
     {"ok": false, "error": "..."}
@@ -34,6 +35,8 @@ read from the workspace, all before the run's row exists. Then the run waits in 
 """
 
 import asyncio
+import base64
+import binascii
 import contextlib
 import functools
 import json
@@ -62,7 +65,7 @@ from footfall.accounts import Accounts, AccountsError
 from footfall.audit import prune
 from footfall.github import GitHub
 from footfall.manifest import ManifestError, load_brief, load_manifest
-from footfall.orchestrator.checks import CheckLoop
+from footfall.orchestrator.checks import CheckLoop, Deliveries
 from footfall.orchestrator.doctor import Check, sandbox_checks
 from footfall.orchestrator.queue import Queue, QueueFull, recover, remove_workspace, sweep
 from footfall.orchestrator.records import end_persona_rows, results_of, when
@@ -81,6 +84,7 @@ from footfall.runs.models import RUN_ID_PATTERN, Charge, Run, RunPersona
 from footfall.spend import MOST_DOLLARS, DaySpend, is_cost_ceiling
 from footfall.tester.loop import Budget
 from footfall.tester.model import ModelSpecError, model_from_spec
+from footfall.webhook import BODY_MOST, DELIVERY, ENCODED_MOST, EVENT, SIGNATURE
 
 __all__ = [
     "MAX_REQUEST",
@@ -165,6 +169,27 @@ def _is_callback(value: object) -> bool:
     )
 
 
+def _is_event(value: object) -> bool:
+    return isinstance(value, str) and EVENT.fullmatch(value) is not None
+
+
+def _is_delivery(value: object) -> bool:
+    return isinstance(value, str) and DELIVERY.fullmatch(value) is not None
+
+
+def _is_signature(value: object) -> bool:
+    return isinstance(value, str) and SIGNATURE.fullmatch(value) is not None
+
+
+def _is_body(value: object) -> bool:
+    if not isinstance(value, str) or len(value) > ENCODED_MOST:
+        return False
+    try:
+        return len(base64.b64decode(value, validate=True)) <= BODY_MOST
+    except (binascii.Error, ValueError):
+        return False
+
+
 def _is_web_action(value: object) -> bool:
     return isinstance(value, str) and value in WEB_ACTIONS
 
@@ -182,6 +207,10 @@ _CALLBACK = (
     _is_callback,
     "must be an https address of under 2,000 characters, without spaces",
 )
+_EVENT = (_is_event, "must be a GitHub event's name, up to 64 lower-case letters and _")
+_DELIVERY = (_is_delivery, "must be a delivery's id, up to 64 letters, digits and -")
+_SIGNATURE = (_is_signature, "must be sha256= and 64 lower-case hexadecimal digits")
+_BODY = (_is_body, "must be a delivery's body in base64, of at most 40 KiB")
 _WEB_ACTION = (_is_web_action, f"must be one of {', '.join(sorted(WEB_ACTIONS))}")
 _CEILING = (
     is_cost_ceiling,
@@ -210,6 +239,7 @@ _OPS: Final[Mapping[str, Mapping[str, tuple[Callable[[object], bool], str]]]] = 
     "sign_in": {"code": _CODE, "verifier": _VERIFIER, "redirect_uri": _CALLBACK},
     "person": {"id": _ID},
     "audit": {"action": _WEB_ACTION},
+    "deliver": {"event": _EVENT, "delivery": _DELIVERY, "signature": _SIGNATURE, "body": _BODY},
 }
 
 OPERATIONS: Final = frozenset(_OPS)
@@ -225,14 +255,15 @@ WEB_OPERATIONS: Final = frozenset(
         "sign_in",
         "person",
         "audit",
+        "deliver",
     }
 )
 
 
 def default_callers() -> dict[int, frozenset[str]]:
     """Who may ask for what: the orchestrator's own user for every operation, and the web
-    process's user for the ten that read and cancel runs, set up the GitHub App, sign
-    people in, and add the web process's own audit events."""
+    process's user for the eleven that read and cancel runs, set up the GitHub App, sign
+    people in, add the web process's own audit events, and pass on GitHub's deliveries."""
     # The orchestrator's own user comes last, so that it keeps every operation even if it
     # shares the web user's id.
     return {WEB_UID: WEB_OPERATIONS, os.geteuid(): OPERATIONS}
@@ -316,8 +347,10 @@ class Orchestrator:
         has_key: Callable[[], bool] = _key_in_environment,
         doctor: Callable[[], Awaitable[list[Check]]] = _no_doctor,
         accounts: Accounts | None = None,
+        deliveries: Deliveries | None = None,
     ) -> None:
         self._limits = limits
+        self._deliveries = deliveries
         self._doctor = doctor
         self._accounts = accounts
         self._doctoring = False
@@ -363,8 +396,21 @@ class Orchestrator:
             case "audit":
                 await self._github().audit(fields["action"])
                 return None
+            case "deliver":
+                return await self._deliver(fields)
             case _:
                 raise AssertionError(op)
+
+    async def _deliver(self, fields: Mapping[str, Any]) -> dict[str, bool]:
+        if self._deliveries is None:
+            raise Refused("this orchestrator has no GitHub settings")
+        taken = await self._deliveries.take(
+            fields["event"],
+            fields["delivery"],
+            fields["signature"],
+            base64.b64decode(fields["body"], validate=True),
+        )
+        return {"taken": taken}
 
     def _github(self) -> Accounts:
         if self._accounts is None:
@@ -864,7 +910,7 @@ async def run_service(
     A `socket_group` shares the socket with that group. Raises DatabaseOpenError when the
     database cannot be opened, and LimitsError for a limit it cannot use. Cancelled, it stops
     accepting, fails the runs under way, each of which stops its containers as it ends, stops
-    the access check's threads, and removes its socket.
+    the revocations under way and the access check's threads, and removes its socket.
     """
     try:
         await sync_to_async(db.setup)(database, "runs")
@@ -886,6 +932,8 @@ async def run_service(
         )
 
     accounts = Accounts(github or GitHub(), keys)
+    checks = CheckLoop(lambda fresh: accounts.check_open_sessions(fresh=fresh))
+    deliveries = Deliveries(secret=accounts.webhook_secret, revoke=accounts.revoke, ask=checks.ask)
     orchestrator = Orchestrator(
         limits,
         workspaces=workspaces,
@@ -895,8 +943,8 @@ async def run_service(
             sandbox_checks, runner, workspaces, proxy_container=proxy_container
         ),
         accounts=accounts,
+        deliveries=deliveries,
     )
-    checks = CheckLoop(lambda fresh: accounts.check_open_sessions(fresh=fresh))
     await recover(orchestrator.queue, runner, workspaces)
     await _sweep_once(limits, results)
     async with listening(orchestrator, socket_path, callers=callers, group=socket_group) as server:
@@ -913,4 +961,5 @@ async def run_service(
             for task in background:
                 task.cancel()
             await asyncio.gather(*background, return_exceptions=True)
+            await deliveries.finish()  # a revocation under way ends before its database closes
             accounts.close()

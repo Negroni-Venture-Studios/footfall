@@ -13,6 +13,7 @@ orchestrator to cancel it.
 """
 
 import asyncio
+import base64
 import contextlib
 import functools
 import json
@@ -385,6 +386,20 @@ class OrchestratorClient:
     async def audit(self, action: str) -> None:
         """Add an event of the web process's own to the audit log. It carries no detail."""
         await self._call("audit", action=action)
+
+    async def deliver(self, event: str, delivery: str, signature: str, body: bytes) -> bool:
+        """Pass on a GitHub webhook delivery. True when the orchestrator took it, false when
+        it refused the signature or has no secret to check it against."""
+        data = _object(
+            await self._call(
+                "deliver",
+                event=event,
+                delivery=delivery,
+                signature=signature,
+                body=base64.b64encode(body).decode("ascii"),
+            )
+        )
+        return _bool(data, "taken")
 
     async def doctor(self) -> list[Check]:
         """Run the sandbox's checks, which take up to a minute or two, and return them."""

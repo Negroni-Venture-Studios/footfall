@@ -7,6 +7,10 @@ never longer than `GAP` seconds after the first delivery it has not yet answered
 stream of them cannot put it off for ever. No check begins within `GAP` seconds of the start of
 the last, so a stream costs at most twelve an hour. A check that fails for any reason is logged
 by its class and frames, never its message, and the loop carries on.
+
+`Deliveries` takes a webhook delivery the web process passes on: it checks the signature,
+skips a redelivery, and asks the loop for a check or ends a revoked person's access. It logs
+a delivery's id and event and nothing else of it, never its body or signature.
 """
 
 import asyncio
@@ -17,6 +21,15 @@ import time
 import traceback
 from collections.abc import Awaitable, Callable
 from typing import Final
+
+from footfall.webhook import (
+    CHECK,
+    REMEMBERED,
+    RecentDeliveries,
+    Revoke,
+    action_of,
+    signed,
+)
 
 LOG = logging.getLogger(__name__)
 
@@ -95,3 +108,65 @@ class CheckLoop:
                     self._first = now
             if hourly:
                 self._hourly_due = self._clock() + CHECK_EVERY
+
+
+class Deliveries:
+    """Verifies and acts on the webhook deliveries the web process passes on.
+
+    Everything here runs on the orchestrator's event loop, which `RecentDeliveries` needs,
+    since it is not thread-safe. `secret` gives the webhook secret or None, `revoke` ends a
+    person's access, and `ask` asks the check loop for a fresh check."""
+
+    def __init__(
+        self,
+        *,
+        secret: Callable[[], Awaitable[str | None]],
+        revoke: Callable[[int], Awaitable[bool]],
+        ask: Callable[[], None],
+        remembered: int = REMEMBERED,
+    ) -> None:
+        self._secret = secret
+        self._revoke = revoke
+        self._ask = ask
+        self._recent = RecentDeliveries(remembered)
+        self._revocations: set[asyncio.Task[None]] = set()
+
+    async def take(self, event: str, delivery: str, signature: str, body: bytes) -> bool:
+        """Act on one delivery. True when it is taken, or was taken already; false when it is
+        refused, for want of a secret or for a signature that does not match. A revocation
+        runs on after this returns."""
+        secret = await self._secret()
+        if not secret:
+            LOG.warning(
+                "refused delivery %s (%s): the orchestrator has no webhook secret", delivery, event
+            )
+            return False
+        if not signed(secret, body, signature):
+            LOG.warning("refused delivery %s (%s): its signature does not match", delivery, event)
+            return False
+        if not self._recent.first(delivery):
+            LOG.info("skipped delivery %s (%s): taken already", delivery, event)
+            return True
+        LOG.info("took delivery %s (%s)", delivery, event)
+        action = action_of(event, body)
+        if isinstance(action, Revoke):
+            task = asyncio.create_task(self._revoking(action.person_id))
+            self._revocations.add(task)
+            task.add_done_callback(self._revocations.discard)
+        elif action == CHECK:
+            self._ask()
+        return True
+
+    async def _revoking(self, person_id: int) -> None:
+        try:
+            await self._revoke(person_id)
+        except Exception as error:  # noqa: BLE001  # any kind, logged by class and frames
+            LOG.warning(
+                "the revocation failed (%s)\n%s",
+                type(error).__name__,
+                "".join(traceback.format_tb(error.__traceback__)),
+            )
+
+    async def finish(self) -> None:
+        """Wait for the revocations still under way."""
+        await asyncio.gather(*self._revocations)

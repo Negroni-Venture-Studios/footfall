@@ -6,8 +6,10 @@ import logging
 from dataclasses import dataclass, field
 
 import pytest
+from django.db import DatabaseError
 
-from footfall.orchestrator.checks import CheckLoop, wait_or_wake
+from footfall.orchestrator.checks import CheckLoop, Deliveries, wait_or_wake
+from tests.github_fake import signature_for
 
 
 @dataclass
@@ -134,3 +136,140 @@ async def test_waiting_ends_when_a_delivery_wakes_it() -> None:
 async def test_waiting_ends_after_its_seconds() -> None:
     async with asyncio.timeout(1):
         await wait_or_wake(asyncio.Event(), 0.0)
+
+
+# ---------------------------------------------------------------- deliveries
+
+SECRET = "hook-c0de"
+ID = "9f1c0e7a-5b1d-11ee-8c99-0242ac120002"
+
+
+class Fake:
+    """Stands in for the accounts and the loop behind `Deliveries`."""
+
+    def __init__(self, secret: str | None = SECRET) -> None:
+        self.secret = secret
+        self.revoked: list[int] = []
+        self.asked = 0
+        self.gate: asyncio.Event | None = None
+        self.fails: Exception | None = None
+        self.deliveries = Deliveries(secret=self._secret, revoke=self._revoke, ask=self._ask)
+
+    async def _secret(self) -> str | None:
+        return self.secret
+
+    async def _revoke(self, person_id: int) -> bool:
+        if self.gate is not None:
+            await self.gate.wait()
+        if self.fails is not None:
+            raise self.fails
+        self.revoked.append(person_id)
+        return True
+
+    def _ask(self) -> None:
+        self.asked += 1
+
+
+REVOKED = b'{"action": "revoked", "sender": {"id": 583231}}'
+
+
+async def test_a_signed_delivery_is_taken_and_asks_for_a_check() -> None:
+    fake = Fake()
+    body = b'{"action": "removed"}'
+    assert await fake.deliveries.take(
+        "installation_repositories", ID, signature_for(SECRET, body), body
+    )
+    assert fake.asked == 1
+
+
+async def test_a_refused_delivery_is_not_remembered() -> None:
+    fake = Fake()
+    body = b'{"action": "removed"}'
+    wrong = signature_for("another", body)
+    assert await fake.deliveries.take("installation", ID, wrong, body) is False
+    assert fake.asked == 0
+    assert await fake.deliveries.take("installation", ID, signature_for(SECRET, body), body)
+    assert fake.asked == 1
+
+
+async def test_every_delivery_is_refused_without_a_secret(caplog: pytest.LogCaptureFixture) -> None:
+    fake = Fake(secret=None)
+    body = b"{}"
+    with caplog.at_level(logging.INFO):
+        assert await fake.deliveries.take("ping", ID, signature_for(SECRET, body), body) is False
+    assert fake.asked == 0
+    assert f"refused delivery {ID} (ping): the orchestrator has no webhook secret" in caplog.text
+
+
+async def test_a_delivery_seen_already_is_taken_and_does_nothing_more(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fake = Fake()
+    body = b'{"action": "added"}'
+    signature = signature_for(SECRET, body)
+    with caplog.at_level(logging.INFO):
+        assert await fake.deliveries.take("installation", ID, signature, body)
+        assert await fake.deliveries.take("installation", ID, signature, body)
+    assert fake.asked == 1
+    assert f"skipped delivery {ID} (installation): taken already" in caplog.text
+
+
+async def test_a_ping_is_taken_and_asks_for_nothing() -> None:
+    fake = Fake()
+    body = b'{"zen": "Keep it logically awesome."}'
+    assert await fake.deliveries.take("ping", ID, signature_for(SECRET, body), body)
+    assert fake.asked == 0
+    assert fake.revoked == []
+
+
+async def test_a_revoked_authorisation_revokes_its_sender_and_asks_for_no_check() -> None:
+    fake = Fake()
+    assert await fake.deliveries.take(
+        "github_app_authorization", ID, signature_for(SECRET, REVOKED), REVOKED
+    )
+    await fake.deliveries.finish()
+    assert fake.revoked == [583231]
+    assert fake.asked == 0
+
+
+async def test_take_answers_before_the_revocation_ends() -> None:
+    fake = Fake()
+    fake.gate = asyncio.Event()
+    assert await fake.deliveries.take(
+        "github_app_authorization", ID, signature_for(SECRET, REVOKED), REVOKED
+    )
+    await asyncio.sleep(0)
+    assert fake.revoked == []
+    fake.gate.set()
+    await fake.deliveries.finish()
+    assert fake.revoked == [583231]
+
+
+async def test_a_revocation_that_fails_is_logged_by_its_class(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fake = Fake()
+    fake.fails = DatabaseError("secret-row-marker")
+    with caplog.at_level(logging.INFO):
+        assert await fake.deliveries.take(
+            "github_app_authorization", ID, signature_for(SECRET, REVOKED), REVOKED
+        )
+        await fake.deliveries.finish()
+    assert "the revocation failed (DatabaseError)" in caplog.text
+    assert "secret-row-marker" not in caplog.text
+
+
+async def test_a_delivery_is_logged_by_its_event_and_id_and_never_its_body_or_signature(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fake = Fake()
+    body = b'{"action": "added", "marker": "body-marker-7731"}'
+    good = signature_for(SECRET, body)
+    bad = signature_for("another", body)
+    with caplog.at_level(logging.DEBUG):
+        assert await fake.deliveries.take("installation", ID, good, body)
+        assert not await fake.deliveries.take("installation", "other-id", bad, body)
+    assert f"took delivery {ID} (installation)" in caplog.text
+    assert "refused delivery other-id (installation): its signature does not match" in caplog.text
+    for secret in ("body-marker-7731", good[7:], bad[7:], SECRET):
+        assert secret not in caplog.text

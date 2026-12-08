@@ -2,6 +2,7 @@
 `OrchestratorClient`, and the service that serves them, `run_service`."""
 
 import asyncio
+import base64
 import contextlib
 import gc
 import json
@@ -27,6 +28,7 @@ from footfall.accounts import Accounts
 from footfall.audit import record
 from footfall.orchestrator import client as orchestrator_client
 from footfall.orchestrator import server
+from footfall.orchestrator.checks import Deliveries
 from footfall.orchestrator.client import (
     OrchestratorClient,
     OrchestratorError,
@@ -54,7 +56,7 @@ from footfall.runs.models import AuditEvent, Charge, Run, RunPersona
 from footfall.tester.model import DEFAULT_MODEL
 from footfall.tester.report import OBSERVATIONS
 from tests.folders import two_pages
-from tests.github_fake import client_for, github_fake, new_app
+from tests.github_fake import client_for, github_fake, new_app, signature_for
 from tests.orchestrator_fakes import (
     FINISHES,
     LIMITS,
@@ -767,6 +769,7 @@ def test_the_default_callers_are_the_orchestrators_own_user_and_the_web_process(
         "sign_in",
         "person",
         "audit",
+        "deliver",
     } == OPERATIONS
     assert {
         "status",
@@ -779,10 +782,111 @@ def test_the_default_callers_are_the_orchestrators_own_user_and_the_web_process(
         "sign_in",
         "person",
         "audit",
+        "deliver",
     } == WEB_OPERATIONS
 
 
 # ---------------------------------------------------------------- the GitHub operations
+
+SECRET = "hook-c0de"
+EVENT_REFUSAL = "event must be a GitHub event's name, up to 64 lower-case letters and _"
+DELIVERY_REFUSAL = "delivery must be a delivery's id, up to 64 letters, digits and -"
+SIGNATURE_REFUSAL = "signature must be sha256= and 64 lower-case hexadecimal digits"
+BODY_REFUSAL = "body must be a delivery's body in base64, of at most 40 KiB"
+
+
+class AskCounter:
+    def __init__(self) -> None:
+        self.asked = 0
+
+    def ask(self) -> None:
+        self.asked += 1
+
+
+def deliveries_for(secret: str | None = SECRET) -> tuple[Deliveries, AskCounter]:
+    counter = AskCounter()
+
+    async def known() -> str | None:
+        return secret
+
+    async def revoke(person_id: int) -> bool:
+        return False
+
+    return Deliveries(secret=known, revoke=revoke, ask=counter.ask), counter
+
+
+def delivery_fields(body: bytes, secret: str = SECRET) -> dict[str, Any]:
+    return {
+        "event": "installation",
+        "delivery": "9f1c0e7a-5b1d-11ee-8c99",
+        "signature": signature_for(secret, body),
+        "body": base64.b64encode(body).decode(),
+    }
+
+
+async def test_the_largest_delivery_fits_on_the_socket(workspaces: Path) -> None:
+    body = bytes(range(256)) * 160  # 40,960 bytes
+    fields = {
+        "event": "e" * 64,
+        "delivery": "d" * 64,
+        "signature": signature_for(SECRET, body),
+        "body": base64.b64encode(body).decode(),
+    }
+    assert len(json.dumps({"op": "deliver", **fields}).encode()) + 1 <= MAX_REQUEST
+    deliveries, counter = deliveries_for()
+    callers = {os.getuid(): WEB_OPERATIONS}
+    async with serving(
+        workspaces, FakeExecute(), serve_queue=False, callers=callers, deliveries=deliveries
+    ) as live:
+        reply = await request(live.socket, "deliver", **fields)
+    assert reply == {"ok": True, "result": {"taken": True}}
+    assert counter.asked == 1
+
+
+@pytest.mark.parametrize("size", [40_961, 40_962, 40_963])
+async def test_a_body_over_40_kib_is_refused_at_the_socket(live: Live, size: int) -> None:
+    fields = delivery_fields(bytes(size))
+    reply = await request(live.socket, "deliver", **fields)
+    assert reply == {"ok": False, "error": BODY_REFUSAL}
+
+
+@pytest.mark.parametrize(
+    "field, value, error",
+    [
+        ("event", "Ping", EVENT_REFUSAL),
+        ("event", "a-b", EVENT_REFUSAL),
+        ("event", "e" * 65, EVENT_REFUSAL),
+        ("delivery", "a/b", DELIVERY_REFUSAL),
+        ("delivery", "d" * 65, DELIVERY_REFUSAL),
+        ("signature", "sha1=" + "a" * 40, SIGNATURE_REFUSAL),
+        ("signature", "sha256=" + "A" * 64, SIGNATURE_REFUSAL),
+        ("signature", "sha256=" + "a" * 63, SIGNATURE_REFUSAL),
+        ("body", "@@@@", BODY_REFUSAL),
+        ("body", 7, BODY_REFUSAL),
+    ],
+)  # fmt: skip
+async def test_a_delivery_of_the_wrong_shape_is_refused(
+    live: Live, field: str, value: object, error: str
+) -> None:
+    fields = {**delivery_fields(b"{}"), field: value}
+    reply = await request(live.socket, "deliver", **fields)
+    assert reply == {"ok": False, "error": error}
+
+
+async def test_deliver_needs_the_github_settings(live: Live) -> None:
+    reply = await request(live.socket, "deliver", **delivery_fields(b"{}"))
+    assert reply == {"ok": False, "error": "this orchestrator has no GitHub settings"}
+
+
+async def test_a_delivery_goes_through_the_client(workspaces: Path) -> None:
+    deliveries, counter = deliveries_for()
+    body = b'{"action": "added"}'
+    async with serving(workspaces, FakeExecute(), serve_queue=False, deliveries=deliveries) as live:
+        assert await live.client.deliver("installation", "d-1", signature_for(SECRET, body), body)
+        assert not await live.client.deliver(
+            "installation", "d-2", signature_for("another", body), body
+        )
+    assert counter.asked == 1
 
 
 async def test_a_code_with_a_slash_is_refused_at_the_socket(live: Live) -> None:
@@ -1348,6 +1452,12 @@ class CountingAccounts:
     async def check_open_sessions(self, *, fresh: bool = False) -> None:
         self.fresh.append(fresh)
 
+    async def webhook_secret(self) -> str | None:
+        return SECRET
+
+    async def revoke(self, person_id: int) -> bool:
+        return False
+
     def close(self) -> None:
         self.closed = True
 
@@ -1389,6 +1499,27 @@ async def test_the_service_runs_one_check_loop_on_the_accounts_check(
         assert accounts.fresh == [True]
         await loops[0].check(False)
         assert accounts.fresh == [True, False]
+
+
+async def test_a_delivery_to_the_service_asks_the_loop_for_a_check(
+    tmp_path: Path, async_database: Path, short: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    address = short / "o.sock"
+    loops: list[RecordingLoop] = []
+
+    def make(check: Any) -> RecordingLoop:
+        loops.append(RecordingLoop(check))
+        return loops[-1]
+
+    monkeypatch.setattr(server, "Accounts", lambda *args, **kwargs: CountingAccounts())
+    monkeypatch.setattr(server, "CheckLoop", make)
+    body = b'{"action": "removed"}'
+    async with service(tmp_path, address, database=async_database):
+        taken = await OrchestratorClient(address).deliver(
+            "installation_repositories", "d-1", signature_for(SECRET, body), body
+        )
+        assert taken is True
+        assert loops[0].asked == 1
 
 
 async def test_the_access_checks_threads_stop_with_the_service(
