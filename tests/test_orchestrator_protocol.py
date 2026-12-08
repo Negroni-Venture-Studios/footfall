@@ -1453,8 +1453,9 @@ class CountingAccounts:
         self.revoking = asyncio.Event()
         self.gate = asyncio.Event()  # a revocation ends when the test opens this
 
-    async def check_open_sessions(self, *, fresh: bool = False) -> None:
+    async def check_open_sessions(self, *, fresh: bool = False) -> bool:
         self.fresh.append(fresh)
+        return True
 
     async def webhook_secret(self) -> str | None:
         return SECRET
