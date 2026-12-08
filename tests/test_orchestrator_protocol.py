@@ -18,9 +18,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from asgiref.sync import sync_to_async
 from django.db import OperationalError
+from django.utils import timezone
 
 from footfall import workspace as workspace_module
+from footfall.audit import record
 from footfall.orchestrator import client as orchestrator_client
 from footfall.orchestrator import server
 from footfall.orchestrator.client import (
@@ -43,9 +46,9 @@ from footfall.orchestrator.server import (
     default_callers,
     run_service,
 )
-from footfall.orchestrator.settings import Limits, LimitsError
+from footfall.orchestrator.settings import Limits, LimitsError, load_limits
 from footfall.peers import shared_group
-from footfall.runs.models import Charge, Run, RunPersona
+from footfall.runs.models import AuditEvent, Charge, Run, RunPersona
 from footfall.tester.model import DEFAULT_MODEL
 from footfall.tester.report import OBSERVATIONS
 from tests.folders import two_pages
@@ -1592,3 +1595,21 @@ async def test_the_hold_ends_when_the_doctor_raises(workspaces: Path, tmp_path: 
             return execute.started == [run]
 
         await eventually(started)
+
+
+async def test_the_sweep_prunes_the_audit_log(
+    tmp_path: Path, async_database: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = timezone.now()
+    await sync_to_async(record)(
+        AuditEvent.Action.SIGNED_IN, at=now - timedelta(days=367), login="old"
+    )
+    await sync_to_async(record)(AuditEvent.Action.SIGNED_IN, at=now, login="new")
+
+    async def sweep(retention_days: int, results: Path, now: datetime) -> int:
+        return 0
+
+    monkeypatch.setattr(server, "sweep", sweep)
+    await server._sweep_once(load_limits({}), tmp_path / "results")
+    logins = [login async for login in AuditEvent.objects.values_list("login", flat=True)]
+    assert logins == ["new"]
