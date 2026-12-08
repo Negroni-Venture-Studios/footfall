@@ -72,7 +72,7 @@
 | `footfall/web/app.py` | The manifest's webhook and events, and the App's addresses |
 | `footfall/commands.py` | `setup-code` names the App's addresses |
 | `deploy/Caddyfile` | The log drops the signature |
-| `tests/test_webhook.py` (new), `tests/test_checks.py` (new) | Their tests, and the changes to the existing test files each task names |
+| `tests/test_webhook.py` (new), `tests/test_orchestrator_checks.py` (new) | Their tests, and the changes to the existing test files each task names |
 | Docs | `docs/architecture.md`, `docs/security.md`, `docs/design.md`, `CHANGELOG.md` |
 
 ---
@@ -291,7 +291,7 @@ git commit -m "End a person's access when they revoke the GitHub App"
 **Files:**
 - Create: `footfall/orchestrator/checks.py`
 - Modify: `footfall/orchestrator/server.py` (remove `FIRST_CHECK`, `CHECK_EVERY`, and `_check_hourly`; `run_service` and its docstring)
-- Test: `tests/test_checks.py`, `tests/test_orchestrator_protocol.py` (the service's check tests)
+- Test: `tests/test_orchestrator_checks.py`, `tests/test_orchestrator_protocol.py` (the service's check tests)
 
 **Interfaces:**
 - Consumes: `Accounts.check_open_sessions(*, fresh: bool)` (Task 3).
@@ -300,19 +300,19 @@ git commit -m "End a person's access when they revoke the GitHub App"
   - `type Wait = Callable[[asyncio.Event, float], Awaitable[None]]`.
   - `async def wait_or_wake(woken: asyncio.Event, seconds: float) -> None`: returns after `seconds`, or sooner when `woken` is set.
   - `class CheckLoop: __init__(self, check: Callable[[bool], Awaitable[None]], *, clock: Callable[[], float] = time.monotonic, wait: Wait = wait_or_wake)`. `check(fresh)` runs one check. The first hourly check is due `FIRST_CHECK` after the clock's time at `__init__`.
-  - `CheckLoop.ask() -> None`: a delivery. It records the clock's time as the latest delivery, raises the flag, and sets the wake event.
+  - `CheckLoop.ask() -> None`: a delivery. It records the clock's time as the latest delivery. If the flag was down, it also records that time as the first delivery still unanswered. It raises the flag and sets the wake event.
   - `async CheckLoop.run() -> None`: never returns. Cancelled, it stops.
 - Changes: `run_service` builds `checks = CheckLoop(lambda fresh: accounts.check_open_sessions(fresh=fresh))`, with `CheckLoop` imported into `server`'s namespace so that a test can replace it, and runs `checks.run()` where `_check_hourly(accounts)` ran.
 
 `run` repeats:
 1. Clear the wake event, then read the clock as `now`. Clearing first means a delivery between the two still wakes the wait.
-2. `due = max(min(hourly_due, asked_due), last_began + GAP)`. `asked_due` is the latest delivery plus `SETTLE` while the flag is up, and infinity otherwise. `last_began` starts at minus infinity.
+2. `due = max(min(hourly_due, asked_due), last_began + GAP)`. While the flag is up, `asked_due` is `min(latest + SETTLE, first + GAP)`, where `latest` is the latest delivery and `first` the first one still unanswered. It is infinity otherwise. `last_began` starts at minus infinity. The cap on `asked_due` stops a stream of deliveries from putting off its check for more than 5 minutes.
 3. If `due > now`, `await wait(woken, due - now)` and start again.
-4. Otherwise begin a check: `fresh` is whether the flag is up. Lower the flag if `now >= asked_due`. Set `last_began = now`. Note whether `now >= hourly_due`.
+4. Otherwise begin a check: `fresh` is whether the flag is up. Lower the flag if `now >= latest + SETTLE`. Otherwise it stays up, and `first` becomes `now`. Set `last_began = now`. Note whether `now >= hourly_due`.
 5. `await check(fresh)`. Log any `Exception` as `_check_hourly` does now: `"the access check failed (%s); the next one tries again\n%s"`, its class and its frames, never its message.
 6. If the check began once `hourly_due` had come, `hourly_due` becomes the clock's time after the check plus `CHECK_EVERY`.
 
-- [ ] **Step 1: Write the failing tests** (in `tests/test_checks.py`, with a script that owns the clock and plays deliveries):
+- [ ] **Step 1: Write the failing tests** (in `tests/test_orchestrator_checks.py`, with a script that owns the clock and plays deliveries):
 
 ```python
 @dataclass
@@ -373,6 +373,10 @@ async def test_a_stream_of_deliveries_costs_a_check_every_five_minutes() -> None
     script = await played(Script(deliveries=[float(t) for t in range(5, 405, 5)], stop_after=4))
     assert script.checks == [(60.0, True), (360.0, True), (660.0, True), (3660.0, False)]
 
+async def test_a_stream_after_a_quiet_spell_is_checked_five_minutes_after_its_first_delivery() -> None:
+    script = await played(Script(deliveries=[float(t) for t in range(1000, 1405, 5)]))
+    assert script.checks == [(60.0, False), (1300.0, True), (1600.0, True)]
+
 async def test_a_delivery_during_a_check_asks_for_another() -> None:
     script = await played(Script(deliveries=[1000.0], asks_during_check=True))
     assert script.checks == [(60.0, False), (1010.0, True), (1310.0, True)]
@@ -394,7 +398,7 @@ async def test_waiting_ends_after_its_seconds() -> None:
         await wait_or_wake(asyncio.Event(), 0.0)
 ```
 
-In `tests/test_orchestrator_protocol.py`, `CountingAccounts.check_open_sessions` takes `*, fresh: bool = False` and records it. Replace `test_the_access_check_runs_every_hour`, `test_the_first_access_check_comes_soon_after_the_start`, and `test_a_failing_access_check_is_logged_and_tried_again`, whose timing `tests/test_checks.py` now covers, with one test:
+In `tests/test_orchestrator_protocol.py`, `CountingAccounts.check_open_sessions` takes `*, fresh: bool = False` and records it. Replace `test_the_access_check_runs_every_hour`, `test_the_first_access_check_comes_soon_after_the_start`, and `test_a_failing_access_check_is_logged_and_tried_again`, whose timing `tests/test_orchestrator_checks.py` now covers, with one test:
 
 ```python
 async def test_the_service_runs_one_check_loop_on_the_accounts_check(...) -> None:
@@ -406,13 +410,13 @@ async def test_the_service_runs_one_check_loop_on_the_accounts_check(...) -> Non
 
 Keep `test_the_access_checks_threads_stop_with_the_service`.
 
-- [ ] **Step 2: Run them.** `uv run pytest tests/test_checks.py tests/test_orchestrator_protocol.py -v`. Expected: FAIL with an import error for `footfall.orchestrator.checks`.
+- [ ] **Step 2: Run them.** `uv run pytest tests/test_orchestrator_checks.py tests/test_orchestrator_protocol.py -v`. Expected: FAIL with an import error for `footfall.orchestrator.checks`.
 - [ ] **Step 3: Implement** `checks.py`, then wire `run_service`.
 - [ ] **Step 4: Run them.** Expected: PASS.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add footfall/orchestrator tests/test_checks.py tests/test_orchestrator_protocol.py
+git add footfall/orchestrator tests/test_orchestrator_checks.py tests/test_orchestrator_protocol.py
 git commit -m "Run every access check from one loop"
 ```
 
@@ -422,7 +426,7 @@ git commit -m "Run every access check from one loop"
 
 **Files:**
 - Modify: `footfall/orchestrator/checks.py`, `footfall/orchestrator/server.py` (the module docstring's list of requests, `_OPS`, `WEB_OPERATIONS`, `default_callers`' docstring, which says eleven, `Orchestrator`, `run_service`), `footfall/orchestrator/client.py`, `tests/orchestrator_fakes.py` (`serving` takes `deliveries`)
-- Test: `tests/test_checks.py`, `tests/test_orchestrator_protocol.py`
+- Test: `tests/test_orchestrator_checks.py`, `tests/test_orchestrator_protocol.py`
 
 **Interfaces:**
 - Consumes: `footfall.webhook` (Task 1); `Accounts.webhook_secret` (Task 2); `Accounts.revoke` (Task 3); `CheckLoop.ask` (Task 4).
@@ -445,7 +449,7 @@ git commit -m "Run every access check from one loop"
 - [ ] **Step 1: Write the failing tests**
 
 ```python
-# tests/test_checks.py, with SECRET = "hook-c0de" and a Fake holding secret, revoked, asked
+# tests/test_orchestrator_checks.py, with SECRET = "hook-c0de" and a Fake holding secret, revoked, asked
 async def test_a_signed_delivery_is_taken_and_asks_for_a_check() -> None:
     body = b'{"action": "removed"}'
     assert await deliveries.take("installation_repositories", ID, signature_for(SECRET, body), body)
@@ -492,7 +496,7 @@ async def test_a_delivery_to_the_service_asks_the_loop_for_a_check(...) -> None:
     # taken and the recorder's asked == 1
 ```
 
-- [ ] **Step 2: Run them.** `uv run pytest tests/test_checks.py tests/test_orchestrator_protocol.py -v`. Expected: FAIL.
+- [ ] **Step 2: Run them.** `uv run pytest tests/test_orchestrator_checks.py tests/test_orchestrator_protocol.py -v`. Expected: FAIL.
 - [ ] **Step 3: Implement** `Deliveries`, then the operation, the client's method, and the wiring.
 - [ ] **Step 4: Run them.** Expected: PASS.
 - [ ] **Step 5: Commit**
