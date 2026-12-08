@@ -7,7 +7,7 @@ Instructions for AI coding agents working in this repository. People will find t
 Footfall is a self-hosted service that tests web apps the way strangers would use them. Negroni Venture Studios publishes it as MIT-licensed open source. A coding agent asks Footfall to test a change. Footfall runs the app in a sandbox and sends AI testers at it. Each plays a different person on a different emulated device. Footfall returns what they found as structured findings.
 
 - **[docs/design.md](docs/design.md) is the source of truth.**
-- The repository is at phase 3: the droplet. Its first three pull requests are merged: the security fixes, the droplet behind Caddy, and the GitHub App with sign-in. Later phases are in the design's build order. Deferred work becomes a GitHub issue rather than a note in docs/design.md.
+- The repository is at phase 3: the droplet. Its first four pull requests are merged: the security fixes, the droplet behind Caddy, the GitHub App with sign-in, and the App's webhook. Later phases are in the design's build order. Deferred work becomes a GitHub issue rather than a note in docs/design.md.
 - If something you need is missing from docs/design.md or contradicts it, **ask rather than deciding silently.**
 
 ## Commands
@@ -29,7 +29,7 @@ Always use `uv run`. Never install into the system Python.
 
 | Path | What |
 |---|---|
-| `footfall/` | The Python package. It holds the orchestrator (`orchestrator/`), the web process (`web/`), the run database's models (`runs/`), the GitHub App and access checks (`accounts.py`, `access.py`, `github.py`, `keyfiles.py`), the audit log (`audit.py`), the scripted checks (`checks/`), the merge (`merge.py`), spend (`spend.py`), the runner (`runner/`), the egress proxy (`proxy/`), and the tester (`tester/`) |
+| `footfall/` | The Python package. It holds the orchestrator (`orchestrator/`), the web process (`web/`), the run database's models (`runs/`), the GitHub App, its webhook, and access checks (`accounts.py`, `access.py`, `github.py`, `keyfiles.py`, `webhook.py`), the audit log (`audit.py`), the scripted checks (`checks/`), the merge (`merge.py`), spend (`spend.py`), the runner (`runner/`), the egress proxy (`proxy/`), and the tester (`tester/`) |
 | `tests/` | pytest suite; `tests/isolation/` holds the tests that need the real stack, which run only in `.github/workflows/isolation.yml` |
 | `deploy/` | The server's compose file, `Caddyfile`, `cloud-init.yaml`, and the `footfall` command on the host; `deploy/dev/` the development stack |
 | `images/` | The container images' Dockerfiles |
