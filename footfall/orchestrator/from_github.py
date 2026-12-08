@@ -89,12 +89,20 @@ def _a_name_git_can_hold(name: str) -> bool:
     )
 
 
-def resolve(github: GitHub, token: str, repository: str, ref: str) -> Resolved:
+def resolve(
+    github: GitHub,
+    token: str,
+    repository: str,
+    ref: str,
+    *,
+    default_branch: str | None = None,
+) -> Resolved:
     """The one commit that `ref` names in `repository`, or a `SourceRefused` saying why not.
 
     An empty `ref` is the default branch, and only a branch. A bare name is a branch before it
     is a tag, and a branch or tag before it is a commit, so that a branch called `deadbeef1`
-    is that branch.
+    is that branch. A caller that has asked for the default branch's name already gives it as
+    `default_branch`, and it is not asked for again.
     """
     given = ref.strip()
     if given.startswith("refs/pull/"):
@@ -102,7 +110,7 @@ def resolve(github: GitHub, token: str, repository: str, ref: str) -> Resolved:
     kinds: tuple[str, ...] = ("heads", "tags")
     name = given
     if not given:
-        default = github.default_branch(token, repository)
+        default = default_branch or github.default_branch(token, repository)
         if default is None:
             raise SourceRefused(NOT_INSTALLED.format(repository=repository))
         given = name = default
@@ -205,10 +213,11 @@ def source_for(
     asked before any ref is, so that nobody learns what refs a repository they cannot read
     has. Refusals are `SourceRefused`; a `GitHubError` or a `ManifestError` goes through.
     """
-    if github.default_branch(token, repository) is None:
+    default = github.default_branch(token, repository)
+    if default is None:
         raise SourceRefused(NOT_INSTALLED.format(repository=repository))
     if github.permission(token, repository, login) == "none":
         raise SourceRefused(CANNOT_READ.format(repository=repository))
-    resolved = resolve(github, token, repository, ref)
+    resolved = resolve(github, token, repository, ref, default_branch=default)
     manifest, found = read_source(github, token, repository, resolved.commit, brief)
     return resolved, manifest, found

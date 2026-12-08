@@ -489,6 +489,9 @@ class Orchestrator:
         self._environ = os.environ if environ is None else environ
         self._clock = clock or _now
         self._day = day
+        # `run_service` passes the `PersonSpends` that `execute` charges. It must be that one:
+        # a person's spend is read from the database once and then added to in memory, so a
+        # separate object here would go stale as their runs spend. A bare one is for tests.
         self._people = PersonSpends(clock=self._clock) if people is None else people
         self._deliveries = deliveries
         self._doctor = doctor
@@ -808,9 +811,11 @@ class Orchestrator:
 
     async def _refuse_a_reached_ceiling(self, person_id: int) -> None:
         """Refuse a full run when the day's ceiling or the person's has been reached."""
-        for spend in (self._day, await self._people.of_person(person_id)):
-            if spend is not None and spend.reached():
-                raise Refused(spend.reason_before_start)
+        if self._day is not None and self._day.reached():
+            raise Refused(self._day.reason_before_start)
+        person = await self._people.of_person(person_id)
+        if person.reached():
+            raise Refused(person.reason_before_start)
 
     async def _read_from_github(
         self, repository: str, ref: str, brief: str, login: str

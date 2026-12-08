@@ -3129,10 +3129,21 @@ async def refusal_of(live: Live, **changes: Any) -> str:
     reply = await request(live.socket, "start_from_github", **from_github(**changes))
     assert reply["ok"] is False
     assert not await Run.objects.aexists()
+    assert not await AuditEvent.objects.filter(action="run_started").aexists()
     return str(reply["error"])
 
 
-async def test_a_person_starts_a_run_from_github(workspaces: Path, tmp_path: Path) -> None:
+def issued(fake: FakeGitHub) -> list[str]:
+    """The installation tokens the fake has handed out, which must appear nowhere."""
+    tokens = sorted(fake._installation_tokens)
+    assert tokens
+    return tokens
+
+
+async def test_a_person_starts_a_run_from_github(
+    workspaces: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
     with github_fake() as fake:
         async with github_live(workspaces, tmp_path, fake) as live:
             fake.refs[(SHOP, "refs/heads/feature/x")] = SHOP_HEAD[::-1]
@@ -3167,11 +3178,12 @@ async def test_a_person_starts_a_run_from_github(workspaces: Path, tmp_path: Pat
             assert [(e.at, e.person_id, e.login, e.detail) for e in started] == [
                 (NOW, WALKER, "octocat", f"{SHOP} at {SHOP_HEAD[::-1][:7]} (feature/x)")
             ]
-            # Nothing of the token is kept anywhere the row or the log reaches.
-            token = fake.requests[-1].headers.get("Authorization", "").removeprefix("Bearer ")
-            assert token
-            assert token not in repr([(r.__dict__) async for r in Run.objects.all()])
-            assert token not in repr([e.detail async for e in AuditEvent.objects.all()])
+            # Nothing of any token is kept where the rows or the log reach.
+            kept = repr([r.__dict__ async for r in Run.objects.all()])
+            kept += repr([e.detail async for e in AuditEvent.objects.all()])
+            for token in issued(fake):
+                assert token not in kept
+                assert token not in caplog.text
 
 
 async def test_a_run_of_the_default_branch_has_no_ref_and_a_quick_run_no_persona_rows(
@@ -3299,8 +3311,9 @@ async def test_github_not_answering_is_refused(
             fake.fail[f"/repos/{SHOP}/collaborators/octocat/permission"] = (status, {})
             with caplog.at_level(logging.DEBUG):
                 assert await refusal_of(live) == "GitHub did not answer. Try again in a minute."
-    assert "GitHub" in caplog.text
-    assert "ghs_" not in caplog.text
+            assert "GitHub failed for a run of a repository (GitHub" in caplog.text
+            for token in issued(fake):
+                assert token not in caplog.text
 
 
 async def test_an_app_that_is_no_longer_installed_is_refused(

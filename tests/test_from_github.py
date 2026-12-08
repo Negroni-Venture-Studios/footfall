@@ -59,6 +59,16 @@ def test_no_ref_runs_the_default_branch() -> None:
         assert _resolve(fake, "  ") == Resolved("trunk", SHA_A)
 
 
+def test_a_given_default_branch_is_not_asked_for_again() -> None:
+    with github_fake() as fake:
+        _fake_with_token(fake)
+        fake.default_branches[REPO] = "trunk"
+        fake.refs[(REPO, "refs/heads/release-9")] = SHA_A
+        found = resolve(client_for(fake), TOKEN, REPO, "", default_branch="release-9")
+        assert found == Resolved("release-9", SHA_A)
+        assert not [r for r in fake.requests if r.path == f"/repos/{REPO}"]
+
+
 def test_no_ref_where_the_app_is_not_installed_is_refused() -> None:
     with github_fake() as fake:
         _fake_with_token(fake)
