@@ -1023,7 +1023,9 @@ async def execute(
                     raise LocalRunError(NO_RUN_KEY)
             row.state, row.started_at = Run.State.PREPARING, timezone.now()
             await row.asave(update_fields=["state", "started_at"])
-            if row.repository and fetch is not None:
+            if row.repository:
+                if fetch is None:
+                    raise RuntimeError("a run of a repository on GitHub was given no fetch")
                 await fetch(run_id, workspace)
             run = _Run(
                 row,

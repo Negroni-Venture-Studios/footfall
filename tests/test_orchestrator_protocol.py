@@ -82,7 +82,7 @@ from footfall.runs.models import (
 from footfall.spend import DaySpend
 from footfall.tester.model import DEFAULT_MODEL
 from footfall.tester.report import OBSERVATIONS
-from tests.folders import two_pages
+from tests.folders import noise, two_pages
 from tests.github_fake import FakeGitHub, client_for, github_fake, new_app, signature_for
 from tests.orchestrator_fakes import (
     FINISHES,
@@ -96,7 +96,6 @@ from tests.orchestrator_fakes import (
     wait_for_socket,
     workspace_for,
 )
-from tests.test_tarball import noise
 
 pytestmark = pytest.mark.usefixtures("async_database")
 
@@ -3522,13 +3521,13 @@ async def test_the_download_uses_a_token_minted_when_the_run_leaves_the_queue(
 
 async def test_files_over_the_disk_budget_fail_the_run(workspaces: Path, tmp_path: Path) -> None:
     runner = RecordingRunner()
-    big = noise(41, 2048)
+    big = bytes(2**20 + 1)  # zeros: a small download that unpacks to over a mebibyte
     with github_fake() as fake:
         fake.tarballs[(SHOP, SHOP_HEAD)] = shop_tarball({**SHOP_FILES, "assets/big.bin": big})
-        async with downloading(workspaces, tmp_path, fake, runner, disk_budget=1024) as live:
+        async with downloading(workspaces, tmp_path, fake, runner, disk_budget=2**20) as live:
             ended = await run_queued_run(live, await start_quick(live))
     assert ended.state == "failed"
-    assert ended.reason == "The files at 7c2e91d need more than the disk budget of 0 MiB."
+    assert ended.reason == "The files at 7c2e91d need more than the disk budget of 1 MiB."
     assert runner.called("prepare") == []
     assert list(workspaces.iterdir()) == []
 
@@ -3548,8 +3547,9 @@ async def test_github_failing_mid_download_fails_the_run(workspaces: Path, tmp_p
     assert list(workspaces.iterdir()) == []
 
 
+@pytest.mark.parametrize("cancels", [1, 2])
 async def test_a_run_cancelled_during_the_download_leaves_no_workspace_to_reappear(
-    workspaces: Path, tmp_path: Path
+    workspaces: Path, tmp_path: Path, cancels: int
 ) -> None:
     runner = RecordingRunner()
     with github_fake() as fake:
@@ -3574,7 +3574,9 @@ async def test_a_run_cancelled_during_the_download_leaves_no_workspace_to_reappe
                 return (workspace / "footfall.toml").exists()
 
             await eventually(first_file_is_down)
-            running.cancel()
+            for _ in range(cancels):  # a second cancel arrives while the thread is awaited
+                running.cancel()
+                await asyncio.sleep(0)
             await asyncio.gather(running, return_exceptions=True)
             # The thread has ended: nothing it writes later can bring the folder back.
             for _ in range(200):

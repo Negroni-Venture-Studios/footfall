@@ -80,7 +80,9 @@ from footfall.orchestrator.checks import CheckLoop, Deliveries
 from footfall.orchestrator.doctor import Check, sandbox_checks
 from footfall.orchestrator.from_github import (
     CANNOT_READ,
+    GONE,
     NOT_INSTALLED,
+    NOT_SENT,
     Resolved,
     SourceRefused,
     source_for,
@@ -170,8 +172,6 @@ _REPOSITORY_PATTERN: Final = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Z
 _REF_MOST: Final = 255
 _BRIEF_PATTERN: Final = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")  # as `footfall.manifest` names it
 _GITHUB_DOWN: Final = "GitHub did not answer. Try again in a minute."
-_NOT_SENT: Final = "GitHub did not send the files at {sha7}."
-_GONE: Final = "Footfall's GitHub App is no longer installed on {repository}."
 # The events the web process may add to the audit log: the two the first-run page records.
 WEB_ACTIONS: Final = frozenset({"setup_code_used", "setup_code_wrong"})
 _VALUE_MOST: Final = 2000
@@ -911,10 +911,10 @@ class Orchestrator:
         except TarballError as error:
             raise FetchFailed(error.reason) from None
         except InstallationGone:
-            raise FetchFailed(_GONE.format(repository=repository)) from None
+            raise FetchFailed(GONE.format(repository=repository)) from None
         except (GitHubError, AccountsError) as error:
             LOG.warning("the download for run %s failed (%s)", run_id, type(error).__name__)
-            raise FetchFailed(_NOT_SENT.format(sha7=sha7)) from None
+            raise FetchFailed(NOT_SENT.format(sha7=sha7)) from None
         except OSError as error:
             # Members that clash on disk, such as a file over a folder, or a full disk.
             LOG.warning("the unpacking for run %s failed (%s)", run_id, type(error).__name__)

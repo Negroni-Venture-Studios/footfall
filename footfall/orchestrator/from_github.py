@@ -26,8 +26,10 @@ from footfall.manifest import (
 
 __all__ = [
     "CANNOT_READ",
+    "GONE",
     "MOST_COMPARES",
     "NOT_INSTALLED",
+    "NOT_SENT",
     "Resolved",
     "SourceRefused",
     "read_source",
@@ -40,6 +42,8 @@ __all__ = [
 MOST_COMPARES = 25
 
 NOT_INSTALLED = "Footfall's GitHub App is not installed on {repository}."
+NOT_SENT = "GitHub did not send the files at {sha7}."
+GONE = "Footfall's GitHub App is no longer installed on {repository}."
 CANNOT_READ = "You cannot read {repository} on GitHub."
 _PULL_REF = (
     "Footfall does not run pull request refs. Give a branch, a tag, or a commit of {repository}."

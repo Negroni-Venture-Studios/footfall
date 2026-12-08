@@ -1884,6 +1884,14 @@ async def test_a_failed_fetch_fails_the_run_with_its_reason_and_leaves_no_worksp
     assert list((tmp_path / "workspaces").iterdir()) == []
 
 
+async def test_a_run_from_github_with_no_fetch_fails_loudly(tmp_path: Path) -> None:
+    runner = FakeRunner(lambda copy: "127.0.0.1:9")
+    row = await execute_with(await github_run(tmp_path), tmp_path, runner, None)
+    assert (row.state, row.reason) == ("failed", "RuntimeError")
+    assert runner.ops() == ["stop"]
+    assert not list((tmp_path / "workspaces").glob("*"))
+
+
 async def test_a_local_run_never_fetches(tmp_path: Path) -> None:
     fetched: list[str] = []
 

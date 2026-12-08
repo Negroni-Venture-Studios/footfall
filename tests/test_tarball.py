@@ -2,7 +2,6 @@
 
 import gzip
 import io
-import random
 import shutil
 import tarfile
 from pathlib import Path
@@ -11,6 +10,7 @@ import pytest
 
 from footfall import tarball
 from footfall.tarball import TarballError, extract
+from tests.folders import noise
 
 COMMIT = "abc1234" + "0" * 33
 TOP = "o-r-abc1234"
@@ -31,11 +31,6 @@ class OneByte(Trickle):
 
     def read(self, size: int | None = -1) -> bytes:
         return io.BytesIO.read(self, 1 if size != 0 else 0)
-
-
-def noise(seed: int, size: int) -> bytes:
-    """Bytes that gzip cannot shrink, the same on every run."""
-    return random.Random(seed).randbytes(size)  # noqa: S311
 
 
 def _directory(name: str) -> tarfile.TarInfo:
