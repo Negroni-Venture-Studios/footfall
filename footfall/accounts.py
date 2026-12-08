@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Final
 
 from asgiref.sync import sync_to_async
+from django.db import transaction
 
 from footfall import audit
 from footfall.github import GitHub, GitHubRefused, GitHubUnavailable, app_token
@@ -112,6 +113,7 @@ class Accounts:
                 raise AccountsError(_KEYS) from None
             now = self._clock()
 
+            @transaction.atomic
             def make() -> Instance:
                 instance = Instance.objects.create(
                     app_id=app.id,
@@ -133,10 +135,15 @@ class Accounts:
             _log.info("the GitHub App %s was created for %s", app.slug, app.owner_login)
             return _state(instance)
 
+    def _sign(self, client_id: str, now: float) -> str:
+        return app_token(client_id, read_key(self._keys, APP_KEY), now)
+
     async def _app_jwt(self, instance: Instance) -> str:
+        """The App's signed token. The key's file is read and the token signed in a thread."""
         try:
-            pem = await asyncio.to_thread(read_key, self._keys, APP_KEY)
-            return app_token(instance.client_id, pem, self._clock().timestamp())
+            return await asyncio.to_thread(
+                self._sign, instance.client_id, self._clock().timestamp()
+            )
         except (KeyFileError, ValueError) as error:
             _log.error("the App's key could not be used (%s)", type(error).__name__)
             raise AccountsError(_KEYS) from None
@@ -165,6 +172,7 @@ class Accounts:
                 )
             now = self._clock()
 
+            @transaction.atomic
             def record(app: Instance) -> Instance:
                 app.installation_id = found.id
                 app.installed_at = now

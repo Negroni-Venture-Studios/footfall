@@ -1,13 +1,15 @@
 """Creating and installing the GitHub App in the orchestrator."""
 
+import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
+from footfall import accounts as accounts_module
 from footfall.accounts import APP_KEY, CLIENT_SECRET, Accounts, AccountsError
-from footfall.keyfiles import read_key
+from footfall.keyfiles import read_key, write_key
 from footfall.runs.models import AuditEvent, Instance
 from tests.github_fake import FakeGitHub, client_for, github_fake, new_app, test_key
 
@@ -88,8 +90,6 @@ async def test_a_second_app_is_refused(tmp_path: Path) -> None:
 
 
 async def test_two_requests_at_once_make_one_app(tmp_path: Path) -> None:
-    import asyncio
-
     with github_fake() as fake:
         fake.apps["a1"] = new_app("a1", organisation=True)
         fake.apps["b2"] = new_app("b2", organisation=True)
@@ -132,7 +132,10 @@ async def test_creating_the_app_logs_no_secret(
     with github_fake() as fake:
         fake.apps["c0de"] = new_app("c0de", organisation=True)
         await accounts(fake, tmp_path).create_app("c0de")
-    text = "\n".join(record.getMessage() for record in caplog.records)
+    text = caplog.text + "\n".join(
+        f"{record.getMessage()} {record.exc_text or ''} {record.exc_info or ''}"
+        for record in caplog.records
+    )
     for secret in ("c0de", "s3cret-client", "PRIVATE KEY"):
         assert secret not in text
 
@@ -235,4 +238,83 @@ async def test_an_installation_token_needs_an_installed_app(tmp_path: Path) -> N
         subject = accounts(fake, tmp_path)
         await subject.create_app("c0de")
         with pytest.raises(AccountsError, match=r"^The GitHub App is not installed yet\.$"):
+            await subject.installation_token()
+
+
+def refuse_the_audit(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("the audit log is unwritable")
+
+    monkeypatch.setattr(accounts_module.audit, "record", refuse)
+
+
+async def test_a_failing_audit_write_leaves_no_app_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    refuse_the_audit(monkeypatch)
+    with github_fake() as fake:
+        fake.apps["c0de"] = new_app("c0de", organisation=True)
+        with pytest.raises(RuntimeError, match="unwritable"):
+            await accounts(fake, tmp_path).create_app("c0de")
+    assert await Instance.objects.acount() == 0
+
+
+async def test_a_failing_audit_write_leaves_no_installation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with github_fake() as fake:
+        fake.apps["c0de"] = new_app("c0de", organisation=True)
+        installation(fake)
+        subject = accounts(fake, tmp_path)
+        await subject.create_app("c0de")
+        refuse_the_audit(monkeypatch)
+        with pytest.raises(RuntimeError, match="unwritable"):
+            await subject.install(77)
+    row = await Instance.objects.aget()
+    assert (row.installation_id, row.installed_at) == (None, None)
+
+
+async def test_a_key_that_cannot_be_written_leaves_no_row_and_logs_no_secret(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    (tmp_path / "keys").write_text("a file where the folder should be")
+    with github_fake() as fake:
+        fake.apps["c0de"] = new_app("c0de", organisation=True)
+        with pytest.raises(AccountsError, match="cannot use the GitHub App's key files"):
+            await accounts(fake, tmp_path).create_app("c0de")
+    assert await Instance.objects.acount() == 0
+    assert await AuditEvent.objects.acount() == 0
+    text = caplog.text + "".join(f"{r.exc_text} {r.exc_info}" for r in caplog.records)
+    assert "key files could not be written" in text
+    for secret in ("c0de", "s3cret-client", "PRIVATE KEY"):
+        assert secret not in text
+
+
+async def test_a_key_file_that_cannot_be_read_is_the_same_message_and_no_secret(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    with github_fake() as fake:
+        fake.apps["c0de"] = new_app("c0de", organisation=True)
+        installation(fake)
+        subject = accounts(fake, tmp_path)
+        await subject.create_app("c0de")
+        write_key(tmp_path / "keys", APP_KEY, "not a key")
+        with pytest.raises(AccountsError, match="cannot use the GitHub App's key files"):
+            await subject.install(77)
+    text = caplog.text + "".join(f"{r.exc_text} {r.exc_info}" for r in caplog.records)
+    assert "not a key" not in text
+    assert "PRIVATE KEY" not in text
+
+
+async def test_a_token_github_refuses_is_a_message_for_the_person(tmp_path: Path) -> None:
+    with github_fake() as fake:
+        fake.apps["c0de"] = new_app("c0de", organisation=True)
+        installation(fake)
+        subject = accounts(fake, tmp_path)
+        await subject.create_app("c0de")
+        await subject.install(77)
+        fake.fail["/app/installations/77/access_tokens"] = (403, {})
+        with pytest.raises(AccountsError, match="refused the App's token"):
             await subject.installation_token()

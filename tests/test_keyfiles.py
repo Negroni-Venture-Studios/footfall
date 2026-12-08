@@ -1,5 +1,6 @@
 """The orchestrator's key files: the App's private key and client secret."""
 
+import os
 import stat
 from pathlib import Path
 
@@ -51,3 +52,17 @@ def test_a_missing_key_file_is_an_error_that_names_it(tmp_path: Path) -> None:
     write_key(tmp_path / "keys", "other", "text")
     with pytest.raises(KeyFileError, match=r"github-app\.pem"):
         read_key(tmp_path / "keys", "github-app.pem")
+
+
+def test_a_stale_temporary_file_of_the_old_name_does_not_stop_a_write(tmp_path: Path) -> None:
+    write_key(tmp_path / "keys", "k", "first")
+    (tmp_path / "keys" / f".k.{os.getpid()}.tmp").write_text("left by a crash")
+    write_key(tmp_path / "keys", "k", "second")
+    assert read_key(tmp_path / "keys", "k") == "second"
+
+
+def test_a_pipe_in_place_of_a_key_file_is_refused_without_blocking(tmp_path: Path) -> None:
+    write_key(tmp_path / "keys", "other", "text")
+    os.mkfifo(tmp_path / "keys" / "k", 0o600)
+    with pytest.raises(KeyFileError, match="regular"):
+        read_key(tmp_path / "keys", "k")

@@ -9,6 +9,7 @@ file holds.
 
 import contextlib
 import os
+import secrets
 import stat
 from pathlib import Path
 from typing import Final
@@ -50,7 +51,7 @@ def write_key(folder: Path, name: str, text: str) -> None:
     target = folder / name
     if target.is_symlink():
         raise KeyFileError(f"the key file {target} is a link")
-    temporary = folder / f".{name}.{os.getpid()}.tmp"
+    temporary = folder / f".{name}.{secrets.token_hex(8)}.tmp"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
     try:
         descriptor = os.open(temporary, flags, _FILE_MODE)
@@ -76,7 +77,7 @@ def read_key(folder: Path, name: str) -> str:
     _check_folder(folder)
     path = folder / name
     try:
-        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         raise KeyFileError(f"the key file {path} is missing") from None
     except OSError as error:
