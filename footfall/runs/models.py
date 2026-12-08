@@ -61,6 +61,10 @@ class Run(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
     started_at = models.DateTimeField(null=True, blank=True)
     finished_at = models.DateTimeField(null=True, blank=True)
+    # The GitHub id of the person who started the run; null for the command line.
+    started_by = models.BigIntegerField(null=True, db_index=True)
+    # The most actions each of the run's testers may take.
+    max_actions = models.PositiveSmallIntegerField(default=30)
 
 
 class RunPersona(models.Model):
@@ -176,6 +180,27 @@ class Instance(models.Model):
         ]
 
 
+class InstanceSettings(models.Model):
+    """What an admin has set on the Settings page. One row at most. A null value is not set
+    here, so the `FOOTFALL_` setting or the default applies. The team is in `Instance.team`."""
+
+    id = models.PositiveSmallIntegerField(primary_key=True, default=1)
+    model = models.CharField(max_length=100, null=True)
+    personas_per_run = models.PositiveIntegerField(null=True)
+    personas_at_once = models.PositiveIntegerField(null=True)
+    queued_runs = models.PositiveIntegerField(null=True)
+    retention_days = models.PositiveIntegerField(null=True)
+    max_actions = models.PositiveIntegerField(null=True)
+    run_ceiling_usd = models.DecimalField(max_digits=10, decimal_places=2, null=True)
+    day_ceiling_usd = models.DecimalField(max_digits=10, decimal_places=2, null=True)
+    default_personas = models.JSONField(null=True)  # a list of persona ids
+
+    class Meta:
+        constraints: ClassVar = [
+            models.CheckConstraint(condition=models.Q(id=1), name="instance_settings_is_one_row"),
+        ]
+
+
 class Person(models.Model):
     """Someone who has signed in with GitHub, and whether the instance lets them in."""
 
@@ -186,6 +211,8 @@ class Person(models.Model):
     reason = models.CharField(max_length=200, blank=True)
     checked_at = models.DateTimeField()
     session_until = models.DateTimeField(null=True)
+    # This person's own ceiling on a day's spend; null is the instance's default for a person.
+    day_ceiling_usd = models.DecimalField(max_digits=10, decimal_places=2, null=True)
 
 
 class Readable(models.Model):
@@ -214,6 +241,8 @@ class AuditEvent(models.Model):
         SIGN_IN_REFUSED = "sign_in_refused"
         ACCESS_LOST = "access_lost"
         ROLE_CHANGED = "role_changed"
+        SETTING_CHANGED = "setting_changed"
+        KEY_CHANGED = "key_changed"
 
     at = models.DateTimeField(db_index=True)
     action = models.CharField(max_length=32, choices=Action)

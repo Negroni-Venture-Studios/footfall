@@ -4,6 +4,7 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -11,7 +12,7 @@ from asgiref.sync import sync_to_async
 
 from footfall.orchestrator.queue import Queue, QueueFull, recover, remove_workspace, sweep
 from footfall.orchestrator.run import FAILED_FIRST
-from footfall.orchestrator.settings import Limits, load_limits
+from footfall.orchestrator.settings import Limits, LimitsError, load_limits
 from footfall.runs.models import Charge, Finding, FindingGroup, Run, RunPersona, Step
 
 LIMITS = Limits(
@@ -193,6 +194,44 @@ def test_a_run_with_more_personas_than_a_run_may_have_is_refused() -> None:
     assert queue.submit(_id(0), 5) == 1
 
 
+def test_the_queue_reads_its_limits_at_each_submit() -> None:
+    queue = Queue(Limits(12, 12, 1, 50.0, 14), Gates().start)
+    queue.submit(_id(0), 1)
+    with pytest.raises(QueueFull):
+        queue.submit(_id(1), 1)
+    queue.limits = Limits(12, 12, 2, 50.0, 14)
+    assert queue.submit(_id(1), 1) == 2
+    queue.limits = Limits(3, 4, 2, 50.0, 14)
+    with pytest.raises(ValueError, match="at most 3 personas"):
+        queue.submit(_id(2), 4)
+
+
+async def test_lowering_personas_at_once_stops_no_running_run() -> None:
+    gates = Gates()
+    queue = Queue(Limits(4, 4, 20, 50.0, 14), gates.start)
+    a, b, c = _id(0), _id(1), _id(2)
+    queue.submit(a, 4)
+    serving = await _serving(queue)
+    assert gates.started == [a]
+    queue.limits = Limits(2, 2, 20, 50.0, 14)
+    queue.submit(b, 2)
+    queue.submit(c, 2)
+    await _settle()
+    # The run of 4 carries on; the queue starts nothing until it ends.
+    assert gates.started == [a]
+    assert gates.ended == []
+    assert queue.active()
+    gates.release(a)
+    await _settle()
+    assert gates.ended == [a]
+    # Two personas may run at once now, so the second queued run waits for the first.
+    assert gates.started == [a, b]
+    gates.release(b)
+    await _settle()
+    assert gates.started == [a, b, c]
+    await _stop(serving)
+
+
 def test_a_run_of_no_personas_is_refused() -> None:
     queue = Queue(LIMITS, Gates().start)
     with pytest.raises(ValueError, match="at least 1"):
@@ -305,7 +344,47 @@ def test_the_limits_are_read_from_the_environment() -> None:
         "FOOTFALL_DAILY_SPEND_USD": "12.5",
         "FOOTFALL_RETENTION_DAYS": "30",
     }
-    assert load_limits(environ) == Limits(3, 7, 9, 12.5, 30)
+    assert load_limits(environ) == Limits(
+        3,
+        7,
+        9,
+        12.5,
+        30,
+        from_environment=frozenset(
+            {
+                "personas_per_run",
+                "personas_at_once",
+                "queued_runs",
+                "day_ceiling_usd",
+                "retention_days",
+            }
+        ),
+    )
+
+
+def test_the_run_ceiling_comes_from_the_environment() -> None:
+    assert load_limits({}).run_ceiling_usd == Decimal("12")
+    found = load_limits({"FOOTFALL_RUN_COST_CEILING_USD": "7.5"}).run_ceiling_usd
+    assert found == Decimal("7.50")
+    assert str(found) == "7.50"
+
+
+@pytest.mark.parametrize("value", ["0", "0.001", "1000.01", "1.234", "", "lots", "-2", "nan"])
+def test_a_run_ceiling_the_command_line_would_refuse_stops_the_service(value: str) -> None:
+    with pytest.raises(LimitsError, match="FOOTFALL_RUN_COST_CEILING_USD"):
+        load_limits({"FOOTFALL_RUN_COST_CEILING_USD": value})
+
+
+def test_limits_say_which_values_the_environment_set() -> None:
+    assert load_limits({}).from_environment == frozenset()
+    environ = {"FOOTFALL_RETENTION_DAYS": "30", "FOOTFALL_RUN_COST_CEILING_USD": "5"}
+    assert load_limits(environ).from_environment == {"retention_days", "run_ceiling_usd"}
+
+
+def test_days_runs_are_kept_in_the_environment_run_to_a_hundred_years() -> None:
+    assert load_limits({"FOOTFALL_RETENTION_DAYS": "36500"}).retention_days == 36500
+    with pytest.raises(LimitsError, match=r"FOOTFALL_RETENTION_DAYS.*36500.*'36501'"):
+        load_limits({"FOOTFALL_RETENTION_DAYS": "36501"})
 
 
 def test_a_limit_that_is_not_a_whole_number_stops_the_service() -> None:
@@ -475,6 +554,60 @@ async def test_a_queued_run_that_no_longer_fits_is_failed_and_the_rest_are_submi
     assert recorder.submitted == [(_id(1), 2)]
 
 
+REASON = "Personas running at once is now 2, fewer than this run's 4 personas."
+
+
+async def test_lowering_personas_at_once_below_a_queued_run_fails_it_and_starts_the_next(
+    async_database: Path,
+) -> None:
+    await sync_to_async(_row)(0, "queued", personas=4)
+    await sync_to_async(_row)(1, "queued", personas=2)
+    gates = Gates()
+    queue = Queue(Limits(4, 4, 20, 50.0, 14), gates.start)
+    queue.submit(_id(0), 4)
+    queue.submit(_id(1), 2)
+    queue.limits = Limits(2, 2, 20, 50.0, 14)
+    serving = await _serving(queue)
+    for _ in range(20):
+        await asyncio.sleep(0.01)
+    failed = await Run.objects.aget(id=_id(0))
+    assert (failed.state, failed.reason) == ("failed", REASON)
+    assert failed.finished_at is not None
+    assert gates.started == [_id(1)]
+    assert queue.place(_id(0)) is None
+    assert (await Run.objects.aget(id=_id(1))).state == "queued"  # `start` is the fake's
+    await _stop(serving)
+
+
+async def test_a_run_already_running_is_left_when_personas_at_once_is_lowered(
+    async_database: Path,
+) -> None:
+    await sync_to_async(_row)(0, "queued", personas=4)
+    gates = Gates()
+    queue = Queue(Limits(4, 4, 20, 50.0, 14), gates.start)
+    queue.submit(_id(0), 4)
+    serving = await _serving(queue)
+    queue.limits = Limits(2, 2, 20, 50.0, 14)
+    await _settle()
+    assert gates.started == [_id(0)]
+    assert (await Run.objects.aget(id=_id(0))).state == "queued"  # untouched by the queue
+    await _stop(serving)
+
+
+async def test_a_queued_run_too_big_for_personas_at_once_is_failed_after_a_restart_too(
+    async_database: Path,
+) -> None:
+    await sync_to_async(_row)(0, "queued", personas=4)
+    await sync_to_async(_row)(1, "queued", personas=2)
+    await Run.objects.filter(id=_id(0)).aupdate(created_at=NOW - timedelta(hours=2))
+    await Run.objects.filter(id=_id(1)).aupdate(created_at=NOW - timedelta(hours=1))
+    recorder = Recorder(Limits(2, 2, 20, 50.0, 14))
+    await recover(recorder.queue, FakeRunner(), NO_WORKSPACES)
+    failed = await Run.objects.aget(id=_id(0))
+    assert (failed.state, failed.reason) == ("failed", REASON)
+    assert recorder.submitted == [(_id(1), 2)]
+
+
 async def test_a_queued_run_past_the_queue_limit_is_failed(async_database: Path) -> None:
     for n in range(3):
         await sync_to_async(_row)(n, "queued", personas=1)
@@ -624,6 +757,14 @@ async def test_the_sweep_cuts_off_at_exactly_the_retention_period(
     await sync_to_async(_row)(1, "finished", finished_at=NOW - timedelta(days=14))
     assert await sweep(14, tmp_path, NOW) == 1
     assert [r.id async for r in Run.objects.all()] == [_id(1)]
+
+
+async def test_a_cutoff_before_the_calendar_begins_keeps_every_run(
+    async_database: Path, tmp_path: Path
+) -> None:
+    await sync_to_async(_row)(0, "finished", finished_at=NOW - timedelta(days=9000))
+    assert await sweep(999999999, tmp_path / "results", NOW) == 0
+    assert [r.id async for r in Run.objects.all()] == [_id(0)]
 
 
 def _children(run: Run) -> None:

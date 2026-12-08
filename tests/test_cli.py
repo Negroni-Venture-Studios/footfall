@@ -123,7 +123,6 @@ def test_settings_have_the_documented_defaults() -> None:
         orchestrator_container="footfall-orchestrator",
         disk_budget=8 * 1024**3,
         run_lifetime=90 * 60,
-        run_cost_ceiling=12.0,
         proxy_connections_per_run=256,
         database=Path("/var/lib/footfall/footfall.sqlite3"),
         results=Path("/var/lib/footfall/results"),
@@ -220,7 +219,6 @@ def test_settings_come_from_the_environment() -> None:
             "FOOTFALL_ORCHESTRATOR_CONTAINER": "dev-orchestrator",
             "FOOTFALL_DISK_BUDGET_MIB": "96",
             "FOOTFALL_RUN_LIFETIME_MINUTES": "45",
-            "FOOTFALL_RUN_COST_CEILING_USD": "7.50",
             "FOOTFALL_PROXY_CONNECTIONS_PER_RUN": "40",
             "FOOTFALL_DATABASE": "/data/runs.sqlite3",
             "FOOTFALL_RESULTS": "/data/results",
@@ -239,7 +237,6 @@ def test_settings_come_from_the_environment() -> None:
         orchestrator_container="dev-orchestrator",
         disk_budget=96 * 1024**2,
         run_lifetime=45 * 60,
-        run_cost_ceiling=7.5,
         proxy_connections_per_run=40,
         database=Path("/data/runs.sqlite3"),
         results=Path("/data/results"),
@@ -265,17 +262,6 @@ def test_settings_come_from_the_environment() -> None:
         ("FOOTFALL_DISK_BUDGET_MIB", "99999999999"),
         ("FOOTFALL_DISK_BUDGET_MIB", ""),  # set, but empty: never the default in silence
         ("FOOTFALL_DISK_BUDGET_MIB", " 512"),
-        ("FOOTFALL_RUN_COST_CEILING_USD", "0"),
-        ("FOOTFALL_RUN_COST_CEILING_USD", "0.00"),
-        ("FOOTFALL_RUN_COST_CEILING_USD", "-12"),
-        ("FOOTFALL_RUN_COST_CEILING_USD", "12.345"),
-        ("FOOTFALL_RUN_COST_CEILING_USD", "1e3"),
-        ("FOOTFALL_RUN_COST_CEILING_USD", "nan"),
-        ("FOOTFALL_RUN_COST_CEILING_USD", "inf"),
-        ("FOOTFALL_RUN_COST_CEILING_USD", "1000.01"),
-        ("FOOTFALL_RUN_COST_CEILING_USD", "\uff11\uff12"),  # full-width digits
-        ("FOOTFALL_RUN_COST_CEILING_USD", ""),
-        ("FOOTFALL_RUN_COST_CEILING_USD", "$12"),
         ("FOOTFALL_PROXY_CONNECTIONS_PER_RUN", "0"),
         ("FOOTFALL_PROXY_CONNECTIONS_PER_RUN", "-3"),
         ("FOOTFALL_PROXY_CONNECTIONS_PER_RUN", "2.5"),
@@ -330,7 +316,7 @@ def test_cli_test_arguments(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 
         "focus": "the search box",
         "model_spec": "fake:script.json",
         "out": Path("results"),
-        "cost_ceiling_usd": 12.0,
+        "cost_ceiling_usd": None,
         "workspaces": tmp_path / "workspaces",
         "results": tmp_path / "results",
         "quick": False,
@@ -349,23 +335,24 @@ def test_cli_test_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     assert options["persona_ids"] == []
     assert options["brief_name"] == "default"
     assert options["focus"] is None
-    assert options["model_spec"] == DEFAULT_MODEL
+    assert options["model_spec"] is None
+    assert options["cost_ceiling_usd"] is None
     assert options["out"] == Path("footfall-results")
     assert options["workspaces"] == Path("/var/lib/footfall/workspaces")
     assert options["results"] == Path("/var/lib/footfall/results")
 
 
-def test_the_runs_cost_ceiling_comes_from_the_flag_then_the_environment(
+def test_the_runs_cost_ceiling_comes_from_the_flag_and_otherwise_the_instance(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Ruling R74: the operator sets the run's cost ceiling, by flag or environment; the
-    tested repository has no say in it."""
+    """Ruling R74: the operator sets the run's cost ceiling, by flag or in Settings; the
+    tested repository has no say in it. The command no longer reads the environment."""
     recorder = Recorder()
     monkeypatch.setattr(commands, "submit_folder", recorder)
     monkeypatch.setenv("FOOTFALL_RUN_COST_CEILING_USD", "20")
     assert main(["test", "app", "--model", "fake:s.json"]) == 0
     assert main(["test", "app", "--model", "fake:s.json", "--cost-ceiling", "3.5"]) == 0
-    assert [options["cost_ceiling_usd"] for _, _, options in recorder.calls] == [20.0, 3.5]
+    assert [options["cost_ceiling_usd"] for _, _, options in recorder.calls] == [None, 3.5]
 
 
 @pytest.mark.parametrize("value", ["0", "-3", "lots", "1001", "2.999", "nan"])
@@ -1546,6 +1533,35 @@ def test_a_refused_start_says_why_and_leaves_no_workspace(
     )
     assert printed.out == ""
     assert list((tmp_path / "workspaces").iterdir()) == []
+
+
+@pytest.mark.usefixtures("database")
+def test_the_command_leaves_unnamed_values_to_the_instance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sent: list[dict[str, Any]] = []
+    real = OrchestratorClient.start
+
+    async def spy(self: OrchestratorClient, **fields: Any) -> Any:
+        sent.append(fields)
+        return await real(self, **fields)
+
+    monkeypatch.setattr(OrchestratorClient, "start", spy)
+    folder = two_pages(tmp_path)  # its manifest names no personas
+    with orchestrator_for(tmp_path, monkeypatch, FakeExecute()) as served:
+        assert main(["run", str(folder), "--all-files"]) == 0
+        bare = queued_line(capsys.readouterr().out)
+        asked = ["--model", FINISHES, "--personas", "skims", "--cost-ceiling", "3.5"]
+        assert main(["run", str(folder), "--all-files", *asked]) == 0
+        named = queued_line(capsys.readouterr().out)
+        # What the orchestrator made of each: the instance's model, ceiling and personas
+        # for the first, and the command's for the second.
+        assert a_row(served, bare).model == DEFAULT_MODEL
+        assert a_row(served, named).model == FINISHES
+    assert [(f["model"], f["cost_ceiling_usd"], f["personas"]) for f in sent] == [
+        (None, None, []),
+        (FINISHES, 3.5, ["skims"]),
+    ]
 
 
 @pytest.mark.usefixtures("database")

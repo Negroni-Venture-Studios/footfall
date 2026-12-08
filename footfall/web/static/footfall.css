@@ -107,3 +107,58 @@ button:focus-visible {
   outline: 3px solid var(--text);
   outline-offset: 2px;
 }
+
+h2 {
+  font-size: 1.25rem;
+  margin: 2rem 0 0.5rem;
+}
+
+.source {
+  font-size: 0.875rem;
+  margin: 0.25rem 0 0;
+}
+
+fieldset {
+  border: 0;
+  margin: 1.5rem 0 0;
+  padding: 0;
+}
+
+legend {
+  font-weight: 600;
+  padding: 0;
+}
+
+label.check {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+  font-weight: 400;
+  margin: 0.5rem 0 0;
+}
+
+input[type="checkbox"] {
+  display: inline-block;
+  width: auto;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+th,
+td {
+  text-align: left;
+  padding: 0.5rem 0.25rem;
+  border-bottom: 1px solid var(--border);
+}
+
+td input {
+  font-size: 1rem;
+  letter-spacing: 0;
+}
+
+a {
+  color: var(--text);
+}

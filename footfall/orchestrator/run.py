@@ -110,6 +110,7 @@ __all__ = [
     "DEFAULT_PROXY_CONTAINER",
     "DEFAULT_WORKSPACES",
     "FAILED_FIRST",
+    "PERSON_UNKNOWN",
     "PROXY_PORT",
     "RESULTS",
     "RUNC_WARNING",
@@ -310,14 +311,17 @@ class _Run:
         saver: Saver,
         runner: Runner,
         day: DaySpend,
+        person: DaySpend | None,
         connect: ConnectBrowser | None,
         merger: MergeClient | None,
         results: Path,
         workspace: Path,
         budget: Budget,
         proxy_url: str,
+        api_key: str | None = None,
     ) -> None:
         self.row = row
+        self.api_key = api_key
         self.run_id = row.id
         self.quick = row.mode == Run.Mode.QUICK
         self.manifest = app.manifest
@@ -336,7 +340,7 @@ class _Run:
         self.budget = budget
         self.proxy_url = proxy_url
         self.spend = RunSpend(
-            float(row.cost_ceiling_usd), run_id=row.id, day=day, record=self._charged
+            float(row.cost_ceiling_usd), run_id=row.id, day=day, person=person, record=self._charged
         )
         self.descriptors: Mapping[str, Any] = {}
         self.records: dict[str, RunPersona] = {}
@@ -646,7 +650,7 @@ class _Run:
                         persona=persona,
                         device=device,
                         executor=executor,
-                        model=model_from_spec(self.row.model),
+                        model=model_from_spec(self.row.model, self.api_key),
                         brief=self.brief,
                         focus=self.row.focus,
                         app_name=self.manifest.name,
@@ -738,7 +742,9 @@ class _Run:
             return self.merger
         if self.row.model.startswith("fake:"):
             return FakeMergeClient()
-        return AnthropicMergeClient(make_client(), self.row.model)
+        if self.api_key is None:
+            raise LocalRunError(NO_RUN_KEY)
+        return AnthropicMergeClient(make_client(self.api_key), self.row.model)
 
     async def merging(self) -> None:
         """Group the run's findings, in their order, and save the groups. A merge that fails
@@ -885,6 +891,16 @@ _TOLD: Final = (
 )
 
 
+PERSON_UNKNOWN: Final = (
+    "what the person who started the run has spent today could not be worked out"
+)
+
+
+NO_RUN_KEY: Final = (
+    "the orchestrator had no Anthropic API key as the run started; an admin can add one in Settings"
+)
+
+
 def _reason(error: BaseException, password: str | None) -> str:
     """Why a run failed, as its row keeps it. A Footfall error gives its message, cleaned and
     redacted as a log tail is, and the app's last output after `APP_OUTPUT` when it holds
@@ -932,6 +948,8 @@ async def execute(
     *,
     runner: Runner,
     day: DaySpend,
+    person: DaySpend | None = None,
+    people: Callable[[str], Awaitable[DaySpend | None]] | None = None,
     cancelled: asyncio.Event,
     connect: ConnectBrowser | None = None,
     merger: MergeClient | None = None,
@@ -939,6 +957,7 @@ async def execute(
     workspaces: Path = DEFAULT_WORKSPACES,
     budget: Budget | None = None,
     proxy_container: str = DEFAULT_PROXY_CONTAINER,
+    anthropic_key: Callable[[], str | None] | None = None,
 ) -> None:
     """Run the run whose row is `run_id`, from its workspace, `workspaces / run_id`, and
     record what it does in the run database.
@@ -946,18 +965,24 @@ async def execute(
     The row moves through preparing, checking, running and merging to finished, or from
     checking to finished in a quick run. A failure at any stage ends it failed, with a reason
     cleaned of the password, and setting `cancelled` ends it cancelled. A persona that had not
-    ended then fails. A full run fails at once when `day`, the service's spend for the day,
-    has reached its ceiling, and a quick run, which makes no model call, goes ahead. However
+    ended then fails. `people`, when given, finds `person` for the run, and a run it cannot
+    find it for fails with `PERSON_UNKNOWN`. A full run fails at once when `person`, the day's
+    spend of whoever started it, has reached its ceiling, or `day`, the service's spend for
+    the day, has, and a quick run, which makes no model call, goes ahead. However
     the run ends, the runner is asked to stop it, and its workspace is deleted.
 
     `connect` takes an engine and the run's Playwright endpoint and returns a browser; by
     default it connects to the run's browser container. The merge uses `merger`, or a client
     for the run's own model. Screenshots, each persona's report and trace, and the summary go
-    in `results / run_id`. `budget` is each persona's, and `proxy_container` is the egress
-    proxy's name on the run's network. Raises when it is cancelled itself, as the orchestrator
-    does when it is stopped, once the run is stopped and recorded as failed, or as cancelled
-    when `cancelled` was set. Raises when a KeyboardInterrupt or SystemExit stops it, once it
-    is stopped and recorded as failed, and when the run's row cannot be read or saved.
+    in `results / run_id`. `budget` is each persona's, by default with the run's own action
+    ceiling, and `proxy_container` is the egress proxy's name on the run's network.
+    `anthropic_key` gives the Anthropic key, read once as a full run with a model of Claude's
+    starts; the run's testers and its merge make their clients from it, and a run it finds
+    none for fails with `NO_RUN_KEY`. Raises
+    when it is cancelled itself, as the orchestrator does when it is stopped, once the run is
+    stopped and recorded as failed, or as cancelled when `cancelled` was set. Raises when a
+    KeyboardInterrupt or SystemExit stops it, once it is stopped and recorded as failed, and
+    when the run's row cannot be read or saved.
     """
     row = await Run.objects.aget(id=run_id)
     workspace = workspaces / run_id
@@ -966,13 +991,21 @@ async def execute(
     interrupted: BaseException | None = None
     state, reason = Run.State.FINISHED, ""
     try:
-        if row.mode == Run.Mode.FULL and day.reached():
-            state = Run.State.FAILED
-            reason = (
-                f"the day's spend ceiling of ${day.ceiling_usd:.2f} had been reached before "
-                "the run started"
-            )
+        if people is not None:
+            try:
+                person = await people(run_id)
+            except Exception as error:
+                log_failure(run_id, error)
+                raise LocalRunError(PERSON_UNKNOWN) from error
+        over = next((s for s in (person, day) if s is not None and s.reached()), None)
+        if row.mode == Run.Mode.FULL and over is not None:
+            state, reason = Run.State.FAILED, over.reason_before_start
         else:
+            api_key = None
+            if row.mode == Run.Mode.FULL and not row.model.startswith("fake:"):
+                api_key = anthropic_key() if anthropic_key is not None else None
+                if api_key is None:
+                    raise LocalRunError(NO_RUN_KEY)
             row.state, row.started_at = Run.State.PREPARING, timezone.now()
             await row.asave(update_fields=["state", "started_at"])
             run = _Run(
@@ -981,12 +1014,14 @@ async def execute(
                 saver=saver,
                 runner=runner,
                 day=day,
+                person=person,
                 connect=connect,
                 merger=merger,
                 results=results,
                 workspace=workspace,
-                budget=budget or Budget(),
+                budget=budget or Budget(max_actions=row.max_actions),
                 proxy_url=f"http://{proxy_container}:{PROXY_PORT}",
+                api_key=api_key,
             )
             state, reason = await run.go(cancelled)
     except asyncio.CancelledError as error:

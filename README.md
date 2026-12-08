@@ -30,7 +30,7 @@ The agent asks Footfall over MCP to test its change. Each app's repository holds
 
 ## Status
 
-Phases 1 and 2 of the [design](docs/design.md) are done. Phase 1 built the runner, the gVisor containers, the egress proxy, the browsers, the tester's tools and loop, and a demo app with planted bugs. Phase 2 added runs: a queue, scripted checks, merged findings, and spend limits. Phase 3 puts Footfall on a droplet and is under way. Footfall runs there behind Caddy. The first-run page creates the instance's GitHub App. People sign in with GitHub. Runs still start from the command line. Settings, runs of a repository from GitHub, authenticator codes, and release 0.3.0 complete phase 3. Later phases add the MCP endpoint and the live device wall. Nothing here is ready to deploy yet.
+Phases 1 and 2 of the [design](docs/design.md) are done. Phase 1 built the runner, the gVisor containers, the egress proxy, the browsers, the tester's tools and loop, and a demo app with planted bugs. Phase 2 added runs: a queue, scripted checks, merged findings, and spend limits. Phase 3 puts Footfall on a droplet and is under way. Footfall runs there behind Caddy. The first-run page creates the instance's GitHub App. People sign in with GitHub. Admins add the Anthropic key and change limits in Settings. They read the audit log on its own page. Runs still start from the command line. Runs of a repository from GitHub, authenticator codes, and release 0.3.0 complete phase 3. Later phases add the MCP endpoint and the live device wall. Nothing here is ready to deploy yet.
 
 ## Trying it
 

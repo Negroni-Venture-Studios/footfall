@@ -1,0 +1,3 @@
+<label for="{{ field.name }}">{{ field.label }}</label>
+<input id="{{ field.name }}" name="{{ field.name }}" type="text" inputmode="{{ field.mode }}" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="{{ field.name }}-source" value="{{ field.typed }}" placeholder="{{ field.placeholder }}">
+<p class="source" id="{{ field.name }}-source">{{ field.source }}{% if field.note %} {{ field.note }}{% endif %}</p>

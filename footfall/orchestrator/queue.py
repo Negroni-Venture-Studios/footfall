@@ -54,13 +54,30 @@ class QueueFull(Exception):
 class Queue:
     """Runs in the order they were submitted, started by `serve` as their slots come free."""
 
-    def __init__(self, limits: Limits, start: Callable[[str], Awaitable[None]]) -> None:
+    def __init__(
+        self,
+        limits: Limits,
+        start: Callable[[str], Awaitable[None]],
+        refuse: Callable[[str, str], Awaitable[None]] | None = None,
+    ) -> None:
         self._limits = limits
         self._start = start
+        self._refuse = refuse or _mark_failed
         self._waiting: deque[tuple[str, int]] = deque()
-        self._free = limits.personas_at_once
+        self._used = 0  # slots the running runs hold
         self._changed = asyncio.Event()
         self._holds = 0
+
+    @property
+    def limits(self) -> Limits:
+        """The limits, read at each submit and each start. Setting them wakes the scheduler,
+        so that waiting runs are reconsidered at once."""
+        return self._limits
+
+    @limits.setter
+    def limits(self, limits: Limits) -> None:
+        self._limits = limits
+        self._changed.set()
 
     def submit(self, run_id: str, slots: int) -> int:
         """Add a run that needs `slots` and return its place, from 1. Raises `QueueFull` when
@@ -68,17 +85,17 @@ class Queue:
         may have, or above the personas that may run at once, which would never start."""
         if slots < 1:
             raise ValueError(f"a run needs at least 1 slot, not {slots}")
-        if slots > self._limits.personas_per_run:
+        if slots > self.limits.personas_per_run:
             raise ValueError(
-                f"a run may have at most {self._limits.personas_per_run} personas, not {slots}"
+                f"a run may have at most {self.limits.personas_per_run} personas, not {slots}"
             )
-        if slots > self._limits.personas_at_once:
+        if slots > self.limits.personas_at_once:
             raise ValueError(
-                f"at most {self._limits.personas_at_once} personas may run at once, "
+                f"at most {self.limits.personas_at_once} personas may run at once, "
                 f"so a run of {slots} could never start"
             )
-        if len(self._waiting) >= self._limits.queued_runs:
-            raise QueueFull(f"the queue already holds {self._limits.queued_runs} runs")
+        if len(self._waiting) >= self.limits.queued_runs:
+            raise QueueFull(f"the queue already holds {self.limits.queued_runs} runs")
         self._waiting.append((run_id, slots))
         self._changed.set()
         return len(self._waiting)
@@ -98,7 +115,7 @@ class Queue:
 
     def active(self) -> bool:
         """Whether a run the queue has started has not yet ended."""
-        return self._free < self._limits.personas_at_once
+        return self._used > 0
 
     def place(self, run_id: str) -> int | None:
         """The run's place in the queue, from 1, or None when it is not waiting."""
@@ -125,9 +142,19 @@ class Queue:
         try:
             while True:
                 self._changed.clear()
-                while not self._holds and self._waiting and self._waiting[0][1] <= self._free:
-                    run_id, slots = self._waiting.popleft()
-                    self._free -= slots
+                while not self._holds and self._waiting:
+                    run_id, slots = self._waiting[0]
+                    most = self.limits.personas_at_once
+                    if slots > most:
+                        # Lowered since it was queued: it could never start, and would hold
+                        # up every run behind it. A run already running is never touched.
+                        self._waiting.popleft()
+                        await self._give_up(run_id, too_many(most, slots))
+                        continue
+                    if slots > most - self._used:
+                        break
+                    self._waiting.popleft()
+                    self._used += slots
                     task = asyncio.create_task(self._run(run_id, slots))
                     running.add(task)
                     task.add_done_callback(running.discard)
@@ -137,6 +164,12 @@ class Queue:
                 task.cancel()
             await asyncio.gather(*running, return_exceptions=True)
 
+    async def _give_up(self, run_id: str, why: str) -> None:
+        try:
+            await self._refuse(run_id, why)
+        except Exception as error:  # noqa: BLE001  # any kind, logged by class only
+            LOG.error("could not fail a run that can never start (%s)", type(error).__name__)
+
     async def _run(self, run_id: str, slots: int) -> None:
         try:
             await self._start(run_id)
@@ -145,7 +178,7 @@ class Queue:
             # its message, which may quote anything, stays out of the log.
             LOG.error("a run's start raised %s", type(error).__name__)
         finally:
-            self._free += slots
+            self._used -= slots
             self._changed.set()
 
 
@@ -178,11 +211,20 @@ def _queued() -> list[tuple[str, int]]:
             queued.append((run.id, _slots(run)))
         else:
             LOG.error("a queued row has an id that is not a run id; it was failed")
-            _refuse(run.id, BAD_ID)
+            fail_queued(run.id, BAD_ID)
     return queued
 
 
-def _refuse(run_id: str, why: str) -> None:
+def too_many(most: int, slots: int) -> str:
+    """Why a queued run fails when personas running at once falls below its personas."""
+    return f"Personas running at once is now {most}, fewer than this run's {slots} personas."
+
+
+async def _mark_failed(run_id: str, why: str) -> None:
+    await sync_to_async(fail_queued)(run_id, why)
+
+
+def fail_queued(run_id: str, why: str) -> None:
     with transaction.atomic():
         Run.objects.filter(id=run_id, state=Run.State.QUEUED).update(
             state=Run.State.FAILED, reason=why, finished_at=timezone.now()
@@ -239,17 +281,23 @@ async def recover(queue: Queue, runner: Runner, workspaces: Path) -> None:
             )
     kept: set[str] = set()
     for run_id, slots in await sync_to_async(_queued)():
+        if slots > queue.limits.personas_at_once:
+            await sync_to_async(fail_queued)(run_id, too_many(queue.limits.personas_at_once, slots))
+            continue
         try:
             queue.submit(run_id, slots)
         except (QueueFull, ValueError) as refusal:
-            await sync_to_async(_refuse)(run_id, str(refusal))
+            await sync_to_async(fail_queued)(run_id, str(refusal))
         else:
             kept.add(run_id)
     await asyncio.to_thread(_remove_workspaces, workspaces, kept)
 
 
 def _sweep(retention_days: int, results: Path, now: datetime) -> int:
-    cutoff = now - timedelta(days=retention_days)
+    try:
+        cutoff = now - timedelta(days=retention_days)
+    except OverflowError:
+        return 0  # Further back than any date: nothing is old enough to delete.
     old = Run.objects.filter(state__in=Run.OVER, finished_at__lt=cutoff)
     deleted = 0
     for run_id in list(old.values_list("id", flat=True)):

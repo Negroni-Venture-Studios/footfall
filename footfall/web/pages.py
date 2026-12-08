@@ -23,3 +23,10 @@ def redirect(address: str) -> HttpResponseRedirect:
     response = HttpResponseRedirect(address)
     response["Cache-Control"] = "no-store"
     return response
+
+
+def plain(status: int, text: str) -> HttpResponse:
+    """A short plain-text answer that no cache keeps."""
+    response = HttpResponse(text, status=status, content_type="text/plain; charset=utf-8")
+    response["Cache-Control"] = "no-store"
+    return response

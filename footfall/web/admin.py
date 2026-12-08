@@ -1,0 +1,252 @@
+"""The Settings page, for admins. Every address checks the person first; the orchestrator
+checks again, because the page is only a view of what it holds."""
+
+import re
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Final
+
+from asgiref.sync import async_to_sync
+from django.http import HttpRequest, HttpResponse
+from django.shortcuts import render
+from django.views.decorators.http import require_http_methods
+
+from footfall.orchestrator.client import (
+    AuditEntry,
+    AuditPage,
+    OrchestratorRefused,
+    PersonAccess,
+    SettingsView,
+)
+from footfall.orchestrator.instance_settings import (
+    ENVIRONMENT,
+    LABELS,
+    NOT_AN_ADMIN,
+    PERSON_DAY_CEILING_USD,
+)
+from footfall.web import orchestrator
+from footfall.web.pages import page, plain, redirect
+from footfall.web.signin import current_person
+
+_SAVED: Final = "/settings?saved=1"
+# 18 digits sit inside the orchestrator's range (1 to 2^63-1), so it accepts every value passed.
+_BEFORE: Final = re.compile(r"[1-9][0-9]{0,17}", re.ASCII)
+_BAD_BEFORE: Final = "The before value must be the number of an entry in the log.\n"
+_ACTIONS: Final = {
+    "setup_code_used": "Setup code used",
+    "setup_code_wrong": "Wrong setup code",
+    "app_created": "App created",
+    "app_installed": "App installed",
+    "app_uninstalled": "App uninstalled",
+    "signed_in": "Signed in",
+    "sign_in_refused": "Sign-in refused",
+    "access_lost": "Access lost",
+    "role_changed": "Role changed",
+    "setting_changed": "Setting changed",
+    "key_changed": "Anthropic key replaced",
+}
+_ADMINS_ONLY: Final = "Only an admin can see this page."
+# The inputs, in the order the page shows them: the name and whether it is a text, a whole
+# number or an amount, which only chooses the keyboard a phone offers. `LABELS` names each.
+_RUNS: Final = (
+    ("model", "text"),
+    ("personas_per_run", "numeric"),
+    ("personas_at_once", "numeric"),
+    ("queued_runs", "numeric"),
+    ("max_actions", "numeric"),
+)
+_SPENDING: Final = (("run_ceiling_usd", "decimal"), ("day_ceiling_usd", "decimal"))
+_ACCESS: Final = (("team", "text"), ("retention_days", "numeric"))
+_DOLLARS: Final = ("run_ceiling_usd", "day_ceiling_usd")
+
+
+@dataclass(frozen=True)
+class _Field:
+    name: str
+    label: str
+    mode: str
+    typed: str
+    placeholder: str
+    source: str
+    note: str
+
+
+def _source(name: str, source: str) -> str:
+    if source == "settings":
+        return "Set here."
+    if source == "environment" and name in ENVIRONMENT:
+        return f"From {ENVIRONMENT[name]}."
+    return "The default."
+
+
+def admin_or_refusal(request: HttpRequest) -> PersonAccess | HttpResponse:
+    """The signed-in admin, or the response that turns anyone else away."""
+    person = current_person(request)
+    if person is None:
+        return redirect("/signin")
+    if not person.admin:
+        return page(request, "footfall/admins_only.html", {"message": _ADMINS_ONLY}, status=403)
+    return person
+
+
+def _turned_away(request: HttpRequest, refusal: OrchestratorRefused) -> HttpResponse:
+    """The page for a read the orchestrator refused. It says an admin may not see the page when
+    the person is no longer one, which the orchestrator checks again. Any other refusal is not
+    the person's to read, so it gets the page of an orchestrator that cannot answer."""
+    if str(refusal) == NOT_AN_ADMIN:
+        return page(request, "footfall/admins_only.html", {"message": _ADMINS_ONLY}, status=403)
+    response = render(request, "footfall/unavailable.html", status=503)
+    response["Cache-Control"] = "no-store"
+    return response
+
+
+def _read_settings(request: HttpRequest, person: PersonAccess) -> SettingsView | HttpResponse:
+    try:
+        return async_to_sync(orchestrator.connect().settings)(person.id)
+    except OrchestratorRefused as refusal:
+        return _turned_away(request, refusal)
+
+
+def _fields(
+    view: SettingsView, rows: tuple[tuple[str, str], ...], typed: dict[str, str] | None
+) -> list[_Field]:
+    fields = []
+    for name, mode in rows:
+        if name == "team" and not view.organisation:
+            continue
+        one = view.values[name]
+        label = f"{LABELS[name]}, in dollars" if name in _DOLLARS else LABELS[name]
+        note = "Leave it empty to let every member sign in." if name == "team" else ""
+        fields.append(
+            _Field(
+                name=name,
+                label=label,
+                mode=mode,
+                typed=one.set if typed is None else typed.get(name, ""),
+                placeholder=one.value,
+                source=_source(name, one.source),
+                note=note,
+            )
+        )
+    return fields
+
+
+def _render(
+    request: HttpRequest,
+    person: PersonAccess,
+    *,
+    status: int = 200,
+    message: str = "",
+    typed: dict[str, str] | None = None,
+    personas: list[str] | None = None,
+    ceilings: dict[int, str] | None = None,
+) -> HttpResponse:
+    """The page as the orchestrator holds it now. After a refusal `typed` and `personas` are
+    what the admin sent, so that nothing is lost. The key's field is never filled."""
+    view = _read_settings(request, person)
+    if isinstance(view, HttpResponse):
+        return view
+    chosen = view.values["default_personas"]
+    if personas is None:
+        ticked = {one.strip() for one in chosen.set.split(",") if one.strip()}
+    else:
+        ticked = set(personas)
+    context = {
+        "runs": _fields(view, _RUNS, typed),
+        "spending": _fields(view, _SPENDING, typed),
+        "access": _fields(view, _ACCESS, typed),
+        "personas": [(one, one in ticked) for one in view.personas],
+        "personas_source": _source("default_personas", chosen.source),
+        "key": view.key,
+        "person_default": f"${PERSON_DAY_CEILING_USD:.0f}",
+        "people": [(one, (ceilings or {}).get(one.id, one.ceiling_set)) for one in view.people],
+        "message": message,
+        "saved": request.GET.get("saved") == "1" and not message,
+    }
+    return page(request, "footfall/settings.html", context, status=status)
+
+
+@require_http_methods(["GET", "POST"])
+def settings_page(request: HttpRequest) -> HttpResponse:
+    """Show the values, or save every one the form carries. Blank clears a value."""
+    person = admin_or_refusal(request)
+    if isinstance(person, HttpResponse):
+        return person
+    if request.method == "GET":
+        return _render(request, person)
+    view = _read_settings(request, person)
+    if isinstance(view, HttpResponse):
+        return view
+    names = [name for name, _ in (*_RUNS, *_SPENDING, *_ACCESS)]
+    if not view.organisation:
+        names.remove("team")
+    typed = {name: request.POST.get(name, "").strip() for name in names}
+    chosen = [one for one in view.personas if one in request.POST.getlist("default_personas")]
+    values = {**typed, "default_personas": ",".join(chosen)}
+    try:
+        async_to_sync(orchestrator.connect().change_settings)(person.id, values)
+    except OrchestratorRefused as refusal:
+        return _render(
+            request, person, status=400, message=str(refusal), typed=typed, personas=chosen
+        )
+    return redirect(_SAVED)
+
+
+@require_http_methods(["POST"])
+def settings_key(request: HttpRequest) -> HttpResponse:
+    """Keep a new Anthropic key. The key is passed on and forgotten: no page holds it."""
+    person = admin_or_refusal(request)
+    if isinstance(person, HttpResponse):
+        return person
+    try:
+        async_to_sync(orchestrator.connect().set_key)(person.id, request.POST.get("key", ""))
+    except OrchestratorRefused as refusal:
+        return _render(request, person, status=400, message=str(refusal))
+    return redirect(_SAVED)
+
+
+@require_http_methods(["POST"])
+def settings_person(request: HttpRequest, person: int) -> HttpResponse:
+    """Set one person's daily ceiling, or clear it with blank text."""
+    admin = admin_or_refusal(request)
+    if isinstance(admin, HttpResponse):
+        return admin
+    typed = request.POST.get("ceiling", "").strip()
+    try:
+        async_to_sync(orchestrator.connect().set_person_ceiling)(admin.id, person, typed)
+    except OrchestratorRefused as refusal:
+        return _render(request, admin, status=400, message=str(refusal), ceilings={person: typed})
+    return redirect(_SAVED)
+
+
+def _row(entry: AuditEntry) -> tuple[str, str, str, str]:
+    when = datetime.fromisoformat(entry.at).astimezone(UTC).strftime("%Y-%m-%d %H:%M")
+    return (
+        when,
+        entry.login or "Not signed in",
+        _ACTIONS.get(entry.action, entry.action),
+        entry.detail,
+    )
+
+
+@require_http_methods(["GET"])
+def audit_page(request: HttpRequest) -> HttpResponse:
+    """The audit log, 50 entries at a time, newest first."""
+    person = admin_or_refusal(request)
+    if isinstance(person, HttpResponse):
+        return person
+    before = None
+    if "before" in request.GET:
+        asked = request.GET["before"]
+        if not _BEFORE.fullmatch(asked):
+            return plain(400, _BAD_BEFORE)
+        before = int(asked)
+    try:
+        log: AuditPage = async_to_sync(orchestrator.connect().audit_log)(person.id, before)
+    except OrchestratorRefused as refusal:
+        return _turned_away(request, refusal)
+    context = {
+        "rows": [_row(one) for one in log.entries],
+        "older": log.entries[-1].id if log.more and log.entries else None,
+    }
+    return page(request, "footfall/audit.html", context)

@@ -8,7 +8,7 @@ Docker Compose starts the development stack from [`deploy/dev/compose.yaml`](../
 
 - **Caddy** is the only service with ports on the host: 80 and 443. It gets the certificate for your domain, serves HTTPS, and passes every request to the web process. It refuses a request body over 1 MB with 413. It answers no other host name and has no admin endpoint. It runs as a user of its own.
 - **The web process** runs `footfall web`, which serves the pages. It keeps the setup code and the sessions in a database of its own. It makes and migrates that database when it starts. It has the results folder mounted read-only. Each run's folder there belongs to the orchestrator's user with mode 0700. The web process cannot open it. It reaches the orchestrator's data only over the orchestrator's Unix socket. It is on an internal network with Caddy and nothing else. It reaches no address outside the stack. It asks the orchestrator for everything about GitHub. It holds Django's secret key and no GitHub secret.
-- **The orchestrator** runs `footfall orchestrator`, the service that keeps the queue and the run database. Only the orchestrator opens the run database. It makes every call to GitHub. It keeps the GitHub App's private key, client secret, and webhook secret in files in the folder `FOOTFALL_KEYS` names. It reaches the Anthropic API and GitHub over Docker's default bridge. The runner connects it to each run's network so that it can drive the browsers. It listens on no port.
+- **The orchestrator** runs `footfall orchestrator`, the service that keeps the queue and the run database. Only the orchestrator opens the run database. It makes every call to GitHub. It keeps the GitHub App's private key, client secret, and webhook secret in files in the folder `FOOTFALL_KEYS` names. It keeps the Anthropic key there too, in the file `anthropic-key`. It reaches the Anthropic API and GitHub over Docker's default bridge. The runner connects it to each run's network so that it can drive the browsers. It listens on no port.
 - **The runner** is the only part of Footfall that talks to Docker. It runs as root because it holds the Docker socket and gives each run's files to the containers' user. It has no network. The orchestrator asks it to start and stop things over a Unix socket.
 - **The egress proxy** is the only route from a run to the internet. It runs as a user of its own, outside the runner's group, so it cannot reach the runner's socket. It sits on Docker's default bridge. The runner also connects it to each run's network. It refuses your server's own addresses.
 
@@ -16,7 +16,7 @@ Each service has a memory limit: 1 GiB for the orchestrator, 512 MiB for the web
 
 ## The commands
 
-You run Footfall's commands in the orchestrator's container with `docker compose exec orchestrator footfall`. They run as the orchestrator's own user. They reach the service over its Unix socket. Without a shared group the socket's mode is 0600, so only that user can reach it. On a server the socket is 0660 in the shared group 10003, so that the web process (user 10002) can connect too. The orchestrator asks the kernel which user is calling and refuses any user it does not know. It answers the web process's user only the operations in `WEB_OPERATIONS`: `status`, `results`, `cancel`, `runs`, `github`, `create_app`, `install`, `sign_in`, `person`, `audit`, and `deliver`. [Signing in](#signing-in) and [Changes on GitHub](#changes-on-github) say what the last seven do. `footfall setup-code` runs in the web process's container instead. It runs as the web process's user and writes to the web process's own database.
+You run Footfall's commands in the orchestrator's container with `docker compose exec orchestrator footfall`. They run as the orchestrator's own user. They reach the service over its Unix socket. Without a shared group the socket's mode is 0600, so only that user can reach it. On a server the socket is 0660 in the shared group 10003, so that the web process (user 10002) can connect too. The orchestrator asks the kernel which user is calling and refuses any user it does not know. It answers the web process's user only the operations in `WEB_OPERATIONS`: `status`, `results`, `cancel`, `runs`, `github`, `create_app`, `install`, `sign_in`, `person`, `audit`, `deliver`, `settings`, `change_settings`, `set_key`, `set_person_ceiling`, and `audit_log`. [Signing in](#signing-in) and [Changes on GitHub](#changes-on-github) say what the seven after `runs` do. [Settings](#settings) says what the last five do. `footfall setup-code` runs in the web process's container instead. It runs as the web process's user and writes to the web process's own database.
 
 | Command | What it does |
 |---|---|
@@ -196,9 +196,9 @@ A merge that fails leaves the findings ungrouped. The run still finishes. Footfa
 
 ## Spend
 
-A run's cost ceiling is $12 by default. `footfall run --cost-ceiling` changes it for one run. Nothing in the repository under test can raise it. All the runs on the machine also share the day's ceiling of $50. The day starts at midnight UTC. When the orchestrator starts, it adds up the day's spend from the charges in the database.
+A run's cost ceiling is $12 by default. `footfall run --cost-ceiling` changes it for one run. Nothing in the repository under test can raise it. All the runs on the machine also share the day's ceiling of $50. A run that records who started it also counts against that person's daily ceiling. It is $25 unless an admin sets another in [Settings](#settings). The day starts at midnight UTC. When the orchestrator starts, it adds up the day's spend from the charges in the database. The first time one of a person's runs starts after the orchestrator does, it adds up that person's spend for the day from the run database.
 
-The personas' model calls and the merge's count against both ceilings. Once either is reached, no persona starts another turn. Each ends as incomplete. A full run that would start after the day's ceiling has been reached fails at once. Its reason says it never started. A quick run makes no model call and still goes ahead.
+The personas' model calls and the merge's count against all three ceilings. Once any of them is reached, no persona starts another turn. Each ends as incomplete. A full run fails at once when the day's ceiling has been reached, or when the ceiling of the person who started it has. Its reason says it never started. A ceiling an admin lowers applies from the person's next run. A run from the command line has no person and counts only against the run's and the day's ceilings. A quick run makes no model call and still goes ahead.
 
 ## Results and the run database
 
@@ -265,7 +265,7 @@ The key folder has mode 0700 and each file mode 0600. Both belong to the orchest
 
 For the App and sign-in the orchestrator logs the App's slug, its owner's login, each person's login at sign-in, and the installation's id. GitHub sends a code and a state back in an address's query. The web process logs each request's address without its query. When a request fails, Caddy logs its address without the code and the state. Its log drops the webhook's signature. The orchestrator logs each delivery's event and id. It never logs a body or a signature. No process logs a code, a token, or a secret.
 
-The audit log in the run database records each use of the setup code and each wrong try. It records the App's creation, installation, and removal. It records each sign-in, each refusal, each loss of access, and each change of role. Triggers in the database refuse to change an entry or to delete one less than a year old. The orchestrator deletes the entries older than 366 days when it starts and every hour. The web process can add only the setup code's two events.
+The audit log in the run database records each use of the setup code and each wrong try. It records the App's creation, installation, and removal. It records each sign-in, each refusal, each loss of access, and each change of role. It records each change in Settings as `setting_changed` and each replacement of the Anthropic key as `key_changed`. A `key_changed` entry gives the new key's last four characters and never the key. Triggers in the database refuse to change an entry or to delete one less than a year old. The orchestrator deletes the entries older than 366 days when it starts and every hour. The web process can add only the setup code's two events. Admins read the log at `/audit`, 50 entries at a time, newest first.
 
 ## Changes on GitHub
 
@@ -294,35 +294,49 @@ GitHub sends a failed delivery again only when someone asks it to on the App's p
 
 ## Settings
 
-Footfall reads its settings from the environment. Set each in the environment of the container that reads it in `compose.yaml`. Footfall refuses a setting it cannot use and names it. It also refuses a limit that is set but empty.
+Admins change an instance's settings on the page at `/settings`. Nobody else can open it. The page holds the Anthropic key, the default model, the limits on personas, the queue, and spending, how long Footfall keeps a run, the default personas, and the actions for each persona. On an organisation's instance it also holds the team whose members may sign in. It lists each person who may sign in with what they have spent today and this month. Each person has a daily ceiling there. Blank text clears a value.
 
-| Setting | Default | What it sets |
-|---|---|---|
-| `FOOTFALL_RUN_COST_CEILING_USD` | 12 | A run's cost ceiling in dollars, from 0.01 to 1,000 |
-| `FOOTFALL_DAILY_SPEND_USD` | 50 | The day's ceiling in dollars for all the runs together |
-| `FOOTFALL_MAX_PERSONAS_PER_RUN` | 12 | The most personas a run may have, up to 32 and no more than `FOOTFALL_MAX_PERSONAS_AT_ONCE` |
-| `FOOTFALL_MAX_PERSONAS_AT_ONCE` | 12 | The slots in the queue: the most personas that may run at once |
-| `FOOTFALL_MAX_QUEUED_RUNS` | 20 | The most runs that may wait in the queue |
-| `FOOTFALL_RETENTION_DAYS` | 14 | How many days Footfall keeps a run after it ends |
-| `FOOTFALL_DISK_BUDGET_MIB` | 8192 | The most disk a run may use, in MiB |
-| `FOOTFALL_RUN_LIFETIME_MINUTES` | 90 | How many minutes a run may last |
-| `FOOTFALL_PROXY_CONNECTIONS_PER_RUN` | 256 | The most connections a run may hold open through the proxy |
-| `FOOTFALL_DOMAIN` | none | The domain your server answers on. It must resolve to the server itself, not to a CDN or another proxy in front of it, because the proxy refuses every address it resolves to |
-| `FOOTFALL_SERVER_ADDRESSES` | none | A comma-separated list of your server's own IP addresses, which the proxy refuses |
-| `FOOTFALL_DATABASE` | `/var/lib/footfall/footfall.sqlite3` | The run database |
-| `FOOTFALL_WEB_DATABASE` | `/var/lib/footfall/web/footfall-web.sqlite3` | The web process's own database |
-| `FOOTFALL_KEYS` | `/var/lib/footfall/data/keys` | The orchestrator's folder for the GitHub App's private key, client secret, and webhook secret |
-| `FOOTFALL_RESULTS` | `/var/lib/footfall/results` | The folder for each run's files |
-| `FOOTFALL_WORKSPACES` | `/var/lib/footfall/workspaces` | The folder for the copies of the folders under test |
-| `FOOTFALL_RUNS` | `/var/lib/footfall-runs` | The runner's folder for each run |
-| `FOOTFALL_ORCHESTRATOR_SOCKET` | `/run/footfall-orchestrator/orchestrator.sock` | The orchestrator's socket |
-| `FOOTFALL_RUNNER_SOCKET` | `/run/footfall/runner.sock` | The runner's socket |
-| `FOOTFALL_PROXY_CONTROL` | `/run/footfall-proxy/proxy.sock` | The proxy's control socket |
-| `FOOTFALL_PROXY_CONTAINER` | `footfall-proxy` | The proxy's container |
-| `FOOTFALL_ORCHESTRATOR_CONTAINER` | `footfall-orchestrator` | The orchestrator's container |
-| `FOOTFALL_RUNTIME` | `runsc` | The runtime for the containers under test. `runc` runs them without gVisor |
+Each value resolves in the same order: the value an admin set in Settings, else its `FOOTFALL_` setting, else its default. The limits on the queue and the day's ceiling apply at once. The queue reconsiders the runs waiting. The day's ceiling covers the runs under way. A person's ceiling applies from the start of their next run and then covers their runs under way. A run's ceiling, the model, the default personas, and the actions for each persona are fixed when the run is queued. The days Footfall keeps a run apply from the next hourly sweep. The team applies from the next check of each person's access. Beside each value the page says its source. The table below gives the `FOOTFALL_` settings and their defaults. They hold until an admin sets a value. Footfall refuses a `FOOTFALL_` setting it cannot use and names it. It also refuses a limit that is set but empty. Set each in the environment of the container that reads it in `compose.yaml`.
 
-The orchestrator reads the day's ceiling, the limits on personas and the queue, and the retention when it starts. The commands read the run's cost ceiling from the orchestrator's container. The runner reads the disk budget and the lifetime. The proxy reads its connection cap.
+Settings asks for the key in a form field. The web process passes it to the orchestrator over the socket as `set_key`. The orchestrator checks that it is 20 to 256 characters from letters, digits, `-`, and `_`. It writes it to the file `anthropic-key` in the folder `FOOTFALL_KEYS` names. The page shows only the key's last four characters afterwards. A run reads the file as it starts. When the file is absent, `ANTHROPIC_API_KEY` in the orchestrator's environment serves. The development stack gets its key that way.
+
+The web process asks the orchestrator for the five operations that serve Settings and the audit log. Each takes the signed-in person's id. The orchestrator checks that the person is an allowed admin before it does anything.
+
+| Operation | What it does |
+|---|---|
+| `settings` | Answers each value with its source, the key's last four characters, each person's ceiling and spend, and the persona ids |
+| `change_settings` | Checks every value the form sends, saves them together or none, and records each change in the audit log |
+| `set_key` | Writes the key the form sends and records its last four characters |
+| `set_person_ceiling` | Sets or clears one person's daily ceiling and records the change |
+| `audit_log` | Answers 50 entries, newest first, or the 50 before an entry's id |
+
+| Setting | Default | What it sets | In Settings |
+|---|---|---|---|
+| `FOOTFALL_RUN_COST_CEILING_USD` | 12 | A run's cost ceiling in dollars, from 0.01 to 1,000 | Yes |
+| `FOOTFALL_DAILY_SPEND_USD` | 50 | The day's ceiling in dollars for all the runs together | Yes |
+| `FOOTFALL_MAX_PERSONAS_PER_RUN` | 12 | The most personas a run may have, up to 32 and no more than `FOOTFALL_MAX_PERSONAS_AT_ONCE` | Yes |
+| `FOOTFALL_MAX_PERSONAS_AT_ONCE` | 12 | The slots in the queue: the most personas that may run at once | Yes |
+| `FOOTFALL_MAX_QUEUED_RUNS` | 20 | The most runs that may wait in the queue | Yes |
+| `FOOTFALL_RETENTION_DAYS` | 14 | How many days Footfall keeps a run after it ends | Yes |
+| `FOOTFALL_DISK_BUDGET_MIB` | 8192 | The most disk a run may use, in MiB | No |
+| `FOOTFALL_RUN_LIFETIME_MINUTES` | 90 | How many minutes a run may last | No |
+| `FOOTFALL_PROXY_CONNECTIONS_PER_RUN` | 256 | The most connections a run may hold open through the proxy | No |
+| `FOOTFALL_DOMAIN` | none | The domain your server answers on. It must resolve to the server itself, not to a CDN or another proxy in front of it, because the proxy refuses every address it resolves to | No |
+| `FOOTFALL_SERVER_ADDRESSES` | none | A comma-separated list of your server's own IP addresses, which the proxy refuses | No |
+| `FOOTFALL_DATABASE` | `/var/lib/footfall/footfall.sqlite3` | The run database | No |
+| `FOOTFALL_WEB_DATABASE` | `/var/lib/footfall/web/footfall-web.sqlite3` | The web process's own database | No |
+| `FOOTFALL_KEYS` | `/var/lib/footfall/data/keys` | The orchestrator's folder for the GitHub App's private key, client secret, and webhook secret, and the Anthropic key | No |
+| `FOOTFALL_RESULTS` | `/var/lib/footfall/results` | The folder for each run's files | No |
+| `FOOTFALL_WORKSPACES` | `/var/lib/footfall/workspaces` | The folder for the copies of the folders under test | No |
+| `FOOTFALL_RUNS` | `/var/lib/footfall-runs` | The runner's folder for each run | No |
+| `FOOTFALL_ORCHESTRATOR_SOCKET` | `/run/footfall-orchestrator/orchestrator.sock` | The orchestrator's socket | No |
+| `FOOTFALL_RUNNER_SOCKET` | `/run/footfall/runner.sock` | The runner's socket | No |
+| `FOOTFALL_PROXY_CONTROL` | `/run/footfall-proxy/proxy.sock` | The proxy's control socket | No |
+| `FOOTFALL_PROXY_CONTAINER` | `footfall-proxy` | The proxy's container | No |
+| `FOOTFALL_ORCHESTRATOR_CONTAINER` | `footfall-orchestrator` | The orchestrator's container | No |
+| `FOOTFALL_RUNTIME` | `runsc` | The runtime for the containers under test. `runc` runs them without gVisor | No |
+
+The orchestrator takes each value in Settings from the database and each of the others from its environment. The runner reads the disk budget and the lifetime. The proxy reads its connection cap.
 
 ## Memory and time
 

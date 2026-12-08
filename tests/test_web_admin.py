@@ -1,0 +1,506 @@
+"""The Settings page: who may see it, what it shows, and what it sends the orchestrator."""
+
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+from django.conf import settings
+from django.test import Client
+
+from footfall.orchestrator.client import (
+    AuditEntry,
+    AuditPage,
+    KeyView,
+    OrchestratorRefused,
+    PersonAccess,
+    PersonSpend,
+    SettingsView,
+    SettingValue,
+)
+from footfall.orchestrator.instance_settings import (
+    ENVIRONMENT,
+    NAMES,
+    NOT_AN_ADMIN,
+    PERSON_DAY_CEILING_USD,
+)
+from tests.test_web import DOMAIN, INSTALLED, OCTOCAT, orchestrator, sign_in, the_domain
+from tests.web_fakes import FakeOrchestrator
+
+__all__ = ["orchestrator", "the_domain"]  # the autouse fixtures of the web tests
+KEY = KeyView("wxyz", "settings")
+SECRET = "sk-ant-api03-Zq9XmadeUpKeyForTests-wxyz"
+ADDRESSES = ["/settings", "/settings/key", "/settings/people/42"]
+
+
+def value(effective: str, held: str = "", source: str = "default") -> SettingValue:
+    return SettingValue(effective, held, source)  # type: ignore[arg-type]
+
+
+def view(*, organisation: bool = True, key: KeyView | None = KEY) -> SettingsView:
+    values = {name: value(f"eff-{name}") for name in NAMES}
+    values["model"] = value("claude-sonnet-x", "claude-opus-y", "settings")
+    values["personas_per_run"] = value("7", "", "environment")
+    values["default_personas"] = value("ada, bo, cy", "bo", "settings")
+    values["day_ceiling_usd"] = value("50.00")
+    return SettingsView(
+        values=values,
+        key=key,
+        people=[PersonSpend(42, "octocat", "25.00", "31.50", "1.25", "9.75")],
+        personas=["ada", "bo", "cy"],
+        organisation=organisation,
+    )
+
+
+@pytest.fixture
+def admin(client: Client, orchestrator: FakeOrchestrator) -> FakeOrchestrator:
+    sign_in(client, orchestrator)
+    orchestrator.settings_view = view()
+    return orchestrator
+
+
+@pytest.fixture
+def client(web_database: Path) -> Client:
+    return Client(HTTP_HOST=DOMAIN, HTTP_X_FORWARDED_PROTO="https")
+
+
+def calls(orchestrator: FakeOrchestrator, name: str) -> list[dict[str, object]]:
+    return [fields for operation, fields in orchestrator.calls if operation == name]
+
+
+def test_a_person_who_is_not_an_admin_gets_403_from_every_settings_address(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    sign_in(client, orchestrator)
+    orchestrator.people[OCTOCAT] = PersonAccess(OCTOCAT, "octocat", True, False, "", [])
+    for response in (client.get("/settings"), *(client.post(a) for a in ADDRESSES)):
+        assert response.status_code == 403
+        assert response["Cache-Control"] == "no-store"
+        assert "Only an admin can see this page." in response.content.decode()
+    assert not calls(orchestrator, "settings")
+    assert not calls(orchestrator, "change_settings")
+    assert not calls(orchestrator, "set_key")
+    assert not calls(orchestrator, "set_person_ceiling")
+
+
+def test_someone_signed_out_is_sent_to_sign_in(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    orchestrator.app = INSTALLED
+    for response in (client.get("/settings"), *(client.post(a) for a in ADDRESSES)):
+        assert (response.status_code, response["Location"]) == (302, "/signin")
+        assert response["Cache-Control"] == "no-store"
+
+
+def test_the_page_shows_each_value_and_where_it_comes_from(
+    client: Client, admin: FakeOrchestrator
+) -> None:
+    response = client.get("/settings")
+    body = response.content.decode()
+    assert response.status_code == 200
+    assert response["Cache-Control"] == "no-store"
+    for label in (
+        "Default model",
+        "Personas in a run",
+        "Personas running at once",
+        "Runs waiting in the queue",
+        "Actions for each persona",
+        "Cost ceiling for a run, in dollars",
+        "Daily ceiling for this instance, in dollars",
+        "Team that may sign in",
+        "Leave it empty to let every member sign in.",
+        "Days runs are kept",
+        "Default personas",
+    ):
+        assert label in body
+    assert 'value="claude-opus-y" placeholder="claude-sonnet-x"' in body
+    assert 'value="" placeholder="eff-queued_runs"' in body
+    assert "Set here." in body
+    assert f"From {ENVIRONMENT['personas_per_run']}." in body
+    assert "The default." in body
+    assert 'value="bo" checked' in body
+    assert 'value="ada" checked' not in body
+    assert "<script" not in body
+    assert " style=" not in body
+
+
+def test_the_page_shows_only_the_keys_last_four_characters(
+    client: Client, admin: FakeOrchestrator
+) -> None:
+    body = client.get("/settings").content.decode()
+    assert "Ends in wxyz." in body
+    assert "Replace the key" in body
+    assert 'type="password"' in body
+    assert 'autocomplete="off"' in body
+    admin.settings_view = view(key=None)
+    body = client.get("/settings").content.decode()
+    assert "None yet. Footfall refuses full runs until you add one." in body
+    assert "Add the key" in body
+
+
+def test_a_personal_instance_has_no_team_field(client: Client, admin: FakeOrchestrator) -> None:
+    admin.settings_view = view(organisation=False)
+    body = client.get("/settings").content.decode()
+    assert "Team that may sign in" not in body
+    client.post("/settings", {"model": "m"})
+    assert "team" not in calls(admin, "change_settings")[0]["values"]  # type: ignore[operator]
+
+
+def test_saving_sends_every_value_and_redirects_with_saved(
+    client: Client, admin: FakeOrchestrator
+) -> None:
+    form = {
+        "model": " claude-opus-z ",
+        "personas_per_run": "3",
+        "personas_at_once": "",
+        "queued_runs": "11",
+        "max_actions": "40",
+        "run_ceiling_usd": "2.50",
+        "day_ceiling_usd": "",
+        "team": "reviewers",
+        "retention_days": "90",
+        "default_personas": ["cy", "ada", "unknown"],
+    }
+    response = client.post("/settings", form)
+    assert (response.status_code, response["Location"]) == (
+        302,
+        "/settings?saved=1",
+    )
+    assert response["Cache-Control"] == "no-store"
+    assert calls(admin, "change_settings") == [
+        {
+            "by": OCTOCAT,
+            "values": {
+                "model": "claude-opus-z",
+                "personas_per_run": "3",
+                "personas_at_once": "",
+                "queued_runs": "11",
+                "max_actions": "40",
+                "run_ceiling_usd": "2.50",
+                "day_ceiling_usd": "",
+                "team": "reviewers",
+                "retention_days": "90",
+                "default_personas": "ada,cy",
+            },
+        }
+    ]
+    assert '<p role="status">Saved.</p>' in client.get(response["Location"]).content.decode()
+    assert "Saved." not in client.get("/settings").content.decode()
+
+
+def test_a_refused_change_shows_the_message_with_status_400(
+    client: Client, admin: FakeOrchestrator
+) -> None:
+    admin.refusals["change_settings"] = "Personas in a run (9) must not be above 4."
+    response = client.post("/settings", {"personas_per_run": "9", "default_personas": ["cy"]})
+    body = response.content.decode()
+    assert response.status_code == 400
+    assert response["Cache-Control"] == "no-store"
+    assert '<p class="error" role="alert">Personas in a run (9) must not be above 4.</p>' in body
+    assert 'value="9"' in body
+    assert 'value="cy" checked' in body
+    assert "Saved." not in body
+
+
+def test_replacing_the_key_sends_it_and_never_renders_it(
+    client: Client, admin: FakeOrchestrator
+) -> None:
+    response = client.post("/settings/key", {"key": SECRET})
+    assert calls(admin, "set_key") == [{"by": OCTOCAT, "key": SECRET}]
+    assert (response.status_code, response["Location"]) == (302, "/settings?saved=1")
+    followed = client.get(response["Location"]).content.decode()
+    assert SECRET not in followed
+    assert SECRET[:-4] not in followed
+    assert "Ends in wxyz." in followed
+
+
+def test_a_refused_key_is_never_put_back(client: Client, admin: FakeOrchestrator) -> None:
+    admin.refusals["set_key"] = "That is not an Anthropic key."
+    response = client.post("/settings/key", {"key": SECRET})
+    body = response.content.decode()
+    assert response.status_code == 400
+    assert "That is not an Anthropic key." in body
+    assert 'role="alert"' in body
+    assert SECRET not in body
+    assert SECRET[:-4] not in body
+    assert 'id="key" name="key" type="password"' in body
+    assert 'value="' + SECRET[:6] not in body
+
+
+def test_a_persons_ceiling_is_sent_and_a_refusal_keeps_what_was_typed(
+    client: Client, admin: FakeOrchestrator
+) -> None:
+    response = client.post("/settings/people/42", {"ceiling": " 12.50 "})
+    assert (response.status_code, response["Location"]) == (302, "/settings?saved=1")
+    assert calls(admin, "set_person_ceiling") == [{"by": OCTOCAT, "person": 42, "usd": "12.50"}]
+    admin.refusals["set_person_ceiling"] = "A person's daily ceiling must be above 0."
+    refused = client.post("/settings/people/42", {"ceiling": "-3"})
+    body = refused.content.decode()
+    assert refused.status_code == 400
+    assert "A person&#x27;s daily ceiling must be above 0." in body
+    assert 'value="-3"' in body
+    assert "octocat" in body
+    assert "$1.25" in body
+    assert "$9.75" in body
+    assert 'placeholder="25.00"' in body
+
+
+def test_each_form_needs_the_csrf_token(client: Client, admin: FakeOrchestrator) -> None:
+    assert client.get("/settings").status_code == 200  # sets the CSRF cookie
+    checking = Client(
+        enforce_csrf_checks=True,
+        HTTP_HOST=DOMAIN,
+        HTTP_X_FORWARDED_PROTO="https",
+        HTTP_ORIGIN=f"https://{DOMAIN}",
+        HTTP_REFERER=f"https://{DOMAIN}/",
+    )
+    checking.cookies = client.cookies
+    token = client.cookies[settings.CSRF_COOKIE_NAME].value
+    for address, form in (
+        ("/settings", {"model": "m"}),
+        ("/settings/key", {"key": SECRET}),
+        ("/settings/people/42", {"ceiling": "5"}),
+    ):
+        assert checking.post(address, form).status_code == 403
+        assert checking.post(address, {**form, "csrfmiddlewaretoken": token}).status_code == 302
+    assert len(calls(admin, "change_settings")) == 1
+
+
+def test_the_home_page_links_an_admin_to_settings_and_the_audit_log(
+    client: Client, admin: FakeOrchestrator
+) -> None:
+    body = client.get("/").content.decode()
+    assert 'href="/settings"' in body
+    assert 'href="/audit"' in body
+    admin.people[OCTOCAT] = PersonAccess(OCTOCAT, "octocat", True, False, "", [])
+    body = client.get("/").content.decode()
+    assert 'href="/settings"' not in body
+    assert 'href="/audit"' not in body
+
+
+def test_the_settings_addresses_take_only_their_methods(
+    client: Client, admin: FakeOrchestrator
+) -> None:
+    assert client.get("/settings/key").status_code == 405
+    assert client.get("/settings/people/42").status_code == 405
+    assert client.put("/settings").status_code == 405
+
+
+def test_no_persona_ticked_sends_a_blank_list(client: Client, admin: FakeOrchestrator) -> None:
+    client.post("/settings", {"model": "m"})
+    values = calls(admin, "change_settings")[0]["values"]
+    assert values["default_personas"] == ""  # type: ignore[index]
+
+
+def test_a_refused_change_posted_to_the_saved_address_does_not_say_saved(
+    client: Client, admin: FakeOrchestrator
+) -> None:
+    admin.refusals["change_settings"] = "Days runs are kept must be a whole number."
+    response = client.post("/settings?saved=1", {"retention_days": "x"})
+    body = response.content.decode()
+    assert response.status_code == 400
+    assert "Days runs are kept must be a whole number." in body
+    assert "Saved." not in body
+
+
+def test_each_persons_ceiling_form_belongs_to_that_person(
+    client: Client, admin: FakeOrchestrator
+) -> None:
+    base = view()
+    admin.settings_view = SettingsView(
+        values=base.values,
+        key=base.key,
+        people=[
+            PersonSpend(7, "ada", "25.00", "", "0.00", "0.00"),
+            PersonSpend(42, "octocat", "40.00", "40.00", "1.25", "9.75"),
+        ],
+        personas=base.personas,
+        organisation=True,
+    )
+    body = client.get("/settings").content.decode()
+    first = body.index('action="/settings/people/7"')
+    second = body.index('action="/settings/people/42"')
+    assert 'value="40.00"' not in body[first:second]
+    assert 'placeholder="25.00"' in body[first:second]
+    assert 'value="40.00" placeholder="40.00"' in body[second:]
+    client.post("/settings/people/42", {"ceiling": "30"})
+    assert calls(admin, "set_person_ceiling") == [{"by": OCTOCAT, "person": 42, "usd": "30"}]
+
+
+def test_each_note_is_tied_to_its_input(client: Client, admin: FakeOrchestrator) -> None:
+    body = client.get("/settings").content.decode()
+    assert 'id="model" ' in body and 'aria-describedby="model-source"' in body
+    assert '<p class="source" id="model-source">Set here.</p>' in body
+    assert 'aria-describedby="team-source"' in body
+    assert 'id="team-source">The default. Leave it empty to let every member sign in.' in body
+
+
+def test_the_home_links_are_a_list_in_a_labelled_nav(
+    client: Client, admin: FakeOrchestrator
+) -> None:
+    body = client.get("/").content.decode()
+    assert '<nav aria-label="Admin"><ul>' in body
+    assert '<li><a href="/settings">Settings</a></li>' in body
+    assert '<li><a href="/audit">Audit log</a></li>' in body
+
+
+def test_the_pages_default_ceiling_text_matches_the_orchestrators(
+    client: Client, admin: FakeOrchestrator
+) -> None:
+    body = client.get("/settings").content.decode()
+    assert f"A blank ceiling means the default of ${PERSON_DAY_CEILING_USD:.0f}." in body
+
+
+def entry(number: int, action: str, login: str = "octocat", detail: str = "") -> AuditEntry:
+    return AuditEntry(number, f"2026-12-08T14:03:{number % 60:02d}+00:00", action, login, detail)
+
+
+def test_the_audit_log_is_for_admins_only(client: Client, orchestrator: FakeOrchestrator) -> None:
+    orchestrator.app = INSTALLED
+    assert client.get("/audit").status_code == 302
+    sign_in(client, orchestrator)
+    orchestrator.people[OCTOCAT] = PersonAccess(OCTOCAT, "octocat", True, False, "", [])
+    response = client.get("/audit")
+    assert response.status_code == 403
+    assert response["Cache-Control"] == "no-store"
+    assert "Only an admin can see this page." in response.content.decode()
+    assert not calls(orchestrator, "audit_log")
+    assert client.post("/audit").status_code == 405
+
+
+def test_the_audit_log_keeps_the_orchestrators_order_and_shows_readable_actions(
+    client: Client, admin: FakeOrchestrator
+) -> None:
+    names = [
+        ("setup_code_used", "Setup code used"),
+        ("setup_code_wrong", "Wrong setup code"),
+        ("app_created", "App created"),
+        ("app_installed", "App installed"),
+        ("app_uninstalled", "App uninstalled"),
+        ("signed_in", "Signed in"),
+        ("sign_in_refused", "Sign-in refused"),
+        ("access_lost", "Access lost"),
+        ("role_changed", "Role changed"),
+        ("setting_changed", "Setting changed"),
+        ("key_changed", "Anthropic key replaced"),
+    ]
+    entries = [entry(60 - n, action) for n, (action, _) in enumerate(names)]
+    entries[0] = AuditEntry(99, "2026-12-08T14:03:59+00:00", "setup_code_used", "", "<b>x</b> & y")
+    entries.append(entry(5, "brand_new_action"))
+    admin.audit_pages[None] = AuditPage(entries=entries, more=False)
+    response = client.get("/audit")
+    body = response.content.decode()
+    assert response.status_code == 200
+    assert response["Cache-Control"] == "no-store"
+    assert calls(admin, "audit_log") == [{"by": OCTOCAT, "before": None}]
+    assert "<h1>Audit log</h1>" in body
+    for heading in ("When (UTC)", "Who", "What", "Detail"):
+        assert f'<th scope="col">{heading}</th>' in body
+    assert "2026-12-08 14:03" in body
+    assert "2026-12-08T14" not in body
+    positions = [body.index(f"<td>{label}</td>") for _, label in names]
+    assert positions == sorted(positions)
+    assert "Not signed in" in body
+    assert "<td>brand_new_action</td>" in body
+    assert "&lt;b&gt;x&lt;/b&gt; &amp; y" in body
+    assert "<b>x</b>" not in body
+    assert "Older entries" not in body
+    assert "Nothing yet." not in body
+
+
+def test_an_empty_audit_log_says_so(client: Client, admin: FakeOrchestrator) -> None:
+    body = client.get("/audit").content.decode()
+    assert "Nothing yet." in body
+    assert "<table" not in body
+
+
+def test_older_entries_follow_the_before_link(client: Client, admin: FakeOrchestrator) -> None:
+    admin.audit_pages[None] = AuditPage(
+        entries=[entry(80, "signed_in"), entry(31, "role_changed")], more=True
+    )
+    admin.audit_pages[31] = AuditPage(entries=[entry(30, "app_created")], more=False)
+    first = client.get("/audit").content.decode()
+    assert '<a href="/audit?before=31">Older entries</a>' in first
+    second = client.get("/audit?before=31").content.decode()
+    assert "<td>App created</td>" in second
+    assert "Older entries" not in second
+    assert calls(admin, "audit_log") == [
+        {"by": OCTOCAT, "before": None},
+        {"by": OCTOCAT, "before": 31},
+    ]
+
+
+@pytest.mark.parametrize("before", ["0", "x", "-3", "", "1.5", "+4", "٣"])
+def test_a_bad_before_value_gets_400(client: Client, admin: FakeOrchestrator, before: str) -> None:
+    response = client.get("/audit", {"before": before})
+    assert response.status_code == 400
+    assert response["Cache-Control"] == "no-store"
+    assert "before" in response.content.decode()
+    assert not calls(admin, "audit_log")
+
+
+def test_the_audit_log_shows_the_time_in_utc(client: Client, admin: FakeOrchestrator) -> None:
+    admin.audit_pages[None] = AuditPage(
+        entries=[AuditEntry(5, "2026-12-08T15:03:00+01:00", "signed_in", "octocat", "")],
+        more=False,
+    )
+    body = client.get("/audit").content.decode()
+    assert "<td>2026-12-08 14:03</td>" in body
+    assert "15:03" not in body
+
+
+# A refusal from `settings` or `audit_log`: an admin who lost the role since signing in is turned
+# away as anyone else is, and any other refusal shows the page the other views show.
+
+READS = [
+    ("GET", "/settings", "settings"),
+    ("POST", "/settings", "settings"),
+    ("GET", "/audit", "audit_log"),
+]
+
+
+@pytest.mark.parametrize(("method", "address", "operation"), READS)
+def test_an_admin_who_is_no_longer_one_gets_the_admins_only_page(
+    client: Client, admin: FakeOrchestrator, method: str, address: str, operation: str
+) -> None:
+    admin.refusals[operation] = NOT_AN_ADMIN
+    response = client.generic(method, address)
+    assert response.status_code == 403
+    assert response["Cache-Control"] == "no-store"
+    assert "Only an admin can see this page." in response.content.decode()
+    assert not calls(admin, "change_settings")
+
+
+@pytest.mark.parametrize(("method", "address", "operation"), READS)
+def test_any_other_refusal_gets_the_unavailable_page(
+    client: Client, admin: FakeOrchestrator, method: str, address: str, operation: str
+) -> None:
+    admin.refusals[operation] = "this orchestrator has no database"
+    response = client.generic(method, address)
+    assert response.status_code == 503
+    assert response["Cache-Control"] == "no-store"
+    body = response.content.decode()
+    assert "Footfall is starting or stopping" in body
+    assert "no database" not in body
+    assert not calls(admin, "change_settings")
+
+
+@pytest.mark.parametrize("operation", ["set_key", "set_person_ceiling"])
+def test_a_page_that_cannot_be_read_after_a_refused_post_gets_the_refusal_page(
+    client: Client, admin: FakeOrchestrator, operation: str
+) -> None:
+    async def refused(*args: object, **kwargs: object) -> None:
+        admin.refusals["settings"] = NOT_AN_ADMIN
+        raise OrchestratorRefused("That did not work.")
+
+    setattr(admin, operation, refused)
+    address = "/settings/key" if operation == "set_key" else "/settings/people/42"
+    response = client.post(address, {"key": SECRET, "ceiling": "3"})
+    assert response.status_code == 403
+    assert "Only an admin can see this page." in response.content.decode()
+
+
+def test_the_page_takes_the_persons_default_ceiling_from_settings(
+    client: Client, admin: FakeOrchestrator, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("footfall.web.admin.PERSON_DAY_CEILING_USD", Decimal("31"))
+    assert "A blank ceiling means the default of $31." in client.get("/settings").content.decode()

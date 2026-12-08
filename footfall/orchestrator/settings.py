@@ -7,17 +7,34 @@ settings are. A limit set but empty is an error too: a limit is never the defaul
 import math
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from decimal import Decimal
 from typing import Final
 
 from footfall.runner.spec import MAX_PERSONAS
+from footfall.spend import is_cost_ceiling
 
+# A hundred years: far past any use, and well inside what a date can hold.
+MOST_RETENTION_DAYS: Final = 36500
 _WHOLE: Final = re.compile(r"[0-9]{1,9}")
 _DOLLARS: Final = re.compile(r"[0-9]+(\.[0-9]+)?")
 
 
 class LimitsError(ValueError):
     """A limit in the environment that Footfall cannot use."""
+
+
+def whole_number(text: str) -> int | None:
+    """The count in `text`, or None unless it is a whole number from 1 to 999999999."""
+    if not _WHOLE.fullmatch(text) or int(text) < 1:
+        return None
+    return int(text)
+
+
+def dollars(text: str) -> float | None:
+    """The amount in `text`, or None unless it is a finite number of dollars above 0."""
+    amount = float(text) if _DOLLARS.fullmatch(text) else math.nan
+    return amount if math.isfinite(amount) and amount > 0 else None
 
 
 @dataclass(frozen=True)
@@ -27,6 +44,9 @@ class Limits:
     queued_runs: int
     day_ceiling_usd: float
     retention_days: int
+    run_ceiling_usd: Decimal = Decimal("12")
+    # The names of the limits above that the environment set, as `Settings` names them.
+    from_environment: frozenset[str] = field(default_factory=frozenset)
 
 
 def load_limits(environ: Mapping[str, str]) -> Limits:
@@ -36,24 +56,44 @@ def load_limits(environ: Mapping[str, str]) -> Limits:
     limit above the number that may run at once, which would leave a full-size run waiting
     for ever."""
 
-    def whole(name: str, default: int) -> int:
+    given: set[str] = set()
+
+    def whole(attribute: str, name: str, default: int, most: int = 999999999) -> int:
         value = environ[name] if name in environ else str(default)
-        if not _WHOLE.fullmatch(value) or int(value) < 1:
-            raise LimitsError(f"{name} must be a whole number from 1 to 999999999, not {value!r}")
-        return int(value)
+        count = whole_number(value)
+        if count is None or count > most:
+            raise LimitsError(f"{name} must be a whole number from 1 to {most}, not {value!r}")
+        if name in environ:
+            given.add(attribute)
+        return count
 
     name = "FOOTFALL_DAILY_SPEND_USD"
     text = environ.get(name, "50")
-    ceiling = float(text) if _DOLLARS.fullmatch(text) else math.nan
-    if not math.isfinite(ceiling) or ceiling <= 0:
+    ceiling = dollars(text)
+    if ceiling is None:
         raise LimitsError(f"{name} must be a number of dollars above 0, such as 50, not {text!r}")
+    if name in environ:
+        given.add("day_ceiling_usd")
+
+    name = "FOOTFALL_RUN_COST_CEILING_USD"
+    text = environ.get(name, "12")
+    run_ceiling = dollars(text)
+    if run_ceiling is None or not is_cost_ceiling(run_ceiling):
+        raise LimitsError(
+            f"{name} must be dollars from 0.01 to 1000, with at most two decimal places, "
+            f"such as 12, not {text!r}"
+        )
+    if name in environ:
+        given.add("run_ceiling_usd")
 
     limits = Limits(
-        personas_per_run=whole("FOOTFALL_MAX_PERSONAS_PER_RUN", 12),
-        personas_at_once=whole("FOOTFALL_MAX_PERSONAS_AT_ONCE", 12),
-        queued_runs=whole("FOOTFALL_MAX_QUEUED_RUNS", 20),
+        personas_per_run=whole("personas_per_run", "FOOTFALL_MAX_PERSONAS_PER_RUN", 12),
+        personas_at_once=whole("personas_at_once", "FOOTFALL_MAX_PERSONAS_AT_ONCE", 12),
+        queued_runs=whole("queued_runs", "FOOTFALL_MAX_QUEUED_RUNS", 20),
         day_ceiling_usd=ceiling,
-        retention_days=whole("FOOTFALL_RETENTION_DAYS", 14),
+        retention_days=whole("retention_days", "FOOTFALL_RETENTION_DAYS", 14, MOST_RETENTION_DAYS),
+        run_ceiling_usd=Decimal(text).quantize(Decimal("0.01")),
+        from_environment=frozenset(given),
     )
     if limits.personas_per_run > MAX_PERSONAS:
         raise LimitsError(

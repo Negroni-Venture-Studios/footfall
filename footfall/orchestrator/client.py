@@ -24,7 +24,7 @@ import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Final, TextIO
+from typing import Any, Final, TextIO, cast
 
 from footfall.manifest import load_brief, load_manifest, require_listed
 from footfall.orchestrator.doctor import Check
@@ -34,6 +34,7 @@ from footfall.orchestrator.export import (
     prepare_results,
     reports_from,
 )
+from footfall.orchestrator.instance_settings import Source
 from footfall.orchestrator.run import APP_OUTPUT
 from footfall.personas import Persona, load_devices, load_personas, select
 from footfall.runs.models import Run, new_run_id
@@ -143,6 +144,69 @@ class PersonAccess:
 
 
 @dataclass(frozen=True)
+class SettingValue:
+    """A value in Settings as it stands: the effective `value` as text, `set` the text held in
+    Settings (empty when it is not set there), and where `value` comes from."""
+
+    value: str
+    set: str
+    source: Source
+
+
+@dataclass(frozen=True)
+class KeyView:
+    """The Anthropic key, as far as Settings may show it: its last four characters and where
+    it comes from."""
+
+    last4: str
+    source: Source
+
+
+@dataclass(frozen=True)
+class PersonSpend:
+    """An allowed person, their ceiling for a day, the part of it their own setting holds
+    (empty when there is none), and what their runs have cost today and this month, all in
+    dollars as text with two decimals."""
+
+    id: int
+    login: str
+    ceiling_usd: str
+    ceiling_set: str
+    today_usd: str
+    month_usd: str
+
+
+@dataclass(frozen=True)
+class SettingsView:
+    """What the Settings page shows."""
+
+    values: dict[str, SettingValue]
+    key: KeyView | None
+    people: list[PersonSpend]
+    personas: list[str]
+    organisation: bool
+
+
+@dataclass(frozen=True)
+class AuditEntry:
+    """One entry of the audit log: who did what, and when."""
+
+    id: int
+    at: str  # ISO 8601, in UTC
+    action: str
+    login: str
+    detail: str
+
+
+@dataclass(frozen=True)
+class AuditPage:
+    """Up to 50 entries, newest first, and whether older ones remain."""
+
+    entries: list[AuditEntry]
+    more: bool
+
+
+@dataclass(frozen=True)
 class PersonaStatus:
     persona: str
     status: str
@@ -216,6 +280,55 @@ def _number(data: Mapping[str, Any], name: str) -> float:
     return float(value)
 
 
+def _source(data: Mapping[str, Any]) -> Source:
+    value = data.get("source")
+    if value not in ("settings", "environment", "default"):
+        raise OrchestratorError(_GARBLED)
+    return cast("Source", value)
+
+
+def _setting(value: object) -> SettingValue:
+    data = _object(value)
+    return SettingValue(_text(data, "value"), _text(data, "set"), _source(data))
+
+
+def _key(value: object) -> KeyView | None:
+    if value is None:
+        return None
+    data = _object(value)
+    return KeyView(_text(data, "last4"), _source(data))
+
+
+def _person_spend(value: object) -> PersonSpend:
+    data = _object(value)
+    return PersonSpend(
+        id=_whole(data, "id"),
+        login=_text(data, "login"),
+        ceiling_usd=_text(data, "ceiling_usd"),
+        ceiling_set=_text(data, "ceiling_set"),
+        today_usd=_text(data, "today_usd"),
+        month_usd=_text(data, "month_usd"),
+    )
+
+
+def _audit_entry(value: object) -> AuditEntry:
+    data = _object(value)
+    return AuditEntry(
+        id=_whole(data, "id"),
+        at=_text(data, "at"),
+        action=_text(data, "action"),
+        login=_text(data, "login"),
+        detail=_text(data, "detail"),
+    )
+
+
+def _texts(value: object) -> list[str]:
+    items = _list(value)
+    if not all(isinstance(item, str) for item in items):
+        raise OrchestratorError(_GARBLED)
+    return items
+
+
 def _app(value: object) -> App:
     data = _object(value)
     return App(
@@ -284,10 +397,11 @@ class OrchestratorClient:
         personas: Sequence[str],
         brief: str,
         focus: str | None,
-        model: str,
-        cost_ceiling_usd: float,
+        model: str | None,
+        cost_ceiling_usd: float | None,
     ) -> Started:
-        """Ask for the run whose folder is already in its workspace, and return its place."""
+        """Ask for the run whose folder is already in its workspace, and return its place. A
+        model and a cost ceiling of None, and no personas, are left to the instance."""
         result = _object(
             await self._call(
                 "start",
@@ -401,6 +515,39 @@ class OrchestratorClient:
         )
         return _bool(data, "taken")
 
+    async def settings(self, by: int) -> SettingsView:
+        """What Settings shows an admin, `by` their id: each value and where it comes from, the
+        key's last four characters, each person's spend, and the personas there are."""
+        data = _object(await self._call("settings", by=by))
+        return SettingsView(
+            values={name: _setting(one) for name, one in _object(data.get("values")).items()},
+            key=_key(data.get("key")),
+            people=[_person_spend(one) for one in _list(data.get("people"))],
+            personas=_texts(data.get("personas")),
+            organisation=_bool(data, "organisation"),
+        )
+
+    async def change_settings(self, by: int, values: Mapping[str, str]) -> list[str]:
+        """Set each named value from its text, blank to clear it. Returns the names changed."""
+        data = _object(await self._call("change_settings", by=by, values=dict(values)))
+        return _texts(data.get("changed"))
+
+    async def set_key(self, by: int, key: str) -> str:
+        """Keep the Anthropic key. Returns its last four characters."""
+        return _text(_object(await self._call("set_key", by=by, key=key)), "last4")
+
+    async def set_person_ceiling(self, by: int, person: int, usd: str) -> None:
+        """Set a person's ceiling for a day in dollars, or clear it with blank text."""
+        await self._call("set_person_ceiling", by=by, person=person, usd=usd)
+
+    async def audit_log(self, by: int, before: int | None = None) -> AuditPage:
+        """A page of the audit log: the 50 newest entries, or the 50 before the entry `before`."""
+        data = _object(await self._call("audit_log", by=by, before=before))
+        return AuditPage(
+            entries=[_audit_entry(one) for one in _list(data.get("entries"))],
+            more=_bool(data, "more"),
+        )
+
     async def doctor(self) -> list[Check]:
         """Run the sandbox's checks, which take up to a minute or two, and return them."""
         return [
@@ -420,7 +567,7 @@ class _Prepared:
     folder: Path
     personas: list[Persona]
     brief: str
-    model: str
+    model: str | None
     listing: Listing | None
 
 
@@ -429,7 +576,7 @@ async def _prepare(
     *,
     persona_ids: Sequence[str],
     brief_name: str,
-    model_spec: str,
+    model_spec: str | None,
     all_files: bool,
     untracked: bool,
 ) -> _Prepared:
@@ -439,14 +586,16 @@ async def _prepare(
     refuse_a_link_into(folder)
     manifest = load_manifest(folder)
     brief = load_brief(folder, manifest, brief_name)
-    personas = select(
-        load_personas(load_devices()), list(persona_ids) or list(manifest.test.personas)
-    )
+    # Personas named by the command or the manifest are checked here; none named is left to
+    # the instance's default personas, which the orchestrator chooses.
+    named = list(persona_ids) or list(manifest.test.personas)
+    personas = select(load_personas(load_devices()), named) if named else []
     # A fake script's path is made absolute here, once, so that the orchestrator, which runs
-    # in another folder, opens the file this command checked.
-    if model_spec.startswith("fake:") and model_spec != "fake:":
-        model_spec = "fake:" + str(Path(model_spec.removeprefix("fake:")).absolute())
-    model_from_spec(model_spec)  # a spec that names nothing runnable stops the run here
+    # in another folder, opens the file this command checked. No model is the instance's.
+    if model_spec is not None:
+        if model_spec.startswith("fake:") and model_spec != "fake:":
+            model_spec = "fake:" + str(Path(model_spec.removeprefix("fake:")).absolute())
+        model_from_spec(model_spec)  # a spec that names nothing runnable stops the run here
     listing = None
     if not all_files:
         listing = await asyncio.to_thread(
@@ -518,7 +667,7 @@ async def _start(
     *,
     mode: str,
     focus: str | None,
-    cost_ceiling_usd: float,
+    cost_ceiling_usd: float | None,
     workspaces: Path,
     out: Path | None,
 ) -> Started:
@@ -667,8 +816,8 @@ async def submit_folder(
     persona_ids: Sequence[str],
     brief_name: str,
     focus: str | None,
-    model_spec: str,
-    cost_ceiling_usd: float,
+    model_spec: str | None,
+    cost_ceiling_usd: float | None,
     workspaces: Path,
     results: Path,
     quick: bool = False,
@@ -699,7 +848,7 @@ async def submit_folder(
     """
     if all_files and untracked:
         raise ValueError("untracked and all_files cannot both be asked for")
-    if not is_amount(cost_ceiling_usd):
+    if cost_ceiling_usd is not None and not is_amount(cost_ceiling_usd):
         raise ValueError("a run's cost ceiling must be a finite, positive number of dollars")
     if out is not None and not wait:
         raise ValueError("results can be written to a folder only once the run is waited for")
@@ -737,6 +886,12 @@ async def submit_folder(
         await wait_for(client, started.run_id, said=said)
         found = await client.results(started.run_id)
         if exported is not None:
+            if not prepared.personas:
+                # The instance chose the personas, so their folders are made only now, once the
+                # run says which ran. The results folder itself, and the summary and checks
+                # names in it, were checked before the run.
+                names = [_text(p, "persona") for p in map(_object, _list(found.get("personas")))]
+                exported.add_personas(names)
             export_run(results / started.run_id, exported)
         run = _run_of(found)
         if run.get("state") != "finished":

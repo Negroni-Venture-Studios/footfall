@@ -24,6 +24,11 @@ and lets each ask only for its own ops.
     {"op": "person", "id": 583231}
     {"op": "audit", "action": "setup_code_used"}
     {"op": "deliver", "event": "...", "delivery": "...", "signature": "sha256=...", "body": "..."}
+    {"op": "settings", "by": 583231}
+    {"op": "change_settings", "by": 583231, "values": {"queued_runs": "20"}}
+    {"op": "set_key", "by": 583231, "key": "..."}
+    {"op": "set_person_ceiling", "by": 583231, "person": 12, "usd": "10"}
+    {"op": "audit_log", "by": 583231, "before": null}
 
     {"ok": true, "result": ...}
     {"ok": false, "error": "..."}
@@ -32,6 +37,9 @@ and lets each ask only for its own ops.
 `workspaces / run_id`. The personas are checked against the shipped ones and the limit, the
 model and the cost ceiling as the command line checks them, and the manifest and the brief
 read from the workspace, all before the run's row exists. Then the run waits in the queue.
+
+The last five serve Settings and the audit log. Each names the person `by` who asks, and is
+refused unless they are an allowed admin, which is checked in the transaction of the work.
 """
 
 import asyncio
@@ -60,14 +68,32 @@ from django.db import transaction
 from django.utils import timezone
 
 # Importing footfall.db configures Django, which the models need before they are imported.
-from footfall import db
+from footfall import anthropic_key, audit, db
 from footfall.accounts import Accounts, AccountsError
 from footfall.audit import prune
 from footfall.github import GitHub
+from footfall.keyfiles import KeyFileError
 from footfall.manifest import ManifestError, load_brief, load_manifest
 from footfall.orchestrator.checks import CheckLoop, Deliveries
 from footfall.orchestrator.doctor import Check, sandbox_checks
-from footfall.orchestrator.queue import Queue, QueueFull, recover, remove_workspace, sweep
+from footfall.orchestrator.instance_settings import (
+    NAMES,
+    NOT_AN_ADMIN,
+    PERSON_DAY_CEILING_USD,
+    Effective,
+    SettingsRefused,
+    change,
+    load,
+    person_ceiling,
+)
+from footfall.orchestrator.queue import (
+    Queue,
+    QueueFull,
+    fail_queued,
+    recover,
+    remove_workspace,
+    sweep,
+)
 from footfall.orchestrator.records import end_persona_rows, results_of, when
 from footfall.orchestrator.run import (
     CANCELLED,
@@ -80,7 +106,15 @@ from footfall.orchestrator.run import (
 from footfall.orchestrator.settings import Limits, load_limits
 from footfall.peers import WEB_UID, peer_uid
 from footfall.personas import PersonaError, load_devices, load_personas, select
-from footfall.runs.models import RUN_ID_PATTERN, Charge, Run, RunPersona
+from footfall.runs.models import (
+    RUN_ID_PATTERN,
+    AuditEvent,
+    Charge,
+    Instance,
+    Person,
+    Run,
+    RunPersona,
+)
 from footfall.spend import MOST_DOLLARS, DaySpend, is_cost_ceiling
 from footfall.tester.loop import Budget
 from footfall.tester.model import ModelSpecError, model_from_spec
@@ -91,12 +125,14 @@ __all__ = [
     "OPERATIONS",
     "WEB_OPERATIONS",
     "Orchestrator",
+    "PersonSpends",
     "Refused",
     "day_spend",
     "default_callers",
     "listening",
     "run_service",
     "serve",
+    "spent_by",
 ]
 
 LOG = logging.getLogger(__name__)
@@ -106,7 +142,7 @@ MAX_CONNECTIONS: Final = 64
 RUNS_LISTED: Final = 50
 SWEEP_EVERY = 3600.0  # seconds between sweeps; read when used, so that a test can shorten it
 NO_KEY: Final = (
-    "the orchestrator has no Anthropic API key; set ANTHROPIC_API_KEY for it, "
+    "the orchestrator has no Anthropic API key; an admin can add one in Settings, "
     "or start a quick run or one with a fake: model"
 )
 
@@ -118,6 +154,9 @@ _VERIFIER_PATTERN: Final = re.compile(r"[A-Za-z0-9._~-]{43,128}")  # RFC 7636
 _CALLBACK_MOST: Final = 2000
 # The events the web process may add to the audit log: the two the first-run page records.
 WEB_ACTIONS: Final = frozenset({"setup_code_used", "setup_code_wrong"})
+_VALUE_MOST: Final = 2000
+_KEY_MOST: Final = 300
+_AUDIT_PAGE: Final = 50
 _SOCKET_MODE: Final = 0o600
 _FOLDER_MODE: Final = 0o700
 _SHARED_SOCKET_MODE: Final = 0o660
@@ -145,7 +184,12 @@ def _is_mode(value: object) -> bool:
 
 
 def _is_persona_ids(value: object) -> bool:
-    return isinstance(value, list) and bool(value) and all(isinstance(i, str) for i in value)
+    """A list of persona ids; an empty one means the instance's default personas."""
+    return isinstance(value, list) and all(isinstance(i, str) for i in value)
+
+
+def _is_optional_cost_ceiling(value: object) -> bool:
+    return value is None or is_cost_ceiling(value)
 
 
 def _is_code(value: object) -> bool:
@@ -190,6 +234,22 @@ def _is_body(value: object) -> bool:
         return False
 
 
+def _is_optional_id(value: object) -> bool:
+    return value is None or _is_installation_id(value)
+
+
+def _is_settings_values(value: object) -> bool:
+    return (
+        isinstance(value, dict)
+        and all(name in NAMES for name in value)
+        and all(isinstance(text, str) and len(text) <= _VALUE_MOST for text in value.values())
+    )
+
+
+def _is_key(value: object) -> bool:
+    return isinstance(value, str) and len(value) <= _KEY_MOST
+
+
 def _is_web_action(value: object) -> bool:
     return isinstance(value, str) and value in WEB_ACTIONS
 
@@ -199,7 +259,7 @@ _TEXT = (_is_text, "must be a string")
 _ABSOLUTE = (_is_absolute_path, "must be the tested folder's absolute path")
 _OPTIONAL_TEXT = (_is_optional_text, "must be a string or null")
 _MODE = (_is_mode, "must be full or quick")
-_PERSONA_IDS = (_is_persona_ids, "must be a list of persona ids, at least one")
+_PERSONA_IDS = (_is_persona_ids, "must be a list of persona ids")
 _CODE = (_is_code, "must be letters, digits, - and _, up to 100 of them")
 _ID = (_is_installation_id, "must be a whole number from 1 to 9223372036854775807")
 _VERIFIER = (_is_verifier, "must be 43 to 128 letters, digits, - . _ and ~")
@@ -211,10 +271,22 @@ _EVENT = (_is_event, "must be a GitHub event's name, up to 64 lower-case letters
 _DELIVERY = (_is_delivery, "must be a delivery's id, up to 64 letters, digits and -")
 _SIGNATURE = (_is_signature, "must be sha256= and 64 lower-case hexadecimal digits")
 _BODY = (_is_body, "must be a delivery's body in base64, of at most 40 KiB")
+_BEFORE = (
+    _is_optional_id,
+    "must be a whole number from 1 to 9223372036854775807, or null",
+)
+_VALUES = (
+    _is_settings_values,
+    f"must be an object of Settings' names, each with a string of at most {_VALUE_MOST:,} "
+    "characters",
+)
+_KEY = (_is_key, f"must be a string of at most {_KEY_MOST} characters")
 _WEB_ACTION = (_is_web_action, f"must be one of {', '.join(sorted(WEB_ACTIONS))}")
-_CEILING = (
-    is_cost_ceiling,
-    f"must be a number of dollars from 0.01 to {MOST_DOLLARS}, with at most two decimal places",
+
+_OPTIONAL_CEILING = (
+    _is_optional_cost_ceiling,
+    f"must be a number of dollars from 0.01 to {MOST_DOLLARS}, with at most two decimal "
+    "places, or null",
 )
 
 _OPS: Final[Mapping[str, Mapping[str, tuple[Callable[[object], bool], str]]]] = {
@@ -225,8 +297,8 @@ _OPS: Final[Mapping[str, Mapping[str, tuple[Callable[[object], bool], str]]]] = 
         "personas": _PERSONA_IDS,
         "brief": _TEXT,
         "focus": _OPTIONAL_TEXT,
-        "model": _TEXT,
-        "cost_ceiling_usd": _CEILING,
+        "model": _OPTIONAL_TEXT,
+        "cost_ceiling_usd": _OPTIONAL_CEILING,
     },
     "status": {"run_id": _RUN},
     "results": {"run_id": _RUN},
@@ -240,6 +312,11 @@ _OPS: Final[Mapping[str, Mapping[str, tuple[Callable[[object], bool], str]]]] = 
     "person": {"id": _ID},
     "audit": {"action": _WEB_ACTION},
     "deliver": {"event": _EVENT, "delivery": _DELIVERY, "signature": _SIGNATURE, "body": _BODY},
+    "settings": {"by": _ID},
+    "change_settings": {"by": _ID, "values": _VALUES},
+    "set_key": {"by": _ID, "key": _KEY},
+    "set_person_ceiling": {"by": _ID, "person": _ID, "usd": _TEXT},
+    "audit_log": {"by": _ID, "before": _BEFORE},
 }
 
 OPERATIONS: Final = frozenset(_OPS)
@@ -256,14 +333,20 @@ WEB_OPERATIONS: Final = frozenset(
         "person",
         "audit",
         "deliver",
+        "settings",
+        "change_settings",
+        "set_key",
+        "set_person_ceiling",
+        "audit_log",
     }
 )
 
 
 def default_callers() -> dict[int, frozenset[str]]:
     """Who may ask for what: the orchestrator's own user for every operation, and the web
-    process's user for the eleven that read and cancel runs, set up the GitHub App, sign
-    people in, add the web process's own audit events, and pass on GitHub's deliveries."""
+    process's user for the sixteen that read and cancel runs, set up the GitHub App, sign
+    people in, add the web process's own audit events, pass on GitHub's deliveries, and serve
+    Settings and the audit log to admins."""
     # The orchestrator's own user comes last, so that it keeps every operation even if it
     # shares the web user's id.
     return {WEB_UID: WEB_OPERATIONS, os.geteuid(): OPERATIONS}
@@ -329,7 +412,9 @@ async def _no_doctor() -> list[Check]:
 
 
 def _key_in_environment() -> bool:
-    """Whether this process's environment holds an Anthropic API key."""
+    """Whether this process's environment holds an Anthropic API key. The default of an
+    Orchestrator made without the service, which knows no key folder; the service gives its
+    own, which reads the key file first."""
     return bool(os.environ.get("ANTHROPIC_API_KEY"))
 
 
@@ -338,7 +423,10 @@ class Orchestrator:
 
     `execute` runs one run, given its id and the event that cancels it; the service gives it
     `footfall.orchestrator.run.execute` with the runner and the day's spend. Each run it has
-    started has its event until the run ends.
+    started has its event until the run ends. `limits` are the environment's and the defaults;
+    each `start` reads Settings over them, and gives the queue and `day`, the day's spend, the
+    values it finds. `keys` is the folder of the Anthropic key, which Settings may replace, and
+    `environ` is where its key is when the folder has none.
     """
 
     def __init__(
@@ -347,12 +435,20 @@ class Orchestrator:
         *,
         workspaces: Path,
         execute: Execute,
+        day: DaySpend | None = None,
         has_key: Callable[[], bool] = _key_in_environment,
         doctor: Callable[[], Awaitable[list[Check]]] = _no_doctor,
         accounts: Accounts | None = None,
         deliveries: Deliveries | None = None,
+        keys: Path | None = None,
+        environ: Mapping[str, str] | None = None,
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
-        self._limits = limits
+        self._base = limits
+        self._keys = keys
+        self._environ = os.environ if environ is None else environ
+        self._clock = clock or _now
+        self._day = day
         self._deliveries = deliveries
         self._doctor = doctor
         self._accounts = accounts
@@ -361,7 +457,7 @@ class Orchestrator:
         self._workspaces = workspaces
         self._execute = execute
         self._cancels: dict[str, asyncio.Event] = {}
-        self.queue = Queue(limits, self._start)
+        self.queue = Queue(limits, self._start, self._refuse_queued)
 
     def running(self) -> list[str]:
         """The runs that have an event to stop them, in the order it was made: those started
@@ -401,6 +497,20 @@ class Orchestrator:
                 return None
             case "deliver":
                 return await self._deliver(fields)
+            case "settings":
+                return await sync_to_async(self._settings)(fields["by"])
+            case "change_settings":
+                changed = await sync_to_async(self._change_settings)(fields["by"], fields["values"])
+                await self._apply_settings()
+                return changed
+            case "set_key":
+                return await sync_to_async(self._set_key)(fields["by"], fields["key"])
+            case "set_person_ceiling":
+                return await sync_to_async(self._set_person_ceiling)(
+                    fields["by"], fields["person"], fields["usd"]
+                )
+            case "audit_log":
+                return await sync_to_async(_audit_page)(fields["by"], fields["before"])
             case _:
                 raise AssertionError(op)
 
@@ -414,6 +524,126 @@ class Orchestrator:
             base64.b64decode(fields["body"], validate=True),
         )
         return {"taken": taken}
+
+    def _settings(self, by: int) -> dict[str, Any]:
+        with transaction.atomic():
+            _admin(by)
+            found = load(self._base)
+            now = self._clock().astimezone(UTC)
+            today = _start_of_day(now)
+            month = datetime(now.year, now.month, 1, tzinfo=UTC)
+            values = {
+                name: {
+                    "value": _text_of(getattr(found, name)),
+                    "set": _text_of(getattr(found, name))
+                    if found.sources[name] == "settings"
+                    else "",
+                    "source": found.sources[name],
+                }
+                for name in NAMES
+            }
+            people = [
+                {
+                    "id": one.github_id,
+                    "login": one.login,
+                    "ceiling_usd": _text_of(
+                        PERSON_DAY_CEILING_USD
+                        if one.day_ceiling_usd is None
+                        else one.day_ceiling_usd
+                    ),
+                    "ceiling_set": ""
+                    if one.day_ceiling_usd is None
+                    else _text_of(one.day_ceiling_usd),
+                    "today_usd": _text_of(spent_by(one.github_id, today)),
+                    "month_usd": _text_of(spent_by(one.github_id, month)),
+                }
+                for one in Person.objects.filter(allowed=True).order_by("login")
+            ]
+            organisation = Instance.objects.filter(pk=1).values_list("organisation", flat=True)
+            return {
+                "values": values,
+                "key": self._key(),
+                "people": people,
+                "personas": list(load_personas(load_devices())),
+                "organisation": bool(organisation.first()),
+            }
+
+    def _key(self) -> dict[str, str] | None:
+        """The key's last four characters and where it comes from, never the key."""
+        if self._keys is None:
+            text = self._environ.get("ANTHROPIC_API_KEY", "")
+            found: tuple[str, str] | None = (text, "environment") if text else None
+        else:
+            found = anthropic_key.read(self._keys, self._environ)
+        return None if found is None else {"last4": found[0][-4:], "source": found[1]}
+
+    def _change_settings(self, by: int, texts: Mapping[str, str]) -> dict[str, list[str]]:
+        with transaction.atomic():
+            admin = _admin(by)
+            try:
+                changed = change(by, admin.login, texts, self._base, now=self._clock())
+            except SettingsRefused as refused:
+                raise Refused(str(refused)) from None
+        return {"changed": changed}
+
+    def _set_key(self, by: int, text: str) -> dict[str, str]:
+        with transaction.atomic():
+            admin = _admin(by)
+            if self._keys is None:
+                raise Refused("this orchestrator has no folder for a key")
+            try:
+                last4 = anthropic_key.save(self._keys, text)
+            except anthropic_key.KeyRefused as refused:
+                raise Refused(str(refused)) from None
+            except KeyFileError as error:
+                # Its message names a folder or file, never the key.
+                LOG.error("the Anthropic key could not be saved: %s", error)
+                raise Refused(f"The key could not be saved: {error}.") from None
+            try:
+                audit.record(
+                    AuditEvent.Action.KEY_CHANGED,
+                    at=self._clock(),
+                    person_id=by,
+                    login=admin.login,
+                    detail=f"ends in {last4}",
+                )
+            except DatabaseError as error:
+                # The file is written and the entry rolls back, so say so where an operator
+                # looks. The class alone: a database's message can quote the row.
+                LOG.error(
+                    "the Anthropic key ending in %s was saved but its audit entry could not "
+                    "be written (%s)",
+                    last4,
+                    type(error).__name__,
+                )
+                raise
+        return {"last4": last4}
+
+    def _set_person_ceiling(self, by: int, person_id: int, usd: str) -> dict[str, Any]:
+        with transaction.atomic():
+            admin = _admin(by)
+            person = Person.objects.filter(github_id=person_id, allowed=True).first()
+            if person is None:
+                raise Refused("That person is not allowed on this instance.")
+            try:
+                after = person_ceiling(usd)
+            except SettingsRefused as refused:
+                raise Refused(str(refused)) from None
+            if after == person.day_ceiling_usd:
+                return {}
+            Person.objects.filter(pk=person_id).update(day_ceiling_usd=after)
+            audit.record(
+                AuditEvent.Action.SETTING_CHANGED,
+                at=self._clock(),
+                person_id=by,
+                login=admin.login,
+                detail=(
+                    f"ceiling for {person.login}: "
+                    f"${_text_of(_effective_ceiling(person.day_ceiling_usd))} to "
+                    f"${_text_of(_effective_ceiling(after))}"
+                ),
+            )
+        return {}
 
     def _github(self) -> Accounts:
         if self._accounts is None:
@@ -455,8 +685,10 @@ class Orchestrator:
         """Make the run's row, and a row for each persona of a full run, and queue it. Every
         check comes first; a queue that refuses the run leaves no row."""
         run_id = fields["run_id"]
+        found = await self._apply_settings()
+        fields = _filled(fields, found)
         checked = await asyncio.to_thread(self._check, fields)
-        await sync_to_async(_make)(fields, checked)
+        await sync_to_async(_make)(fields, checked, found.max_actions)
         quick = fields["mode"] == Run.Mode.QUICK
         try:
             place = self.queue.submit(run_id, 1 if quick else len(fields["personas"]))
@@ -468,11 +700,21 @@ class Orchestrator:
         LOG.info("run %s is queued at place %d", run_id, place)
         return {"run_id": run_id, "place": place}
 
+    async def _apply_settings(self) -> Effective:
+        """Give the queue and the day the limits Settings holds now, and return all of them.
+        The queue reconsiders the runs waiting at once; the day's ceiling covers runs under
+        way."""
+        found = await sync_to_async(load)(self._base)
+        self.queue.limits = found.limits()
+        if self._day is not None:
+            self._day.ceiling_usd = float(found.day_ceiling_usd)
+        return found
+
     def _check(self, fields: Mapping[str, Any]) -> _Checked:
         """Check what a request names, reading the shipped personas, the model's script when
         it is fake, and the manifest and the brief in the run's workspace."""
         ids: list[str] = fields["personas"]
-        most = self._limits.personas_per_run
+        most = self.queue.limits.personas_per_run
         if len(ids) > most:
             raise Refused(f"a run may have at most {most} personas, not {len(ids)}")
         twice = sorted(persona for persona, count in Counter(ids).items() if count > 1)
@@ -568,6 +810,11 @@ class Orchestrator:
         finally:
             self._cancels.pop(run_id, None)
 
+    async def _refuse_queued(self, run_id: str, why: str) -> None:
+        """Fail a queued run the queue can never start, and delete its workspace."""
+        await sync_to_async(fail_queued)(run_id, why)
+        await asyncio.to_thread(remove_workspace, self._workspaces, run_id)
+
     async def _fail(self, run_id: str, why: str) -> None:
         try:
             await sync_to_async(_fail_row)(run_id, why)
@@ -576,7 +823,69 @@ class Orchestrator:
         await asyncio.to_thread(remove_workspace, self._workspaces, run_id)
 
 
-def _make(fields: Mapping[str, Any], checked: _Checked) -> None:
+def _admin(by: int) -> Person:
+    """The allowed admin `by`, or Refused. Called inside the transaction of the work, so that
+    an admin who loses their access meanwhile cannot finish it."""
+    admin = Person.objects.filter(github_id=by, allowed=True, admin=True).first()
+    if admin is None:
+        raise Refused(NOT_AN_ADMIN)
+    return admin
+
+
+def _text_of(value: object) -> str:
+    """A value as Settings shows it: an amount with two decimals, a list with commas."""
+    match value:
+        case Decimal():
+            return f"{value:.2f}"
+        case tuple() | list():
+            return ", ".join(value)
+    return str(value)
+
+
+def _effective_ceiling(own: Decimal | None) -> Decimal:
+    return PERSON_DAY_CEILING_USD if own is None else own
+
+
+def _audit_page(by: int, before: int | None) -> dict[str, Any]:
+    """The 50 newest entries of the audit log, or the 50 before the entry `before`."""
+    with transaction.atomic():
+        _admin(by)
+        entries = AuditEvent.objects.order_by("-id")
+        if before is not None:
+            entries = entries.filter(id__lt=before)
+        found = list(entries[: _AUDIT_PAGE + 1])
+    return {
+        "entries": [
+            {
+                "id": entry.id,
+                "at": entry.at.astimezone(UTC).isoformat(),
+                "action": entry.action,
+                "login": entry.login,
+                "detail": entry.detail,
+            }
+            for entry in found[:_AUDIT_PAGE]
+        ],
+        "more": len(found) > _AUDIT_PAGE,
+    }
+
+
+def _filled(fields: Mapping[str, Any], found: Effective) -> dict[str, Any]:
+    """The request with what it left to the instance filled in: a null model, a null cost
+    ceiling, and no personas, which take the default personas, cut to the most a run may
+    have."""
+    filled = dict(fields)
+    if filled["model"] is None:
+        filled["model"] = found.model
+    if filled["cost_ceiling_usd"] is None:
+        filled["cost_ceiling_usd"] = float(found.run_ceiling_usd)
+    if not filled["personas"]:
+        filled["personas"] = list(found.default_personas[: found.personas_per_run])
+        if not filled["personas"]:
+            raise Refused("This instance has no default personas, and the run names none.")
+    return filled
+
+
+def _make(fields: Mapping[str, Any], checked: _Checked, max_actions: int) -> None:
     run_id = fields["run_id"]
     with transaction.atomic():
         if Run.objects.filter(id=run_id).exists():
@@ -591,6 +900,7 @@ def _make(fields: Mapping[str, Any], checked: _Checked) -> None:
             model=fields["model"],
             persona_ids=list(fields["personas"]),
             cost_ceiling_usd=Decimal(str(fields["cost_ceiling_usd"])),
+            max_actions=max_actions,
         )
         if row.mode == Run.Mode.FULL:
             for persona, device in checked.devices.items():
@@ -850,8 +1160,12 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
+def _start_of_day(now: datetime) -> datetime:
+    return datetime.combine(now.astimezone(UTC).date(), time.min, tzinfo=UTC)
+
+
 def _spent_on(now: datetime) -> float:
-    start = datetime.combine(now.astimezone(UTC).date(), time.min, tzinfo=UTC)
+    start = _start_of_day(now)
     charges = Charge.objects.filter(at__gte=start, at__lt=start + timedelta(days=1))
     return float(sum(charges.values_list("usd", flat=True), Decimal(0)))
 
@@ -864,11 +1178,62 @@ async def day_spend(ceiling_usd: float, *, clock: Callable[[], datetime] = _now)
     return DaySpend(ceiling_usd, spent, clock=clock)
 
 
+def spent_by(person_id: int, since: datetime) -> Decimal:
+    """What the runs the person started have been charged at or after `since`."""
+    charges = Charge.objects.filter(run__started_by=person_id, at__gte=since)
+    return sum(charges.values_list("usd", flat=True), Decimal(0))
+
+
+def _ceiling_of(run_id: str) -> tuple[int | None, Decimal]:
+    """Who started the run, and their ceiling for a day: their own, else the instance's."""
+    person = Run.objects.values_list("started_by", flat=True).get(id=run_id)
+    if person is None:
+        return None, PERSON_DAY_CEILING_USD
+    own = Person.objects.filter(github_id=person).values_list("day_ceiling_usd", flat=True).first()
+    return person, PERSON_DAY_CEILING_USD if own is None else own
+
+
+class PersonSpends:
+    """Each person's spend for the day, one `DaySpend` for all the runs they start.
+
+    A person's is made when their first run starts after the orchestrator does, from what
+    their runs have been charged today, and it takes their ceiling again as each run starts.
+    """
+
+    def __init__(self, *, clock: Callable[[], datetime] = _now) -> None:
+        self._clock = clock
+        self._spends: dict[int, DaySpend] = {}
+
+    async def of(self, run_id: str) -> DaySpend | None:
+        """The spend of whoever started the run, or None for a run nobody started: a run
+        from the command line has no person's ceiling."""
+        person, ceiling = await sync_to_async(_ceiling_of)(run_id)
+        if person is None:
+            return None
+        if person not in self._spends:
+            spent = await sync_to_async(spent_by)(person, _start_of_day(self._clock()))
+            # Another of their runs may have made it while this one read; keep that one.
+            self._spends.setdefault(
+                person,
+                DaySpend(
+                    float(ceiling),
+                    float(spent),
+                    name="this person's daily ceiling",
+                    clock=self._clock,
+                ),
+            )
+        spend = self._spends[person]
+        spend.ceiling_usd = float(ceiling)
+        return spend
+
+
 async def _sweep_once(limits: Limits, results: Path) -> None:
-    """Sweep the old runs, then prune the audit entries past their year. Each step that fails
-    is logged by its error's class and never stops the other; the next sweep tries again."""
+    """Sweep the old runs, keeping them for the days Settings says, else `limits` says, then
+    prune the audit entries past their year. Each step that fails is logged by its error's
+    class and never stops the other; the next sweep tries again."""
     try:
-        deleted = await sweep(limits.retention_days, results, timezone.now())
+        found = await sync_to_async(load)(limits)
+        deleted = await sweep(found.retention_days, results, timezone.now())
     except DatabaseError as error:
         LOG.warning("the sweep failed (%s); the next one tries again", type(error).__name__)
     else:
@@ -889,14 +1254,20 @@ async def _sweep_hourly(limits: Limits, results: Path) -> None:
     not stop the service and the runs under way."""
     while True:
         await asyncio.sleep(SWEEP_EVERY)
-        try:
-            await _sweep_once(limits, results)
-        except Exception as error:  # noqa: BLE001  # any kind, logged by class and frames
-            LOG.warning(
-                "the sweep failed (%s); the next one tries again\n%s",
-                type(error).__name__,
-                "".join(traceback.format_tb(error.__traceback__)),
-            )
+        await _sweep_guarded(limits, results)
+
+
+async def _sweep_guarded(limits: Limits, results: Path) -> None:
+    """One sweep that never raises: a failure for any reason is logged by its class and
+    frames, never its message."""
+    try:
+        await _sweep_once(limits, results)
+    except Exception as error:  # noqa: BLE001  # any kind, logged by class and frames
+        LOG.warning(
+            "the sweep failed (%s); the next one tries again\n%s",
+            type(error).__name__,
+            "".join(traceback.format_tb(error.__traceback__)),
+        )
 
 
 async def run_service(
@@ -932,18 +1303,30 @@ async def run_service(
         await sync_to_async(db.setup)(database, "runs")
     except DatabaseError as error:
         raise DatabaseOpenError("the run database could not be opened") from error
-    limits = load_limits(environ)
-    day = await day_spend(limits.day_ceiling_usd, clock=clock)
+    base = load_limits(environ)
+    # Settings may change any of these; each start reads them again, and so does `change_settings`.
+    effective_limits = (await sync_to_async(load)(base)).limits()
+    day = await day_spend(effective_limits.day_ceiling_usd, clock=clock)
+
+    # Here because `go` calls `execute`. A person's ceiling lowered in Settings applies from
+    # their next run's start.
+    people = PersonSpends(clock=clock)
+
+    def api_key() -> str | None:
+        found = anthropic_key.read(keys, environ)
+        return found[0] if found else None
 
     async def go(run_id: str, cancelled: asyncio.Event) -> None:
         await execute(
             run_id,
             runner=runner,
             day=day,
+            people=people.of,
+            anthropic_key=api_key,
             cancelled=cancelled,
             results=results,
             workspaces=workspaces,
-            budget=budget or Budget(),
+            budget=budget,
             proxy_container=proxy_container,
         )
 
@@ -951,23 +1334,29 @@ async def run_service(
     checks = CheckLoop(lambda fresh: accounts.check_open_sessions(fresh=fresh))
     deliveries = Deliveries(secret=accounts.webhook_secret, revoke=accounts.revoke, ask=checks.ask)
     orchestrator = Orchestrator(
-        limits,
+        base,
         workspaces=workspaces,
         execute=go,
-        has_key=lambda: bool(environ.get("ANTHROPIC_API_KEY")),
+        day=day,
+        has_key=lambda: anthropic_key.read(keys, environ) is not None,
         doctor=functools.partial(
             sandbox_checks, runner, workspaces, proxy_container=proxy_container
         ),
         accounts=accounts,
         deliveries=deliveries,
+        keys=keys,
+        environ=environ,
+        clock=clock,
     )
+    # As Settings has them now, not only the environment's.
+    orchestrator.queue.limits = effective_limits
     await recover(orchestrator.queue, runner, workspaces)
-    await _sweep_once(limits, results)
+    await _sweep_guarded(base, results)
     async with listening(orchestrator, socket_path, callers=callers, group=socket_group) as server:
         LOG.info("the orchestrator is serving %s", socket_path)
         background = [
             asyncio.create_task(orchestrator.queue.serve()),
-            asyncio.create_task(_sweep_hourly(limits, results)),
+            asyncio.create_task(_sweep_hourly(base, results)),
             asyncio.create_task(checks.run()),
         ]
         try:

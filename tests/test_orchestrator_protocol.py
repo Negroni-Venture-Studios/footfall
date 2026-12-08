@@ -13,6 +13,7 @@ import stat
 import tempfile
 import threading
 from collections.abc import AsyncIterator, Iterator
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -23,6 +24,8 @@ from asgiref.sync import sync_to_async
 from django.db import OperationalError
 from django.utils import timezone
 
+from footfall import anthropic_key
+from footfall import audit as audit_module
 from footfall import workspace as workspace_module
 from footfall.accounts import WEBHOOK_SECRET, Accounts
 from footfall.audit import record
@@ -31,15 +34,21 @@ from footfall.orchestrator import client as orchestrator_client
 from footfall.orchestrator import server
 from footfall.orchestrator.checks import Deliveries
 from footfall.orchestrator.client import (
+    AuditEntry,
+    KeyView,
     OrchestratorClient,
     OrchestratorError,
     OrchestratorRefused,
     OrchestratorUnreachable,
+    PersonSpend,
+    SettingsView,
+    SettingValue,
     SignIn,
     submit_folder,
     wait_for,
 )
 from footfall.orchestrator.doctor import Check
+from footfall.orchestrator.instance_settings import NAMES
 from footfall.orchestrator.queue import RESTARTED
 from footfall.orchestrator.run import CANCELLED, FAILED_FIRST, DatabaseOpenError
 from footfall.orchestrator.server import (
@@ -47,13 +56,25 @@ from footfall.orchestrator.server import (
     NO_KEY,
     OPERATIONS,
     WEB_OPERATIONS,
+    PersonSpends,
     day_spend,
     default_callers,
     run_service,
+    spent_by,
 )
 from footfall.orchestrator.settings import Limits, LimitsError, load_limits
 from footfall.peers import shared_group
-from footfall.runs.models import AuditEvent, Charge, Run, RunPersona
+from footfall.personas import load_devices, load_personas
+from footfall.runs.models import (
+    AuditEvent,
+    Charge,
+    Instance,
+    InstanceSettings,
+    Person,
+    Run,
+    RunPersona,
+)
+from footfall.spend import DaySpend
 from footfall.tester.model import DEFAULT_MODEL
 from footfall.tester.report import OBSERVATIONS
 from tests.folders import two_pages
@@ -210,6 +231,100 @@ async def test_start_makes_the_run_and_its_personas_and_queues_it(
     assert live.orchestrator.queue.place(second) == 2
 
 
+async def test_a_run_takes_the_instance_values_it_was_not_given(
+    live: Live, workspaces: Path, tmp_path: Path
+) -> None:
+    await InstanceSettings.objects.acreate(
+        model="claude-opus-5-5",
+        run_ceiling_usd=Decimal("3"),
+        default_personas=["one-handed", "skims"],
+        max_actions=5,
+    )
+    run = run_id(20)
+    workspace_for(workspaces, run, tmp_path)
+    fields = start_fields(run, model=None, cost_ceiling_usd=None, personas=[])
+    await live.client.start(**fields)
+    made = await row(run)
+    assert made.model == "claude-opus-5-5"
+    assert made.cost_ceiling_usd == Decimal("3.00")
+    assert made.persona_ids == ["one-handed", "skims"]
+    assert made.max_actions == 5
+    assert list(await personas_of(run)) == ["one-handed", "skims"]
+
+
+async def test_a_run_that_names_its_values_keeps_them_over_the_instances(
+    live: Live, workspaces: Path, tmp_path: Path
+) -> None:
+    await InstanceSettings.objects.acreate(
+        model="claude-opus-5-5", run_ceiling_usd=Decimal("3"), default_personas=["skims"]
+    )
+    run = run_id(21)
+    workspace_for(workspaces, run, tmp_path)
+    await live.client.start(**start_fields(run))
+    made = await row(run)
+    assert (made.model, made.cost_ceiling_usd) == (FINISHES, Decimal("7.5"))
+    assert made.persona_ids == ["low-vision", "skims"]
+
+
+async def test_without_default_personas_a_run_naming_none_gets_the_first_few(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    limits = Limits(12, 12, 20, 50.0, 14)
+    async with serving(workspaces, FakeExecute(), limits=limits, serve_queue=False) as live:
+        await InstanceSettings.objects.acreate(personas_per_run=6)
+        run = run_id(22)
+        workspace_for(workspaces, run, tmp_path)
+        await live.client.start(**start_fields(run, personas=[]))
+        every = list(load_personas(load_devices()))
+        assert (await row(run)).persona_ids == every[:6]
+
+
+async def test_a_value_changed_in_settings_applies_to_the_next_run(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    limits = Limits(12, 12, 1, 50.0, 14)
+    day = DaySpend(50.0, 0.0)
+    async with serving(
+        workspaces, FakeExecute(), limits=limits, serve_queue=False, day=day
+    ) as live:
+        first, second, third = run_id(23), run_id(24), run_id(25)
+        for one in (first, second, third):
+            workspace_for(workspaces, one, tmp_path)
+        await live.client.start(**start_fields(first))
+        with pytest.raises(OrchestratorRefused, match="queue already holds 1 runs"):
+            await live.client.start(**start_fields(second))
+        await InstanceSettings.objects.acreate(queued_runs=2, day_ceiling_usd=Decimal("5"))
+        assert (await live.client.start(**start_fields(second))).place == 2
+        assert day.ceiling_usd == 5.0
+        await InstanceSettings.objects.filter(pk=1).aupdate(day_ceiling_usd=Decimal("9.5"))
+        with pytest.raises(OrchestratorRefused, match="queue already holds 2 runs"):
+            await live.client.start(**start_fields(third))
+        assert day.ceiling_usd == 9.5
+
+
+async def test_the_sweep_keeps_runs_for_the_days_in_settings(
+    async_database: Path, tmp_path: Path
+) -> None:
+    results = tmp_path / "results"
+    now = timezone.now()
+    run = await Run.objects.acreate(
+        mode="full",
+        app_name="x",
+        source="/x",
+        brief="default",
+        model=FINISHES,
+        persona_ids=["skims"],
+        cost_ceiling_usd=Decimal("1"),
+        state="finished",
+        finished_at=now - timedelta(days=2),
+    )
+    await server._sweep_once(LIMITS, results)
+    assert await Run.objects.filter(id=run.id).aexists()  # 14 days by default
+    await InstanceSettings.objects.acreate(retention_days=1)
+    await server._sweep_once(LIMITS, results)
+    assert not await Run.objects.filter(id=run.id).aexists()
+
+
 async def test_a_full_run_takes_a_slot_for_each_persona_and_a_quick_run_one(
     live: Live, workspaces: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -237,7 +352,6 @@ async def test_a_full_run_takes_a_slot_for_each_persona_and_a_quick_run_one(
     ("changes", "error"),
     [
         ({"mode": "slow"}, "mode must be full or quick"),
-        ({"personas": []}, "personas must be a list of persona ids, at least one"),
         ({"personas": "low-vision"}, "personas must be a list of persona ids"),
         ({"personas": ["low-vision", 3]}, "personas must be a list of persona ids"),
         ({"personas": ["low-vision", "no-such-persona-7"]}, "'no-such-persona-7'"),
@@ -356,6 +470,37 @@ async def test_a_full_run_with_no_key_is_refused_and_leaves_nothing(
         assert live.orchestrator.queue.place(run) is None
 
 
+async def test_a_full_run_with_no_model_named_and_no_key_is_refused(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    """The null model becomes the instance's real model, which needs the key."""
+    await InstanceSettings.objects.acreate(model="claude-opus-5-5")
+    run = run_id(26)
+    workspace_for(workspaces, run, tmp_path)
+    async with serving(workspaces, FakeExecute(), has_key=lambda: False) as live:
+        with pytest.raises(OrchestratorRefused, match="no Anthropic API key") as caught:
+            await live.client.start(**start_fields(run, model=None))
+        assert str(caught.value) == NO_KEY
+        assert not await Run.objects.filter(id=run).aexists()
+        # With the key's absence the only difference, a quick run takes the same null.
+        quick = run_id(27)
+        workspace_for(workspaces, quick, tmp_path)
+        await live.client.start(**start_fields(quick, model=None, mode="quick"))
+        assert (await row(quick)).model == "claude-opus-5-5"
+
+
+async def test_a_run_naming_no_personas_on_an_instance_with_none_is_refused_clearly(
+    live: Live, workspaces: Path, tmp_path: Path
+) -> None:
+    await InstanceSettings.objects.acreate(default_personas=[])
+    run = run_id(28)
+    workspace_for(workspaces, run, tmp_path)
+    with pytest.raises(OrchestratorRefused) as caught:
+        await live.client.start(**start_fields(run, personas=[]))
+    assert str(caught.value) == "This instance has no default personas, and the run names none."
+    assert not await Run.objects.aexists()
+
+
 async def test_a_full_run_of_a_real_model_with_a_key_is_queued(
     workspaces: Path, tmp_path: Path
 ) -> None:
@@ -421,8 +566,8 @@ async def test_a_cancel_while_a_refused_run_is_made_leaves_nothing_behind(
     go_on = threading.Event()
     real = server._make
 
-    def slow_make(fields: Any, checked: Any) -> None:
-        real(fields, checked)
+    def slow_make(fields: Any, checked: Any, max_actions: int) -> None:
+        real(fields, checked, max_actions)
         made.set()
         go_on.wait(timeout=10)
 
@@ -771,6 +916,11 @@ def test_the_default_callers_are_the_orchestrators_own_user_and_the_web_process(
         "person",
         "audit",
         "deliver",
+        "settings",
+        "change_settings",
+        "set_key",
+        "set_person_ceiling",
+        "audit_log",
     } == OPERATIONS
     assert {
         "status",
@@ -784,6 +934,11 @@ def test_the_default_callers_are_the_orchestrators_own_user_and_the_web_process(
         "person",
         "audit",
         "deliver",
+        "settings",
+        "change_settings",
+        "set_key",
+        "set_person_ceiling",
+        "audit_log",
     } == WEB_OPERATIONS
 
 
@@ -1240,6 +1395,107 @@ async def test_the_day_starts_from_todays_charges() -> None:
     assert day.reached()
 
 
+# ---------------------------------------------------------------- each person's day
+
+
+NOW = datetime(2026, 12, 2, 9, 30, tzinfo=UTC)
+
+
+async def charged(usd: str, at: datetime, *, by: int | None) -> Run:
+    run = await Run.objects.acreate(
+        mode="full",
+        app_name="a",
+        source="/s",
+        brief="default",
+        model=FINISHES,
+        cost_ceiling_usd=Decimal(1),
+        started_by=by,
+    )
+    await Charge.objects.acreate(
+        run=run,
+        spender="p",
+        model="m",
+        usd=Decimal(usd),
+        input_tokens=1,
+        output_tokens=1,
+        cache_read_tokens=0,
+        cache_write_tokens=0,
+        at=at,
+    )
+    return run
+
+
+async def a_person(github_id: int, ceiling: str | None) -> Person:
+    return await Person.objects.acreate(
+        github_id=github_id,
+        login=f"person-{github_id}",
+        allowed=True,
+        checked_at=NOW,
+        day_ceiling_usd=None if ceiling is None else Decimal(ceiling),
+    )
+
+
+async def test_spent_by_counts_only_that_persons_runs_since_the_time_given() -> None:
+    midnight = datetime(2026, 12, 2, 0, 0, tzinfo=UTC)
+    first = datetime(2026, 12, 1, 0, 0, tzinfo=UTC)
+    await charged("1.25", midnight, by=7)  # at midnight: counted
+    await charged("0.5", datetime(2026, 12, 2, 8, 0, tzinfo=UTC), by=7)
+    await charged("40", datetime(2026, 12, 1, 23, 59, 59, tzinfo=UTC), by=7)  # yesterday
+    await charged("3", datetime(2026, 11, 30, 12, 0, tzinfo=UTC), by=7)  # last month
+    await charged("9", datetime(2026, 12, 2, 8, 0, tzinfo=UTC), by=8)  # someone else
+    await charged("11", datetime(2026, 12, 2, 8, 0, tzinfo=UTC), by=None)  # the command line
+    assert await sync_to_async(spent_by)(7, midnight) == Decimal("1.75")
+    assert await sync_to_async(spent_by)(7, first) == Decimal("41.75")
+    assert await sync_to_async(spent_by)(8, midnight) == Decimal(9)
+    assert await sync_to_async(spent_by)(99, midnight) == Decimal(0)
+
+
+async def test_a_person_stops_at_their_own_ceiling_from_what_they_spent_today() -> None:
+    await a_person(7, "2.00")
+    await charged("1.50", datetime(2026, 12, 2, 8, 0, tzinfo=UTC), by=7)
+    await charged("40", datetime(2026, 12, 1, 23, 0, tzinfo=UTC), by=7)
+    run = await charged("0", datetime(2026, 12, 2, 9, 0, tzinfo=UTC), by=7)
+    spends = PersonSpends(clock=lambda: NOW)
+    person = await spends.of(run.id)
+    assert person is not None
+    assert (person.ceiling_usd, person.spent_usd) == (2.0, 1.5)
+    assert not person.reached()
+    person.add(0.5)
+    assert person.reached()
+    assert person.reason.startswith("this person's daily ceiling of $2.00")
+
+
+async def test_a_person_without_a_ceiling_of_their_own_has_25_dollars() -> None:
+    await a_person(7, None)
+    known = await charged("0", NOW, by=7)
+    unknown = await charged("0", NOW, by=12)  # no row for them at all
+    spends = PersonSpends(clock=lambda: NOW)
+    for run in (known, unknown):
+        person = await spends.of(run.id)
+        assert person is not None
+        assert person.ceiling_usd == 25.0
+
+
+async def test_a_run_from_the_command_line_has_no_person_ceiling() -> None:
+    run = await charged("30", NOW, by=None)
+    assert await PersonSpends(clock=lambda: NOW).of(run.id) is None
+
+
+async def test_each_of_a_persons_runs_shares_one_spend_and_reads_their_ceiling_again() -> None:
+    person_row = await a_person(7, "2.00")
+    first = await charged("1", NOW, by=7)
+    second = await charged("0", NOW, by=7)
+    spends = PersonSpends(clock=lambda: NOW)
+    one = await spends.of(first.id)
+    assert one is not None
+    one.add(0.75)
+    person_row.day_ceiling_usd = Decimal("3.50")
+    await person_row.asave()
+    two = await spends.of(second.id)
+    assert two is one
+    assert (two.ceiling_usd, two.spent_usd) == (3.5, 1.75)
+
+
 # ---------------------------------------------------------------- the service
 
 
@@ -1332,6 +1588,14 @@ async def test_the_service_opens_its_database_and_recovers_before_it_answers(
     assert call["workspaces"] == tmp_path / "workspaces"
     assert call["proxy_container"] == "proxy-7731"
     assert call["day"].ceiling_usd == 50.0
+    # `execute` finds the spend of whoever started the run: here a person with a ceiling of
+    # their own, and a person already at it.
+    await a_person(41, "3.75")
+    await Run.objects.filter(id=queued).aupdate(started_by=41)
+    await charged("3.75", datetime.now(UTC), by=41)
+    person = await call["people"](queued)
+    assert person is not None
+    assert (person.ceiling_usd, person.reached()) == (3.75, True)
     assert isinstance(call["cancelled"], asyncio.Event)
 
 
@@ -1350,6 +1614,18 @@ async def test_the_service_has_a_key_when_its_environment_has_one(
         else:
             with pytest.raises(OrchestratorRefused, match="no Anthropic API key"):
                 await start
+
+
+async def test_the_service_has_a_key_when_the_key_file_has_one(
+    tmp_path: Path, async_database: Path, short: Path
+) -> None:
+    run = run_id(29)
+    address = short / "o.sock"
+    anthropic_key.save(tmp_path / "keys", "sk-ant-test-abcdefghijklmnopqrstuvwxyz")
+    async with service(tmp_path, address, database=async_database):
+        workspace_for(tmp_path / "workspaces", run, tmp_path)
+        started = await OrchestratorClient(address).start(**start_fields(run, model=DEFAULT_MODEL))
+        assert started.run_id == run
 
 
 async def test_a_database_that_cannot_be_opened_stops_the_service(
@@ -1439,7 +1715,28 @@ async def test_an_hourly_sweep_that_fails_for_any_reason_leaves_the_service_serv
             await eventually(thrice)
             assert await OrchestratorClient(address).runs() == []
     assert "the sweep failed (PermissionError)" in caplog.text
-    assert "sweep" in caplog.text and "_sweep_hourly" in caplog.text  # the frames
+    assert "_sweep_guarded" in caplog.text and "_sweep_once" in caplog.text  # the frames
+    assert "secret-path-marker" not in caplog.text
+
+
+async def test_a_first_sweep_that_fails_does_not_stop_the_service_starting(
+    tmp_path: Path,
+    async_database: Path,
+    short: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    address = short / "o.sock"
+    message = "overflow at /var/lib/secret-" + "path-marker"
+
+    async def sweep(retention_days: int, results: Path, now: datetime) -> int:
+        raise OverflowError(message)
+
+    monkeypatch.setattr(server, "sweep", sweep)
+    with caplog.at_level(logging.WARNING):
+        async with service(tmp_path, address, database=async_database):
+            assert await OrchestratorClient(address).runs() == []
+    assert "the sweep failed (OverflowError)" in caplog.text
     assert "secret-path-marker" not in caplog.text
 
 
@@ -2229,3 +2526,512 @@ async def test_a_failing_prune_still_logs_what_the_sweep_deleted(
     assert "the sweep deleted 4 old runs" in caplog.text
     assert "the audit prune failed (OperationalError)" in caplog.text
     assert "secret-path-marker" not in caplog.text
+
+
+# ---------------------------------------------------------------- Settings and the audit log
+
+ADMIN_ONLY = {"ok": False, "error": "Only an admin can do that."}
+A_KEY = "sk-ant-test-SECRETMIDDLEpart-wxyz"
+
+
+async def an_admin_and_others() -> None:
+    """Person 1 is an admin; 2, octocat, is allowed and no admin; 3 is an admin who is no
+    longer allowed. Nobody has 4."""
+    for github_id, login, allowed, admin in (
+        (1, "root", True, True),
+        (2, "octocat", True, False),
+        (3, "gone", False, True),
+    ):
+        await Person.objects.acreate(
+            github_id=github_id, login=login, allowed=allowed, admin=admin, checked_at=NOW
+        )
+
+
+@pytest.fixture
+async def admin_live(workspaces: Path, tmp_path: Path) -> AsyncIterator[Live]:
+    await an_admin_and_others()
+    async with serving(
+        workspaces, FakeExecute(), serve_queue=False, keys=tmp_path / "keys", clock=lambda: NOW
+    ) as value:
+        yield value
+
+
+async def audit_rows() -> list[tuple[str, int | None, str, str]]:
+    return [
+        (e.action, e.person_id, e.login, e.detail) async for e in AuditEvent.objects.order_by("id")
+    ]
+
+
+@pytest.mark.parametrize("by", [2, 3, 4], ids=["not an admin", "no longer allowed", "unknown"])
+@pytest.mark.parametrize(
+    ("op", "fields"),
+    [
+        ("settings", {}),
+        ("change_settings", {"values": {"queued_runs": "7"}}),
+        ("set_key", {"key": A_KEY}),
+        ("set_person_ceiling", {"person": 2, "usd": "3"}),
+        ("audit_log", {"before": None}),
+    ],
+)
+async def test_a_person_who_is_not_an_admin_is_refused_every_operation(
+    admin_live: Live, tmp_path: Path, op: str, fields: dict[str, Any], by: int
+) -> None:
+    assert await request(admin_live.socket, op, by=by, **fields) == ADMIN_ONLY
+    assert not await InstanceSettings.objects.aexists()
+    assert not await AuditEvent.objects.aexists()
+    assert not (tmp_path / "keys").exists()
+    assert (await Person.objects.aget(github_id=2)).day_ceiling_usd is None
+
+
+async def test_an_admin_reads_where_each_value_comes_from(workspaces: Path, tmp_path: Path) -> None:
+    await an_admin_and_others()
+    await InstanceSettings.objects.acreate(id=1, queued_runs=7, run_ceiling_usd=Decimal("3.5"))
+    await Instance.objects.acreate(
+        app_id=1,
+        slug="footfall-x",
+        client_id="c",
+        owner_id=1,
+        owner_login="root",
+        organisation=True,
+        created_at=NOW,
+        team="testers",
+    )
+    anthropic_key.save(tmp_path / "keys", A_KEY)
+    limits = replace(LIMITS, from_environment=frozenset({"retention_days"}))
+    async with serving(
+        workspaces, FakeExecute(), serve_queue=False, limits=limits, keys=tmp_path / "keys"
+    ) as live:
+        reply = await request(live.socket, "settings", by=1)
+    assert reply["ok"] is True
+    result = reply["result"]
+    assert result["values"]["queued_runs"] == {"value": "7", "set": "7", "source": "settings"}
+    assert result["values"]["run_ceiling_usd"] == {
+        "value": "3.50",
+        "set": "3.50",
+        "source": "settings",
+    }
+    assert result["values"]["retention_days"] == {
+        "value": "14",
+        "set": "",
+        "source": "environment",
+    }
+    assert result["values"]["day_ceiling_usd"] == {
+        "value": "50.00",
+        "set": "",
+        "source": "default",
+    }
+    assert result["values"]["team"] == {"value": "testers", "set": "testers", "source": "settings"}
+    assert result["values"]["model"] == {"value": DEFAULT_MODEL, "set": "", "source": "default"}
+    every = list(load_personas(load_devices()))
+    assert result["values"]["default_personas"] == {
+        "value": ", ".join(every),
+        "set": "",
+        "source": "default",
+    }
+    assert result["personas"] == every
+    assert set(result["values"]) == set(NAMES)
+    assert result["organisation"] is True
+    assert result["key"] == {"last4": "wxyz", "source": "settings"}
+
+
+async def test_the_key_comes_from_the_environment_or_is_none(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    await an_admin_and_others()
+    async with serving(workspaces, FakeExecute(), serve_queue=False, keys=tmp_path / "k") as live:
+        reply = await request(live.socket, "settings", by=1)
+        assert reply["result"]["key"] is None
+        assert reply["result"]["organisation"] is False
+    async with serving(
+        workspaces,
+        FakeExecute(),
+        serve_queue=False,
+        keys=tmp_path / "k",
+        environ={"ANTHROPIC_API_KEY": "sk-ant-from-the-environment-1234"},
+    ) as live:
+        reply = await request(live.socket, "settings", by=1)
+        assert reply["result"]["key"] == {"last4": "1234", "source": "environment"}
+
+
+async def test_each_persons_spend_today_and_this_month(admin_live: Live) -> None:
+    await Person.objects.filter(github_id=2).aupdate(day_ceiling_usd=Decimal("2"))
+    await Person.objects.acreate(
+        github_id=5, login="abe", allowed=True, checked_at=NOW
+    )  # allowed, with nothing spent
+    await charged("1.50", datetime(2026, 12, 2, 0, 0, tzinfo=UTC), by=2)  # at midnight: today
+    await charged("40", datetime(2026, 12, 1, 23, 59, 59, tzinfo=UTC), by=2)  # this month only
+    await charged("3", datetime(2026, 11, 30, 23, 59, 59, tzinfo=UTC), by=2)  # last month
+    await charged("9", NOW, by=1)
+    await charged("11", NOW, by=3)
+    reply = await request(admin_live.socket, "settings", by=1)
+    assert reply["result"]["people"] == [
+        {
+            "id": 5,
+            "login": "abe",
+            "ceiling_usd": "25.00",
+            "ceiling_set": "",
+            "today_usd": "0.00",
+            "month_usd": "0.00",
+        },
+        {
+            "id": 2,
+            "login": "octocat",
+            "ceiling_usd": "2.00",
+            "ceiling_set": "2.00",
+            "today_usd": "1.50",
+            "month_usd": "41.50",
+        },
+        {
+            "id": 1,
+            "login": "root",
+            "ceiling_usd": "25.00",
+            "ceiling_set": "",
+            "today_usd": "9.00",
+            "month_usd": "9.00",
+        },
+    ]  # allowed people only, by login: "gone" is not allowed
+
+
+async def test_change_settings_refuses_an_unknown_name_and_a_refused_value_with_its_message(
+    admin_live: Live,
+) -> None:
+    unknown = await request(admin_live.socket, "change_settings", by=1, values={"nope": "1"})
+    assert unknown["ok"] is False
+    assert unknown["error"].startswith("values must be")
+    too_long = await request(
+        admin_live.socket, "change_settings", by=1, values={"team": "a" * 2001}
+    )
+    assert too_long["ok"] is False
+    assert too_long["error"].startswith("values must be")
+    refused = await request(
+        admin_live.socket, "change_settings", by=1, values={"queued_runs": "0", "max_actions": "9"}
+    )
+    assert refused == {
+        "ok": False,
+        "error": "Runs waiting in the queue must be a whole number from 1 to 999999999, not '0'.",
+    }
+    assert not await InstanceSettings.objects.aexists()
+    assert not await AuditEvent.objects.aexists()
+
+
+async def test_change_settings_saves_the_values_and_audits_each_in_the_admins_name(
+    admin_live: Live,
+) -> None:
+    reply = await request(
+        admin_live.socket,
+        "change_settings",
+        by=1,
+        values={"queued_runs": "7", "max_actions": "44", "retention_days": ""},
+    )
+    assert reply == {"ok": True, "result": {"changed": ["queued_runs", "max_actions"]}}
+    saved = await InstanceSettings.objects.aget(pk=1)
+    assert (saved.queued_runs, saved.max_actions) == (7, 44)
+    assert await audit_rows() == [
+        ("setting_changed", 1, "root", "Runs waiting in the queue: 20 to 7"),
+        ("setting_changed", 1, "root", "Actions for each persona: 30 to 44"),
+    ]
+    again = await request(admin_live.socket, "change_settings", by=1, values={"queued_runs": "7"})
+    assert again == {"ok": True, "result": {"changed": []}}
+
+
+async def test_raising_personas_running_at_once_starts_a_waiting_run_at_once(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    await an_admin_and_others()
+    execute = FakeExecute()
+    limits = Limits(1, 1, 20, 50.0, 14)
+    async with serving(workspaces, execute, limits=limits) as live:
+        first, second = run_id(1), run_id(2)
+        for one in (first, second):
+            workspace_for(workspaces, one, tmp_path)
+            await live.client.start(**start_fields(one, mode="quick", personas=["skims"]))
+
+        async def first_runs() -> bool:
+            return execute.started == [first]
+
+        await eventually(first_runs)
+        await asyncio.sleep(0.05)
+        assert execute.started == [first]  # the second waits: one persona at a time
+        await live.client.change_settings(1, {"personas_at_once": "2"})
+
+        async def both_run() -> bool:
+            return execute.started == [first, second]
+
+        await eventually(both_run)
+
+
+async def test_lowering_personas_running_at_once_fails_a_waiting_run_that_could_never_start(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    await an_admin_and_others()
+    execute = FakeExecute()
+    limits = Limits(3, 3, 20, 50.0, 14)
+    async with serving(workspaces, execute, limits=limits) as live:
+        first, second = run_id(3), run_id(4)
+        for one in (first, second):
+            workspace_for(workspaces, one, tmp_path)
+        await live.client.start(**start_fields(first, mode="quick"))
+        await live.client.start(
+            **start_fields(second, personas=["low-vision", "skims", "edge-cases"])
+        )
+        await live.client.change_settings(1, {"personas_per_run": "1", "personas_at_once": "1"})
+
+        async def second_failed() -> bool:
+            return (await row(second)).state == "failed"
+
+        await eventually(second_failed)
+        assert "Personas running at once is now 1" in (await row(second)).reason
+
+
+async def test_lowering_the_days_ceiling_below_the_spend_applies_to_runs_under_way(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    await an_admin_and_others()
+    execute = FakeExecute()
+    day = DaySpend(50.0, 4.0)
+    async with serving(workspaces, execute, day=day) as live:
+        run = run_id(5)
+        workspace_for(workspaces, run, tmp_path)
+        await live.client.start(**start_fields(run, mode="quick"))
+
+        async def running() -> bool:
+            return execute.started == [run]
+
+        await eventually(running)
+        assert not day.reached()
+        await live.client.change_settings(1, {"day_ceiling_usd": "3"})
+        assert day.ceiling_usd == 3.0
+        assert day.reached()  # the testers stop at their next turn
+
+
+async def test_set_key_records_only_the_last_four_characters(
+    admin_live: Live, tmp_path: Path
+) -> None:
+    reply = await request(admin_live.socket, "set_key", by=1, key=f"  {A_KEY}\n")
+    assert reply == {"ok": True, "result": {"last4": "wxyz"}}
+    assert await audit_rows() == [("key_changed", 1, "root", "ends in wxyz")]
+    assert anthropic_key.read(tmp_path / "keys", {}) == (A_KEY, "settings")
+
+
+async def test_set_key_refuses_a_key_of_the_wrong_shape_and_writes_nothing(
+    admin_live: Live, tmp_path: Path
+) -> None:
+    reply = await request(admin_live.socket, "set_key", by=1, key="not a key at all, with spaces")
+    assert reply == {
+        "ok": False,
+        "error": "An Anthropic key is 20 to 256 letters, digits, hyphens, and underscores.",
+    }
+    too_long = await request(admin_live.socket, "set_key", by=1, key="k" * 301)
+    assert too_long["ok"] is False
+    assert not await AuditEvent.objects.aexists()
+    assert anthropic_key.read(tmp_path / "keys", {}) is None
+
+
+async def test_set_key_says_when_the_key_folder_cannot_be_used(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    await an_admin_and_others()
+    (tmp_path / "keys").write_text("a file, not a folder")
+    async with serving(
+        workspaces, FakeExecute(), serve_queue=False, keys=tmp_path / "keys"
+    ) as live:
+        reply = await request(live.socket, "set_key", by=1, key=A_KEY)
+    assert reply["ok"] is False
+    assert reply["error"].startswith("The key could not be saved: ")
+    assert "SECRETMIDDLE" not in reply["error"]
+    assert not await AuditEvent.objects.aexists()
+
+
+async def test_a_key_saved_whose_audit_entry_fails_is_logged_and_still_a_failure(
+    admin_live: Live,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def broken(*args: object, **fields: object) -> None:
+        raise OperationalError(f"database is locked: {A_KEY}")
+
+    monkeypatch.setattr(audit_module, "record", broken)
+    with caplog.at_level(logging.DEBUG):
+        reply = await request(admin_live.socket, "set_key", by=1, key=A_KEY)
+    assert reply == {"ok": False, "error": "the run database failed (OperationalError)"}
+    assert (
+        "the Anthropic key ending in wxyz was saved but its audit entry could not be written"
+        in caplog.text
+    )
+    assert "(OperationalError)" in caplog.text
+    assert "SECRETMIDDLE" not in caplog.text
+    assert "SECRETMIDDLE" not in json.dumps(reply)
+    assert not await AuditEvent.objects.aexists()
+
+
+async def test_set_key_needs_a_key_folder(workspaces: Path) -> None:
+    await an_admin_and_others()
+    async with serving(workspaces, FakeExecute(), serve_queue=False) as live:
+        reply = await request(live.socket, "set_key", by=1, key=A_KEY)
+    assert reply == {"ok": False, "error": "this orchestrator has no folder for a key"}
+
+
+async def test_the_key_appears_in_no_log_reply_or_audit_entry(
+    admin_live: Live, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.DEBUG):
+        replies = [
+            await request(admin_live.socket, "set_key", by=1, key="bad key SECRETMIDDLEpart!"),
+            await request(admin_live.socket, "set_key", by=1, key=A_KEY),
+            await request(admin_live.socket, "settings", by=1),
+            await request(admin_live.socket, "audit_log", by=1, before=None),
+            await request(admin_live.socket, "set_key", by=2, key=A_KEY),
+        ]
+    assert "SECRETMIDDLE" not in caplog.text
+    assert "SECRETMIDDLE" not in json.dumps(replies)
+    async for event in AuditEvent.objects.all():
+        assert "SECRETMIDDLE" not in f"{event.action}{event.login}{event.detail}"
+    assert replies[2]["result"]["key"] == {"last4": "wxyz", "source": "settings"}
+
+
+async def test_the_audit_log_pages_back_fifty_at_a_time(admin_live: Live) -> None:
+    await AuditEvent.objects.abulk_create(
+        AuditEvent(
+            at=NOW + timedelta(minutes=n),
+            action="signed_in",
+            person_id=2,
+            login="octocat",
+            detail=f"entry {n}",
+        )
+        for n in range(120)
+    )
+    newest = [e.id async for e in AuditEvent.objects.order_by("-id")]
+    first = (await request(admin_live.socket, "audit_log", by=1, before=None))["result"]
+    assert [e["id"] for e in first["entries"]] == newest[:50]
+    assert first["more"] is True
+    assert first["entries"][0] == {
+        "id": newest[0],
+        "at": "2026-12-02T11:29:00+00:00",
+        "action": "signed_in",
+        "login": "octocat",
+        "detail": "entry 119",
+    }
+    second = (await request(admin_live.socket, "audit_log", by=1, before=newest[49]))["result"]
+    assert [e["id"] for e in second["entries"]] == newest[50:100]
+    assert second["more"] is True
+    third = (await request(admin_live.socket, "audit_log", by=1, before=newest[99]))["result"]
+    assert [e["id"] for e in third["entries"]] == newest[100:]
+    assert third["more"] is False
+    last = (await request(admin_live.socket, "audit_log", by=1, before=newest[-1]))["result"]
+    assert last == {"entries": [], "more": False}
+
+
+async def test_exactly_fifty_entries_are_one_page_with_no_more(admin_live: Live) -> None:
+    await AuditEvent.objects.abulk_create(
+        AuditEvent(at=NOW, action="signed_in", detail=str(n)) for n in range(50)
+    )
+    page = (await request(admin_live.socket, "audit_log", by=1, before=None))["result"]
+    assert (len(page["entries"]), page["more"]) == (50, False)
+
+
+@pytest.mark.parametrize(
+    ("op", "fields", "rule"),
+    [
+        ("settings", {"by": 0}, "by must be a whole number from 1 to 9223372036854775807"),
+        ("settings", {"by": True}, "by must be a whole number from 1 to 9223372036854775807"),
+        ("audit_log", {"by": 1, "before": 0}, "before must be a whole number"),
+        ("audit_log", {"by": 1, "before": "9"}, "before must be a whole number"),
+        ("set_person_ceiling", {"by": 1, "person": "2", "usd": ""}, "person must be a whole"),
+        ("set_person_ceiling", {"by": 1, "person": 2, "usd": 3}, "usd must be a string"),
+        ("set_key", {"by": 1, "key": 7}, "key must be a string of at most 300 characters"),
+        ("change_settings", {"by": 1, "values": []}, "values must be"),
+        ("change_settings", {"by": 1, "values": {"team": 5}}, "values must be"),
+    ],
+)
+async def test_the_admin_operations_check_the_shape_of_their_fields(
+    admin_live: Live, op: str, fields: dict[str, Any], rule: str
+) -> None:
+    reply = await request(admin_live.socket, op, **fields)
+    assert reply["ok"] is False
+    assert reply["error"].startswith(rule)
+
+
+async def test_set_person_ceiling_records_the_change(admin_live: Live) -> None:
+    reply = await request(admin_live.socket, "set_person_ceiling", by=1, person=2, usd=" 10 ")
+    assert reply == {"ok": True, "result": {}}
+    assert (await Person.objects.aget(github_id=2)).day_ceiling_usd == Decimal("10.00")
+    cleared = await request(admin_live.socket, "set_person_ceiling", by=1, person=2, usd="")
+    assert cleared == {"ok": True, "result": {}}
+    assert (await Person.objects.aget(github_id=2)).day_ceiling_usd is None
+    assert await audit_rows() == [
+        ("setting_changed", 1, "root", "ceiling for octocat: $25.00 to $10.00"),
+        ("setting_changed", 1, "root", "ceiling for octocat: $10.00 to $25.00"),
+    ]
+
+
+async def test_set_person_ceiling_records_nothing_when_nothing_changes(admin_live: Live) -> None:
+    await request(admin_live.socket, "set_person_ceiling", by=1, person=2, usd="")
+    await request(admin_live.socket, "set_person_ceiling", by=1, person=2, usd="4.5")
+    await request(admin_live.socket, "set_person_ceiling", by=1, person=2, usd="4.50")
+    assert [row[3] for row in await audit_rows()] == ["ceiling for octocat: $25.00 to $4.50"]
+
+
+@pytest.mark.parametrize("usd", ["abc", "0", "-1", "1e3", "0.001", "100000000", "1,5"])
+async def test_set_person_ceiling_refuses_an_amount_settings_would_refuse(
+    admin_live: Live, usd: str
+) -> None:
+    reply = await request(admin_live.socket, "set_person_ceiling", by=1, person=2, usd=usd)
+    assert reply == {
+        "ok": False,
+        "error": f"A person's daily ceiling must be a number of dollars above 0, such as 25, "
+        f"not {usd!r}.",
+    }
+    assert (await Person.objects.aget(github_id=2)).day_ceiling_usd is None
+    assert not await AuditEvent.objects.aexists()
+
+
+@pytest.mark.parametrize("person", [3, 4])
+async def test_set_person_ceiling_refuses_someone_who_is_not_an_allowed_person(
+    admin_live: Live, person: int
+) -> None:
+    reply = await request(admin_live.socket, "set_person_ceiling", by=1, person=person, usd="5")
+    assert reply == {"ok": False, "error": "That person is not allowed on this instance."}
+    assert not await AuditEvent.objects.aexists()
+
+
+async def test_the_five_operations_go_through_the_client(workspaces: Path, tmp_path: Path) -> None:
+    await an_admin_and_others()
+    callers = {os.getuid(): WEB_OPERATIONS}
+    async with serving(
+        workspaces,
+        FakeExecute(),
+        serve_queue=False,
+        callers=callers,
+        keys=tmp_path / "keys",
+        clock=lambda: NOW,
+    ) as live:
+        assert await live.client.change_settings(1, {"queued_runs": "7"}) == ["queued_runs"]
+        assert await live.client.set_key(1, A_KEY) == "wxyz"
+        await live.client.set_person_ceiling(1, 2, "10")
+        view = await live.client.settings(1)
+        page = await live.client.audit_log(1)
+        with pytest.raises(OrchestratorRefused, match=r"Only an admin can do that\."):
+            await live.client.audit_log(2)
+    assert view == SettingsView(
+        values=view.values,
+        key=KeyView(last4="wxyz", source="settings"),
+        people=[
+            PersonSpend(2, "octocat", "10.00", "10.00", "0.00", "0.00"),
+            PersonSpend(1, "root", "25.00", "", "0.00", "0.00"),
+        ],
+        personas=list(load_personas(load_devices())),
+        organisation=False,
+    )
+    assert view.values["queued_runs"] == SettingValue("7", "7", "settings")
+    # Newest first: the ceiling, the key, then the setting.
+    assert [e.action for e in page.entries] == ["setting_changed", "key_changed", "setting_changed"]
+    assert page.more is False
+    key_entry = next(e for e in page.entries if e.action == "key_changed")
+    assert key_entry == AuditEntry(
+        id=key_entry.id,
+        at="2026-12-02T09:30:00+00:00",
+        action="key_changed",
+        login="root",
+        detail="ends in wxyz",
+    )

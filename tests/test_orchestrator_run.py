@@ -35,10 +35,11 @@ from typing import Any
 import pytest
 from asgiref.sync import sync_to_async
 from django.db import DatabaseError, connection
+from django.utils import timezone
 from playwright.async_api import Browser, async_playwright
 from playwright.async_api import Error as PlaywrightError
 
-from footfall import workspace
+from footfall import anthropic_key, workspace
 from footfall.browsers import BrowserConnectError, SignInError, open_context, sign_in
 from footfall.checks import CHECKS_COPY
 from footfall.checks.scripted import check_pages
@@ -52,15 +53,17 @@ from footfall.orchestrator.records import results_of
 from footfall.orchestrator.run import (
     CANCELLED,
     FAILED_FIRST,
+    PERSON_UNKNOWN,
     RUNC_WARNING,
     STOPPED,
     execute,
     new_run_id,
     wait_ready,
 )
+from footfall.orchestrator.server import PersonSpends
 from footfall.personas import load_devices, load_personas, select
 from footfall.runner.service import RunnerError
-from footfall.runs.models import Charge, FindingGroup, Run, RunPersona
+from footfall.runs.models import Charge, FindingGroup, InstanceSettings, Person, Run, RunPersona
 from footfall.runs.models import Finding as FindingRow
 from footfall.runs.models import Step as StepRow
 from footfall.spend import DaySpend
@@ -102,6 +105,7 @@ ROOT = Path(__file__).resolve().parent.parent
 DEMO = ROOT / "demo-app"
 SCRIPTS = Path(__file__).parent / "fixtures" / "scripts"
 FINISHES = f"fake:{SCRIPTS / 'finishes.json'}"
+A_KEY = "sk-ant-test-abcdefghijklmnopqrstuvwxyz"
 ENDPOINT = "ws://10.89.0.40:3000/bm90LWEtcmVhbC1wYXRoLWJ1dC1jbG9zZQ"
 HOME = (
     "<!doctype html><title>Home</title><h1>Home</h1>"
@@ -270,11 +274,15 @@ async def run_row(
     budget: Budget | None = None,
     cost_ceiling_usd: float = 12.0,
     day: DaySpend | None = None,
+    person: DaySpend | None = None,
+    people: Any = None,
     cancelled: asyncio.Event | None = None,
     merger: Any = None,
     proxy_container: str = "footfall-proxy",
+    api_key: Callable[[], str | None] | None = None,
 ) -> Run:
-    """Make a run of the folder and execute it, and return its row as the run left it."""
+    """Make a run of the folder and execute it, and return its row as the run left it.
+    `api_key` is what the orchestrator would read as the run starts."""
     row = await make_run(
         folder,
         tmp_path,
@@ -288,6 +296,8 @@ async def run_row(
         row.id,
         runner=runner,
         day=day or DaySpend(100.0, 0.0),
+        person=person,
+        people=people,
         cancelled=cancelled or asyncio.Event(),
         connect=connect_browser,
         merger=merger,
@@ -295,6 +305,7 @@ async def run_row(
         workspaces=tmp_path / "workspaces",
         budget=budget or Budget(max_actions=8, max_seconds=120),
         proxy_container=proxy_container,
+        anthropic_key=api_key,
     )
     return await Run.objects.aget(id=row.id)
 
@@ -925,6 +936,32 @@ async def test_every_persona_of_a_run_shares_its_cost_ceiling(
     assert spends[0].ceiling_usd == 4.25
 
 
+async def test_testers_get_the_action_ceiling_the_run_was_made_with(
+    tmp_path: Path, app_server: AppServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    serve_two_pages(app_server)
+    budgets: list[Budget] = []
+
+    async def records(**options: Any) -> Any:
+        budgets.append(options["budget"])
+        raise CaptureError("no page here")
+
+    connect_browser = without_a_browser(monkeypatch)
+    monkeypatch.setattr(run, "run_persona", records)
+    row = await make_run(two_pages(tmp_path), tmp_path, personas=CHROMIUM_PERSONAS)
+    await Run.objects.filter(id=row.id).aupdate(max_actions=5)
+    await execute(
+        row.id,
+        runner=FakeRunner(lambda copy: f"127.0.0.1:{app_server.port}"),
+        day=DaySpend(100.0, 0.0),
+        cancelled=asyncio.Event(),
+        connect=connect_browser,
+        results=tmp_path / "results",
+        workspaces=tmp_path / "workspaces",
+    )
+    assert budgets == [Budget(max_actions=5)] * len(CHROMIUM_PERSONAS)
+
+
 async def test_footfall_test_gives_the_run_its_cost_ceiling(
     tmp_path: Path, app_server: AppServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1476,6 +1513,62 @@ async def test_a_run_whose_day_is_spent_fails_before_preparing(
     assert connect[1] == []
 
 
+async def test_a_full_run_fails_at_once_when_its_person_has_reached_their_ceiling(
+    tmp_path: Path, connect: tuple[Connect, list[tuple[str, str]]]
+) -> None:
+    person = DaySpend(2.0, 2.0, name="this person's daily ceiling")
+    runner = FakeRunner(lambda copy: "127.0.0.1:9")
+    day = DaySpend(2.0, 2.0)  # reached too; the person's is named first
+    row = await run_row(two_pages(tmp_path), runner, connect[0], tmp_path, day=day, person=person)
+    assert (row.state, row.reason) == (
+        "failed",
+        "this person's daily ceiling of $2.00 had been reached before the run started",
+    )
+    assert "prepare" not in runner.ops()
+    assert row.started_at is None
+
+
+async def test_a_database_error_finding_the_persons_spend_fails_the_run_cleanly(
+    tmp_path: Path, connect: tuple[Connect, list[tuple[str, str]]]
+) -> None:
+    async def people(run: str) -> DaySpend | None:
+        raise DatabaseError("secret-marker-in-a-message")
+
+    runner = FakeRunner(lambda copy: "127.0.0.1:9")
+    row = await run_row(two_pages(tmp_path), runner, connect[0], tmp_path, people=people)
+    assert (row.state, row.reason) == ("failed", PERSON_UNKNOWN)
+    assert "secret-marker" not in row.reason
+    assert row.started_at is None
+    assert runner.ops() == ["stop"]
+    assert list((tmp_path / "workspaces").iterdir()) == []
+
+
+async def test_a_person_whose_ceiling_is_zero_fails_the_run_cleanly(
+    tmp_path: Path, connect: tuple[Connect, list[tuple[str, str]]]
+) -> None:
+    await Person.objects.acreate(
+        github_id=7, login="p", checked_at=timezone.now(), day_ceiling_usd=Decimal(0)
+    )
+    runner = FakeRunner(lambda copy: "127.0.0.1:9")
+    row = await make_run(two_pages(tmp_path), tmp_path)
+    await Run.objects.filter(id=row.id).aupdate(started_by=7)
+    await execute(
+        row.id,
+        runner=runner,
+        day=DaySpend(100.0, 0.0),
+        people=PersonSpends().of,
+        cancelled=asyncio.Event(),
+        connect=connect[0],
+        results=tmp_path / "results",
+        workspaces=tmp_path / "workspaces",
+        budget=Budget(max_actions=8, max_seconds=120),
+    )
+    found = await Run.objects.aget(id=row.id)
+    assert (found.state, found.reason) == ("failed", PERSON_UNKNOWN)
+    assert runner.ops() == ["stop"]
+    assert list((tmp_path / "workspaces").iterdir()) == []
+
+
 async def test_a_quick_run_still_runs_when_the_day_is_spent(
     tmp_path: Path, app_server: AppServer, connect: tuple[Connect, list[tuple[str, str]]]
 ) -> None:
@@ -1573,16 +1666,101 @@ async def test_a_runs_own_model_merges_its_findings(
         return PersonaReport(persona, device, "finished", "done", 7, "yes", "", [found], 1, 0, 1)
 
     monkeypatch.setattr(run, "run_persona", finds)
-    monkeypatch.setattr(run, "make_client", lambda: client)
+    keys: list[str] = []
+
+    def make(api_key: str) -> object:
+        keys.append(api_key)
+        return client
+
+    monkeypatch.setattr(run, "make_client", make)
     monkeypatch.setattr(run, "AnthropicMergeClient", Recording)
     runner = FakeRunner(lambda copy: f"127.0.0.1:{app_server.port}")
     row = await run_row(
-        two_pages(tmp_path), runner, connect_browser, tmp_path, model="claude-sonnet-5-5"
+        two_pages(tmp_path),
+        runner,
+        connect_browser,
+        tmp_path,
+        model="claude-sonnet-5-5",
+        api_key=lambda: A_KEY,
     )
     assert made == [(client, "claude-sonnet-5-5")]
+    assert keys == [A_KEY]
     assert row.merge_status == "merged"
     (group,) = [g async for g in FindingGroup.objects.filter(run=row)]
     assert group.title == "A label is missing"
+
+
+async def test_a_run_uses_the_key_from_the_file_as_it_starts(
+    tmp_path: Path, app_server: AppServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The key is read as each run starts, so one replaced between two runs reaches the
+    second, for the testers' client and the merge's."""
+    serve_two_pages(app_server)
+    connect_browser = without_a_browser(monkeypatch)
+    keys = tmp_path / "keys"
+    seen: list[tuple[str, str]] = []
+
+    async def finds(**options: Any) -> PersonaReport:
+        persona, device = options["persona"].id, options["device"].name
+        return PersonaReport(persona, device, "finished", "done", 7, "yes", "", [], 1, 0, 1)
+
+    def made_from(spec: str, api_key: str | None = None) -> Any:
+        seen.append(("tester", str(api_key)))
+        return object()
+
+    def make(api_key: str) -> object:
+        seen.append(("merge", api_key))
+        return object()
+
+    class NoMerge:
+        def __init__(self, client: object, model: str) -> None:
+            pass
+
+        async def complete(self, *arguments: Any) -> MergeReply:
+            return await FakeMergeClient().complete(*arguments)
+
+    monkeypatch.setattr(run, "run_persona", finds)
+    monkeypatch.setattr(run, "model_from_spec", made_from)
+    monkeypatch.setattr(run, "make_client", make)
+    monkeypatch.setattr(run, "AnthropicMergeClient", NoMerge)
+
+    def read_key() -> str | None:
+        found = anthropic_key.read(keys, {})
+        return found[0] if found else None
+
+    runner = FakeRunner(lambda copy: f"127.0.0.1:{app_server.port}")
+    first, second = f"{A_KEY}-first", f"{A_KEY}-second"
+    folder = two_pages(tmp_path)
+    for text in (first, second):
+        anthropic_key.save(keys, text)
+        await run_row(
+            folder,
+            runner,
+            connect_browser,
+            tmp_path,
+            model="claude-sonnet-5-5",
+            api_key=read_key,
+        )
+    assert seen == [("tester", first), ("merge", first), ("tester", second), ("merge", second)]
+
+
+async def test_a_full_run_with_no_key_as_it_starts_fails_without_starting(
+    tmp_path: Path, app_server: AppServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    serve_two_pages(app_server)
+    connect_browser = without_a_browser(monkeypatch)
+    runner = FakeRunner(lambda copy: f"127.0.0.1:{app_server.port}")
+    row = await run_row(
+        two_pages(tmp_path),
+        runner,
+        connect_browser,
+        tmp_path,
+        model="claude-sonnet-5-5",
+        api_key=lambda: None,
+    )
+    assert row.state == "failed"
+    assert "no Anthropic API key" in row.reason
+    assert row.started_at is None
 
 
 async def test_a_merge_that_cannot_start_leaves_the_findings_ungrouped(
@@ -1597,14 +1775,19 @@ async def test_a_merge_that_cannot_start_leaves_the_findings_ungrouped(
         found = Finding("A label is missing", "minor", "/", (), "", "", (), persona, device)
         return PersonaReport(persona, device, "finished", "done", 7, "yes", "", [found], 1, 0, 1)
 
-    def no_key() -> Any:
+    def no_key(api_key: str) -> Any:
         raise RuntimeError("no API key in this test")
 
     monkeypatch.setattr(run, "run_persona", finds)
     monkeypatch.setattr(run, "make_client", no_key)
     runner = FakeRunner(lambda copy: f"127.0.0.1:{app_server.port}")
     row = await run_row(
-        two_pages(tmp_path), runner, connect_browser, tmp_path, model="claude-sonnet-5-5"
+        two_pages(tmp_path),
+        runner,
+        connect_browser,
+        tmp_path,
+        model="claude-sonnet-5-5",
+        api_key=lambda: A_KEY,
     )
     assert (row.state, row.merge_status) == ("finished", "failed")
     assert not await FindingGroup.objects.filter(run=row).aexists()
@@ -1737,6 +1920,22 @@ def exported_checks(tmp_path: Path, files: bool) -> Path:
     finally:
         results.close()
     return out
+
+
+def test_personas_the_instance_chose_get_their_folders_once_they_are_known(
+    tmp_path: Path,
+) -> None:
+    out = tmp_path / "chosen-out"
+    (out / "skims").mkdir(parents=True)
+    results = export.prepare_results(out, [], two_pages(tmp_path))
+    try:
+        with pytest.raises(OutputError, match="skims already exists"):
+            results.add_personas(["one-handed", "skims"])
+        results.add_personas(["one-handed", "one-handed"])
+        assert sorted(results.personas) == ["one-handed"]
+    finally:
+        results.close()
+    assert sorted(p.name for p in out.iterdir()) == ["one-handed", "skims"]
 
 
 def test_a_failed_run_leaves_no_empty_checks_folder_to_block_the_next(tmp_path: Path) -> None:
@@ -2186,6 +2385,35 @@ async def test_a_bad_manifest_starts_nothing(
     assert not (tmp_path / "workspaces").exists()
 
 
+async def test_footfall_test_with_out_and_no_personas_named_writes_the_instances_personas(
+    tmp_path: Path, app_server: AppServer, connect: tuple[Connect, list[tuple[str, str]]]
+) -> None:
+    serve_two_pages(app_server)
+    await InstanceSettings.objects.acreate(default_personas=CHROMIUM_PERSONAS)
+    runner = FakeRunner(lambda copy: f"127.0.0.1:{app_server.port}")
+    reports = await run_folder(two_pages(tmp_path), runner, connect[0], tmp_path, personas=[])
+    assert [r.persona for r in reports] == CHROMIUM_PERSONAS
+    out = tmp_path / "out"
+    for persona in CHROMIUM_PERSONAS:
+        assert json.loads((out / persona / "report.json").read_text())["status"] == "finished"
+
+
+async def test_a_persona_folder_in_out_that_the_instance_chose_is_refused_without_overwriting(
+    tmp_path: Path, app_server: AppServer, connect: tuple[Connect, list[tuple[str, str]]]
+) -> None:
+    """With no personas named, the folders can be made only once the run says which ran, so
+    a folder already there is found after the run; nothing in it is overwritten."""
+    serve_two_pages(app_server)
+    await InstanceSettings.objects.acreate(default_personas=CHROMIUM_PERSONAS)
+    (tmp_path / "out" / "low-vision").mkdir(parents=True)
+    (tmp_path / "out" / "low-vision" / "mine.txt").write_text("keep")
+    runner = FakeRunner(lambda copy: f"127.0.0.1:{app_server.port}")
+    with pytest.raises(OutputError, match="low-vision already exists"):
+        await run_folder(two_pages(tmp_path), runner, connect[0], tmp_path, personas=[])
+    assert (tmp_path / "out" / "low-vision" / "mine.txt").read_text() == "keep"
+    assert not (tmp_path / "out" / "low-vision" / "report.json").exists()
+
+
 async def test_the_results_folder_is_left_out_of_the_copy(
     tmp_path: Path, app_server: AppServer, connect: tuple[Connect, list[tuple[str, str]]]
 ) -> None:
@@ -2374,7 +2602,7 @@ async def test_the_password_never_reaches_the_results_even_when_typed(
 ) -> None:
     caplog.set_level("DEBUG")
     tester = SigningInTester()
-    monkeypatch.setattr(run, "model_from_spec", lambda spec: tester)
+    monkeypatch.setattr(run, "model_from_spec", lambda spec, api_key=None: tester)
     reports = await run_folder(
         demo_folder, local_runner, connect[0], tmp_path, personas=["low-vision"], brief="signed-out"
     )
@@ -2530,7 +2758,7 @@ async def test_the_password_is_never_in_the_database(
     """The tester types the password, and writes it into its finding's title, steps and
     actual and into its summary. The scripted checks sign in with it too."""
     tester = SigningInTester()
-    monkeypatch.setattr(run, "model_from_spec", lambda spec: tester)
+    monkeypatch.setattr(run, "model_from_spec", lambda spec, api_key=None: tester)
     signed_in: list[str] = []
 
     async def recording_sign_in(page: Any, *arguments: Any) -> None:
