@@ -39,7 +39,7 @@ from django.utils import timezone
 from playwright.async_api import Browser, async_playwright
 from playwright.async_api import Error as PlaywrightError
 
-from footfall import workspace
+from footfall import anthropic_key, workspace
 from footfall.browsers import BrowserConnectError, SignInError, open_context, sign_in
 from footfall.checks import CHECKS_COPY
 from footfall.checks.scripted import check_pages
@@ -105,6 +105,7 @@ ROOT = Path(__file__).resolve().parent.parent
 DEMO = ROOT / "demo-app"
 SCRIPTS = Path(__file__).parent / "fixtures" / "scripts"
 FINISHES = f"fake:{SCRIPTS / 'finishes.json'}"
+A_KEY = "sk-ant-test-abcdefghijklmnopqrstuvwxyz"
 ENDPOINT = "ws://10.89.0.40:3000/bm90LWEtcmVhbC1wYXRoLWJ1dC1jbG9zZQ"
 HOME = (
     "<!doctype html><title>Home</title><h1>Home</h1>"
@@ -278,8 +279,10 @@ async def run_row(
     cancelled: asyncio.Event | None = None,
     merger: Any = None,
     proxy_container: str = "footfall-proxy",
+    api_key: Callable[[], str | None] | None = None,
 ) -> Run:
-    """Make a run of the folder and execute it, and return its row as the run left it."""
+    """Make a run of the folder and execute it, and return its row as the run left it.
+    `api_key` is what the orchestrator would read as the run starts."""
     row = await make_run(
         folder,
         tmp_path,
@@ -302,6 +305,7 @@ async def run_row(
         workspaces=tmp_path / "workspaces",
         budget=budget or Budget(max_actions=8, max_seconds=120),
         proxy_container=proxy_container,
+        anthropic_key=api_key,
     )
     return await Run.objects.aget(id=row.id)
 
@@ -1662,16 +1666,101 @@ async def test_a_runs_own_model_merges_its_findings(
         return PersonaReport(persona, device, "finished", "done", 7, "yes", "", [found], 1, 0, 1)
 
     monkeypatch.setattr(run, "run_persona", finds)
-    monkeypatch.setattr(run, "make_client", lambda: client)
+    keys: list[str] = []
+
+    def make(api_key: str) -> object:
+        keys.append(api_key)
+        return client
+
+    monkeypatch.setattr(run, "make_client", make)
     monkeypatch.setattr(run, "AnthropicMergeClient", Recording)
     runner = FakeRunner(lambda copy: f"127.0.0.1:{app_server.port}")
     row = await run_row(
-        two_pages(tmp_path), runner, connect_browser, tmp_path, model="claude-sonnet-5-5"
+        two_pages(tmp_path),
+        runner,
+        connect_browser,
+        tmp_path,
+        model="claude-sonnet-5-5",
+        api_key=lambda: A_KEY,
     )
     assert made == [(client, "claude-sonnet-5-5")]
+    assert keys == [A_KEY]
     assert row.merge_status == "merged"
     (group,) = [g async for g in FindingGroup.objects.filter(run=row)]
     assert group.title == "A label is missing"
+
+
+async def test_a_run_uses_the_key_from_the_file_as_it_starts(
+    tmp_path: Path, app_server: AppServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The key is read as each run starts, so one replaced between two runs reaches the
+    second, for the testers' client and the merge's."""
+    serve_two_pages(app_server)
+    connect_browser = without_a_browser(monkeypatch)
+    keys = tmp_path / "keys"
+    seen: list[tuple[str, str]] = []
+
+    async def finds(**options: Any) -> PersonaReport:
+        persona, device = options["persona"].id, options["device"].name
+        return PersonaReport(persona, device, "finished", "done", 7, "yes", "", [], 1, 0, 1)
+
+    def made_from(spec: str, api_key: str | None = None) -> Any:
+        seen.append(("tester", str(api_key)))
+        return object()
+
+    def make(api_key: str) -> object:
+        seen.append(("merge", api_key))
+        return object()
+
+    class NoMerge:
+        def __init__(self, client: object, model: str) -> None:
+            pass
+
+        async def complete(self, *arguments: Any) -> MergeReply:
+            return await FakeMergeClient().complete(*arguments)
+
+    monkeypatch.setattr(run, "run_persona", finds)
+    monkeypatch.setattr(run, "model_from_spec", made_from)
+    monkeypatch.setattr(run, "make_client", make)
+    monkeypatch.setattr(run, "AnthropicMergeClient", NoMerge)
+
+    def read_key() -> str | None:
+        found = anthropic_key.read(keys, {})
+        return found[0] if found else None
+
+    runner = FakeRunner(lambda copy: f"127.0.0.1:{app_server.port}")
+    first, second = f"{A_KEY}-first", f"{A_KEY}-second"
+    folder = two_pages(tmp_path)
+    for text in (first, second):
+        anthropic_key.save(keys, text)
+        await run_row(
+            folder,
+            runner,
+            connect_browser,
+            tmp_path,
+            model="claude-sonnet-5-5",
+            api_key=read_key,
+        )
+    assert seen == [("tester", first), ("merge", first), ("tester", second), ("merge", second)]
+
+
+async def test_a_full_run_with_no_key_as_it_starts_fails_without_starting(
+    tmp_path: Path, app_server: AppServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    serve_two_pages(app_server)
+    connect_browser = without_a_browser(monkeypatch)
+    runner = FakeRunner(lambda copy: f"127.0.0.1:{app_server.port}")
+    row = await run_row(
+        two_pages(tmp_path),
+        runner,
+        connect_browser,
+        tmp_path,
+        model="claude-sonnet-5-5",
+        api_key=lambda: None,
+    )
+    assert row.state == "failed"
+    assert "no Anthropic API key" in row.reason
+    assert row.started_at is None
 
 
 async def test_a_merge_that_cannot_start_leaves_the_findings_ungrouped(
@@ -1686,14 +1775,19 @@ async def test_a_merge_that_cannot_start_leaves_the_findings_ungrouped(
         found = Finding("A label is missing", "minor", "/", (), "", "", (), persona, device)
         return PersonaReport(persona, device, "finished", "done", 7, "yes", "", [found], 1, 0, 1)
 
-    def no_key() -> Any:
+    def no_key(api_key: str) -> Any:
         raise RuntimeError("no API key in this test")
 
     monkeypatch.setattr(run, "run_persona", finds)
     monkeypatch.setattr(run, "make_client", no_key)
     runner = FakeRunner(lambda copy: f"127.0.0.1:{app_server.port}")
     row = await run_row(
-        two_pages(tmp_path), runner, connect_browser, tmp_path, model="claude-sonnet-5-5"
+        two_pages(tmp_path),
+        runner,
+        connect_browser,
+        tmp_path,
+        model="claude-sonnet-5-5",
+        api_key=lambda: A_KEY,
     )
     assert (row.state, row.merge_status) == ("finished", "failed")
     assert not await FindingGroup.objects.filter(run=row).aexists()
@@ -2508,7 +2602,7 @@ async def test_the_password_never_reaches_the_results_even_when_typed(
 ) -> None:
     caplog.set_level("DEBUG")
     tester = SigningInTester()
-    monkeypatch.setattr(run, "model_from_spec", lambda spec: tester)
+    monkeypatch.setattr(run, "model_from_spec", lambda spec, api_key=None: tester)
     reports = await run_folder(
         demo_folder, local_runner, connect[0], tmp_path, personas=["low-vision"], brief="signed-out"
     )
@@ -2664,7 +2758,7 @@ async def test_the_password_is_never_in_the_database(
     """The tester types the password, and writes it into its finding's title, steps and
     actual and into its summary. The scripted checks sign in with it too."""
     tester = SigningInTester()
-    monkeypatch.setattr(run, "model_from_spec", lambda spec: tester)
+    monkeypatch.setattr(run, "model_from_spec", lambda spec, api_key=None: tester)
     signed_in: list[str] = []
 
     async def recording_sign_in(page: Any, *arguments: Any) -> None:

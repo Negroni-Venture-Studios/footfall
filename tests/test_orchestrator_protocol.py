@@ -23,6 +23,7 @@ from asgiref.sync import sync_to_async
 from django.db import OperationalError
 from django.utils import timezone
 
+from footfall import anthropic_key
 from footfall import workspace as workspace_module
 from footfall.accounts import WEBHOOK_SECRET, Accounts
 from footfall.audit import record
@@ -1587,6 +1588,18 @@ async def test_the_service_has_a_key_when_its_environment_has_one(
         else:
             with pytest.raises(OrchestratorRefused, match="no Anthropic API key"):
                 await start
+
+
+async def test_the_service_has_a_key_when_the_key_file_has_one(
+    tmp_path: Path, async_database: Path, short: Path
+) -> None:
+    run = run_id(29)
+    address = short / "o.sock"
+    anthropic_key.save(tmp_path / "keys", "sk-ant-test-abcdefghijklmnopqrstuvwxyz")
+    async with service(tmp_path, address, database=async_database):
+        workspace_for(tmp_path / "workspaces", run, tmp_path)
+        started = await OrchestratorClient(address).start(**start_fields(run, model=DEFAULT_MODEL))
+        assert started.run_id == run
 
 
 async def test_a_database_that_cannot_be_opened_stops_the_service(

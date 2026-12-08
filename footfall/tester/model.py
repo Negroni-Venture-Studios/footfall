@@ -9,10 +9,10 @@ The conversation is append-only (AGENTS.md rule 5): a turn's content is every bl
 API returned, as `block.to_dict()` gives it, so that thinking signatures and any field
 this code does not know about go back exactly as they came.
 
-The SDK holds the API key; nothing here reads it. The SDK logs each request's options at
-debug level, and those hold the whole conversation, including any password the tester has
-typed, so that one record is dropped (AGENTS.md rule 7). For the same reason, the client
-`make_client` builds never puts content on an OpenTelemetry span.
+The caller gives the API key; nothing here reads the environment for it. The SDK logs each
+request's options at debug level, and those hold the whole conversation, including any
+password the tester has typed, so that one record is dropped (AGENTS.md rule 7). For the
+same reason, the client `make_client` builds never puts content on an OpenTelemetry span.
 """
 
 import copy
@@ -110,10 +110,9 @@ if not any(isinstance(f, _NoRequestOptions) for f in _SDK_LOG.filters):
     _SDK_LOG.addFilter(_NoRequestOptions())
 
 
-def make_client() -> anthropic.AsyncAnthropic:
-    """The client Footfall reaches the Messages API through, and the only one it builds.
-
-    The SDK finds the API key in the environment. A request gives up after `CLIENT_TIMEOUT`
+def make_client(api_key: str) -> anthropic.AsyncAnthropic:
+    """The client Footfall reaches the Messages API through, and the only one it builds, with
+    the API key it is given. A request gives up after `CLIENT_TIMEOUT`
     seconds and is tried `CLIENT_RETRIES` more times. Spans carry metadata only: the
     OpenTelemetry option is set here, so the SDK ignores the ANTHROPIC_OPEN_TELEMETRY_*
     variables, one of which would put every prompt and reply, typed password included, on
@@ -123,9 +122,13 @@ def make_client() -> anthropic.AsyncAnthropic:
     """
     if os.environ.get("ANTHROPIC_OPEN_TELEMETRY", "").lower() == "false":
         return anthropic.AsyncAnthropic(
-            timeout=CLIENT_TIMEOUT, max_retries=CLIENT_RETRIES, open_telemetry=False
+            api_key=api_key,
+            timeout=CLIENT_TIMEOUT,
+            max_retries=CLIENT_RETRIES,
+            open_telemetry=False,
         )
     return anthropic.AsyncAnthropic(
+        api_key=api_key,
         timeout=CLIENT_TIMEOUT,
         max_retries=CLIENT_RETRIES,
         open_telemetry={"traces": {"content_mode": "metadata_only"}},
@@ -135,7 +138,7 @@ def make_client() -> anthropic.AsyncAnthropic:
 class AnthropicModel:
     """Claude, through `client.beta.messages.create`.
 
-    Without a `client`, `make_client` makes one on the first turn.
+    Without a `client`, `make_client` makes one with `api_key` on the first turn.
     """
 
     def __init__(
@@ -143,6 +146,7 @@ class AnthropicModel:
         model: str = DEFAULT_MODEL,
         effort: str = DEFAULT_EFFORT,
         client: anthropic.AsyncAnthropic | None = None,
+        api_key: str | None = None,
     ) -> None:
         if model not in REQUESTABLE:
             known = ", ".join(REQUESTABLE)
@@ -150,12 +154,15 @@ class AnthropicModel:
         self.model = model
         self.effort = effort
         self._client = client
+        self._api_key = api_key
 
     async def turn(
         self, system: str, tools: list[dict[str, Any]], messages: list[dict[str, Any]]
     ) -> ModelTurn:
         if self._client is None:
-            self._client = make_client()
+            if self._api_key is None:
+                raise ModelSpecError("this model was given no API key and no client")
+            self._client = make_client(self._api_key)
         response = await self._client.beta.messages.create(
             model=self.model,
             max_tokens=MAX_TOKENS,
@@ -351,8 +358,9 @@ class FakeModel:
 # ------------------------------------------------------------------ choosing one
 
 
-def model_from_spec(spec: str) -> ModelClient:
-    """`fake:<path>` gives a `FakeModel` from that script; a model in `REQUESTABLE`, Claude."""
+def model_from_spec(spec: str, api_key: str | None = None) -> ModelClient:
+    """`fake:<path>` gives a `FakeModel` from that script; a model in `REQUESTABLE`, Claude,
+    which makes its client with `api_key` when it first needs one."""
     if spec.startswith("fake:"):
         path = spec.removeprefix("fake:")
         if not path:
@@ -363,4 +371,4 @@ def model_from_spec(spec: str) -> ModelClient:
         raise ModelSpecError(
             f"cannot run model {spec!r}; use one of {known}, or fake:<path> for a script"
         )
-    return AnthropicModel(spec)
+    return AnthropicModel(spec, api_key=api_key)

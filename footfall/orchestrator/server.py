@@ -60,7 +60,7 @@ from django.db import transaction
 from django.utils import timezone
 
 # Importing footfall.db configures Django, which the models need before they are imported.
-from footfall import db
+from footfall import anthropic_key, db
 from footfall.accounts import Accounts, AccountsError
 from footfall.audit import prune
 from footfall.github import GitHub
@@ -116,7 +116,7 @@ MAX_CONNECTIONS: Final = 64
 RUNS_LISTED: Final = 50
 SWEEP_EVERY = 3600.0  # seconds between sweeps; read when used, so that a test can shorten it
 NO_KEY: Final = (
-    "the orchestrator has no Anthropic API key; set ANTHROPIC_API_KEY for it, "
+    "the orchestrator has no Anthropic API key; an admin can add one in Settings, "
     "or start a quick run or one with a fake: model"
 )
 
@@ -346,7 +346,9 @@ async def _no_doctor() -> list[Check]:
 
 
 def _key_in_environment() -> bool:
-    """Whether this process's environment holds an Anthropic API key."""
+    """Whether this process's environment holds an Anthropic API key. The default of an
+    Orchestrator made without the service, which knows no key folder; the service gives its
+    own, which reads the key file first."""
     return bool(os.environ.get("ANTHROPIC_API_KEY"))
 
 
@@ -1044,12 +1046,17 @@ async def run_service(
     # their next run's start.
     people = PersonSpends(clock=clock)
 
+    def api_key() -> str | None:
+        found = anthropic_key.read(keys, environ)
+        return found[0] if found else None
+
     async def go(run_id: str, cancelled: asyncio.Event) -> None:
         await execute(
             run_id,
             runner=runner,
             day=day,
             people=people.of,
+            anthropic_key=api_key,
             cancelled=cancelled,
             results=results,
             workspaces=workspaces,
@@ -1065,7 +1072,7 @@ async def run_service(
         workspaces=workspaces,
         execute=go,
         day=day,
-        has_key=lambda: bool(environ.get("ANTHROPIC_API_KEY")),
+        has_key=lambda: anthropic_key.read(keys, environ) is not None,
         doctor=functools.partial(
             sandbox_checks, runner, workspaces, proxy_container=proxy_container
         ),

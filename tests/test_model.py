@@ -439,28 +439,39 @@ async def test_a_model_made_without_a_client_makes_one_when_first_used(
     client = api.client()  # made before the class is replaced
     made: list[anthropic.AsyncAnthropic] = []
 
-    def make() -> anthropic.AsyncAnthropic:
+    keys: list[str] = []
+
+    def make(api_key: str) -> anthropic.AsyncAnthropic:
+        keys.append(api_key)
         made.append(client)
         return client
 
     monkeypatch.setattr(model_module, "make_client", make)
-    model = AnthropicModel()
+    model = AnthropicModel(api_key=KEY)
     assert made == []
     api.answer(message([LOOK]))
     api.answer(message([LOOK]))
     await model.turn(SYSTEM, TOOLS, FIRST)
     await model.turn(SYSTEM, TOOLS, FIRST)
     assert len(made) == 1
+    assert keys == [KEY]
     assert len(api.requests) == 2
 
 
+async def test_a_model_with_neither_a_client_nor_a_key_does_not_turn() -> None:
+    with pytest.raises(ModelSpecError, match="no API key"):
+        await AnthropicModel().turn(SYSTEM, TOOLS, FIRST)
+
+
 async def test_the_one_client_factory(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("ANTHROPIC_API_KEY", KEY)
+    # The environment's key is not the one the client uses.
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test-from-the-environment")
     # Set in the environment, this would put prompts and replies on every span.
     monkeypatch.setenv("ANTHROPIC_OPEN_TELEMETRY_TRACES_CONTENT_MODE", "content")
     bare = anthropic.AsyncAnthropic()
-    client = make_client()
+    client = make_client(KEY)
     try:
+        assert client.api_key == KEY
         assert bare.open_telemetry["traces"]["content_mode"] == "content"
         assert client.open_telemetry["traces"]["content_mode"] == "metadata_only"
         assert client.timeout == CLIENT_TIMEOUT == 300.0
@@ -482,7 +493,7 @@ async def test_an_operator_can_turn_tracing_off(
         monkeypatch.delenv("ANTHROPIC_OPEN_TELEMETRY", raising=False)
     else:
         monkeypatch.setenv("ANTHROPIC_OPEN_TELEMETRY", setting)
-    client = make_client()
+    client = make_client(KEY)
     try:
         traces = client.open_telemetry["traces"]
         assert traces["enabled"] is enabled
