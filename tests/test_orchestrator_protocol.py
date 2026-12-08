@@ -1339,54 +1339,56 @@ async def test_an_hourly_sweep_that_fails_for_any_reason_leaves_the_service_serv
 
 
 class CountingAccounts:
-    """Stands in for `Accounts`, for the service's runs of the hourly check."""
+    """Stands in for `Accounts`, for the service's runs of the access check."""
 
-    def __init__(self, *, fail_on: int = 0) -> None:
-        self.calls = 0
-        self.fail_on = fail_on
+    def __init__(self) -> None:
+        self.fresh: list[bool] = []
         self.closed = False
 
-    async def check_open_sessions(self) -> None:
-        self.calls += 1
-        if self.calls == self.fail_on:
-            raise PermissionError(13, "denied at /var/lib/secret-" + "path-marker")
+    async def check_open_sessions(self, *, fresh: bool = False) -> None:
+        self.fresh.append(fresh)
 
     def close(self) -> None:
         self.closed = True
 
 
-async def test_the_access_check_runs_every_hour(
+class RecordingLoop:
+    """Stands in for `CheckLoop`: keeps the check it was given and runs until cancelled."""
+
+    def __init__(self, check: Any) -> None:
+        self.check = check
+        self.asked = 0
+        self.running = asyncio.Event()
+
+    def ask(self) -> None:
+        self.asked += 1
+
+    async def run(self) -> None:
+        self.running.set()
+        await asyncio.Event().wait()
+
+
+async def test_the_service_runs_one_check_loop_on_the_accounts_check(
     tmp_path: Path, async_database: Path, short: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     address = short / "o.sock"
     accounts = CountingAccounts()
+    loops: list[RecordingLoop] = []
+
+    def make(check: Any) -> RecordingLoop:
+        loops.append(RecordingLoop(check))
+        return loops[-1]
+
     monkeypatch.setattr(server, "Accounts", lambda *args, **kwargs: accounts)
-    monkeypatch.setattr(server, "FIRST_CHECK", 0.05)
-    monkeypatch.setattr(server, "CHECK_EVERY", 0.05)
+    monkeypatch.setattr(server, "CheckLoop", make)
     async with service(tmp_path, address, database=async_database):
-
-        async def thrice() -> bool:
-            return accounts.calls >= 3
-
-        await eventually(thrice)
-
-
-async def test_the_first_access_check_comes_soon_after_the_start(
-    tmp_path: Path, async_database: Path, short: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    address = short / "o.sock"
-    accounts = CountingAccounts()
-    monkeypatch.setattr(server, "Accounts", lambda *args, **kwargs: accounts)
-    monkeypatch.setattr(server, "FIRST_CHECK", 0.05)
-    monkeypatch.setattr(server, "CHECK_EVERY", 3600.0)
-    async with service(tmp_path, address, database=async_database):
-
-        async def once() -> bool:
-            return accounts.calls == 1
-
-        await eventually(once)
-        await asyncio.sleep(0.2)
-        assert accounts.calls == 1  # and the next waits its hour
+        assert len(loops) == 1
+        async with asyncio.timeout(5):
+            await loops[0].running.wait()
+        await loops[0].check(True)
+        assert accounts.fresh == [True]
+        await loops[0].check(False)
+        assert accounts.fresh == [True, False]
 
 
 async def test_the_access_checks_threads_stop_with_the_service(
@@ -1398,31 +1400,6 @@ async def test_the_access_checks_threads_stop_with_the_service(
     async with service(tmp_path, address, database=async_database):
         assert accounts.closed is False
     assert accounts.closed is True
-
-
-async def test_a_failing_access_check_is_logged_and_tried_again(
-    tmp_path: Path,
-    async_database: Path,
-    short: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    address = short / "o.sock"
-    accounts = CountingAccounts(fail_on=1)
-    monkeypatch.setattr(server, "Accounts", lambda *args, **kwargs: accounts)
-    monkeypatch.setattr(server, "FIRST_CHECK", 0.05)
-    monkeypatch.setattr(server, "CHECK_EVERY", 0.05)
-    with caplog.at_level(logging.WARNING):
-        async with service(tmp_path, address, database=async_database):
-
-            async def twice() -> bool:
-                return accounts.calls >= 2
-
-            await eventually(twice)
-            assert await OrchestratorClient(address).runs() == []
-    assert "the access check failed (PermissionError)" in caplog.text
-    assert "_check_hourly" in caplog.text  # the frames
-    assert "secret-path-marker" not in caplog.text
 
 
 async def test_the_service_stops_cleanly(tmp_path: Path, async_database: Path, short: Path) -> None:

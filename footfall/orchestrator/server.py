@@ -62,6 +62,7 @@ from footfall.accounts import Accounts, AccountsError
 from footfall.audit import prune
 from footfall.github import GitHub
 from footfall.manifest import ManifestError, load_brief, load_manifest
+from footfall.orchestrator.checks import CheckLoop
 from footfall.orchestrator.doctor import Check, sandbox_checks
 from footfall.orchestrator.queue import Queue, QueueFull, recover, remove_workspace, sweep
 from footfall.orchestrator.records import end_persona_rows, results_of, when
@@ -100,8 +101,6 @@ MAX_REQUEST: Final = 64 * 1024
 MAX_CONNECTIONS: Final = 64
 RUNS_LISTED: Final = 50
 SWEEP_EVERY = 3600.0  # seconds between sweeps; read when used, so that a test can shorten it
-FIRST_CHECK = 60.0  # seconds from the start to the first access check; read when used
-CHECK_EVERY = 3600.0  # seconds between access checks; read when used, for the same reason
 NO_KEY: Final = (
     "the orchestrator has no Anthropic API key; set ANTHROPIC_API_KEY for it, "
     "or start a quick run or one with a fake: model"
@@ -838,24 +837,6 @@ async def _sweep_hourly(limits: Limits, results: Path) -> None:
             )
 
 
-async def _check_hourly(accounts: Accounts) -> None:
-    """Check the people with an open session a minute after the start, so that a restart does
-    not put the check off by an hour, then once an hour for as long as the service runs. A
-    check that fails for any reason is logged by its class and frames, never its message, and
-    tried again next hour."""
-    await asyncio.sleep(FIRST_CHECK)
-    while True:
-        try:
-            await accounts.check_open_sessions()
-        except Exception as error:  # noqa: BLE001  # any kind, logged by class and frames
-            LOG.warning(
-                "the access check failed (%s); the next one tries again\n%s",
-                type(error).__name__,
-                "".join(traceback.format_tb(error.__traceback__)),
-            )
-        await asyncio.sleep(CHECK_EVERY)
-
-
 async def run_service(
     *,
     socket_path: Path,
@@ -878,11 +859,12 @@ async def run_service(
     In order: open the run database, read the limits, start the day's spend from today's
     charges, fail the runs a restart left in progress, queue the queued ones again and delete
     every other workspace, sweep the old runs, then answer on `socket_path`, start runs as
-    the queue allows, sweep once an hour, and check who may sign in a minute after the start
-    and once an hour from then. A `socket_group` shares the socket with that group. Raises
-    DatabaseOpenError when the database cannot be opened, and LimitsError for a limit it
-    cannot use. Cancelled, it stops accepting, fails the runs under way, each of which stops
-    its containers as it ends, stops the access check's threads, and removes its socket.
+    the queue allows, sweep once an hour, and check who may sign in a minute after the start,
+    once an hour from then, and soon after a change on GitHub (see `footfall.orchestrator.checks`).
+    A `socket_group` shares the socket with that group. Raises DatabaseOpenError when the
+    database cannot be opened, and LimitsError for a limit it cannot use. Cancelled, it stops
+    accepting, fails the runs under way, each of which stops its containers as it ends, stops
+    the access check's threads, and removes its socket.
     """
     try:
         await sync_to_async(db.setup)(database, "runs")
@@ -914,6 +896,7 @@ async def run_service(
         ),
         accounts=accounts,
     )
+    checks = CheckLoop(lambda fresh: accounts.check_open_sessions(fresh=fresh))
     await recover(orchestrator.queue, runner, workspaces)
     await _sweep_once(limits, results)
     async with listening(orchestrator, socket_path, callers=callers, group=socket_group) as server:
@@ -921,7 +904,7 @@ async def run_service(
         background = [
             asyncio.create_task(orchestrator.queue.serve()),
             asyncio.create_task(_sweep_hourly(limits, results)),
-            asyncio.create_task(_check_hourly(accounts)),
+            asyncio.create_task(checks.run()),
         ]
         try:
             await asyncio.gather(*background)
