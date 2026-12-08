@@ -644,6 +644,8 @@ def test_setup_asks_the_web_process_again_until_it_gives_a_code(host: Host) -> N
 
 
 def test_setup_says_where_to_change_the_apps_addresses_once_the_app_exists(host: Host) -> None:
+    # This covers deploy/footfall passing setup-code's lines through to its output;
+    # tests/test_cli.py proves what setup-code prints.
     lines = [
         "The GitHub App exists, so there is no setup code. If the domain has changed, change "
         "the App's addresses on GitHub at https://github.com/settings/apps/footfall-test",

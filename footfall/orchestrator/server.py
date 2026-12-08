@@ -434,11 +434,22 @@ class Orchestrator:
         try:
             async with self.queue.held():
                 checks = await self._doctor()
-                if self._accounts is not None and (webhook := await self._accounts.webhook_state()):
-                    checks = [*checks, Check(WEBHOOK_CHECK, *webhook)]
+                if self._accounts is not None:
+                    checks = [*checks, *await self._webhook_check(self._accounts)]
         finally:
             self._doctoring = False
         return [{"name": c.name, "passed": c.passed, "detail": c.detail} for c in checks]
+
+    async def _webhook_check(self, accounts: Accounts) -> list[Check]:
+        """The webhook secret's check, or none before the App exists. A failure to read the
+        database is a failed check, so the doctor's other checks still reach the operator."""
+        try:
+            webhook = await accounts.webhook_state()
+        except Exception as error:  # noqa: BLE001  # any kind, logged by class and frames
+            _log_unexpected("doctor", error)
+            detail = f"the orchestrator could not read its database ({type(error).__name__})"
+            return [Check(WEBHOOK_CHECK, False, detail)]
+        return [] if webhook is None else [Check(WEBHOOK_CHECK, *webhook)]
 
     async def start(self, fields: Mapping[str, Any]) -> dict[str, Any]:
         """Make the run's row, and a row for each persona of a full run, and queue it. Every

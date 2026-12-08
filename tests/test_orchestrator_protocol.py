@@ -1982,6 +1982,37 @@ async def test_the_doctor_fails_a_webhook_secret_that_is_empty(
     assert WEBHOOK_SECRET in result[2]["detail"]
 
 
+async def test_the_doctor_keeps_its_other_checks_when_the_webhooks_cannot_be_read(
+    workspaces: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    marker = "marker-5150 the database is locked"
+    with github_fake() as fake:
+        accounts = Accounts(client_for(fake), tmp_path / "keys")
+
+        async def broken() -> tuple[bool, str] | None:
+            raise OperationalError(marker)
+
+        accounts.webhook_state = broken  # type: ignore[method-assign]
+        async with serving(
+            workspaces, FakeExecute(), serve_queue=False, doctor=fake_doctor, accounts=accounts
+        ) as live:
+            reply = await request(live.socket, "doctor")
+    assert reply == {
+        "ok": True,
+        "result": [
+            *_as_json(DOCTOR_CHECKS),
+            {
+                "name": WEBHOOK_CHECK_NAME,
+                "passed": False,
+                "detail": "the orchestrator could not read its database (OperationalError)",
+            },
+        ],
+    }
+    assert "OperationalError" in caplog.text
+    assert "marker-5150" not in caplog.text
+
+
 async def test_the_doctor_says_nothing_of_the_webhook_before_the_app_exists(
     workspaces: Path, tmp_path: Path
 ) -> None:

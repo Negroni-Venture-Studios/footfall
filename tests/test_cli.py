@@ -1,8 +1,10 @@
 """The command line: the commands that ask the orchestrator for runs, `footfall test`,
 `footfall orchestrator`, `footfall runner` and `footfall proxy`, and their settings."""
 
+import argparse
 import asyncio
 import contextlib
+import dataclasses
 import hashlib
 import importlib
 import io
@@ -1719,6 +1721,24 @@ def test_setup_code_prints_the_apps_addresses_as_clean_lines(
     assert lines[0].endswith("footfall forged line")
     assert lines[1] == "The App's addresses on footfall.example are:"
     assert lines[2].startswith("  Homepage URL: ")
+
+
+def test_setup_code_prints_a_forged_domain_as_one_clean_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("FOOTFALL_WEB_DATABASE", str(tmp_path / "web-4421.sqlite3"))
+    _with_github(
+        monkeypatch, created=True, settings_url="https://github.com/settings/apps/footfall-test"
+    )
+    # The setting is validated as a host name, so a forged one is handed over directly.
+    forged = dataclasses.replace(
+        Settings.from_env({}), domain="footfall.example\nForged line\x1b[2J"
+    )
+    assert commands._setup_code(argparse.Namespace(), forged) == 3
+    out = capsys.readouterr().out
+    assert "\x1b" not in out
+    assert not [line for line in out.splitlines() if line.startswith("Forged line")]
+    assert len(out.splitlines()) == 6
 
 
 def test_setup_code_names_the_webhook_only_with_a_domain(
