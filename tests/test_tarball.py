@@ -3,6 +3,7 @@
 import gzip
 import io
 import random
+import shutil
 import tarfile
 from pathlib import Path
 
@@ -23,6 +24,13 @@ class Trickle(io.BytesIO):
 
     def read1(self, size: int | None = -1) -> bytes:
         return self.read(size)
+
+
+class OneByte(Trickle):
+    """A stream that gives a byte a read, as the slowest network body does."""
+
+    def read(self, size: int | None = -1) -> bytes:
+        return io.BytesIO.read(self, 1 if size != 0 else 0)
 
 
 def noise(seed: int, size: int) -> bytes:
@@ -105,6 +113,14 @@ def test_extract_strips_the_top_folder(work: Path) -> None:
     assert (destination / "app" / "x.txt").read_bytes() == b"hello from x"
     assert (destination / "run.sh").stat().st_mode & 0o100
     assert sorted(path.name for path in destination.iterdir()) == ["app", "run.sh"]
+
+
+def test_a_stream_that_gives_one_byte_a_read_still_extracts(work: Path) -> None:
+    data = build(_file(f"{TOP}/run.sh", b"#!/bin/sh\n"), _file(f"{TOP}/x.txt", b"hello from x"))
+    destination = work / "ws"
+    extract(OneByte(data), destination, commit=COMMIT, budget=10**6)
+    assert (destination / "x.txt").read_bytes() == b"hello from x"
+    assert (destination / "run.sh").read_bytes() == b"#!/bin/sh\n"
 
 
 def test_an_absolute_path_is_refused_and_nothing_is_left(work: Path) -> None:
@@ -329,20 +345,19 @@ def test_the_destination_is_private_to_its_owner_and_group(work: Path) -> None:
 class Failing(Trickle):
     """Serves some bytes, then fails as a dropped connection would."""
 
-    def __init__(self, data: bytes, after: int, seen: list[bool], destination: Path) -> None:
+    def __init__(self, data: bytes, after: int) -> None:
         super().__init__(data)
         self.after = after
-        self.seen = seen
-        self.destination = destination
 
     def read(self, size: int | None = -1) -> bytes:
         if self.tell() >= self.after:
-            self.seen.append((self.destination / "first.bin").exists())
             raise OSError("connection dropped")
         return super().read(size)
 
 
-def test_an_error_from_the_stream_deletes_what_was_extracted(work: Path) -> None:
+def test_an_error_from_the_stream_deletes_what_was_extracted(
+    work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     first = noise(5, 3000)
     data = build(
         _file(f"{TOP}/first.bin", first),
@@ -350,8 +365,14 @@ def test_an_error_from_the_stream_deletes_what_was_extracted(work: Path) -> None
     )
     destination = work / "ws"
     seen: list[bool] = []
-    stream = Failing(data, 14000, seen, destination)
+    real_rmtree = shutil.rmtree
+
+    def looking(path: Path, ignore_errors: bool = False) -> None:
+        seen.append((destination / "first.bin").exists())
+        real_rmtree(path, ignore_errors=ignore_errors)
+
+    monkeypatch.setattr(shutil, "rmtree", looking)
     with pytest.raises(OSError, match="connection dropped"):
-        extract(stream, destination, commit=COMMIT, budget=10**6)
+        extract(Failing(data, 14000), destination, commit=COMMIT, budget=10**6)
     assert seen == [True]
     assert not destination.exists()

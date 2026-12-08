@@ -3557,7 +3557,7 @@ async def test_a_run_cancelled_during_the_download_leaves_no_workspace_to_reappe
         async with downloading(workspaces, tmp_path, fake, runner) as live:
             run = await start_quick(live)
             workspace = workspaces / run
-            fake.drip, fake.drip_size = 0.01, 16  # the files come a little at a time
+            fake.drip = 0.003  # the files come a byte at a time
             running = asyncio.create_task(
                 execute(
                     run,

@@ -53,12 +53,31 @@ class _Counted:
         self._budget = budget
         self._reason = reason
         self._seen = 0
+        self._failure: Exception | None = None
 
     def read(self, size: int = -1) -> bytes:
-        data = self._stream.read(size)
-        self._seen += len(data)
-        if self._seen > self._budget:
-            raise TarballError(self._reason)
+        # A read gives the whole `size` unless the stream ends: gzip reads the two bytes of
+        # its magic number with one read and takes a short answer for a bad file.
+        if self._failure is not None:
+            raise self._failure
+        data = b""
+        while size < 0 or len(data) < size:
+            try:
+                more = self._stream.read(size - len(data) if size >= 0 else size)
+            except Exception as error:
+                if not data:
+                    raise
+                # What arrived is given first, so that it is unpacked; the failure follows.
+                self._failure = error
+                break
+            if not more:
+                break
+            data += more
+            self._seen += len(more)
+            if self._seen > self._budget:
+                raise TarballError(self._reason)
+            if size < 0:
+                break
         return data
 
 
