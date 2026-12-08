@@ -24,13 +24,23 @@ from footfall.manifest import (
     parse_manifest,
 )
 
-__all__ = ["MOST_COMPARES", "Resolved", "SourceRefused", "read_source", "resolve"]
+__all__ = [
+    "CANNOT_READ",
+    "MOST_COMPARES",
+    "NOT_INSTALLED",
+    "Resolved",
+    "SourceRefused",
+    "read_source",
+    "resolve",
+    "source_for",
+]
 
 # The most compares that a commit given by its SHA costs, so that a repository with a great
 # many branches and tags cannot turn one request into hundreds of calls to GitHub.
 MOST_COMPARES = 25
 
-_NOT_INSTALLED = "Footfall's GitHub App is not installed on {repository}."
+NOT_INSTALLED = "Footfall's GitHub App is not installed on {repository}."
+CANNOT_READ = "You cannot read {repository} on GitHub."
 _PULL_REF = (
     "Footfall does not run pull request refs. Give a branch, a tag, or a commit of {repository}."
 )
@@ -94,7 +104,7 @@ def resolve(github: GitHub, token: str, repository: str, ref: str) -> Resolved:
     if not given:
         default = github.default_branch(token, repository)
         if default is None:
-            raise SourceRefused(_NOT_INSTALLED.format(repository=repository))
+            raise SourceRefused(NOT_INSTALLED.format(repository=repository))
         given = name = default
         kinds = ("heads",)
     else:
@@ -183,3 +193,22 @@ def read_source(
     if text is None:
         raise SourceRefused(_NO_BRIEF.format(repository=repository, name=brief, sha7=sha7))
     return manifest, parse_brief(text, manifest, brief)
+
+
+def source_for(
+    github: GitHub, token: str, repository: str, ref: str, brief: str, login: str
+) -> tuple[Resolved, Manifest, Brief]:
+    """What a run of `repository` at `ref` needs from GitHub on behalf of `login`: the commit,
+    the manifest, and the brief called `brief`.
+
+    The App must be installed on the repository, and `login` must be able to read it. That is
+    asked before any ref is, so that nobody learns what refs a repository they cannot read
+    has. Refusals are `SourceRefused`; a `GitHubError` or a `ManifestError` goes through.
+    """
+    if github.default_branch(token, repository) is None:
+        raise SourceRefused(NOT_INSTALLED.format(repository=repository))
+    if github.permission(token, repository, login) == "none":
+        raise SourceRefused(CANNOT_READ.format(repository=repository))
+    resolved = resolve(github, token, repository, ref)
+    manifest, found = read_source(github, token, repository, resolved.commit, brief)
+    return resolved, manifest, found

@@ -80,7 +80,7 @@ from footfall.spend import DaySpend
 from footfall.tester.model import DEFAULT_MODEL
 from footfall.tester.report import OBSERVATIONS
 from tests.folders import two_pages
-from tests.github_fake import client_for, github_fake, new_app, signature_for
+from tests.github_fake import FakeGitHub, client_for, github_fake, new_app, signature_for
 from tests.orchestrator_fakes import (
     FINISHES,
     LIMITS,
@@ -906,6 +906,7 @@ def test_the_default_callers_are_the_orchestrators_own_user_and_the_web_process(
     assert default_callers() == {os.geteuid(): OPERATIONS, 10002: WEB_OPERATIONS}
     assert {
         "start",
+        "start_from_github",
         "status",
         "results",
         "cancel",
@@ -925,6 +926,7 @@ def test_the_default_callers_are_the_orchestrators_own_user_and_the_web_process(
         "audit_log",
     } == OPERATIONS
     assert {
+        "start_from_github",
         "status",
         "results",
         "cancel",
@@ -3053,3 +3055,344 @@ async def test_the_five_operations_go_through_the_client(workspaces: Path, tmp_p
         login="root",
         detail="ends in wxyz",
     )
+
+
+# ---------------------------------------------------------------- Runs from GitHub
+
+SHOP = "Negroni-Venture-Studios/shop"
+SHOP_HEAD = "7c2e91d0a4b8365f1e0d9c7b2a4856f3e1d0c9b8"
+SHOP_MANIFEST = b"""name = "Corner Shop"
+
+[app]
+runtime = "python3.13"
+start = "python3 serve.py 8080"
+port = 8080
+
+[test]
+personas = ["skims", "low-vision"]
+"""
+SHOP_BRIEF = b"Wander about the shop and buy something.\n"
+WALKER = 7
+
+
+async def on_github(fake: FakeGitHub, tmp_path: Path) -> Accounts:
+    """The App created and installed on the fake, `SHOP` with a manifest and a brief at
+    `SHOP_HEAD` on its default branch `trunk`, and `octocat` (person 7) able to read it."""
+    fake.apps["c0de"] = new_app("c0de", organisation=True)
+    fake.installations[77] = {
+        "id": 77,
+        "app_id": 4242,
+        "account": {"id": 9001, "login": "Negroni-Venture-Studios"},
+    }
+    accounts = Accounts(client_for(fake), tmp_path / "keys", clock=lambda: NOW)
+    await accounts.create_app("c0de")
+    await accounts.install(77)
+    fake.default_branches[SHOP] = "trunk"
+    fake.refs[(SHOP, "refs/heads/trunk")] = SHOP_HEAD
+    fake.files[(SHOP, SHOP_HEAD, "footfall.toml")] = SHOP_MANIFEST
+    fake.files[(SHOP, SHOP_HEAD, "footfall/briefs/default.md")] = SHOP_BRIEF
+    fake.permissions[(SHOP, "octocat")] = "write"
+    await Person.objects.acreate(github_id=WALKER, login="octocat", allowed=True, checked_at=NOW)
+    return accounts
+
+
+def from_github(**changes: Any) -> dict[str, Any]:
+    fields: dict[str, Any] = {
+        "by": WALKER,
+        "repository": SHOP,
+        "ref": "",
+        "mode": "full",
+        "brief": "default",
+        "focus": "the basket",
+    }
+    fields.update(changes)
+    return fields
+
+
+@contextlib.asynccontextmanager
+async def github_live(
+    workspaces: Path, tmp_path: Path, fake: FakeGitHub, **options: Any
+) -> AsyncIterator[Live]:
+    accounts = await on_github(fake, tmp_path)
+    async with serving(
+        workspaces,
+        FakeExecute(),
+        serve_queue=False,
+        accounts=accounts,
+        clock=lambda: NOW,
+        **options,
+    ) as live:
+        yield live
+
+
+async def refusal_of(live: Live, **changes: Any) -> str:
+    reply = await request(live.socket, "start_from_github", **from_github(**changes))
+    assert reply["ok"] is False
+    assert not await Run.objects.aexists()
+    return str(reply["error"])
+
+
+async def test_a_person_starts_a_run_from_github(workspaces: Path, tmp_path: Path) -> None:
+    with github_fake() as fake:
+        async with github_live(workspaces, tmp_path, fake) as live:
+            fake.refs[(SHOP, "refs/heads/feature/x")] = SHOP_HEAD[::-1]
+            fake.files[(SHOP, SHOP_HEAD[::-1], "footfall.toml")] = SHOP_MANIFEST
+            fake.files[(SHOP, SHOP_HEAD[::-1], "footfall/briefs/default.md")] = SHOP_BRIEF
+            reply = await request(
+                live.socket, "start_from_github", **from_github(ref="feature/x", focus=None)
+            )
+            assert reply["ok"] is True
+            placed = reply["result"]
+            assert placed["place"] == 1
+            run = await Run.objects.aget(id=placed["run_id"])
+            assert (run.repository, run.ref, run.commit) == (SHOP, "feature/x", SHOP_HEAD[::-1])
+            assert (run.started_by, run.app_name, run.source, run.brief) == (
+                WALKER,
+                "Corner Shop",
+                "",
+                "default",
+            )
+            assert (run.mode, run.persona_ids, run.state) == (
+                "full",
+                ["skims", "low-vision"],
+                "queued",
+            )
+            assert run.focus is None
+            assert sorted([p.persona async for p in RunPersona.objects.filter(run=run)]) == [
+                "low-vision",
+                "skims",
+            ]
+            assert not any(workspaces.iterdir())
+            started = [e async for e in AuditEvent.objects.filter(action="run_started")]
+            assert [(e.at, e.person_id, e.login, e.detail) for e in started] == [
+                (NOW, WALKER, "octocat", f"{SHOP} at {SHOP_HEAD[::-1][:7]} (feature/x)")
+            ]
+            # Nothing of the token is kept anywhere the row or the log reaches.
+            token = fake.requests[-1].headers.get("Authorization", "").removeprefix("Bearer ")
+            assert token
+            assert token not in repr([(r.__dict__) async for r in Run.objects.all()])
+            assert token not in repr([e.detail async for e in AuditEvent.objects.all()])
+
+
+async def test_a_run_of_the_default_branch_has_no_ref_and_a_quick_run_no_persona_rows(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    with github_fake() as fake:
+        async with github_live(workspaces, tmp_path, fake) as live:
+            started = await live.client.start_from_github(
+                by=WALKER, repository=SHOP, ref="", mode="quick", brief="default", focus=None
+            )
+            run = await Run.objects.aget(id=started.run_id)
+            assert (run.ref, run.commit, run.mode) == ("trunk", SHOP_HEAD, "quick")
+            assert not await RunPersona.objects.aexists()
+            entry = await AuditEvent.objects.aget(action="run_started")
+            assert entry.detail == f"{SHOP} at {SHOP_HEAD[:7]} (trunk)"
+
+
+async def test_a_run_of_a_commit_has_an_empty_ref_and_no_ref_in_its_audit_detail(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    with github_fake() as fake:
+        async with github_live(workspaces, tmp_path, fake) as live:
+            fake.refs[(SHOP, SHOP_HEAD[:9])] = SHOP_HEAD
+            fake.branch_list[SHOP] = [("trunk", SHOP_HEAD)]
+            started = await live.client.start_from_github(
+                by=WALKER,
+                repository=SHOP,
+                ref=SHOP_HEAD[:9],
+                mode="full",
+                brief="default",
+                focus=None,
+            )
+            run = await Run.objects.aget(id=started.run_id)
+            assert (run.ref, run.commit) == ("", SHOP_HEAD)
+            entry = await AuditEvent.objects.aget(action="run_started")
+            assert entry.detail == f"{SHOP} at {SHOP_HEAD[:7]}"
+
+
+async def test_the_web_process_may_start_a_run_from_github() -> None:
+    assert "start_from_github" in WEB_OPERATIONS
+    assert "start_from_github" in OPERATIONS
+    assert "start" not in WEB_OPERATIONS
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"by": 0},
+        {"by": "7"},
+        {"repository": "shop"},
+        {"repository": "-x/shop"},
+        {"repository": "a/b/c"},
+        {"repository": f"{'a' * 40}/shop"},
+        {"repository": "a/" + "b" * 101},
+        {"ref": "x" * 256},
+        {"ref": None},
+        {"mode": "slow"},
+        {"brief": "Default"},
+        {"focus": 3},
+    ],
+)
+async def test_a_request_from_github_with_a_bad_field_is_refused(
+    workspaces: Path, tmp_path: Path, change: dict[str, Any]
+) -> None:
+    with github_fake() as fake:
+        async with github_live(workspaces, tmp_path, fake) as live:
+            reply = await request(live.socket, "start_from_github", **from_github(**change))
+            assert reply["ok"] is False
+            assert not await Run.objects.aexists()
+
+
+async def test_a_refused_person_and_a_repository_they_cannot_read_are_refused(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    copy = f"You cannot read {SHOP} on GitHub."
+    with github_fake() as fake:
+        async with github_live(workspaces, tmp_path, fake) as live:
+            await Person.objects.acreate(github_id=8, login="gone", allowed=False, checked_at=NOW)
+            fake.permissions[(SHOP, "reader")] = "none"
+            await Person.objects.acreate(github_id=9, login="reader", allowed=True, checked_at=NOW)
+            assert await refusal_of(live, by=8) == copy  # no longer allowed
+            assert await refusal_of(live, by=10) == copy  # unknown
+            before = len(fake.requests)
+            assert await refusal_of(live, by=9) == copy  # allowed, and GitHub says none
+            asked = [r.path for r in fake.requests[before:]]
+            assert not any("/commits/" in p or "/contents/" in p for p in asked)
+
+
+async def test_a_repository_without_the_app_is_refused(workspaces: Path, tmp_path: Path) -> None:
+    with github_fake() as fake:
+        async with github_live(workspaces, tmp_path, fake) as live:
+            other = "Negroni-Venture-Studios/elsewhere"
+            fake.permissions[(other, "octocat")] = "read"
+            reply = await refusal_of(live, repository=other)
+            assert reply == f"Footfall's GitHub App is not installed on {other}."
+
+
+async def test_a_ref_refusal_reaches_the_caller(workspaces: Path, tmp_path: Path) -> None:
+    with github_fake() as fake:
+        async with github_live(workspaces, tmp_path, fake) as live:
+            fake.refs[(SHOP, "refs/pull/1/head")] = SHOP_HEAD
+            assert await refusal_of(live, ref="refs/pull/1/head") == (
+                f"Footfall does not run pull request refs. Give a branch, a tag, or a commit "
+                f"of {SHOP}."
+            )
+            assert await refusal_of(live, ref="nowhere") == (
+                f"{SHOP} has no branch, tag, or commit called nowhere."
+            )
+            assert await refusal_of(live, brief="missing") == (
+                f"{SHOP} has no brief called missing at {SHOP_HEAD[:7]}."
+            )
+            fake.files[(SHOP, SHOP_HEAD, "footfall.toml")] = b'name = "x"\n[test]\nbogus = 1\n'
+            reply = await request(live.socket, "start_from_github", **from_github())
+            assert reply["ok"] is False
+            assert "bogus" in reply["error"]
+            assert not await Run.objects.aexists()
+
+
+@pytest.mark.parametrize("status", [503, 403, 409])
+async def test_github_not_answering_is_refused(
+    workspaces: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture, status: int
+) -> None:
+    with github_fake() as fake:
+        async with github_live(workspaces, tmp_path, fake) as live:
+            fake.fail[f"/repos/{SHOP}/collaborators/octocat/permission"] = (status, {})
+            with caplog.at_level(logging.DEBUG):
+                assert await refusal_of(live) == "GitHub did not answer. Try again in a minute."
+    assert "GitHub" in caplog.text
+    assert "ghs_" not in caplog.text
+
+
+async def test_an_app_that_is_no_longer_installed_is_refused(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    with github_fake() as fake:
+        async with github_live(workspaces, tmp_path, fake) as live:
+            fake.installations.clear()
+            fake.revoke_installation_tokens()
+            fake.fail[f"/repos/{SHOP}"] = (401, {})
+            assert await refusal_of(live) == f"Footfall's GitHub App is not installed on {SHOP}."
+
+
+async def test_a_full_run_is_refused_at_a_reached_ceiling_and_a_quick_run_is_not(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    day = DaySpend(50.0, 61.5, clock=lambda: NOW)
+    with github_fake() as fake:
+        async with github_live(workspaces, tmp_path, fake, day=day) as live:
+            await Person.objects.filter(github_id=WALKER).aupdate(day_ceiling_usd=Decimal("2.25"))
+            spent = await charged("3.10", NOW - timedelta(hours=1), by=WALKER)
+            await Run.objects.filter(id=spent.id).aupdate(state="finished")
+            reply = await request(live.socket, "start_from_github", **from_github())
+            assert reply == {
+                "ok": False,
+                "error": (
+                    "the day's spend ceiling of $50.00 had been reached before the run started"
+                ),
+            }
+            quick = await live.client.start_from_github(
+                by=WALKER, repository=SHOP, ref="", mode="quick", brief="default", focus=None
+            )
+            assert quick.place == 1
+            live.orchestrator._day = DaySpend(50.0, 0.0, clock=lambda: NOW)  # a new day's spend
+            reply = await request(live.socket, "start_from_github", **from_github())
+            assert reply == {
+                "ok": False,
+                "error": (
+                    "this person's daily ceiling of $2.25 had been reached before the run started"
+                ),
+            }
+            assert [r.id async for r in Run.objects.exclude(id=spent.id)] == [quick.run_id]
+            again = await live.client.start_from_github(
+                by=WALKER, repository=SHOP, ref="", mode="quick", brief="default", focus=None
+            )
+            assert again.place == 2
+
+
+async def test_a_full_queue_leaves_no_row(workspaces: Path, tmp_path: Path) -> None:
+    limits = Limits(12, 12, 1, 50.0, 14)
+    with github_fake() as fake:
+        async with github_live(workspaces, tmp_path, fake, limits=limits) as live:
+            first = await live.client.start_from_github(
+                by=WALKER, repository=SHOP, ref="", mode="quick", brief="default", focus=None
+            )
+            assert first.place == 1
+            assert "queue already holds 1 runs" in await refusal_of_second(live)
+            assert await Run.objects.acount() == 1
+            assert await AuditEvent.objects.filter(action="run_started").acount() == 1
+
+
+async def refusal_of_second(live: Live) -> str:
+    reply = await request(live.socket, "start_from_github", **from_github(mode="quick"))
+    assert reply["ok"] is False
+    return str(reply["error"])
+
+
+async def test_the_client_starts_a_run_from_github(workspaces: Path, tmp_path: Path) -> None:
+    with github_fake() as fake:
+        async with github_live(workspaces, tmp_path, fake) as live:
+            started = await live.client.start_from_github(
+                by=WALKER,
+                repository=SHOP,
+                ref="trunk",
+                mode="full",
+                brief="default",
+                focus="the basket",
+            )
+            assert started.place == 1
+            run = await Run.objects.aget(id=started.run_id)
+            assert (run.repository, run.ref, run.commit, run.focus) == (
+                SHOP,
+                "trunk",
+                SHOP_HEAD,
+                "the basket",
+            )
+            with pytest.raises(OrchestratorRefused, match="has no branch, tag, or commit"):
+                await live.client.start_from_github(
+                    by=WALKER,
+                    repository=SHOP,
+                    ref="nope",
+                    mode="full",
+                    brief="default",
+                    focus=None,
+                )

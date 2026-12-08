@@ -66,6 +66,11 @@ class Run(models.Model):
     started_by = models.BigIntegerField(null=True, db_index=True)
     # The most actions each of the run's testers may take.
     max_actions = models.PositiveSmallIntegerField(default=30)
+    # For a run of a repository on GitHub: `owner/name`, the branch or tag that was asked for
+    # (empty for a bare commit), and the commit's full SHA. All empty for a local run.
+    repository = models.CharField(max_length=140, blank=True, default="")
+    ref = models.CharField(max_length=255, blank=True, default="")
+    commit = models.CharField(max_length=40, blank=True, default="")
 
 
 class RunPersona(models.Model):
@@ -258,6 +263,7 @@ class AuditEvent(models.Model):
         ROLE_CHANGED = "role_changed"
         SETTING_CHANGED = "setting_changed"
         KEY_CHANGED = "key_changed"
+        RUN_STARTED = "run_started"
 
     at = models.DateTimeField(db_index=True)
     action = models.CharField(max_length=32, choices=Action)

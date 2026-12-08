@@ -69,13 +69,21 @@ from django.utils import timezone
 
 # Importing footfall.db configures Django, which the models need before they are imported.
 from footfall import anthropic_key, audit, db
+from footfall.access import InstallationGone
 from footfall.accounts import Accounts, AccountsError
 from footfall.audit import prune
-from footfall.github import GitHub
+from footfall.github import GitHub, GitHubError
 from footfall.keyfiles import KeyFileError
-from footfall.manifest import ManifestError, load_brief, load_manifest
+from footfall.manifest import Brief, Manifest, ManifestError, load_brief, load_manifest
 from footfall.orchestrator.checks import CheckLoop, Deliveries
 from footfall.orchestrator.doctor import Check, sandbox_checks
+from footfall.orchestrator.from_github import (
+    CANNOT_READ,
+    NOT_INSTALLED,
+    Resolved,
+    SourceRefused,
+    source_for,
+)
 from footfall.orchestrator.instance_settings import (
     NAMES,
     NOT_AN_ADMIN,
@@ -115,6 +123,7 @@ from footfall.runs.models import (
     Person,
     Run,
     RunPersona,
+    new_run_id,
 )
 from footfall.spend import MOST_DOLLARS, DaySpend, is_cost_ceiling
 from footfall.tester.loop import Budget
@@ -154,6 +163,10 @@ _MAX_ERROR: Final = 4000
 _CODE_PATTERN: Final = re.compile(r"[A-Za-z0-9_-]{1,100}")
 _VERIFIER_PATTERN: Final = re.compile(r"[A-Za-z0-9._~-]{43,128}")  # RFC 7636
 _CALLBACK_MOST: Final = 2000
+_REPOSITORY_PATTERN: Final = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}")
+_REF_MOST: Final = 255
+_BRIEF_PATTERN: Final = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")  # as `footfall.manifest` names it
+_GITHUB_DOWN: Final = "GitHub did not answer. Try again in a minute."
 # The events the web process may add to the audit log: the two the first-run page records.
 WEB_ACTIONS: Final = frozenset({"setup_code_used", "setup_code_wrong"})
 _VALUE_MOST: Final = 2000
@@ -252,6 +265,18 @@ def _is_key(value: object) -> bool:
     return isinstance(value, str) and len(value) <= _KEY_MOST
 
 
+def _is_repository(value: object) -> bool:
+    return isinstance(value, str) and _REPOSITORY_PATTERN.fullmatch(value) is not None
+
+
+def _is_brief_name(value: object) -> bool:
+    return isinstance(value, str) and _BRIEF_PATTERN.fullmatch(value) is not None
+
+
+def _is_ref(value: object) -> bool:
+    return isinstance(value, str) and len(value) <= _REF_MOST
+
+
 def _is_web_action(value: object) -> bool:
     return isinstance(value, str) and value in WEB_ACTIONS
 
@@ -283,6 +308,9 @@ _VALUES = (
     "characters",
 )
 _KEY = (_is_key, f"must be a string of at most {_KEY_MOST} characters")
+_REPOSITORY = (_is_repository, "must be a repository's owner and name, as owner/name")
+_BRIEF = (_is_brief_name, "must be lower-case letters, digits and -, up to 64 of them")
+_REF = (_is_ref, f"must be a string of at most {_REF_MOST} characters")
 _WEB_ACTION = (_is_web_action, f"must be one of {', '.join(sorted(WEB_ACTIONS))}")
 
 _OPTIONAL_CEILING = (
@@ -301,6 +329,14 @@ _OPS: Final[Mapping[str, Mapping[str, tuple[Callable[[object], bool], str]]]] = 
         "focus": _OPTIONAL_TEXT,
         "model": _OPTIONAL_TEXT,
         "cost_ceiling_usd": _OPTIONAL_CEILING,
+    },
+    "start_from_github": {
+        "by": _ID,
+        "repository": _REPOSITORY,
+        "ref": _REF,
+        "mode": _MODE,
+        "brief": _BRIEF,
+        "focus": _OPTIONAL_TEXT,
     },
     "status": {"run_id": _RUN},
     "results": {"run_id": _RUN},
@@ -324,6 +360,7 @@ _OPS: Final[Mapping[str, Mapping[str, tuple[Callable[[object], bool], str]]]] = 
 OPERATIONS: Final = frozenset(_OPS)
 WEB_OPERATIONS: Final = frozenset(
     {
+        "start_from_github",
         "status",
         "results",
         "cancel",
@@ -346,9 +383,9 @@ WEB_OPERATIONS: Final = frozenset(
 
 def default_callers() -> dict[int, frozenset[str]]:
     """Who may ask for what: the orchestrator's own user for every operation, and the web
-    process's user for the sixteen that read and cancel runs, set up the GitHub App, sign
-    people in, add the web process's own audit events, pass on GitHub's deliveries, and serve
-    Settings and the audit log to admins."""
+    process's user for the seventeen that start runs of GitHub repositories, read and cancel
+    runs, set up the GitHub App, sign people in, add the web process's own audit events, pass
+    on GitHub's deliveries, and serve Settings and the audit log to admins."""
     # The orchestrator's own user comes last, so that it keeps every operation even if it
     # shares the web user's id.
     return {WEB_UID: WEB_OPERATIONS, os.geteuid(): OPERATIONS}
@@ -445,12 +482,14 @@ class Orchestrator:
         keys: Path | None = None,
         environ: Mapping[str, str] | None = None,
         clock: Callable[[], datetime] | None = None,
+        people: "PersonSpends | None" = None,
     ) -> None:
         self._base = limits
         self._keys = keys
         self._environ = os.environ if environ is None else environ
         self._clock = clock or _now
         self._day = day
+        self._people = PersonSpends(clock=self._clock) if people is None else people
         self._deliveries = deliveries
         self._doctor = doctor
         self._accounts = accounts
@@ -472,6 +511,8 @@ class Orchestrator:
         match op:
             case "start":
                 return await self.start(fields)
+            case "start_from_github":
+                return await self.start_from_github(fields)
             case "status":
                 return await self.status(fields["run_id"])
             case "results":
@@ -704,6 +745,98 @@ class Orchestrator:
         LOG.info("run %s is queued at place %d", run_id, place)
         return {"run_id": run_id, "place": place}
 
+    async def start_from_github(self, fields: Mapping[str, Any]) -> dict[str, Any]:
+        """Queue a run of a repository on GitHub for a person who may read it. The ref is
+        resolved and the manifest and the brief are read at the commit it names; the files
+        themselves are downloaded when the run leaves the queue, so no workspace exists yet.
+        A full run is refused once the day's or the person's ceiling is reached, which a
+        local run's `execute` would otherwise find only when it started."""
+        by: int = fields["by"]
+        repository: str = fields["repository"]
+        found = await self._apply_settings()
+        person = await sync_to_async(Person.objects.filter(github_id=by, allowed=True).first)()
+        if person is None:
+            raise Refused(CANNOT_READ.format(repository=repository))
+        resolved, manifest, brief = await self._read_from_github(
+            repository, fields["ref"], fields["brief"], person.login
+        )
+        run_id = new_run_id()
+        fields = _filled(
+            {
+                "run_id": run_id,
+                "source": "",
+                "mode": fields["mode"],
+                "personas": list(manifest.test.personas),
+                "brief": fields["brief"],
+                "focus": fields["focus"],
+                "model": None,
+                "cost_ceiling_usd": None,
+            },
+            found,
+        )
+        checked = await asyncio.to_thread(self._check, fields, found=(manifest, brief))
+        quick = fields["mode"] == Run.Mode.QUICK
+        if not quick:
+            await self._refuse_a_reached_ceiling(by)
+        await sync_to_async(_make)(
+            fields,
+            checked,
+            found.max_actions,
+            started_by=by,
+            repository=repository,
+            ref=resolved.ref,
+            commit=resolved.commit,
+        )
+        try:
+            place = self.queue.submit(run_id, 1 if quick else len(fields["personas"]))
+        except (QueueFull, ValueError) as refusal:
+            await sync_to_async(_unmake)(run_id)
+            self._cancels.pop(run_id, None)
+            raise Refused(str(refusal)) from None
+        detail = f"{repository} at {resolved.commit[:7]}"
+        if resolved.ref:
+            detail += f" ({resolved.ref})"
+        await sync_to_async(audit.record)(
+            AuditEvent.Action.RUN_STARTED,
+            at=self._clock(),
+            person_id=by,
+            login=person.login,
+            detail=detail,
+        )
+        LOG.info("run %s of %s is queued at place %d", run_id, repository, place)
+        return {"run_id": run_id, "place": place}
+
+    async def _refuse_a_reached_ceiling(self, person_id: int) -> None:
+        """Refuse a full run when the day's ceiling or the person's has been reached."""
+        for spend in (self._day, await self._people.of_person(person_id)):
+            if spend is not None and spend.reached():
+                raise Refused(spend.reason_before_start)
+
+    async def _read_from_github(
+        self, repository: str, ref: str, brief: str, login: str
+    ) -> tuple[Resolved, Manifest, Brief]:
+        """The commit `ref` names and the manifest and brief at it, read with the
+        installation's token in a thread. Every failure is a `Refused` for the person; the
+        token is in no message, and a failure of GitHub is logged by its class alone."""
+        github = self._github().github
+
+        async def ask(token: str) -> tuple[Resolved, Manifest, Brief]:
+            return await asyncio.to_thread(source_for, github, token, repository, ref, brief, login)
+
+        try:
+            return await self._github().with_installation_token(ask)
+        except SourceRefused as refusal:
+            raise Refused(refusal.message) from None
+        except ManifestError as error:
+            raise Refused(str(error)) from None
+        except InstallationGone:
+            raise Refused(NOT_INSTALLED.format(repository=repository)) from None
+        except AccountsError as error:
+            raise Refused(str(error)) from None
+        except GitHubError as error:
+            LOG.warning("GitHub failed for a run of a repository (%s)", type(error).__name__)
+            raise Refused(_GITHUB_DOWN) from None
+
     async def _apply_settings(self) -> Effective:
         """Give the queue and the day the limits Settings holds now, and return all of them.
         The queue reconsiders the runs waiting at once; the day's ceiling covers runs under
@@ -714,9 +847,12 @@ class Orchestrator:
             self._day.ceiling_usd = float(found.day_ceiling_usd)
         return found
 
-    def _check(self, fields: Mapping[str, Any]) -> _Checked:
+    def _check(
+        self, fields: Mapping[str, Any], *, found: tuple[Manifest, Brief] | None = None
+    ) -> _Checked:
         """Check what a request names, reading the shipped personas, the model's script when
-        it is fake, and the manifest and the brief in the run's workspace."""
+        it is fake, and the manifest and the brief in the run's workspace. A run of a
+        repository on GitHub gives them as `found`, and has no workspace to read yet."""
         ids: list[str] = fields["personas"]
         most = self.queue.limits.personas_per_run
         if len(ids) > most:
@@ -743,6 +879,17 @@ class Orchestrator:
             and not self._has_key()
         ):
             raise Refused(NO_KEY)
+        if found is None:
+            manifest, brief = self._read_workspace(fields)
+        else:
+            manifest, brief = found
+        return _Checked(
+            app_name=manifest.name,
+            brief=brief.name,
+            devices={persona.id: devices[persona.device].name for persona in chosen},
+        )
+
+    def _read_workspace(self, fields: Mapping[str, Any]) -> tuple[Manifest, Brief]:
         workspace = self._workspaces / fields["run_id"]
         try:
             info = workspace.lstat()
@@ -755,14 +902,9 @@ class Orchestrator:
             raise Refused(f"the workspace for {fields['run_id']} is not a folder")
         try:
             manifest = load_manifest(workspace)
-            brief = load_brief(workspace, manifest, fields["brief"])
+            return manifest, load_brief(workspace, manifest, fields["brief"])
         except ManifestError as error:
             raise Refused(str(error)) from None
-        return _Checked(
-            app_name=manifest.name,
-            brief=brief.name,
-            devices={persona.id: devices[persona.device].name for persona in chosen},
-        )
 
     async def status(self, run_id: str) -> dict[str, Any]:
         """The run's state and why, each persona's status and why, what it has spent, to the
@@ -889,7 +1031,16 @@ def _filled(fields: Mapping[str, Any], found: Effective) -> dict[str, Any]:
     return filled
 
 
-def _make(fields: Mapping[str, Any], checked: _Checked, max_actions: int) -> None:
+def _make(
+    fields: Mapping[str, Any],
+    checked: _Checked,
+    max_actions: int,
+    *,
+    started_by: int | None = None,
+    repository: str = "",
+    ref: str = "",
+    commit: str = "",
+) -> None:
     run_id = fields["run_id"]
     with transaction.atomic():
         if Run.objects.filter(id=run_id).exists():
@@ -905,6 +1056,10 @@ def _make(fields: Mapping[str, Any], checked: _Checked, max_actions: int) -> Non
             persona_ids=list(fields["personas"]),
             cost_ceiling_usd=Decimal(str(fields["cost_ceiling_usd"])),
             max_actions=max_actions,
+            started_by=started_by,
+            repository=repository,
+            ref=ref,
+            commit=commit,
         )
         if row.mode == Run.Mode.FULL:
             for persona, device in checked.devices.items():
@@ -1203,8 +1358,15 @@ def _ceiling_of(run_id: str) -> tuple[int | None, Decimal]:
     person = Run.objects.values_list("started_by", flat=True).get(id=run_id)
     if person is None:
         return None, PERSON_DAY_CEILING_USD
-    own = Person.objects.filter(github_id=person).values_list("day_ceiling_usd", flat=True).first()
-    return person, PERSON_DAY_CEILING_USD if own is None else own
+    return person, _person_ceiling(person)
+
+
+def _person_ceiling(person_id: int) -> Decimal:
+    """The person's ceiling for a day: their own, else the instance's."""
+    own = (
+        Person.objects.filter(github_id=person_id).values_list("day_ceiling_usd", flat=True).first()
+    )
+    return PERSON_DAY_CEILING_USD if own is None else own
 
 
 class PersonSpends:
@@ -1224,6 +1386,14 @@ class PersonSpends:
         person, ceiling = await sync_to_async(_ceiling_of)(run_id)
         if person is None:
             return None
+        return await self._of(person, ceiling)
+
+    async def of_person(self, person_id: int) -> DaySpend:
+        """The spend of the person, whether or not they have a run yet."""
+        ceiling = await sync_to_async(_person_ceiling)(person_id)
+        return await self._of(person_id, ceiling)
+
+    async def _of(self, person: int, ceiling: Decimal) -> DaySpend:
         if person not in self._spends:
             spent = await sync_to_async(spent_by)(person, _start_of_day(self._clock()))
             # Another of their runs may have made it while this one read; keep that one.
@@ -1361,6 +1531,7 @@ async def run_service(
         keys=keys,
         environ=environ,
         clock=clock,
+        people=people,
     )
     # As Settings has them now, not only the environment's.
     orchestrator.queue.limits = effective_limits
