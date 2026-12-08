@@ -6,20 +6,25 @@ import importlib
 import re
 import socket
 from collections.abc import AsyncIterator, Iterator
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
 import uvicorn
 from asgiref.sync import sync_to_async
+from django.conf import settings
 from django.db import connections
 from django.test import Client, override_settings
 from django.utils import timezone
 
 from footfall import db
 from footfall.setup_code import issue
-from footfall.web.models import SetupCode
+from footfall.web import orchestrator as web_orchestrator
+from footfall.web.models import PersonSession, SetupCode
 from footfall.web.server import WEB_PORT, web_config
+from footfall.web.sessions import PERSON, SessionStore, end_sessions_of
 from tests.conftest import UNUSED_DATABASE, UNUSED_WEB_DATABASE
+from tests.web_fakes import FakeOrchestrator
 
 DOMAIN = "footfall.example"
 
@@ -34,6 +39,14 @@ def use_database(name: str) -> None:
 def the_domain() -> Iterator[None]:
     with override_settings(ALLOWED_HOSTS=[DOMAIN], CSRF_TRUSTED_ORIGINS=[f"https://{DOMAIN}"]):
         yield
+
+
+@pytest.fixture(autouse=True)
+def orchestrator(monkeypatch: pytest.MonkeyPatch) -> FakeOrchestrator:
+    """The orchestrator the web process reaches, which the setup page now asks."""
+    fake = FakeOrchestrator()
+    monkeypatch.setattr(web_orchestrator, "connect", lambda: fake)
+    return fake
 
 
 @pytest.fixture
@@ -400,3 +413,97 @@ def test_no_setup_page_is_cached(client: Client) -> None:
         client.post("/setup", {"code": code}),
     ]
     assert [r["Cache-Control"] for r in responses] == ["no-store"] * 5
+
+
+# ---------------------------------------------------------------- sessions and the orchestrator
+
+
+def test_the_session_settings() -> None:
+    assert (
+        settings.SESSION_COOKIE_NAME,
+        settings.SESSION_COOKIE_SECURE,
+        settings.SESSION_COOKIE_HTTPONLY,
+        settings.SESSION_COOKIE_SAMESITE,
+        settings.SESSION_COOKIE_AGE,
+    ) == ("__Host-footfall-session", True, True, "Lax", 43200)
+    assert settings.SESSION_ENGINE == "footfall.web.sessions"
+
+
+@pytest.fixture
+def signing(web_database: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The web database, and the key that signs a session's data, which only the web process
+    has in production. It is set on the loaded settings themselves: `override_settings` reads
+    the empty key back when it ends, and Django refuses that."""
+    monkeypatch.setattr(vars(settings)["_wrapped"], "SECRET_KEY", "k" * 50)
+    return web_database
+
+
+def make_session(person: int | None) -> str:
+    store = SessionStore()
+    if person is not None:
+        store[PERSON] = person
+    store.create()
+    assert store.session_key is not None
+    return store.session_key
+
+
+def test_ending_a_persons_sessions_deletes_every_one_of_theirs(signing: Path) -> None:
+    mine = [make_session(583231), make_session(583231)]
+    other = make_session(1001)
+    assert end_sessions_of(583231) == 2
+    assert list(PersonSession.objects.values_list("session_key", flat=True)) == [other]
+    assert not set(mine) & {other}
+
+
+def test_a_session_records_whose_it_is(signing: Path) -> None:
+    key = make_session(583231)
+    anonymous = make_session(None)
+    assert PersonSession.objects.get(session_key=key).person == 583231
+    assert PersonSession.objects.get(session_key=anonymous).person is None
+    assert SessionStore(key).get(PERSON) == 583231
+
+
+def test_a_session_lasts_twelve_hours(signing: Path) -> None:
+    key = make_session(583231)
+    left = PersonSession.objects.get(session_key=key).expire_date - timezone.now()
+    assert timedelta(hours=11, minutes=59) < left <= timedelta(hours=12)
+
+
+def test_a_page_when_the_orchestrator_is_down_is_503_and_says_so(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    orchestrator.down = True
+    code = issue(timezone.now())
+    response = client.post("/setup", {"code": code})
+    assert response.status_code == 503
+    assert response["Cache-Control"] == "no-store"
+    body = response.content.decode()
+    assert "Footfall is starting or stopping. Try again in a minute." in body
+    assert "nothing answers" not in body
+    assert "<script" not in body
+    assert " style=" not in body
+
+
+def test_a_used_setup_code_is_recorded(client: Client, orchestrator: FakeOrchestrator) -> None:
+    client.post("/setup", {"code": issue(timezone.now())})
+    assert orchestrator.calls == [("audit", {"action": "setup_code_used", "detail": ""})]
+
+
+def test_a_wrong_setup_code_is_recorded(client: Client, orchestrator: FakeOrchestrator) -> None:
+    issue(timezone.now())
+    client.post("/setup", {"code": WRONG_CODE})
+    assert orchestrator.calls == [("audit", {"action": "setup_code_wrong", "detail": ""})]
+
+
+def test_a_blank_setup_code_is_not_recorded(client: Client, orchestrator: FakeOrchestrator) -> None:
+    issue(timezone.now())
+    client.post("/setup", {"code": "  "})
+    client.post("/setup", {})
+    assert orchestrator.calls == []
+
+
+def test_a_closed_setup_code_is_not_recorded(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    client.post("/setup", {"code": WRONG_CODE})
+    assert orchestrator.calls == []

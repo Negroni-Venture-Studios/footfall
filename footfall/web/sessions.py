@@ -1,0 +1,27 @@
+"""Sessions kept in the web database, each marked with whose it is, so that ending a person's
+access can end every session they hold."""
+
+from typing import Any, Final, cast
+
+from django.contrib.sessions.backends.db import SessionStore as DatabaseSessionStore
+
+from footfall.web.models import PersonSession
+
+PERSON: Final = "person"
+
+
+class SessionStore(DatabaseSessionStore):
+    @classmethod
+    def get_model_class(cls) -> type[PersonSession]:
+        return PersonSession
+
+    def create_model_instance(self, data: dict[str, Any]) -> PersonSession:
+        instance = cast(PersonSession, super().create_model_instance(data))
+        instance.person = data.get(PERSON)
+        return instance
+
+
+def end_sessions_of(person_id: int) -> int:
+    """Delete every session of `person_id`, and return how many there were."""
+    deleted, _ = PersonSession.objects.filter(person=person_id).delete()
+    return deleted

@@ -766,6 +766,7 @@ def test_the_default_callers_are_the_orchestrators_own_user_and_the_web_process(
         "install",
         "sign_in",
         "person",
+        "audit",
     } == OPERATIONS
     assert {
         "status",
@@ -777,6 +778,7 @@ def test_the_default_callers_are_the_orchestrators_own_user_and_the_web_process(
         "install",
         "sign_in",
         "person",
+        "audit",
     } == WEB_OPERATIONS
 
 
@@ -937,6 +939,40 @@ async def test_sign_in_and_person_go_through_the_client(workspaces: Path, tmp_pa
             assert datetime.fromisoformat(access.checked_at).tzinfo is not None
             with pytest.raises(OrchestratorRefused, match="There is no person 9"):
                 await live.client.person(9)
+
+
+async def test_the_web_may_add_only_its_own_events(live: Live) -> None:
+    reply = await request(live.socket, "audit", action="signed_in", detail="")
+    assert reply == {
+        "ok": False,
+        "error": "action must be one of setup_code_used, setup_code_wrong",
+    }
+    assert not await AuditEvent.objects.aexists()
+
+
+async def test_an_event_with_a_long_detail_is_refused(live: Live) -> None:
+    reply = await request(live.socket, "audit", action="setup_code_used", detail="d" * 201)
+    assert reply == {"ok": False, "error": "detail must be a string of at most 200 characters"}
+    assert not await AuditEvent.objects.aexists()
+
+
+async def test_an_event_from_the_web_is_recorded_through_the_client(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    with github_fake() as fake:
+        accounts = Accounts(client_for(fake), tmp_path / "keys")
+        callers = {os.getuid(): WEB_OPERATIONS}
+        async with serving(
+            workspaces, FakeExecute(), serve_queue=False, callers=callers, accounts=accounts
+        ) as live:
+            await live.client.audit("setup_code_wrong", "from the first-run page")
+    event = await AuditEvent.objects.aget()
+    assert (event.action, event.person_id, event.login, event.detail) == (
+        "setup_code_wrong",
+        None,
+        "",
+        "from the first-run page",
+    )
 
 
 # ---------------------------------------------------------------- the socket

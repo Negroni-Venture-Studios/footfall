@@ -315,6 +315,17 @@ class Accounts:
             _log.error("the App's client secret could not be read (%s)", type(error).__name__)
             raise AccountsError(_KEYS) from None
 
+    async def audit(self, action: str, detail: str) -> None:
+        """Record an event of the web process's, which has no person: the server has checked
+        that `action` is one it may add."""
+        at = self._clock()
+
+        def write() -> None:
+            with transaction.atomic():
+                audit.record(AuditEvent.Action(action), at=at, detail=detail)
+
+        await sync_to_async(write)()
+
     async def person(self, person_id: int) -> dict[str, Any]:
         """What the last check found for `person_id`. Reads the database alone."""
 

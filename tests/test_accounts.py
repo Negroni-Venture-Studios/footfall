@@ -963,3 +963,16 @@ async def test_an_admin_who_loses_access_gets_an_access_lost_entry_alone(
         await subject.check_open_sessions()
     assert await AuditEvent.objects.filter(action="access_lost").acount() == 1
     assert not await AuditEvent.objects.filter(action="role_changed").aexists()
+
+
+async def test_the_web_process_events_are_recorded_with_no_person(tmp_path: Path) -> None:
+    with github_fake() as fake:
+        await accounts(fake, tmp_path).audit("setup_code_used", "by the first-run page")
+    event = await AuditEvent.objects.aget()
+    assert (event.action, event.at, event.person_id, event.login, event.detail) == (
+        "setup_code_used",
+        NOW,
+        None,
+        "",
+        "by the first-run page",
+    )

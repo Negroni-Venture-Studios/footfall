@@ -382,6 +382,10 @@ class OrchestratorClient:
             repositories=names,
         )
 
+    async def audit(self, action: str, detail: str = "") -> None:
+        """Add an event of the web process's own to the audit log."""
+        await self._call("audit", action=action, detail=detail)
+
     async def doctor(self) -> list[Check]:
         """Run the sandbox's checks, which take up to a minute or two, and return them."""
         return [

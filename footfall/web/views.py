@@ -3,6 +3,7 @@
 from functools import cache
 from pathlib import Path
 
+from asgiref.sync import async_to_sync
 from django.db import DatabaseError, connection
 from django.http import HttpRequest, HttpResponse, HttpResponseRedirect
 from django.shortcuts import render
@@ -11,6 +12,7 @@ from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 
 from footfall.setup_code import Outcome, check
+from footfall.web import orchestrator
 
 TEXT = "text/plain; charset=utf-8"
 
@@ -70,8 +72,10 @@ def setup(request: HttpRequest) -> HttpResponse:
         return _page(request, "footfall/setup.html", {"error": "Type the setup code."}, status=400)
     match check(typed, timezone.now()):
         case Outcome.ACCEPTED:
+            async_to_sync(orchestrator.connect().audit)("setup_code_used", "")
             return _page(request, "footfall/accepted.html")
         case Outcome.WRONG:
+            async_to_sync(orchestrator.connect().audit)("setup_code_wrong", "")
             return _page(
                 request, "footfall/setup.html", {"error": "That code is wrong."}, status=400
             )

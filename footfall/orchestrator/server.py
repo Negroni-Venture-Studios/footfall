@@ -22,6 +22,7 @@ and lets each ask only for its own ops.
     {"op": "install", "installation_id": 12345}
     {"op": "sign_in", "code": "...", "verifier": "...", "redirect_uri": "https://..."}
     {"op": "person", "id": 583231}
+    {"op": "audit", "action": "setup_code_used", "detail": ""}
 
     {"ok": true, "result": ...}
     {"ok": false, "error": "..."}
@@ -58,7 +59,7 @@ from django.utils import timezone
 # Importing footfall.db configures Django, which the models need before they are imported.
 from footfall import db
 from footfall.accounts import Accounts, AccountsError
-from footfall.audit import prune
+from footfall.audit import DETAIL_MOST, prune
 from footfall.github import GitHub
 from footfall.manifest import ManifestError, load_brief, load_manifest
 from footfall.orchestrator.doctor import Check, sandbox_checks
@@ -111,6 +112,8 @@ _MAX_ERROR: Final = 4000
 _CODE_PATTERN: Final = re.compile(r"[A-Za-z0-9_-]{1,100}")
 _VERIFIER_PATTERN: Final = re.compile(r"[A-Za-z0-9._~-]{43,128}")  # RFC 7636
 _CALLBACK_MOST: Final = 2000
+# The events the web process may add to the audit log: the two the first-run page records.
+WEB_ACTIONS: Final = frozenset({"setup_code_used", "setup_code_wrong"})
 _SOCKET_MODE: Final = 0o600
 _FOLDER_MODE: Final = 0o700
 _SHARED_SOCKET_MODE: Final = 0o660
@@ -162,6 +165,14 @@ def _is_callback(value: object) -> bool:
     )
 
 
+def _is_detail(value: object) -> bool:
+    return isinstance(value, str) and len(value) <= DETAIL_MOST
+
+
+def _is_web_action(value: object) -> bool:
+    return isinstance(value, str) and value in WEB_ACTIONS
+
+
 _RUN = (_is_run_id, "must be a run id, r_ and 26 of the letters a to z and digits 2 to 7")
 _TEXT = (_is_text, "must be a string")
 _ABSOLUTE = (_is_absolute_path, "must be the tested folder's absolute path")
@@ -175,6 +186,8 @@ _CALLBACK = (
     _is_callback,
     "must be an https address of under 2,000 characters, without spaces",
 )
+_WEB_ACTION = (_is_web_action, f"must be one of {', '.join(sorted(WEB_ACTIONS))}")
+_DETAIL = (_is_detail, f"must be a string of at most {DETAIL_MOST} characters")
 _CEILING = (
     is_cost_ceiling,
     f"must be a number of dollars from 0.01 to {MOST_DOLLARS}, with at most two decimal places",
@@ -201,18 +214,30 @@ _OPS: Final[Mapping[str, Mapping[str, tuple[Callable[[object], bool], str]]]] = 
     "install": {"installation_id": _ID},
     "sign_in": {"code": _CODE, "verifier": _VERIFIER, "redirect_uri": _CALLBACK},
     "person": {"id": _ID},
+    "audit": {"action": _WEB_ACTION, "detail": _DETAIL},
 }
 
 OPERATIONS: Final = frozenset(_OPS)
 WEB_OPERATIONS: Final = frozenset(
-    {"status", "results", "cancel", "runs", "github", "create_app", "install", "sign_in", "person"}
+    {
+        "status",
+        "results",
+        "cancel",
+        "runs",
+        "github",
+        "create_app",
+        "install",
+        "sign_in",
+        "person",
+        "audit",
+    }
 )
 
 
 def default_callers() -> dict[int, frozenset[str]]:
     """Who may ask for what: the orchestrator's own user for every operation, and the web
-    process's user for the nine that read and cancel runs, set up the GitHub App, and sign
-    people in."""
+    process's user for the ten that read and cancel runs, set up the GitHub App, sign
+    people in, and add the web process's own audit events."""
     # The orchestrator's own user comes last, so that it keeps every operation even if it
     # shares the web user's id.
     return {WEB_UID: WEB_OPERATIONS, os.geteuid(): OPERATIONS}
@@ -340,6 +365,9 @@ class Orchestrator:
                 )
             case "person":
                 return await self._github().person(fields["id"])
+            case "audit":
+                await self._github().audit(fields["action"], fields["detail"])
+                return None
             case _:
                 raise AssertionError(op)
 

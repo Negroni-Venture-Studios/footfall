@@ -138,7 +138,7 @@ from footfall.hosts import HostError, IPAddress, own_addresses, parse_addresses,
 from footfall.orchestrator.run import PROXY_PORT, RUNC_WARNING, DatabaseOpenError
 from footfall.orchestrator.server import run_service
 from footfall.orchestrator.settings import LimitsError
-from footfall.peers import ORCHESTRATOR_UID, shared_group
+from footfall.peers import ORCHESTRATOR_SOCKET_DEFAULT, ORCHESTRATOR_UID, shared_group
 from footfall.proxy.control import ProxyControlClient, serve_control
 from footfall.proxy.policy import Policy
 from footfall.proxy.server import ProxyServer
@@ -183,8 +183,7 @@ _DOLLARS: Final = re.compile(r"[0-9]{1,4}(\.[0-9]{1,2})?")
 _STOPPED: Final = 130  # the exit code when a command is stopped by a signal
 
 _DEFAULTS: Final = {
-    # A folder of its own, which only the orchestrator mounts.
-    "FOOTFALL_ORCHESTRATOR_SOCKET": "/run/footfall-orchestrator/orchestrator.sock",
+    "FOOTFALL_ORCHESTRATOR_SOCKET": ORCHESTRATOR_SOCKET_DEFAULT,
     "FOOTFALL_RUNNER_SOCKET": "/run/footfall/runner.sock",
     # A folder of its own, which only the proxy and the runner mount.
     "FOOTFALL_PROXY_CONTROL": "/run/footfall-proxy/proxy.sock",
