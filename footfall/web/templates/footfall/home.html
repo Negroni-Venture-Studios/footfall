@@ -3,7 +3,8 @@
 {% block content %}
 <h1>Home</h1>
 <p>Signed in as {{ person.login }}</p>
-{% if person.admin %}<p>You're an admin.</p>{% endif %}
+{% if person.admin %}<p>You're an admin.</p>
+<p><a href="/settings">Settings</a> <a href="/audit">Audit log</a></p>{% endif %}
 {% if person.repositories %}
 <p>You can read these repositories:</p>
 <ul>

@@ -1,0 +1,50 @@
+{% extends "footfall/base.html" %}
+{% block title %}Settings{% endblock %}
+{% block content %}
+<h1>Settings</h1>
+{% if saved %}<p role="status">Saved.</p>{% endif %}
+{% if message %}<p class="error" role="alert">{{ message }}</p>{% endif %}
+
+<h2>Anthropic key</h2>
+{% if key %}<p>Ends in {{ key.last4 }}.</p>{% else %}<p>None yet. Footfall refuses full runs until you add one.</p>{% endif %}
+<form method="post" action="/settings/key">
+{% csrf_token %}
+<label for="key">Anthropic key</label>
+<input id="key" name="key" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" required>
+<button type="submit">{% if key %}Replace the key{% else %}Add the key{% endif %}</button>
+</form>
+
+<form method="post" action="/settings">
+{% csrf_token %}
+<h2>Runs</h2>
+{% for field in runs %}{% include "footfall/settings_field.html" %}{% endfor %}
+<fieldset>
+<legend>Default personas</legend>
+{% for name, ticked in personas %}<label class="check"><input type="checkbox" name="default_personas" value="{{ name }}"{% if ticked %} checked{% endif %}> {{ name }}</label>
+{% endfor %}<p class="source">None ticked means every persona. {{ personas_source }}</p>
+</fieldset>
+<h2>Spending</h2>
+{% for field in spending %}{% include "footfall/settings_field.html" %}{% endfor %}
+<h2>Access and records</h2>
+{% for field in access %}{% include "footfall/settings_field.html" %}{% endfor %}
+<button type="submit">Save</button>
+</form>
+
+<h2>People</h2>
+<table>
+<thead><tr><th scope="col">Person</th><th scope="col">Spent today</th><th scope="col">Spent this month</th><th scope="col">Daily ceiling</th></tr></thead>
+<tbody>
+{% for one, typed in people %}<tr>
+<th scope="row">{{ one.login }}</th>
+<td>${{ one.today_usd }}</td>
+<td>${{ one.month_usd }}</td>
+<td><form method="post" action="/settings/people/{{ one.id }}">
+{% csrf_token %}
+<input name="ceiling" type="text" inputmode="decimal" autocomplete="off" aria-label="Daily ceiling for {{ one.login }}, in dollars" value="{{ typed }}" placeholder="{{ one.ceiling_usd }}">
+<button type="submit">Save</button>
+</form></td>
+</tr>
+{% endfor %}</tbody>
+</table>
+<p>A blank ceiling means the default of $25.</p>
+{% endblock %}

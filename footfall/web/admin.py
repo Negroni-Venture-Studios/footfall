@@ -1,0 +1,170 @@
+"""The Settings page, for admins. Every address checks the person first; the orchestrator
+checks again, because the page is only a view of what it holds."""
+
+from dataclasses import dataclass
+from typing import Final
+
+from asgiref.sync import async_to_sync
+from django.http import HttpRequest, HttpResponse
+from django.views.decorators.http import require_http_methods
+
+from footfall.orchestrator.client import OrchestratorRefused, PersonAccess, SettingsView
+from footfall.orchestrator.instance_settings import ENVIRONMENT
+from footfall.web import orchestrator
+from footfall.web.pages import page, redirect
+from footfall.web.signin import current_person
+
+_SAVED: Final = "/settings?saved=1"
+_ADMINS_ONLY: Final = "Only an admin can see this page."
+# The inputs, in the order the page shows them: the name, its label, and whether it is a
+# whole number or an amount, which only chooses the keyboard a phone offers.
+_RUNS: Final = (
+    ("model", "Default model", "text"),
+    ("personas_per_run", "Personas in a run", "numeric"),
+    ("personas_at_once", "Personas running at once", "numeric"),
+    ("queued_runs", "Runs waiting in the queue", "numeric"),
+    ("max_actions", "Actions for each persona", "numeric"),
+)
+_SPENDING: Final = (
+    ("run_ceiling_usd", "Cost ceiling for a run, in dollars", "decimal"),
+    ("day_ceiling_usd", "Daily ceiling for this instance, in dollars", "decimal"),
+)
+_ACCESS: Final = (
+    ("team", "Team that may sign in", "text"),
+    ("retention_days", "Days runs are kept", "numeric"),
+)
+
+
+@dataclass(frozen=True)
+class _Field:
+    name: str
+    label: str
+    mode: str
+    typed: str
+    placeholder: str
+    source: str
+    note: str
+
+
+def _source(name: str, source: str) -> str:
+    if source == "settings":
+        return "Set here."
+    if source == "environment" and name in ENVIRONMENT:
+        return f"From {ENVIRONMENT[name]}."
+    return "The default."
+
+
+def admin_or_refusal(request: HttpRequest) -> PersonAccess | HttpResponse:
+    """The signed-in admin, or the response that turns anyone else away."""
+    person = current_person(request)
+    if person is None:
+        return redirect("/signin")
+    if not person.admin:
+        return page(request, "footfall/admins_only.html", {"message": _ADMINS_ONLY}, status=403)
+    return person
+
+
+def _fields(
+    view: SettingsView, rows: tuple[tuple[str, str, str], ...], typed: dict[str, str] | None
+) -> list[_Field]:
+    fields = []
+    for name, label, mode in rows:
+        if name == "team" and not view.organisation:
+            continue
+        one = view.values[name]
+        note = "Leave it empty to let every member sign in." if name == "team" else ""
+        fields.append(
+            _Field(
+                name=name,
+                label=label,
+                mode=mode,
+                typed=one.set if typed is None else typed.get(name, ""),
+                placeholder=one.value,
+                source=_source(name, one.source),
+                note=note,
+            )
+        )
+    return fields
+
+
+def _render(
+    request: HttpRequest,
+    person: PersonAccess,
+    *,
+    status: int = 200,
+    message: str = "",
+    typed: dict[str, str] | None = None,
+    personas: list[str] | None = None,
+    ceilings: dict[int, str] | None = None,
+) -> HttpResponse:
+    """The page as the orchestrator holds it now. After a refusal `typed` and `personas` are
+    what the admin sent, so that nothing is lost. The key's field is never filled."""
+    view = async_to_sync(orchestrator.connect().settings)(person.id)
+    chosen = view.values["default_personas"]
+    if personas is None:
+        ticked = {one.strip() for one in chosen.set.split(",") if one.strip()}
+    else:
+        ticked = set(personas)
+    context = {
+        "runs": _fields(view, _RUNS, typed),
+        "spending": _fields(view, _SPENDING, typed),
+        "access": _fields(view, _ACCESS, typed),
+        "personas": [(one, one in ticked) for one in view.personas],
+        "personas_source": _source("default_personas", chosen.source),
+        "key": view.key,
+        "people": [(one, (ceilings or {}).get(one.id, one.ceiling_set)) for one in view.people],
+        "message": message,
+        "saved": request.GET.get("saved") == "1" and not message,
+    }
+    return page(request, "footfall/settings.html", context, status=status)
+
+
+@require_http_methods(["GET", "POST"])
+def settings_page(request: HttpRequest) -> HttpResponse:
+    """Show the values, or save every one the form carries. Blank clears a value."""
+    person = admin_or_refusal(request)
+    if isinstance(person, HttpResponse):
+        return person
+    if request.method == "GET":
+        return _render(request, person)
+    view = async_to_sync(orchestrator.connect().settings)(person.id)
+    names = [name for name, _, _ in (*_RUNS, *_SPENDING, *_ACCESS)]
+    if not view.organisation:
+        names.remove("team")
+    typed = {name: request.POST.get(name, "").strip() for name in names}
+    chosen = [one for one in view.personas if one in request.POST.getlist("default_personas")]
+    values = {**typed, "default_personas": ",".join(chosen)}
+    try:
+        async_to_sync(orchestrator.connect().change_settings)(person.id, values)
+    except OrchestratorRefused as refusal:
+        return _render(
+            request, person, status=400, message=str(refusal), typed=typed, personas=chosen
+        )
+    return redirect(_SAVED)
+
+
+@require_http_methods(["POST"])
+def settings_key(request: HttpRequest) -> HttpResponse:
+    """Keep a new Anthropic key. The key is passed on and forgotten: no page holds it."""
+    person = admin_or_refusal(request)
+    if isinstance(person, HttpResponse):
+        return person
+    try:
+        async_to_sync(orchestrator.connect().set_key)(person.id, request.POST.get("key", ""))
+    except OrchestratorRefused as refusal:
+        return _render(request, person, status=400, message=str(refusal))
+    return redirect(_SAVED)
+
+
+@require_http_methods(["POST"])
+def settings_person(request: HttpRequest, person: int) -> HttpResponse:
+    """Set one person's daily ceiling, or clear it with blank text."""
+    admin = admin_or_refusal(request)
+    if isinstance(admin, HttpResponse):
+        return admin
+    typed = request.POST.get("ceiling", "").strip()
+    try:
+        async_to_sync(orchestrator.connect().set_person_ceiling)(admin.id, person, typed)
+    except OrchestratorRefused as refusal:
+        return _render(request, admin, status=400, message=str(refusal), ceilings={person: typed})
+    return redirect(_SAVED)
