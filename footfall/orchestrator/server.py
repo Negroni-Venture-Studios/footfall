@@ -622,6 +622,9 @@ class Orchestrator:
     def _set_person_ceiling(self, by: int, person_id: int, usd: str) -> dict[str, Any]:
         with transaction.atomic():
             admin = _admin(by)
+            # This read takes no row lock. Every sync_to_async call in the orchestrator shares
+            # one thread. Two changes to a ceiling cannot interleave. Django's select_for_update
+            # has no effect on SQLite anyway.
             person = Person.objects.filter(github_id=person_id, allowed=True).first()
             if person is None:
                 raise Refused("That person is not allowed on this instance.")

@@ -165,6 +165,10 @@ class Queue:
             await asyncio.gather(*running, return_exceptions=True)
 
     async def _give_up(self, run_id: str, why: str) -> None:
+        """Fail a run that can never start. The caller has already taken it off the queue. If
+        failing it raises, the error is only logged. Putting the run back at the head would hold
+        up every run behind it for as long as the error lasted. It stays queued in the database
+        until the next start, when `recover` deals with it as with any other queued run."""
         try:
             await self._refuse(run_id, why)
         except Exception as error:  # noqa: BLE001  # any kind, logged by class only
