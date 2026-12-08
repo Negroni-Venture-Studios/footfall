@@ -143,8 +143,8 @@ class Accounts:
                 address = _settings_url(app.owner_login, app.slug, organisation=app.organisation)
                 raise AccountsError(
                     "GitHub created the App, but the orchestrator could not save its keys. "
-                    "See the orchestrator's log. "
-                    f"Delete the App on GitHub, at {address}, before you start again."
+                    "The orchestrator's log says why. "
+                    f"Delete the App at {address} before you start again."
                 ) from None
             now = self._clock()
 
@@ -414,7 +414,7 @@ class Accounts:
         except GitHubRefused as refused:
             if refused.status != 404:
                 raise
-            return login, Verdict(False, False, f"{login}'s GitHub account no longer exists.", ())
+            return login, Verdict(False, False, f"GitHub has no account for {login}.", ())
         verdict = await check(self._github, token, instance, person_id, current, pool=self._pool)
         return current, verdict
 

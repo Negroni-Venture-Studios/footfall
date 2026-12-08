@@ -290,9 +290,9 @@ async def test_a_key_that_cannot_be_written_leaves_no_row_and_logs_no_secret(
         with pytest.raises(AccountsError) as caught:
             await accounts(fake, tmp_path).create_app("c0de")
     assert str(caught.value) == (
-        "GitHub created the App, but the orchestrator could not save its keys. See the "
-        "orchestrator's log. Delete the App on GitHub, at "
-        f"https://github.com/organizations/{OWNER}/settings/apps/footfall-test, "
+        "GitHub created the App, but the orchestrator could not save its keys. The "
+        "orchestrator's log says why. Delete the App at "
+        f"https://github.com/organizations/{OWNER}/settings/apps/footfall-test "
         "before you start again."
     )
     assert await Instance.objects.acount() == 0
@@ -1086,7 +1086,7 @@ async def test_a_person_whose_old_login_is_someone_elses_now_is_checked_as_thems
 
 
 async def test_a_person_whose_account_github_no_longer_has_loses_access(tmp_path: Path) -> None:
-    reason = "mona's GitHub account no longer exists."
+    reason = "GitHub has no account for mona."
     with github_fake() as fake:
         subject, clock = await members_signed_in(
             fake, tmp_path, (1001, "mona", "member"), (2002, "hubot", "member")

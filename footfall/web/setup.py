@@ -34,9 +34,9 @@ SETUP_LENGTH: Final = timedelta(hours=1)  # GitHub's hour for the manifest flow
 _MOST_ID: Final = 2**63 - 1
 _START_AGAIN: Final = "Start again from the setup page."
 _HOUR_RAN_OUT: Final = (
-    "The setup's hour ran out before GitHub sent you back, so Footfall cannot use the App "
-    "that GitHub created. Delete the App on GitHub, in the developer settings of the account "
-    "that owns it, then start again."
+    "The setup's hour ran out before GitHub sent you back. Footfall cannot use the App that "
+    "GitHub created. Delete it in the developer settings of its account on GitHub before you "
+    "start again."
 )
 # Only the create page posts to GitHub. Every other page keeps the strict policy.
 _POSTS_TO_GITHUB: Final[dict[str, Sequence[str]]] = {

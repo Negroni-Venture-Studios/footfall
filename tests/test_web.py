@@ -881,9 +881,9 @@ def test_a_manifest_callback_after_the_setup_hour_says_to_delete_the_app(
     assert response.status_code == 400
     assert (
         unescape(response.content.decode()).count(
-            "The setup's hour ran out before GitHub sent you back, so Footfall cannot use the App "
-            "that GitHub created. Delete the App on GitHub, in the developer settings of the "
-            "account that owns it, then start again."
+            "The setup's hour ran out before GitHub sent you back. Footfall cannot use the App "
+            "that GitHub created. Delete it in the developer settings of its account on GitHub "
+            "before you start again."
         )
         == 1
     )
