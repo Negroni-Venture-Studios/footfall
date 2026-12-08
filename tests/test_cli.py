@@ -1627,11 +1627,13 @@ def test_status_cancel_and_runs_say_how_runs_stand(
         ]
 
 
-def _with_github(monkeypatch: pytest.MonkeyPatch, *, created: bool) -> None:
+def _with_github(
+    monkeypatch: pytest.MonkeyPatch, *, created: bool, settings_url: str | None = None
+) -> None:
     """An orchestrator that says whether the GitHub App exists, with nothing else behind it."""
 
     async def github(self: OrchestratorClient) -> App:
-        return App(created, False, None, None, None, False, None)
+        return App(created, False, None, None, None, False, settings_url)
 
     monkeypatch.setattr(OrchestratorClient, "github", github)
 
@@ -1684,6 +1686,25 @@ def test_setup_code_gives_no_code_once_the_app_exists(
     )
     assert captured.err == ""
     assert not web_file.exists()
+
+
+def test_setup_code_prints_the_apps_address_as_one_clean_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("FOOTFALL_WEB_DATABASE", str(tmp_path / "web-4419.sqlite3"))
+    _with_github(
+        monkeypatch,
+        created=True,
+        settings_url="https://github.com/settings/apps/\x1b[31mfootfall\nforged line",
+    )
+    assert main(["setup-code"]) == 3
+    out = capsys.readouterr().out
+    assert out.endswith("\n")
+    (line,) = out.splitlines()
+    assert line.startswith("The GitHub App exists, so there is no setup code.")
+    assert "footfall" in line
+    assert "\x1b" not in out
+    assert out.count("\n") == 1
 
 
 def test_setup_code_waits_for_the_orchestrator(
