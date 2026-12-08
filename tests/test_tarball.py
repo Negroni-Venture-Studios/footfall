@@ -1,0 +1,267 @@
+"""Tests for `footfall.tarball`: unpacking a commit's tarball within a disk budget."""
+
+import gzip
+import io
+import random
+import tarfile
+from pathlib import Path
+
+import pytest
+
+from footfall import tarball
+from footfall.tarball import TarballError, extract
+
+COMMIT = "abc1234" + "0" * 33
+TOP = "o-r-abc1234"
+
+
+class Trickle(io.BytesIO):
+    """A stream whose reads come back short, as a network body's can."""
+
+    def read(self, size: int | None = -1) -> bytes:
+        return super().read(100 if size is None or size < 0 else min(size, 100))
+
+    def read1(self, size: int | None = -1) -> bytes:
+        return self.read(size)
+
+
+def noise(seed: int, size: int) -> bytes:
+    """Bytes that gzip cannot shrink, the same on every run."""
+    return random.Random(seed).randbytes(size)  # noqa: S311
+
+
+def _directory(name: str) -> tarfile.TarInfo:
+    info = tarfile.TarInfo(name)
+    info.type = tarfile.DIRTYPE
+    info.mode = 0o755
+    return info
+
+
+def _link(name: str, kind: bytes, target: str) -> tarfile.TarInfo:
+    info = tarfile.TarInfo(name)
+    info.type = kind
+    info.linkname = target
+    return info
+
+
+def _device(name: str) -> tarfile.TarInfo:
+    info = tarfile.TarInfo(name)
+    info.type = tarfile.CHRTYPE
+    info.devmajor, info.devminor = 1, 3
+    return info
+
+
+def _file(name: str, data: bytes, mode: int = 0o644) -> tuple[tarfile.TarInfo, bytes]:
+    info = tarfile.TarInfo(name)
+    info.size = len(data)
+    info.mode = mode
+    return info, data
+
+
+def build(*members: tarfile.TarInfo | tuple[tarfile.TarInfo, bytes], top: bool = True) -> bytes:
+    """A gzipped tarball in the shape GitHub sends: a pax global header, then the top folder."""
+    raw = io.BytesIO()
+    with tarfile.open(
+        fileobj=raw, mode="w", format=tarfile.PAX_FORMAT, pax_headers={"comment": COMMIT}
+    ) as tar:
+        if top:
+            tar.addfile(_directory(f"{TOP}/"))
+        for member in members:
+            if isinstance(member, tuple):
+                tar.addfile(member[0], io.BytesIO(member[1]))
+            else:
+                tar.addfile(member)
+    return gzip.compress(raw.getvalue())
+
+
+def refused(data: bytes, destination: Path, reason: str, **kwargs: int) -> None:
+    budget = kwargs.pop("budget", 10**6)
+    with pytest.raises(TarballError) as caught:
+        extract(Trickle(data), destination, commit=COMMIT, budget=budget, **kwargs)
+    assert caught.value.reason == reason
+    assert not destination.exists()
+
+
+@pytest.fixture
+def work(tmp_path: Path) -> Path:
+    """A folder holding an empty sibling, where a path that leads out would land."""
+    (tmp_path / "work" / "sibling").mkdir(parents=True)
+    return tmp_path / "work"
+
+
+def assert_nothing_outside(work: Path) -> None:
+    assert [path.name for path in work.iterdir()] == ["sibling"]
+    assert list((work / "sibling").iterdir()) == []
+
+
+def test_extract_strips_the_top_folder(work: Path) -> None:
+    data = build(
+        _directory(f"{TOP}/app/"),
+        _file(f"{TOP}/app/x.txt", b"hello from x"),
+        _file(f"{TOP}/run.sh", b"#!/bin/sh\n", mode=0o755),
+    )
+    destination = work / "ws"
+    extract(Trickle(data), destination, commit=COMMIT, budget=10**6)
+    assert (destination / "app" / "x.txt").read_bytes() == b"hello from x"
+    assert (destination / "run.sh").stat().st_mode & 0o100
+    assert sorted(path.name for path in destination.iterdir()) == ["app", "run.sh"]
+
+
+def test_an_absolute_path_is_refused_and_nothing_is_left(work: Path) -> None:
+    data = build(_file(f"{work}/sibling/x.txt", b"nope"))
+    refused(data, work / "ws", tarball.UNSAFE_PATH.format(sha7="abc1234"))
+    assert_nothing_outside(work)
+
+
+def test_a_dotdot_path_is_refused(work: Path) -> None:
+    data = build(_file(f"{TOP}/../sibling/x.txt", b"nope"))
+    refused(data, work / "ws", tarball.UNSAFE_PATH.format(sha7="abc1234"))
+    assert_nothing_outside(work)
+
+
+def test_a_symlink_leading_out_is_refused(work: Path) -> None:
+    data = build(
+        _link(f"{TOP}/a", tarfile.SYMTYPE, "../sibling"),
+        _file(f"{TOP}/a/x.txt", b"nope"),
+    )
+    refused(data, work / "ws", tarball.UNSAFE_PATH.format(sha7="abc1234"))
+    assert_nothing_outside(work)
+
+
+def test_a_hard_link_leading_out_is_refused(work: Path) -> None:
+    (work / "sibling" / "secret").write_text("s")
+    data = build(_link(f"{TOP}/h", tarfile.LNKTYPE, f"{TOP}/../sibling/secret"))
+    refused(data, work / "ws", tarball.UNSAFE_PATH.format(sha7="abc1234"))
+    assert [path.name for path in (work / "sibling").iterdir()] == ["secret"]
+
+
+def test_a_hard_link_beside_the_top_folder_is_refused(work: Path) -> None:
+    (work / "sibling" / "secret").write_text("s")
+    data = build(_link(f"{TOP}/h", tarfile.LNKTYPE, str(work / "sibling" / "secret")))
+    refused(data, work / "ws", tarball.UNSAFE_PATH.format(sha7="abc1234"))
+
+
+def test_a_device_is_refused(work: Path) -> None:
+    data = build(_device(f"{TOP}/null"))
+    refused(data, work / "ws", tarball.UNSAFE_PATH.format(sha7="abc1234"))
+
+
+def test_a_member_beside_the_top_folder_is_refused(work: Path) -> None:
+    data = build(_file("other-folder/x.txt", b"nope"))
+    refused(data, work / "ws", tarball.UNSAFE_PATH.format(sha7="abc1234"))
+    assert_nothing_outside(work)
+
+
+def test_a_file_in_place_of_the_top_folder_is_refused(work: Path) -> None:
+    data = build(_file("just-a-file", b"nope"), top=False)
+    refused(data, work / "ws", tarball.UNSAFE_PATH.format(sha7="abc1234"))
+
+
+def test_a_hard_link_to_a_file_that_is_not_there_is_unreadable(work: Path) -> None:
+    data = build(_link(f"{TOP}/h", tarfile.LNKTYPE, f"{TOP}/missing"))
+    refused(data, work / "ws", tarball.UNREADABLE.format(sha7="abc1234"))
+
+
+def test_files_over_the_budget_are_refused(work: Path) -> None:
+    data = build(_file(f"{TOP}/big.txt", b"a" * 1001))
+    refused(data, work / "ws", tarball.OVER_BUDGET.format(sha7="abc1234", mib=0), budget=1000)
+
+
+def test_a_download_over_the_budget_is_refused_even_when_it_unpacks_smaller(work: Path) -> None:
+    data = build(_file(f"{TOP}/noise.bin", noise(7, 990)))
+    assert len(data) > 1000
+    refused(data, work / "ws", tarball.OVER_BUDGET.format(sha7="abc1234", mib=0), budget=1000)
+
+
+def test_the_budget_is_given_in_mebibytes(work: Path) -> None:
+    budget = 2 * 2**20 + 5
+    data = build(_file(f"{TOP}/big.txt", b"a" * (budget + 1)))
+    refused(data, work / "ws", tarball.OVER_BUDGET.format(sha7="abc1234", mib=2), budget=budget)
+
+
+def test_more_entries_than_the_most_are_refused(work: Path) -> None:
+    data = build(*(_file(f"{TOP}/f{n}.txt", b"x") for n in range(4)))
+    refused(data, work / "ws", tarball.TOO_MANY.format(sha7="abc1234", most=3), most_entries=3)
+
+
+def test_as_many_entries_as_the_most_are_accepted(work: Path) -> None:
+    data = build(*(_file(f"{TOP}/f{n}.txt", b"x") for n in range(3)))
+    extract(Trickle(data), work / "ws", commit=COMMIT, budget=10**6, most_entries=3)
+    assert len(list((work / "ws").iterdir())) == 3
+
+
+def test_a_corrupt_stream_is_refused(work: Path) -> None:
+    refused(
+        b"this is not a gzip stream at all" * 10,
+        work / "ws",
+        tarball.UNREADABLE.format(sha7="abc1234"),
+    )
+
+
+def test_a_gzip_stream_of_something_other_than_a_tarball_is_refused(work: Path) -> None:
+    refused(
+        gzip.compress(b"plain text, not tar" * 100),
+        work / "ws",
+        tarball.UNREADABLE.format(sha7="abc1234"),
+    )
+
+
+@pytest.mark.parametrize("where", ["middle", "trailer"])
+def test_a_truncated_download_is_refused(work: Path, where: str) -> None:
+    big = noise(3, 5000)
+    data = build(_file(f"{TOP}/a.bin", big), _file(f"{TOP}/b.txt", b"last file"))
+    cut = len(data) // 2 if where == "middle" else len(data) - 4
+    refused(data[:cut], work / "ws", tarball.UNREADABLE.format(sha7="abc1234"))
+
+
+def test_a_bad_checksum_is_refused(work: Path) -> None:
+    data = bytearray(build(_file(f"{TOP}/a.txt", b"some text")))
+    data[-8] ^= 0xFF  # the CRC32 in the gzip trailer
+    refused(bytes(data), work / "ws", tarball.UNREADABLE.format(sha7="abc1234"))
+
+
+def test_a_destination_that_exists_is_left_alone(work: Path) -> None:
+    destination = work / "ws"
+    destination.mkdir()
+    (destination / "keep.txt").write_text("mine")
+    data = build(_file(f"{TOP}/a.txt", b"new"))
+    with pytest.raises(FileExistsError):
+        extract(Trickle(data), destination, commit=COMMIT, budget=10**6)
+    assert [path.name for path in destination.iterdir()] == ["keep.txt"]
+    assert (destination / "keep.txt").read_text() == "mine"
+
+
+def test_the_destination_is_private_to_its_owner_and_group(work: Path) -> None:
+    extract(Trickle(build(_file(f"{TOP}/a.txt", b"x"))), work / "ws", commit=COMMIT, budget=10**6)
+    assert (work / "ws").stat().st_mode & 0o007 == 0
+
+
+class Failing(Trickle):
+    """Serves some bytes, then fails as a dropped connection would."""
+
+    def __init__(self, data: bytes, after: int, seen: list[bool], destination: Path) -> None:
+        super().__init__(data)
+        self.after = after
+        self.seen = seen
+        self.destination = destination
+
+    def read(self, size: int | None = -1) -> bytes:
+        if self.tell() >= self.after:
+            self.seen.append((self.destination / "first.bin").exists())
+            raise OSError("connection dropped")
+        return super().read(size)
+
+
+def test_an_error_from_the_stream_deletes_what_was_extracted(work: Path) -> None:
+    first = noise(5, 3000)
+    data = build(
+        _file(f"{TOP}/first.bin", first),
+        _file(f"{TOP}/second.bin", noise(6, 30000)),
+    )
+    destination = work / "ws"
+    seen: list[bool] = []
+    stream = Failing(data, 14000, seen, destination)
+    with pytest.raises(OSError, match="connection dropped"):
+        extract(stream, destination, commit=COMMIT, budget=10**6)
+    assert seen == [True]
+    assert not destination.exists()
