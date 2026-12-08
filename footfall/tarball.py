@@ -6,11 +6,12 @@ On any failure the workspace is deleted, so that a refused run leaves nothing be
 """
 
 import gzip
+import posixpath
 import shutil
 import tarfile
 import zlib
 from pathlib import Path
-from typing import BinaryIO, Final
+from typing import BinaryIO, Final, Protocol
 
 __all__ = [
     "MOST_ENTRIES",
@@ -40,10 +41,14 @@ class TarballError(Exception):
         self.reason = reason
 
 
+class _Readable(Protocol):
+    def read(self, size: int = -1, /) -> bytes: ...
+
+
 class _Counted:
     """Reads from a stream and refuses once more than `budget` bytes have come through."""
 
-    def __init__(self, stream: BinaryIO, budget: int, reason: str) -> None:
+    def __init__(self, stream: _Readable, budget: int, reason: str) -> None:
         self._stream = stream
         self._budget = budget
         self._reason = reason
@@ -79,6 +84,7 @@ def extract(
         top: str | None = None
         entries = 0
         total = 0
+        files: set[str] = set()
 
         def check(member: tarfile.TarInfo, path: str) -> tarfile.TarInfo | None:
             nonlocal top, entries, total
@@ -104,20 +110,35 @@ def extract(
                 if total > budget:
                     raise TarballError(over_budget)
             stripped = member.replace(name=inside, linkname=linkname, deep=False)
-            return tarfile.data_filter(stripped, path)
+            filtered = tarfile.data_filter(stripped, path)
+            if filtered is not None:
+                # A hard link may name only a regular file that came before it.
+                if filtered.islnk() and posixpath.normpath(filtered.linkname) not in files:
+                    raise TarballError(UNREADABLE.format(sha7=sha7))
+                if filtered.isreg():
+                    files.add(posixpath.normpath(filtered.name))
+            return filtered
 
         try:
             with gzip.GzipFile(fileobj=counted) as unzipped:  # type: ignore[call-overload]
-                with tarfile.open(fileobj=unzipped, mode="r|") as archive:
-                    archive.extractall(destination, filter=check)  # noqa: S202  # the data filter, via check
+                # The cap on the unpacked stream. Each entry carries at most a header block, a
+                # pax header for a path of up to 4 KiB, and padding; the archive adds a pax
+                # global header, the end marker, and record padding.
+                unpacked = _Counted(
+                    unzipped, budget + 8 * 1024 * most_entries + 64 * 1024, over_budget
+                )
+                # errorlevel=2 makes an extraction error raise, not pass without a word.
+                with tarfile.open(fileobj=unpacked, mode="r|", errorlevel=2) as archive:  # type: ignore[call-overload]
+                    archive.extractall(destination, filter=check)  # noqa: S202  # the data filter
                 # tarfile never reads the gzip trailer. Reading on to the end makes a download
                 # that was cut short, or whose checksum fails, raise here.
-                while unzipped.read(_CHUNK):
+                while unpacked.read(_CHUNK):
                     pass
+            if top is None:
+                raise TarballError(UNREADABLE.format(sha7=sha7))
         except tarfile.FilterError as error:
             raise TarballError(UNSAFE_PATH.format(sha7=sha7)) from error
-        except (tarfile.TarError, EOFError, zlib.error, gzip.BadGzipFile, KeyError) as error:
-            # Python 3.12 lets a hard link to a file that is not in the archive raise KeyError.
+        except (tarfile.TarError, EOFError, zlib.error, gzip.BadGzipFile) as error:
             raise TarballError(UNREADABLE.format(sha7=sha7)) from error
     except BaseException:
         shutil.rmtree(destination, ignore_errors=True)

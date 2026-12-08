@@ -133,12 +133,15 @@ def test_a_hard_link_leading_out_is_refused(work: Path) -> None:
     data = build(_link(f"{TOP}/h", tarfile.LNKTYPE, f"{TOP}/../sibling/secret"))
     refused(data, work / "ws", tarball.UNSAFE_PATH.format(sha7="abc1234"))
     assert [path.name for path in (work / "sibling").iterdir()] == ["secret"]
+    assert [path.name for path in work.iterdir()] == ["sibling"]
 
 
 def test_a_hard_link_beside_the_top_folder_is_refused(work: Path) -> None:
     (work / "sibling" / "secret").write_text("s")
     data = build(_link(f"{TOP}/h", tarfile.LNKTYPE, str(work / "sibling" / "secret")))
     refused(data, work / "ws", tarball.UNSAFE_PATH.format(sha7="abc1234"))
+    assert [path.name for path in work.iterdir()] == ["sibling"]
+    assert [path.name for path in (work / "sibling").iterdir()] == ["secret"]
 
 
 def test_a_device_is_refused(work: Path) -> None:
@@ -155,6 +158,93 @@ def test_a_member_beside_the_top_folder_is_refused(work: Path) -> None:
 def test_a_file_in_place_of_the_top_folder_is_refused(work: Path) -> None:
     data = build(_file("just-a-file", b"nope"), top=False)
     refused(data, work / "ws", tarball.UNSAFE_PATH.format(sha7="abc1234"))
+
+
+def test_a_fifo_is_refused(work: Path) -> None:
+    info = tarfile.TarInfo(f"{TOP}/pipe")
+    info.type = tarfile.FIFOTYPE
+    refused(build(info), work / "ws", tarball.UNSAFE_PATH.format(sha7="abc1234"))
+
+
+def test_a_hard_link_to_an_earlier_file_is_kept(work: Path) -> None:
+    data = build(
+        _file(f"{TOP}/a.txt", b"shared"),
+        _link(f"{TOP}/b.txt", tarfile.LNKTYPE, f"{TOP}/a.txt"),
+    )
+    extract(Trickle(data), work / "ws", commit=COMMIT, budget=10**6)
+    assert (work / "ws" / "b.txt").read_bytes() == b"shared"
+
+
+def test_a_hard_link_to_a_folder_is_unreadable(work: Path) -> None:
+    data = build(_directory(f"{TOP}/d/"), _link(f"{TOP}/h", tarfile.LNKTYPE, f"{TOP}/d"))
+    refused(data, work / "ws", tarball.UNREADABLE.format(sha7="abc1234"))
+
+
+def test_a_hard_link_to_a_later_member_is_unreadable(work: Path) -> None:
+    data = build(
+        _link(f"{TOP}/h", tarfile.LNKTYPE, f"{TOP}/later.txt"),
+        _file(f"{TOP}/later.txt", b"x"),
+    )
+    refused(data, work / "ws", tarball.UNREADABLE.format(sha7="abc1234"))
+
+
+def test_an_archive_with_no_members_is_unreadable(work: Path) -> None:
+    refused(gzip.compress(bytes(1024)), work / "ws", tarball.UNREADABLE.format(sha7="abc1234"))
+
+
+def test_an_archive_of_only_the_top_folder_is_accepted(work: Path) -> None:
+    extract(Trickle(build()), work / "ws", commit=COMMIT, budget=10**6)
+    assert list((work / "ws").iterdir()) == []
+
+
+def _tar_bytes(*members: tuple[tarfile.TarInfo, bytes]) -> bytes:
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w", format=tarfile.PAX_FORMAT) as tar:
+        tar.addfile(_directory(f"{TOP}/"))
+        for info, data in members:
+            tar.addfile(info, io.BytesIO(data))
+    return raw.getvalue()
+
+
+def test_a_huge_pax_header_is_refused_though_it_compresses_small(work: Path) -> None:
+    info, data = _file(f"{TOP}/a.txt", b"x")
+    info.pax_headers = {"comment": "y" * 2_000_000}
+    gzipped = gzip.compress(_tar_bytes((info, data)))
+    assert len(gzipped) < 10_000
+    refused(
+        gzipped,
+        work / "ws",
+        tarball.OVER_BUDGET.format(sha7="abc1234", mib=0),
+        budget=100_000,
+        most_entries=3,
+    )
+
+
+def test_a_long_run_after_the_end_of_the_archive_is_refused(work: Path) -> None:
+    tar = _tar_bytes(_file(f"{TOP}/a.txt", b"x"))
+    gzipped = gzip.compress(tar + bytes(2_000_000))
+    assert len(gzipped) < 10_000
+    refused(
+        gzipped,
+        work / "ws",
+        tarball.OVER_BUDGET.format(sha7="abc1234", mib=0),
+        budget=100_000,
+        most_entries=3,
+    )
+
+
+@pytest.mark.parametrize("first", ["file", "folder"])
+def test_members_that_clash_on_disk_raise_an_oserror_and_leave_nothing(
+    work: Path, first: str
+) -> None:
+    """Pins what Task 5 relies on: an OSError subclass escapes, and the destination is gone."""
+    if first == "file":
+        data = build(_file(f"{TOP}/a", b"x"), _file(f"{TOP}/a/b", b"y"))
+    else:
+        data = build(_directory(f"{TOP}/a/"), _file(f"{TOP}/a", b"y"))
+    with pytest.raises(OSError):
+        extract(Trickle(data), work / "ws", commit=COMMIT, budget=10**6)
+    assert not (work / "ws").exists()
 
 
 def test_a_hard_link_to_a_file_that_is_not_there_is_unreadable(work: Path) -> None:
