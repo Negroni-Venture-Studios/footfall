@@ -72,8 +72,8 @@ def _a_name_git_can_hold(name: str) -> bool:
         0 < len(name) <= _MOST_NAME
         and name != "@"
         and not name.startswith(("/", "-"))
-        and not name.endswith(("/", ".", ".lock"))
-        and not any(part.startswith(".") for part in name.split("/"))
+        and not name.endswith(("/", "."))
+        and not any(part.startswith(".") or part.endswith(".lock") for part in name.split("/"))
         and not any(bad in name for bad in ("..", "//", "@{"))
         and _BAD_NAME_CHARACTER.search(name) is None
     )
@@ -87,6 +87,8 @@ def resolve(github: GitHub, token: str, repository: str, ref: str) -> Resolved:
     is that branch.
     """
     given = ref.strip()
+    if given.startswith("refs/pull/"):
+        raise SourceRefused(_PULL_REF.format(repository=repository))
     kinds: tuple[str, ...] = ("heads", "tags")
     name = given
     if not given:
@@ -95,8 +97,6 @@ def resolve(github: GitHub, token: str, repository: str, ref: str) -> Resolved:
             raise SourceRefused(_NOT_INSTALLED.format(repository=repository))
         given = name = default
         kinds = ("heads",)
-    elif given.startswith("refs/pull/"):
-        raise SourceRefused(_PULL_REF.format(repository=repository))
     else:
         for kind in kinds:
             prefix = f"refs/{kind}/"

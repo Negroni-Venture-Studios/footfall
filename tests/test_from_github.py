@@ -136,6 +136,7 @@ def test_pull_request_refs_and_other_refs_are_refused() -> None:
         "a.",
         "a.lock",
         "a/b.lock",
+        "a.lock/b",
         "a@{b",
         "a//b",
         ".a",
