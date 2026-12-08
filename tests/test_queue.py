@@ -925,6 +925,18 @@ async def test_the_sweep_adds_a_deleted_runs_charges_to_its_persons_total_for_ea
     assert await Charge.objects.acount() == 1
 
 
+async def test_two_runs_one_person_started_add_to_the_same_months_total_in_one_sweep(
+    async_database: Path, tmp_path: Path
+) -> None:
+    for n, usd in ((0, "0.75"), (1, "1.5")):
+        run = await sync_to_async(_row)(
+            n, "finished", finished_at=NOW - timedelta(days=20), started_by=7
+        )
+        await sync_to_async(_charge)(run, usd, datetime(2026, 11, 3 + n, 8, 0, tzinfo=UTC))
+    assert await sweep(14, tmp_path / "results", NOW) == 2
+    assert await sync_to_async(_totals)() == {(7, date(2026, 11, 1)): Decimal("2.25")}
+
+
 async def test_a_run_the_sweep_cannot_delete_adds_nothing_to_the_totals(
     async_database: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

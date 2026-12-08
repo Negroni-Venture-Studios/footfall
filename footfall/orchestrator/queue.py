@@ -331,6 +331,8 @@ def _keep_spend(run_id: str, person: int) -> None:
     for at, usd in Charge.objects.filter(run_id=run_id).values_list("at", "usd"):
         month = at.astimezone(UTC).date().replace(day=1)
         months[month] = months.get(month, Decimal(0)) + usd
+    # Only the sweep writes these rows, so nothing comes between making a row and adding to it.
+    # SQLite adds in floating point. Django rounds the total to six places when it reads it.
     for month, usd in months.items():
         MonthSpend.objects.get_or_create(person=person, month=month)
         MonthSpend.objects.filter(person=person, month=month).update(usd=F("usd") + usd)
