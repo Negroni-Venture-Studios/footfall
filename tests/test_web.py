@@ -15,6 +15,7 @@ from dataclasses import replace
 from datetime import timedelta
 from html import unescape
 from pathlib import Path
+from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -29,6 +30,7 @@ from footfall import db
 from footfall.orchestrator.client import App, PersonAccess, SignIn
 from footfall.setup_code import issue
 from footfall.web import orchestrator as web_orchestrator
+from footfall.web import webhook
 from footfall.web.app import challenge, manifest
 from footfall.web.models import PersonSession, SetupCode
 from footfall.web.server import WEB_PORT, log_paths_only, web_config
@@ -1436,3 +1438,169 @@ async def test_a_session_saved_asynchronously_records_whose_it_is(web_database: 
     await store.asave()
     row = await PersonSession.objects.aget(session_key=store.session_key)
     assert row.person == OCTOCAT
+
+
+ID = "72d3162e-cc78-11e3-81ab-4c9367dc0958"
+BODY = b'{"zen": "Design for failure."}'
+SIGNATURE = "sha256=" + "ab" * 32
+HEADERS = {"X-GitHub-Event": "ping", "X-GitHub-Delivery": ID, "X-Hub-Signature-256": SIGNATURE}
+
+
+def deliver(client: Client, body: bytes = BODY, *, headers: dict[str, str] | None = None) -> Any:
+    return client.post(
+        "/github/webhook",
+        data=body,
+        content_type="application/json",
+        headers={**HEADERS, **(headers or {})},
+    )
+
+
+def asked(orchestrator: FakeOrchestrator) -> bool:
+    return any(name == "deliver" for name, _ in orchestrator.calls)
+
+
+def test_a_delivery_is_passed_to_the_orchestrator_and_taken(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    response = deliver(client)
+    assert (response.status_code, response.content) == (202, b"Taken.\n")
+    assert response["Content-Type"] == "text/plain; charset=utf-8"
+    assert response["Cache-Control"] == "no-store"
+    assert orchestrator.calls[-1] == (
+        "deliver",
+        {"event": "ping", "delivery": ID, "signature": SIGNATURE, "body": BODY},
+    )
+
+
+def test_a_delivery_needs_no_csrf_token_and_makes_no_session(
+    web_database: Path, orchestrator: FakeOrchestrator
+) -> None:
+    checking = Client(enforce_csrf_checks=True, HTTP_HOST=DOMAIN, HTTP_X_FORWARDED_PROTO="https")
+    response = deliver(checking)
+    assert response.status_code == 202 and not response.cookies
+    assert PersonSession.objects.count() == 0
+
+
+def test_a_delivery_the_orchestrator_does_not_take_is_401(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    orchestrator.taken = False
+    response = deliver(client)
+    assert (response.status_code, response.content) == (401, b"The signature does not match.\n")
+    assert response["Content-Type"] == "text/plain; charset=utf-8"
+    assert response["Cache-Control"] == "no-store"
+    assert asked(orchestrator)
+
+
+@pytest.mark.parametrize("signature", ["", "sha1=" + "a" * 40, "sha256=" + "A" * 64])
+def test_a_missing_or_malformed_signature_is_401_without_asking(
+    client: Client, orchestrator: FakeOrchestrator, signature: str
+) -> None:
+    response = deliver(client, headers={"X-Hub-Signature-256": signature})
+    assert (response.status_code, response.content) == (401, b"The signature does not match.\n")
+    assert not asked(orchestrator)
+
+
+@pytest.mark.parametrize(
+    "header, value",
+    [
+        ("X-GitHub-Event", ""),
+        ("X-GitHub-Event", "Ping"),
+        ("X-GitHub-Delivery", ""),
+        ("X-GitHub-Delivery", "a/b"),
+    ],
+)
+def test_a_missing_event_or_delivery_is_400_without_asking(
+    client: Client, orchestrator: FakeOrchestrator, header: str, value: str
+) -> None:
+    response = deliver(client, headers={header: value})
+    assert response.status_code == 400
+    assert (
+        response.content == b"A delivery needs the X-GitHub-Event and X-GitHub-Delivery headers.\n"
+    )
+    assert response["Content-Type"] == "text/plain; charset=utf-8"
+    assert not asked(orchestrator)
+
+
+def test_a_body_of_40_kib_is_passed_on(client: Client, orchestrator: FakeOrchestrator) -> None:
+    assert deliver(client, b"x" * 40960).status_code == 202
+    assert asked(orchestrator)
+
+
+def test_a_body_over_40_kib_is_413_without_asking(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    response = deliver(client, b"x" * 40961)
+    assert response.status_code == 413
+    assert response.content == (
+        b"The body is larger than 40 KiB. Footfall's hourly check will catch up.\n"
+    )
+    assert not asked(orchestrator)
+
+
+def test_an_orchestrator_that_is_down_is_503_in_plain_text(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    orchestrator.down = True
+    response = deliver(client)
+    assert response.status_code == 503
+    assert (
+        response.content
+        == b"Footfall's orchestrator did not answer. Its hourly check will catch up.\n"
+    )
+    assert response["Content-Type"] == "text/plain; charset=utf-8"
+    assert response["Cache-Control"] == "no-store"
+
+
+def test_an_orchestrator_that_does_not_answer_in_time_is_503(
+    client: Client, orchestrator: FakeOrchestrator, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    orchestrator.stalls = True
+    monkeypatch.setattr(webhook, "ORCHESTRATOR_WAIT", 0.01)
+    response = deliver(client)
+    assert response.status_code == 503
+    assert (
+        response.content
+        == b"Footfall's orchestrator did not answer. Its hourly check will catch up.\n"
+    )
+
+
+def test_a_delivery_the_orchestrator_refuses_is_400(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    orchestrator.refusals["deliver"] = "no"
+    response = deliver(client)
+    assert (response.status_code, response.content) == (
+        400,
+        b"The orchestrator refused the delivery.\n",
+    )
+
+
+def test_the_webhook_takes_only_post(client: Client) -> None:
+    assert client.get("/github/webhook").status_code == 405
+
+
+def test_a_delivery_logs_no_body_or_signature(
+    client: Client, orchestrator: FakeOrchestrator, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.DEBUG):
+        assert deliver(client).status_code == 202
+        orchestrator.taken = False
+        assert deliver(client).status_code == 401
+    assert "Design for failure" not in caplog.text
+    assert "abab" not in caplog.text
+
+
+async def test_a_chunked_body_over_40_kib_is_413(serving: int) -> None:
+    reader, writer = await asyncio.open_connection("127.0.0.1", serving)
+    head = "".join(f"{k}: {v}\r\n" for k, v in HEADERS.items())
+    request = (
+        f"POST /github/webhook HTTP/1.1\r\nHost: {DOMAIN}\r\nX-Forwarded-Proto: https\r\n"
+        f"{head}Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+    ).encode()
+    chunk = b"400\r\n" + b"x" * 1024 + b"\r\n"
+    writer.write(request + chunk * 50 + b"0\r\n\r\n")
+    await writer.drain()
+    raw = await reader.read()
+    writer.close()
+    assert raw.startswith(b"HTTP/1.1 413")
