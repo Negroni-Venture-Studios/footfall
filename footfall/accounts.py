@@ -440,14 +440,22 @@ class Accounts:
     async def webhook_secret(self) -> str | None:
         """The secret that signs GitHub's deliveries, or `None` when there is none to check
         against. A missing file is no secret and no log line. A file that cannot be used is no
-        secret too, with an ERROR line that names the file and why, never what it holds."""
+        secret too, with an ERROR line that names the file and why, never what it holds. An
+        empty file is one that cannot be used: a signature keyed with nothing can be forged."""
         try:
-            return await asyncio.to_thread(read_key, self._keys, WEBHOOK_SECRET)
+            text = await asyncio.to_thread(read_key, self._keys, WEBHOOK_SECRET)
         except KeyFileMissing:
             return None
         except KeyFileError as error:
             _log.error("the App's webhook secret could not be read (%s)", error)
             return None
+        if not text:
+            _log.error(
+                "the App's webhook secret could not be used (the key file %s is empty)",
+                self._keys / WEBHOOK_SECRET,
+            )
+            return None
+        return text
 
     async def _client_secret(self) -> str:
         try:
