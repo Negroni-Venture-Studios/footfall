@@ -927,9 +927,8 @@ def _ceiling_of(run_id: str) -> tuple[int | None, Decimal]:
     person = Run.objects.values_list("started_by", flat=True).get(id=run_id)
     if person is None:
         return None, PERSON_DAY_CEILING_USD
-    own = Person.objects.filter(github_id=person).values_list("day_ceiling_usd", flat=True)
-    found = next(iter(own), None)
-    return person, PERSON_DAY_CEILING_USD if found is None else found
+    own = Person.objects.filter(github_id=person).values_list("day_ceiling_usd", flat=True).first()
+    return person, PERSON_DAY_CEILING_USD if own is None else own
 
 
 class PersonSpends:
@@ -1041,6 +1040,8 @@ async def run_service(
     effective_limits = (await sync_to_async(load)(base)).limits()
     day = await day_spend(effective_limits.day_ceiling_usd, clock=clock)
 
+    # Here because `go` calls `execute`. A person's ceiling lowered in Settings applies from
+    # their next run's start.
     people = PersonSpends(clock=clock)
 
     async def go(run_id: str, cancelled: asyncio.Event) -> None:
@@ -1048,7 +1049,7 @@ async def run_service(
             run_id,
             runner=runner,
             day=day,
-            person=await people.of(run_id),
+            people=people.of,
             cancelled=cancelled,
             results=results,
             workspaces=workspaces,

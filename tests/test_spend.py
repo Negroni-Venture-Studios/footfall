@@ -180,3 +180,8 @@ def test_a_person_without_a_ceiling_reached_does_not_stop_the_run() -> None:
     run = RunSpend(12.0, person=person_spend(25.0, 24.0))
     run.add("low-vision", 0.5, "claude-sonnet-5-5", USAGE)
     assert not run.reached()
+
+
+def test_a_ceiling_must_have_a_name() -> None:
+    with pytest.raises(ValueError, match="name"):
+        DaySpend(2.0, 0.0, name="")

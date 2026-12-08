@@ -110,6 +110,7 @@ __all__ = [
     "DEFAULT_PROXY_CONTAINER",
     "DEFAULT_WORKSPACES",
     "FAILED_FIRST",
+    "PERSON_UNKNOWN",
     "PROXY_PORT",
     "RESULTS",
     "RUNC_WARNING",
@@ -886,6 +887,11 @@ _TOLD: Final = (
 )
 
 
+PERSON_UNKNOWN: Final = (
+    "what the person who started the run has spent today could not be worked out"
+)
+
+
 def _reason(error: BaseException, password: str | None) -> str:
     """Why a run failed, as its row keeps it. A Footfall error gives its message, cleaned and
     redacted as a log tail is, and the app's last output after `APP_OUTPUT` when it holds
@@ -934,6 +940,7 @@ async def execute(
     runner: Runner,
     day: DaySpend,
     person: DaySpend | None = None,
+    people: Callable[[str], Awaitable[DaySpend | None]] | None = None,
     cancelled: asyncio.Event,
     connect: ConnectBrowser | None = None,
     merger: MergeClient | None = None,
@@ -948,9 +955,10 @@ async def execute(
     The row moves through preparing, checking, running and merging to finished, or from
     checking to finished in a quick run. A failure at any stage ends it failed, with a reason
     cleaned of the password, and setting `cancelled` ends it cancelled. A persona that had not
-    ended then fails. A full run fails at once when `person`, the day's spend of whoever
-    started it, has reached its ceiling, or `day`, the service's spend for the day, has, and a
-    quick run, which makes no model call, goes ahead. However
+    ended then fails. `people`, when given, finds `person` for the run, and a run it cannot
+    find it for fails with `PERSON_UNKNOWN`. A full run fails at once when `person`, the day's
+    spend of whoever started it, has reached its ceiling, or `day`, the service's spend for
+    the day, has, and a quick run, which makes no model call, goes ahead. However
     the run ends, the runner is asked to stop it, and its workspace is deleted.
 
     `connect` takes an engine and the run's Playwright endpoint and returns a browser; by
@@ -970,6 +978,12 @@ async def execute(
     interrupted: BaseException | None = None
     state, reason = Run.State.FINISHED, ""
     try:
+        if people is not None:
+            try:
+                person = await people(run_id)
+            except Exception as error:
+                log_failure(run_id, error)
+                raise LocalRunError(PERSON_UNKNOWN) from error
         over = next((s for s in (person, day) if s is not None and s.reached()), None)
         if row.mode == Run.Mode.FULL and over is not None:
             state, reason = Run.State.FAILED, over.reason_before_start

@@ -69,6 +69,8 @@ class DaySpend:
     ) -> None:
         if not is_amount(ceiling_usd):
             raise ValueError("the day's cost ceiling must be a finite, positive number of dollars")
+        if not name:
+            raise ValueError("the ceiling's name, which its reasons begin with, cannot be empty")
         if (
             isinstance(spent_usd, bool)
             or not isinstance(spent_usd, int | float)

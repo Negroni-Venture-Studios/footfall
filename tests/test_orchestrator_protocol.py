@@ -1561,6 +1561,14 @@ async def test_the_service_opens_its_database_and_recovers_before_it_answers(
     assert call["workspaces"] == tmp_path / "workspaces"
     assert call["proxy_container"] == "proxy-7731"
     assert call["day"].ceiling_usd == 50.0
+    # `execute` finds the spend of whoever started the run: here a person with a ceiling of
+    # their own, and a person already at it.
+    await a_person(41, "3.75")
+    await Run.objects.filter(id=queued).aupdate(started_by=41)
+    await charged("3.75", datetime.now(UTC), by=41)
+    person = await call["people"](queued)
+    assert person is not None
+    assert (person.ceiling_usd, person.reached()) == (3.75, True)
     assert isinstance(call["cancelled"], asyncio.Event)
 
 

@@ -35,6 +35,7 @@ from typing import Any
 import pytest
 from asgiref.sync import sync_to_async
 from django.db import DatabaseError, connection
+from django.utils import timezone
 from playwright.async_api import Browser, async_playwright
 from playwright.async_api import Error as PlaywrightError
 
@@ -52,15 +53,17 @@ from footfall.orchestrator.records import results_of
 from footfall.orchestrator.run import (
     CANCELLED,
     FAILED_FIRST,
+    PERSON_UNKNOWN,
     RUNC_WARNING,
     STOPPED,
     execute,
     new_run_id,
     wait_ready,
 )
+from footfall.orchestrator.server import PersonSpends
 from footfall.personas import load_devices, load_personas, select
 from footfall.runner.service import RunnerError
-from footfall.runs.models import Charge, FindingGroup, InstanceSettings, Run, RunPersona
+from footfall.runs.models import Charge, FindingGroup, InstanceSettings, Person, Run, RunPersona
 from footfall.runs.models import Finding as FindingRow
 from footfall.runs.models import Step as StepRow
 from footfall.spend import DaySpend
@@ -271,6 +274,7 @@ async def run_row(
     cost_ceiling_usd: float = 12.0,
     day: DaySpend | None = None,
     person: DaySpend | None = None,
+    people: Any = None,
     cancelled: asyncio.Event | None = None,
     merger: Any = None,
     proxy_container: str = "footfall-proxy",
@@ -290,6 +294,7 @@ async def run_row(
         runner=runner,
         day=day or DaySpend(100.0, 0.0),
         person=person,
+        people=people,
         cancelled=cancelled or asyncio.Event(),
         connect=connect_browser,
         merger=merger,
@@ -1517,6 +1522,47 @@ async def test_a_full_run_fails_at_once_when_its_person_has_reached_their_ceilin
     )
     assert "prepare" not in runner.ops()
     assert row.started_at is None
+
+
+async def test_a_database_error_finding_the_persons_spend_fails_the_run_cleanly(
+    tmp_path: Path, connect: tuple[Connect, list[tuple[str, str]]]
+) -> None:
+    async def people(run: str) -> DaySpend | None:
+        raise DatabaseError("secret-marker-in-a-message")
+
+    runner = FakeRunner(lambda copy: "127.0.0.1:9")
+    row = await run_row(two_pages(tmp_path), runner, connect[0], tmp_path, people=people)
+    assert (row.state, row.reason) == ("failed", PERSON_UNKNOWN)
+    assert "secret-marker" not in row.reason
+    assert row.started_at is None
+    assert runner.ops() == ["stop"]
+    assert list((tmp_path / "workspaces").iterdir()) == []
+
+
+async def test_a_person_whose_ceiling_is_zero_fails_the_run_cleanly(
+    tmp_path: Path, connect: tuple[Connect, list[tuple[str, str]]]
+) -> None:
+    await Person.objects.acreate(
+        github_id=7, login="p", checked_at=timezone.now(), day_ceiling_usd=Decimal(0)
+    )
+    runner = FakeRunner(lambda copy: "127.0.0.1:9")
+    row = await make_run(two_pages(tmp_path), tmp_path)
+    await Run.objects.filter(id=row.id).aupdate(started_by=7)
+    await execute(
+        row.id,
+        runner=runner,
+        day=DaySpend(100.0, 0.0),
+        people=PersonSpends().of,
+        cancelled=asyncio.Event(),
+        connect=connect[0],
+        results=tmp_path / "results",
+        workspaces=tmp_path / "workspaces",
+        budget=Budget(max_actions=8, max_seconds=120),
+    )
+    found = await Run.objects.aget(id=row.id)
+    assert (found.state, found.reason) == ("failed", PERSON_UNKNOWN)
+    assert runner.ops() == ["stop"]
+    assert list((tmp_path / "workspaces").iterdir()) == []
 
 
 async def test_a_quick_run_still_runs_when_the_day_is_spent(
