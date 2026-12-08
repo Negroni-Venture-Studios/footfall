@@ -6,6 +6,12 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 
 ### Added
 
+- Admins change limits, the default model, and the sign-in team on a Settings page. It overrides each `FOOTFALL_` setting.
+- An admin pastes the Anthropic key into Settings. The orchestrator keeps it in a file on its own volume.
+- Each person has a daily spending ceiling of $25 for the runs they start. An admin changes it in Settings.
+- Admins read the audit log at `/audit`, 50 entries at a time, newest first.
+- The web process asks the orchestrator for five more operations to serve Settings and the audit log.
+- `footfall run` and `footfall test` leave the model and the cost ceiling to the instance unless you name them.
 - A change on GitHub reaches Footfall within about 10 seconds through the GitHub App's webhook.
 - An App made before the webhook has none. Delete it on GitHub and set Footfall up again from empty volumes.
 - `footfall doctor` says whether the orchestrator has the webhook secret.
