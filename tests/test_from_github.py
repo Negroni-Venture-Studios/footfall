@@ -132,6 +132,15 @@ def test_pull_request_refs_and_other_refs_are_refused() -> None:
         "/a",
         "-a",
         "x" * 256,
+        "a/",
+        "a.",
+        "a.lock",
+        "a/b.lock",
+        "a@{b",
+        "a//b",
+        ".a",
+        "a/.b",
+        "@",
     ],
 )
 def test_names_git_cannot_hold_are_refused_without_asking_github(name: str) -> None:
@@ -310,3 +319,53 @@ def test_a_brief_of_exactly_the_most_bytes_is_read() -> None:
         fake.files[(REPO, SHA_A, "footfall/briefs/default.md")] = text.encode()
         with pytest.raises(ManifestError, match="characters long"):
             read_source(client_for(fake), TOKEN, REPO, SHA_A, "default")
+
+
+def test_the_default_branch_is_only_ever_a_branch() -> None:
+    with github_fake() as fake:
+        _fake_with_token(fake)
+        fake.default_branches[REPO] = "deadbeef1"
+        fake.refs[(REPO, "refs/tags/deadbeef1")] = SHA_B
+        fake.refs[(REPO, "deadbeef1")] = SHA_A
+        assert _refused(fake, "") == f"{REPO} has no branch, tag, or commit called deadbeef1."
+        assert all("/commits/deadbeef1" not in r.path for r in fake.requests)
+        assert all("/commits/refs%2Ftags" not in r.path for r in fake.requests)
+
+
+def test_a_full_ref_of_the_wrong_kind_is_not_tried_as_a_commit() -> None:
+    with github_fake() as fake:
+        _fake_with_token(fake)
+        fake.refs[(REPO, "refs/tags/deadbeef1")] = SHA_B
+        fake.refs[(REPO, "deadbeef1")] = SHA_A
+        assert _refused(fake, "refs/heads/deadbeef1") == (
+            f"{REPO} has no branch, tag, or commit called refs/heads/deadbeef1."
+        )
+        assert [r.path for r in fake.requests] == [
+            f"/repos/{REPO}/commits/refs%2Fheads%2Fdeadbeef1"
+        ]
+
+
+def test_a_tag_at_a_branch_head_costs_one_compare() -> None:
+    with github_fake() as fake:
+        _fake_with_token(fake)
+        fake.default_branches[REPO] = "trunk"
+        fake.branch_list[REPO] = [("trunk", HEAD_TRUNK), ("other", HEAD_OTHER)]
+        fake.tag_list[REPO] = [("v1", HEAD_OTHER), ("v0", HEAD_TRUNK)]
+        fake.refs[(REPO, SHA_A)] = SHA_A
+        assert _refused(fake, SHA_A).startswith("No branch or tag of")
+        bases = [p.rsplit("/", 1)[1].split("...")[0] for p in _compares(fake)]
+    assert bases == [HEAD_TRUNK, HEAD_OTHER]
+
+
+def test_a_default_branch_left_out_of_the_list_is_compared_first() -> None:
+    with github_fake() as fake:
+        _fake_with_token(fake)
+        fake.default_branches[REPO] = "trunk"
+        fake.refs[(REPO, "refs/heads/trunk")] = HEAD_TRUNK
+        fake.branch_list[REPO] = [("other", HEAD_OTHER)]
+        fake.refs[(REPO, SHA_A)] = SHA_A
+        assert _refused(fake, SHA_A).startswith("No branch or tag of")
+        bases = [p.rsplit("/", 1)[1].split("...")[0] for p in _compares(fake)]
+        asked = [r.path for r in fake.requests]
+    assert f"/repos/{REPO}/commits/refs%2Fheads%2Ftrunk" in asked
+    assert bases == [HEAD_TRUNK, HEAD_OTHER]

@@ -67,10 +67,14 @@ class Resolved:
 
 
 def _a_name_git_can_hold(name: str) -> bool:
+    """Whether `name` passes the rules of `git check-ref-format` that GitHub applies."""
     return (
         0 < len(name) <= _MOST_NAME
-        and ".." not in name
+        and name != "@"
         and not name.startswith(("/", "-"))
+        and not name.endswith(("/", ".", ".lock"))
+        and not any(part.startswith(".") for part in name.split("/"))
+        and not any(bad in name for bad in ("..", "//", "@{"))
         and _BAD_NAME_CHARACTER.search(name) is None
     )
 
@@ -78,27 +82,30 @@ def _a_name_git_can_hold(name: str) -> bool:
 def resolve(github: GitHub, token: str, repository: str, ref: str) -> Resolved:
     """The one commit that `ref` names in `repository`, or a `SourceRefused` saying why not.
 
-    An empty `ref` is the default branch. A bare name is a branch before it is a tag, and a
-    branch or tag before it is a commit, so that a branch called `deadbeef1` is that branch.
+    An empty `ref` is the default branch, and only a branch. A bare name is a branch before it
+    is a tag, and a branch or tag before it is a commit, so that a branch called `deadbeef1`
+    is that branch.
     """
     given = ref.strip()
+    kinds: tuple[str, ...] = ("heads", "tags")
+    name = given
     if not given:
         default = github.default_branch(token, repository)
         if default is None:
             raise SourceRefused(_NOT_INSTALLED.format(repository=repository))
-        given = default
-    kinds: tuple[str, ...] = ("heads", "tags")
-    name = given
-    if given.startswith("refs/pull/"):
+        given = name = default
+        kinds = ("heads",)
+    elif given.startswith("refs/pull/"):
         raise SourceRefused(_PULL_REF.format(repository=repository))
-    for kind in kinds:
-        prefix = f"refs/{kind}/"
-        if given.startswith(prefix):
-            kinds, name = (kind,), given.removeprefix(prefix)
-            break
     else:
-        if given.startswith("refs/"):
-            raise SourceRefused(_NOT_A_REF)
+        for kind in kinds:
+            prefix = f"refs/{kind}/"
+            if given.startswith(prefix):
+                kinds, name = (kind,), given.removeprefix(prefix)
+                break
+        else:
+            if given.startswith("refs/"):
+                raise SourceRefused(_NOT_A_REF)
     if not _a_name_git_can_hold(name):
         raise SourceRefused(_NOT_A_REF)
 
