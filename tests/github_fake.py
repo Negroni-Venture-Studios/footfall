@@ -25,13 +25,21 @@ from footfall.github import GitHub
 
 
 @cache
+def _private_key() -> rsa.RSAPrivateKey:
+    return rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+
+@cache
 def _private_key_pem() -> str:
-    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    return key.private_bytes(
-        serialization.Encoding.PEM,
-        serialization.PrivateFormat.PKCS8,
-        serialization.NoEncryption(),
-    ).decode()
+    return (
+        _private_key()
+        .private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+        .decode()
+    )
 
 
 def test_key() -> str:
@@ -70,7 +78,9 @@ class FakeGitHub:
     """What a test fills in, and what the fake recorded.
 
     `fail` maps a path, as sent, to a status and headers that the fake answers instead, with
-    a body that is not JSON, as a proxy's error page is. `delay` holds every answer back.
+    a body that is not JSON, as a proxy's error page is. `delay` holds every answer back, and
+    `drip` sends each answer a byte at a time, that many seconds apart. `expires_at`, when
+    set, is what every installation token says it expires at.
     """
 
     url: str
@@ -83,6 +93,8 @@ class FakeGitHub:
     permissions: dict[tuple[str, str], str] = field(default_factory=dict)
     fail: dict[str, tuple[int, dict[str, str]]] = field(default_factory=dict)
     delay: float = 0.0
+    drip: float = 0.0
+    expires_at: str | None = None
     requests: list[Request] = field(default_factory=list)
     lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _installation_tokens: set[str] = field(default_factory=set, repr=False)
@@ -125,7 +137,8 @@ class FakeGitHub:
                     return _not_found()
                 token = f"ghs_fake_{len(self._installation_tokens) + 1}"
                 self._installation_tokens.add(token)
-                expires = (datetime.now(UTC) + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                hour = datetime.now(UTC) + timedelta(hours=1)
+                expires = self.expires_at or hour.strftime("%Y-%m-%dT%H:%M:%SZ")
                 return 201, {}, {"token": token, "expires_at": expires}
         if self._bearer(request) not in self._installation_tokens:
             return _unauthorised()
@@ -174,9 +187,7 @@ def _signed_by_the_app(token: str) -> bool:
     try:
         header, claims, signature = token.split(".")
         padded = signature + "=" * (-len(signature) % 4)
-        key = serialization.load_pem_private_key(test_key().encode(), None)
-        assert isinstance(key, rsa.RSAPrivateKey)
-        key.public_key().verify(
+        _private_key().public_key().verify(
             base64.urlsafe_b64decode(padded),
             f"{header}.{claims}".encode("ascii"),
             padding.PKCS1v15(),
@@ -215,7 +226,14 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", kind)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
-            self.wfile.write(data)
+            if fake.drip:
+                for index in range(len(data)):
+                    self.wfile.write(data[index : index + 1])
+                    self.wfile.flush()
+                    if self.server.closing.wait(fake.drip):
+                        break
+            else:
+                self.wfile.write(data)
         except (BrokenPipeError, ConnectionResetError):
             pass  # the client gave up on a slow answer
 

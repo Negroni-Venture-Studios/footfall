@@ -9,7 +9,9 @@ No error carries a token, a code, or a secret: each names its route's template o
 import base64
 import http.client
 import json
+import logging
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -44,6 +46,7 @@ API_VERSION: Final = "2026-03-10"
 TIMEOUT: Final = 10.0
 MOST_PAGES: Final = 100
 _PAGE_SIZE: Final = 100
+_log = logging.getLogger(__name__)
 _PLACE: Final = re.compile(r"\{\w+\}")
 _MAX_ANSWER = 4 * 1024 * 1024  # bytes; a module variable so that a test can lower it
 
@@ -278,6 +281,12 @@ class GitHub:
             found.extend(names)
             if len(names) < _PAGE_SIZE:
                 break
+        else:
+            _log.warning(
+                "The installation may have more repositories than Footfall reads; "
+                "it read %d, the most it reads.",
+                len(found),
+            )
         return found
 
     def permission(self, token: str, repository: str, login: str) -> str:
@@ -324,42 +333,58 @@ class GitHub:
         else:
             headers["Accept"] = "application/vnd.github+json"
             headers["X-GitHub-Api-Version"] = API_VERSION
+        named = f"{method} {route}"
         if token is not None:
+            if not (token.isascii() and token.isprintable()):
+                raise GitHubRefused(400, f"GitHub was not given a usable token for {named}")
             headers["Authorization"] = f"Bearer {token}"
         # The addresses are the constructor's, never a caller's, so the scheme is http(s).
         request = urllib.request.Request(  # noqa: S310
             url, data=data, headers=headers, method=method
         )
-        named = f"{method} {route}"
         body = self._send(request, named, absent_ok)
+        # Each error is raised outside the `except` that saw its cause, so that it carries
+        # no `__context__`: that could hold a request's URL or the answer's body.
         try:
-            return parse(None if body is None else json.loads(body))
+            result = parse(None if body is None else json.loads(body))
         except (KeyError, TypeError, ValueError, AttributeError):
-            raise GitHubUnavailable(
-                f"GitHub's answer to {named} was not the JSON expected"
-            ) from None
+            failure = GitHubUnavailable(f"GitHub's answer to {named} was not the JSON expected")
+        else:
+            return result
+        raise failure
 
     def _send(self, request: urllib.request.Request, named: str, absent_ok: bool) -> bytes | None:
+        """The answer's body, or `None` for a 404 that `absent_ok` allows.
+
+        The whole answer, not each read of it, has `timeout` seconds to arrive.
+        """
+        deadline = time.monotonic() + self._timeout
+        failure: GitHubError
         try:
             with self._opener.open(request, timeout=self._timeout) as response:
-                body: bytes = response.read(_MAX_ANSWER + 1)
+                body = b""
+                while chunk := response.read1(65536):
+                    body += chunk
+                    if len(body) > _MAX_ANSWER:
+                        failure = GitHubUnavailable(f"GitHub's answer to {named} was too large")
+                        break
+                    if time.monotonic() > deadline:
+                        failure = GitHubUnavailable(f"GitHub was too slow to answer {named}")
+                        break
+                else:
+                    return body
         except urllib.error.HTTPError as answer:
             status, headers = answer.code, answer.headers
             answer.close()
             if status == 404 and absent_ok:
                 return None
-            if (
-                status >= 500
-                or status == 429
-                or (
-                    status == 403
-                    and (headers.get("x-ratelimit-remaining") == "0" or "retry-after" in headers)
-                )
-            ):
-                raise GitHubUnavailable(f"GitHub answered {status} to {named}") from None
-            raise GitHubRefused(status, f"GitHub answered {status} to {named}") from None
+            limited = status == 403 and (
+                headers.get("x-ratelimit-remaining") == "0" or "retry-after" in headers
+            )
+            if status >= 500 or status == 429 or limited:
+                failure = GitHubUnavailable(f"GitHub answered {status} to {named}")
+            else:
+                failure = GitHubRefused(status, f"GitHub answered {status} to {named}")
         except (OSError, http.client.HTTPException):
-            raise GitHubUnavailable(f"GitHub did not answer {named}") from None
-        if len(body) > _MAX_ANSWER:
-            raise GitHubUnavailable(f"GitHub's answer to {named} was too large")
-        return body
+            failure = GitHubUnavailable(f"GitHub did not answer {named}")
+        raise failure

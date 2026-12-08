@@ -1,5 +1,6 @@
 import base64
 import json
+import logging
 import socket
 import time
 from datetime import UTC, datetime, timedelta
@@ -133,6 +134,17 @@ def test_every_request_names_the_api_version_and_footfall() -> None:
         fake.apps["c0de"] = new_app("c0de", organisation=True)
         client_for(fake).convert_manifest("c0de")
         headers = fake.requests[-1].headers
+    assert _header(headers, "Accept") == "application/vnd.github+json"
+    assert _header(headers, "X-GitHub-Api-Version") == "2026-03-10"
+    assert _header(headers, "User-Agent") == "Footfall"
+
+
+def test_an_authorised_request_names_the_api_version_and_footfall_too() -> None:
+    with github_fake() as fake:
+        token = _installation_token(fake)
+        client_for(fake).membership(token, ORG, "octocat")
+        headers = fake.requests[-1].headers
+    assert _header(headers, "Authorization") == f"Bearer {token}"
     assert _header(headers, "Accept") == "application/vnd.github+json"
     assert _header(headers, "X-GitHub-Api-Version") == "2026-03-10"
     assert _header(headers, "User-Agent") == "Footfall"
@@ -403,5 +415,100 @@ def test_a_refusal_names_the_route_and_never_a_token_or_code() -> None:
         with pytest.raises(GitHubRefused) as refused:
             client_for(fake).convert_manifest("c0de-secret")
     assert refused.value.status == 404
-    assert "c0de-secret" not in str(refused.value)
+    _clean(refused.value, "c0de-secret")
     assert str(refused.value) == "GitHub answered 404 to POST /app-manifests/{code}/conversions"
+
+
+def _clean(error: BaseException, *secrets: str) -> None:
+    """The error shows no secret, and carries no other error that might."""
+    assert error.__cause__ is None and error.__context__ is None
+    for secret in secrets:
+        assert secret not in str(error) and secret not in repr(error)
+        assert all(secret not in str(arg) for arg in error.args)
+
+
+def test_a_token_with_a_control_character_is_refused_without_showing_it() -> None:
+    with github_fake() as fake:
+        for token in ("ghs_secret\r\nX-Evil: 1", "ghs_secret\x00", "ghs_secrét"):
+            with pytest.raises(GitHubRefused) as refused:
+                client_for(fake).user(token)
+            _clean(refused.value, "ghs_secr")
+            assert str(refused.value) == "GitHub was not given a usable token for GET /user"
+        assert fake.requests == []
+
+
+def test_an_answer_that_is_not_json_leaves_no_trace_of_the_code() -> None:
+    with github_fake() as fake:
+        fake.fail["/app-manifests/c0de-secret/conversions"] = (200, {})
+        with pytest.raises(GitHubUnavailable) as unavailable:
+            client_for(fake).convert_manifest("c0de-secret")
+    _clean(unavailable.value, "c0de-secret")
+
+
+def test_an_answer_of_the_wrong_shape_leaves_no_trace_of_the_body() -> None:
+    with github_fake() as fake:
+        fake.apps["c0de"] = new_app("c0de", organisation=True) | {"id": "s3cret-id"}
+        with pytest.raises(GitHubUnavailable) as unavailable:
+            client_for(fake).convert_manifest("c0de")
+    _clean(unavailable.value, "s3cret", "PRIVATE KEY")
+
+
+def test_an_address_that_does_not_answer_leaves_no_trace() -> None:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    url = f"http://127.0.0.1:{port}"
+    with pytest.raises(GitHubUnavailable) as unavailable:
+        GitHub(url, url, timeout=2.0).convert_manifest("c0de-secret")
+    _clean(unavailable.value, "c0de-secret", str(port))
+
+
+def test_a_server_error_leaves_no_trace_of_the_code() -> None:
+    with github_fake() as fake:
+        fake.fail["/app-manifests/c0de-secret/conversions"] = (502, {})
+        with pytest.raises(GitHubUnavailable) as unavailable:
+            client_for(fake).convert_manifest("c0de-secret")
+    _clean(unavailable.value, "c0de-secret")
+
+
+def test_an_answer_that_drips_in_is_unavailable_at_the_deadline() -> None:
+    with github_fake() as fake:
+        fake.apps["c0de"] = new_app("c0de", organisation=True)
+        fake.drip = 0.05
+        started = time.monotonic()
+        with pytest.raises(GitHubUnavailable):
+            client_for(fake, timeout=0.3).convert_manifest("c0de")
+        assert time.monotonic() - started < 1.0
+
+
+def test_an_expiry_without_a_time_zone_is_unavailable() -> None:
+    with github_fake() as fake:
+        fake.installations[77] = {"id": 77, "app_id": 4242, "account": {"id": 9001, "login": ORG}}
+        fake.expires_at = "2030-01-01T00:00:00"
+        jwt = app_token("Iv23liClient", test_key(), time.time())
+        with pytest.raises(GitHubUnavailable):
+            client_for(fake).installation_token(jwt, 77)
+
+
+def test_reaching_the_most_pages_logs_one_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr("footfall.github.MOST_PAGES", 2)
+    with github_fake() as fake:
+        token = _installation_token(fake)
+        fake.repositories = [f"{ORG}/r{n}" for n in range(350)]
+        with caplog.at_level(logging.WARNING, logger="footfall.github"):
+            client_for(fake).repositories(token)
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    message = warnings[0].getMessage()
+    assert "200" in message and token not in message and ORG not in message
+
+
+def test_fewer_pages_than_the_most_log_nothing(caplog: pytest.LogCaptureFixture) -> None:
+    with github_fake() as fake:
+        token = _installation_token(fake)
+        fake.repositories = [f"{ORG}/r{n}" for n in range(101)]
+        with caplog.at_level(logging.WARNING, logger="footfall.github"):
+            client_for(fake).repositories(token)
+    assert caplog.records == []
