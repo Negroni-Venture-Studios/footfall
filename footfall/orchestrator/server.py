@@ -1012,9 +1012,8 @@ async def run_service(
         accounts=accounts,
         deliveries=deliveries,
     )
-    orchestrator.queue.limits = (
-        effective_limits  # as Settings has them now, not only the environment's
-    )
+    # As Settings has them now, not only the environment's.
+    orchestrator.queue.limits = effective_limits
     await recover(orchestrator.queue, runner, workspaces)
     await _sweep_once(base, results)
     async with listening(orchestrator, socket_path, callers=callers, group=socket_group) as server:
