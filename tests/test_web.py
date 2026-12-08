@@ -1446,6 +1446,7 @@ SIGNATURE = "sha256=" + "ab" * 32
 HEADERS = {"X-GitHub-Event": "ping", "X-GitHub-Delivery": ID, "X-Hub-Signature-256": SIGNATURE}
 
 
+# The result is `Any` because the test client's response type is private to django-stubs.
 def deliver(client: Client, body: bytes = BODY, *, headers: dict[str, str] | None = None) -> Any:
     return client.post(
         "/github/webhook",

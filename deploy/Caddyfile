@@ -8,7 +8,7 @@
 # and state in the address's query, so the log drops both and keeps the rest.
 # A Referer can carry that query on to the next request, so the log replaces
 # the Referer whole. It drops the webhook's signature header too. Caddy refuses
-# a request body over 1 MiB with a 413 before the web process reads any of it.
+# a request body over 1 MB with a 413 before the web process reads any of it.
 {
 	admin off
 	log default {

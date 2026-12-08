@@ -205,7 +205,7 @@ def test_caddy_has_no_admin_endpoint_and_proxies_to_the_web_process() -> None:
     assert CADDYFILE.count("reverse_proxy") == 1
 
 
-def test_caddy_caps_every_request_body_at_one_mib() -> None:
+def test_caddy_caps_every_request_body_at_one_megabyte() -> None:
     assert (
         "{$FOOTFALL_DOMAIN} {\n\trequest_body {\n\t\tmax_size 1MB\n\t}\n\treverse_proxy web:8000\n}"
     ) in CADDYFILE

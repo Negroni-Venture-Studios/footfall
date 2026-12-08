@@ -3,6 +3,10 @@
 The web process holds no GitHub secret. It checks the shape of the headers and the size of
 the body, then passes the delivery to the orchestrator, which checks the signature and acts.
 Nothing here logs a delivery, and nothing it raises carries a signature or a body.
+
+Django's ASGI handler has read the whole request body before the view runs, so the view's own
+read limits what it passes on, not what arrives. Caddy's cap of 1 MB bounds what arrives. The
+view passes on at most 40 KiB.
 """
 
 import asyncio
