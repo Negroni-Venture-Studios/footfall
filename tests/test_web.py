@@ -286,9 +286,11 @@ def test_the_root_goes_to_setup_then_sign_in_then_home(
 ) -> None:
     response = client.get("/")
     assert (response.status_code, response["Location"]) == (302, "/setup")
+    assert response["Cache-Control"] == "no-store"
     orchestrator.app = INSTALLED
     response = client.get("/")
     assert (response.status_code, response["Location"]) == (302, "/signin")
+    assert response["Cache-Control"] == "no-store"
     sign_in(client, orchestrator)
     response = client.get("/")
     assert response.status_code == 200
@@ -1008,8 +1010,72 @@ def test_the_session_does_not_slide(client: Client, orchestrator: FakeOrchestrat
     sign_in(client, orchestrator)
     key = client.session.session_key
     before = PersonSession.objects.get(session_key=key).expire_date
-    client.get("/")
+    start_sign_in(client)  # a request that changes the session, so that it is saved
     assert PersonSession.objects.get(session_key=key).expire_date == before
+
+
+def test_a_person_refused_in_a_session_they_hold_sees_why(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    sign_in(client, orchestrator)
+    orchestrator.sign_ins["no"] = SignIn(OCTOCAT, "octocat", False, False, "Not a member here.")
+    state = start_sign_in(client)
+    response = client.get("/signin/callback", {"code": "no", "state": state})
+    assert response.status_code == 403
+    assert "Not a member here." in response.content.decode()
+    assert not PersonSession.objects.filter(person=OCTOCAT).exists()
+
+
+def test_a_callback_with_a_state_and_no_code_is_refused(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    orchestrator.app = INSTALLED
+    state = start_sign_in(client)
+    response = client.get("/signin/callback", {"state": state})
+    assert response.status_code == 400
+    assert "Sign in again." in response.content.decode()
+    assert not [call for call in orchestrator.calls if call[0] == "sign_in"]
+
+
+def test_signing_out_needs_the_csrf_token(client: Client, orchestrator: FakeOrchestrator) -> None:
+    sign_in(client, orchestrator)
+    key = client.session.session_key
+    checking = Client(enforce_csrf_checks=True, HTTP_HOST=DOMAIN, HTTP_X_FORWARDED_PROTO="https")
+    checking.cookies = client.cookies
+    assert checking.post("/signout").status_code == 403
+    assert PersonSession.objects.filter(session_key=key, person=OCTOCAT).exists()
+
+
+async def test_a_sign_in_succeeds_under_asgi(
+    web_database: Path, orchestrator: FakeOrchestrator
+) -> None:
+    orchestrator.sign_ins["abc123"] = SignIn(OCTOCAT, "octocat", True, False, "")
+    store = SessionStore()
+    await store.aset(SIGN_IN_STATE, "st4te")
+    await store.aset(SIGN_IN_VERIFIER, "v3rifier")
+    await store.asave()
+    assert store.session_key is not None
+    before = store.session_key
+    client = AsyncClient()
+    client.cookies[settings.SESSION_COOKIE_NAME] = store.session_key
+    with override_settings(ALLOWED_HOSTS=["testserver"]):
+        response = await client.get(
+            "/signin/callback", {"code": "abc123", "state": "st4te"}, secure=True
+        )
+    assert (response.status_code, response["Location"]) == (302, "/")
+    assert not await PersonSession.objects.filter(session_key=before).aexists()
+    row = await PersonSession.objects.aget(person=OCTOCAT)
+    left = row.expire_date - timezone.now()
+    assert timedelta(hours=11, minutes=59) < left <= timedelta(hours=12)
+    assert response.cookies[settings.SESSION_COOKIE_NAME].value == row.session_key
+    assert orchestrator.calls[-1] == (
+        "sign_in",
+        {
+            "code": "abc123",
+            "verifier": "v3rifier",
+            "redirect_uri": f"https://{DOMAIN}/signin/callback",
+        },
+    )
 
 
 def test_signing_in_gives_a_new_session_key(client: Client, orchestrator: FakeOrchestrator) -> None:

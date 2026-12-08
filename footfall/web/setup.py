@@ -26,7 +26,7 @@ from footfall.web.app import (
     manifest,
     manifest_action,
 )
-from footfall.web.views import page
+from footfall.web.pages import page
 
 SETUP: Final = "setup"  # when the setup code was accepted, as ISO 8601
 MANIFEST_STATE: Final = "manifest_state"

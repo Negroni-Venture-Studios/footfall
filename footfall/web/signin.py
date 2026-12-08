@@ -8,25 +8,19 @@ from typing import Final
 
 from asgiref.sync import async_to_sync, sync_to_async
 from django.conf import settings
-from django.http import HttpRequest, HttpResponse, HttpResponseRedirect
+from django.http import HttpRequest, HttpResponse
 from django.utils import timezone
 from django.views.decorators.http import require_http_methods
 
 from footfall.orchestrator.client import OrchestratorRefused, PersonAccess
 from footfall.web import orchestrator
 from footfall.web.app import authorize_url, callback_url, challenge
+from footfall.web.pages import page, redirect
 from footfall.web.sessions import PERSON, end_sessions_of
-from footfall.web.views import page
 
 SIGN_IN_STATE: Final = "sign_in_state"
 SIGN_IN_VERIFIER: Final = "sign_in_verifier"
 _AGAIN: Final = "Sign in again."
-
-
-def _redirect(address: str) -> HttpResponseRedirect:
-    response = HttpResponseRedirect(address)
-    response["Cache-Control"] = "no-store"
-    return response
 
 
 def _failed(request: HttpRequest, message: str) -> HttpResponse:
@@ -53,7 +47,7 @@ def current_person(request: HttpRequest) -> PersonAccess | None:
 @require_http_methods(["GET"])
 def signin(request: HttpRequest) -> HttpResponse:
     if not async_to_sync(orchestrator.connect().github)().installed:
-        return _redirect("/setup")
+        return redirect("/setup")
     return page(request, "footfall/signin.html")
 
 
@@ -63,12 +57,12 @@ def signin_github(request: HttpRequest) -> HttpResponse:
     state and the verifier's challenge."""
     app = async_to_sync(orchestrator.connect().github)()
     if not app.installed or app.client_id is None:
-        return _redirect("/setup")
+        return redirect("/setup")
     state = secrets.token_urlsafe(32)
     verifier = secrets.token_urlsafe(48)
     request.session[SIGN_IN_STATE] = state
     request.session[SIGN_IN_VERIFIER] = verifier
-    return _redirect(authorize_url(app.client_id, settings.DOMAIN, state, challenge(verifier)))
+    return redirect(authorize_url(app.client_id, settings.DOMAIN, state, challenge(verifier)))
 
 
 @require_http_methods(["GET"])
@@ -97,6 +91,7 @@ async def signin_callback(request: HttpRequest) -> HttpResponse:
         return _failed(request, str(refusal))
     if not signed_in.allowed:
         await sync_to_async(end_sessions_of)(signed_in.id)
+        await request.session.aflush()  # its row is gone, and saving it would be an error
         return page(request, "footfall/refused.html", {"reason": signed_in.reason}, status=403)
     await request.session.acycle_key()
     await request.session.aset(PERSON, signed_in.id)
@@ -104,10 +99,10 @@ async def signin_callback(request: HttpRequest) -> HttpResponse:
     await request.session.aset_expiry(
         timezone.now() + timedelta(seconds=settings.SESSION_COOKIE_AGE)
     )
-    return _redirect("/")
+    return redirect("/")
 
 
 @require_http_methods(["POST"])
 def signout(request: HttpRequest) -> HttpResponse:
     request.session.flush()
-    return _redirect("/")
+    return redirect("/")
