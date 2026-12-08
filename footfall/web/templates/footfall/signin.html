@@ -1,0 +1,7 @@
+{% extends "footfall/base.html" %}
+{% block title %}Sign in to Footfall{% endblock %}
+{% block content %}
+<h1>Sign in</h1>
+{% if message %}<p class="error" role="alert">{{ message }}</p>{% endif %}
+<p><a href="/signin/github">Sign in with GitHub</a></p>
+{% endblock %}

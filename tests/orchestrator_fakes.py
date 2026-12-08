@@ -29,6 +29,7 @@ from asgiref.sync import sync_to_async
 from django.db import connections
 from django.utils import timezone
 
+from footfall.accounts import Accounts
 from footfall.orchestrator.client import OrchestratorClient
 from footfall.orchestrator.doctor import Check
 from footfall.orchestrator.run import CANCELLED
@@ -155,12 +156,14 @@ async def serving(
     callers: Mapping[int, frozenset[str]] | None = None,
     has_key: Callable[[], bool] = lambda: True,
     doctor: Callable[[], Awaitable[list[Check]]] | None = None,
+    accounts: Accounts | None = None,
 ) -> AsyncIterator[Live]:
     """An orchestrator on a socket of its own, at `socket` or in a temporary folder, its queue
     served unless `serve_queue` is false, so that every run it takes stays queued. `callers` is
     who may ask for what; the default is the server's own. `has_key` says whether the
     orchestrator has an API key; the default has one."""
     options: dict[str, Any] = {} if doctor is None else {"doctor": doctor}
+    options["accounts"] = accounts
     orchestrator = Orchestrator(
         limits, workspaces=workspaces, execute=execute, has_key=has_key, **options
     )
@@ -190,11 +193,13 @@ class ServedInThread:
         *,
         limits: Limits = LIMITS,
         has_key: Callable[[], bool] = lambda: True,
+        accounts: Accounts | None = None,
     ) -> None:
         self.workspaces = workspaces
         self.execute = execute
         self.limits = limits
         self.has_key = has_key
+        self.accounts = accounts
         self.directory = Path(tempfile.mkdtemp(prefix="ff"))
         self.socket = self.directory / "o.sock"
         self.orchestrator: Orchestrator | None = None
@@ -217,6 +222,7 @@ class ServedInThread:
                 limits=self.limits,
                 socket=self.socket,
                 has_key=self.has_key,
+                accounts=self.accounts,
             ) as live:
                 self.orchestrator = live.orchestrator
                 self._ready.set()
@@ -255,8 +261,11 @@ def served_in_thread(
     *,
     limits: Limits = LIMITS,
     has_key: Callable[[], bool] = lambda: True,
+    accounts: Accounts | None = None,
 ) -> Iterator[ServedInThread]:
-    with ServedInThread(workspaces, execute, limits=limits, has_key=has_key) as served:
+    with ServedInThread(
+        workspaces, execute, limits=limits, has_key=has_key, accounts=accounts
+    ) as served:
         yield served
 
 

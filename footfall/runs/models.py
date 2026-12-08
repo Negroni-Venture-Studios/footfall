@@ -153,3 +153,70 @@ class Charge(models.Model):
     cache_read_tokens = models.IntegerField()
     cache_write_tokens = models.IntegerField()
     at = models.DateTimeField(db_index=True)
+
+
+class Instance(models.Model):
+    """The GitHub side of this instance: its App and where it is installed. One row at most."""
+
+    id = models.PositiveSmallIntegerField(primary_key=True, default=1)
+    app_id = models.BigIntegerField()
+    slug = models.CharField(max_length=100)
+    client_id = models.CharField(max_length=100)
+    owner_id = models.BigIntegerField()
+    owner_login = models.CharField(max_length=39)
+    organisation = models.BooleanField()
+    created_at = models.DateTimeField()
+    installation_id = models.BigIntegerField(null=True)
+    installed_at = models.DateTimeField(null=True)
+    team = models.CharField(max_length=100, blank=True, default="")
+
+    class Meta:
+        constraints: ClassVar = [
+            models.CheckConstraint(condition=models.Q(id=1), name="instance_is_one_row"),
+        ]
+
+
+class Person(models.Model):
+    """Someone who has signed in with GitHub, and whether the instance lets them in."""
+
+    github_id = models.BigIntegerField(primary_key=True)
+    login = models.CharField(max_length=39)
+    allowed = models.BooleanField(default=False)
+    admin = models.BooleanField(default=False)
+    reason = models.CharField(max_length=200, blank=True)
+    checked_at = models.DateTimeField()
+    session_until = models.DateTimeField(null=True)
+
+
+class Readable(models.Model):
+    """A repository a person can read, as `owner/name`."""
+
+    person = models.ForeignKey(Person, on_delete=models.CASCADE, related_name="readable")
+    repository = models.CharField(max_length=140)
+
+    class Meta:
+        constraints: ClassVar = [
+            models.UniqueConstraint(fields=["person", "repository"], name="readable_once"),
+        ]
+
+
+class AuditEvent(models.Model):
+    """One entry in the audit log. A trigger in the database keeps it append-only (see the
+    migration `0003_audit_log_append_only`)."""
+
+    class Action(models.TextChoices):
+        SETUP_CODE_USED = "setup_code_used"
+        SETUP_CODE_WRONG = "setup_code_wrong"
+        APP_CREATED = "app_created"
+        APP_INSTALLED = "app_installed"
+        APP_UNINSTALLED = "app_uninstalled"
+        SIGNED_IN = "signed_in"
+        SIGN_IN_REFUSED = "sign_in_refused"
+        ACCESS_LOST = "access_lost"
+        ROLE_CHANGED = "role_changed"
+
+    at = models.DateTimeField(db_index=True)
+    action = models.CharField(max_length=32, choices=Action)
+    person_id = models.BigIntegerField(null=True)
+    login = models.CharField(max_length=39, blank=True)
+    detail = models.CharField(max_length=200, blank=True)

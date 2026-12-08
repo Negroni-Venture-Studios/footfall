@@ -9,8 +9,17 @@ import socket
 import struct
 from typing import Final
 
-__all__ = ["ORCHESTRATOR_UID", "SHARED_GID", "WEB_UID", "peer_uid", "shared_group"]
+__all__ = [
+    "ORCHESTRATOR_SOCKET_DEFAULT",
+    "ORCHESTRATOR_UID",
+    "SHARED_GID",
+    "WEB_UID",
+    "peer_uid",
+    "shared_group",
+]
 
+# A folder of its own, which only the orchestrator mounts.
+ORCHESTRATOR_SOCKET_DEFAULT: Final = "/run/footfall-orchestrator/orchestrator.sock"
 ORCHESTRATOR_UID: Final = 10001
 WEB_UID: Final = 10002
 # The group that only the orchestrator and the web process are in. It owns the orchestrator's

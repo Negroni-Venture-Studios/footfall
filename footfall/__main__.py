@@ -53,6 +53,7 @@ Settings come from the environment:
 | `FOOTFALL_DISK_BUDGET_MIB` | `8192` |
 | `FOOTFALL_RUN_LIFETIME_MINUTES` | `90` |
 | `FOOTFALL_RUN_COST_CEILING_USD` | `12` |
+| `FOOTFALL_KEYS` | `/var/lib/footfall/data/keys` |
 | `FOOTFALL_DATABASE` | `/var/lib/footfall/footfall.sqlite3` |
 | `FOOTFALL_RESULTS` | `/var/lib/footfall/results` |
 | `FOOTFALL_WEB_DATABASE` | `/var/lib/footfall/web/footfall-web.sqlite3` |
@@ -79,9 +80,11 @@ whether or not its caller is still there. `FOOTFALL_RUN_COST_CEILING_USD`, which
 `--cost-ceiling` overrides, is the most a run may spend on model calls, in dollars from 0.01
 to 1000: once its personas together reach it, none starts another turn. The tested
 repository cannot raise it. `FOOTFALL_DATABASE` is the run database, which only the
-orchestrator opens and migrates, and `FOOTFALL_RESULTS` the folder each run's screenshots and
-exports are written to, which `--out` copies from. `FOOTFALL_WEB_DATABASE` is the web process's
-own database, which only it opens, and which `footfall setup-code` writes a code's hash to.
+orchestrator opens and migrates, `FOOTFALL_KEYS` the folder of the GitHub App's private key and
+client secret, which only the orchestrator reads, and `FOOTFALL_RESULTS` the folder each run's
+screenshots and exports are written to, which `--out` copies from. `FOOTFALL_WEB_DATABASE` is
+the web process's own database, which only it opens, and which `footfall setup-code` writes a
+code's hash to.
 Each database file has mode 0600 and must be a regular file of the user that opens it.
 `FOOTFALL_PROXY_CONNECTIONS_PER_RUN` is the most connections one run may hold open through the
 egress proxy at once; the proxy refuses the next with a 503, so that one run cannot starve the
@@ -135,7 +138,7 @@ from footfall.hosts import HostError, IPAddress, own_addresses, parse_addresses,
 from footfall.orchestrator.run import PROXY_PORT, RUNC_WARNING, DatabaseOpenError
 from footfall.orchestrator.server import run_service
 from footfall.orchestrator.settings import LimitsError
-from footfall.peers import ORCHESTRATOR_UID, shared_group
+from footfall.peers import ORCHESTRATOR_SOCKET_DEFAULT, ORCHESTRATOR_UID, shared_group
 from footfall.proxy.control import ProxyControlClient, serve_control
 from footfall.proxy.policy import Policy
 from footfall.proxy.server import ProxyServer
@@ -180,8 +183,7 @@ _DOLLARS: Final = re.compile(r"[0-9]{1,4}(\.[0-9]{1,2})?")
 _STOPPED: Final = 130  # the exit code when a command is stopped by a signal
 
 _DEFAULTS: Final = {
-    # A folder of its own, which only the orchestrator mounts.
-    "FOOTFALL_ORCHESTRATOR_SOCKET": "/run/footfall-orchestrator/orchestrator.sock",
+    "FOOTFALL_ORCHESTRATOR_SOCKET": ORCHESTRATOR_SOCKET_DEFAULT,
     "FOOTFALL_RUNNER_SOCKET": "/run/footfall/runner.sock",
     # A folder of its own, which only the proxy and the runner mount.
     "FOOTFALL_PROXY_CONTROL": "/run/footfall-proxy/proxy.sock",
@@ -202,6 +204,8 @@ _DEFAULTS: Final = {
     "FOOTFALL_PROXY_CONNECTIONS_PER_RUN": "256",
     "FOOTFALL_DATABASE": "/var/lib/footfall/footfall.sqlite3",
     "FOOTFALL_RESULTS": "/var/lib/footfall/results",
+    # The GitHub App's private key and client secret, which only the orchestrator reads.
+    "FOOTFALL_KEYS": "/var/lib/footfall/data/keys",
     # A folder of its own, which only the web process mounts.
     "FOOTFALL_WEB_DATABASE": WEB_DATABASE_DEFAULT,
 }
@@ -241,6 +245,7 @@ class Settings:
     database: Path
     results: Path
     web_database: Path
+    keys: Path
     browsers_image: str = BROWSERS_IMAGE
     python_image: str = RUNTIME_IMAGES["python3.13"]
     node_image: str = RUNTIME_IMAGES["node26"]
@@ -337,6 +342,7 @@ class Settings:
             database=path("FOOTFALL_DATABASE"),
             results=path("FOOTFALL_RESULTS"),
             web_database=path("FOOTFALL_WEB_DATABASE"),
+            keys=path("FOOTFALL_KEYS"),
             browsers_image=image("FOOTFALL_BROWSERS_IMAGE"),
             python_image=image("FOOTFALL_PYTHON_IMAGE"),
             node_image=image("FOOTFALL_NODE_IMAGE"),
@@ -392,6 +398,7 @@ async def run_orchestrator(settings: Settings) -> None:
         results=settings.results,
         workspaces=settings.workspaces,
         proxy_container=settings.proxy_container,
+        keys=settings.keys,
         socket_group=shared_group(),
     )
 
@@ -430,8 +437,8 @@ MIN_SECRET_KEY_DISTINCT = 5
 
 
 def _web(settings: Settings) -> int:
-    """Make and migrate the web process's own database, then serve the web process. The
-    secret key is read here and checked, never printed."""
+    """Make and migrate the web process's own database, delete the sessions past their end,
+    then serve the web process. The secret key is read here and checked, never printed."""
     if settings.domain is None:
         print(
             "footfall web: FOOTFALL_DOMAIN must be set to the domain Caddy serves", file=sys.stderr
@@ -449,6 +456,9 @@ def _web(settings: Settings) -> int:
         return 2
     try:
         db.setup(settings.web_database, "web")
+        from footfall.web.sessions import end_expired_sessions  # needs Django set up
+
+        end_expired_sessions()
     except DatabaseError as error:
         # The class alone: the database's message can quote a path.
         print(
@@ -464,8 +474,9 @@ def _web(settings: Settings) -> int:
     # Imported here so that no other command loads Uvicorn.
     import uvicorn
 
-    from footfall.web.server import web_config
+    from footfall.web.server import log_paths_only, web_config
 
+    log_paths_only()  # before Uvicorn logs a request, whose query can hold a code
     asyncio.run(uvicorn.Server(web_config()).serve())
     return 0
 

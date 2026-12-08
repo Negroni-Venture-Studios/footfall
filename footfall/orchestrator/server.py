@@ -17,6 +17,12 @@ and lets each ask only for its own ops.
     {"op": "cancel", "run_id": "r_..."}
     {"op": "runs"}
     {"op": "doctor"}
+    {"op": "github"}
+    {"op": "create_app", "code": "..."}
+    {"op": "install", "installation_id": 12345}
+    {"op": "sign_in", "code": "...", "verifier": "...", "redirect_uri": "https://..."}
+    {"op": "person", "id": 583231}
+    {"op": "audit", "action": "setup_code_used"}
 
     {"ok": true, "result": ...}
     {"ok": false, "error": "..."}
@@ -33,6 +39,7 @@ import functools
 import json
 import logging
 import os
+import re
 import socket
 import stat
 import traceback
@@ -51,6 +58,9 @@ from django.utils import timezone
 
 # Importing footfall.db configures Django, which the models need before they are imported.
 from footfall import db
+from footfall.accounts import Accounts, AccountsError
+from footfall.audit import prune
+from footfall.github import GitHub
 from footfall.manifest import ManifestError, load_brief, load_manifest
 from footfall.orchestrator.doctor import Check, sandbox_checks
 from footfall.orchestrator.queue import Queue, QueueFull, recover, remove_workspace, sweep
@@ -90,6 +100,8 @@ MAX_REQUEST: Final = 64 * 1024
 MAX_CONNECTIONS: Final = 64
 RUNS_LISTED: Final = 50
 SWEEP_EVERY = 3600.0  # seconds between sweeps; read when used, so that a test can shorten it
+FIRST_CHECK = 60.0  # seconds from the start to the first access check; read when used
+CHECK_EVERY = 3600.0  # seconds between access checks; read when used, for the same reason
 NO_KEY: Final = (
     "the orchestrator has no Anthropic API key; set ANTHROPIC_API_KEY for it, "
     "or start a quick run or one with a fake: model"
@@ -98,6 +110,11 @@ NO_KEY: Final = (
 _READ_TIMEOUT: Final = 30.0
 _DISCARD_LIMIT: Final = 1024 * 1024
 _MAX_ERROR: Final = 4000
+_CODE_PATTERN: Final = re.compile(r"[A-Za-z0-9_-]{1,100}")
+_VERIFIER_PATTERN: Final = re.compile(r"[A-Za-z0-9._~-]{43,128}")  # RFC 7636
+_CALLBACK_MOST: Final = 2000
+# The events the web process may add to the audit log: the two the first-run page records.
+WEB_ACTIONS: Final = frozenset({"setup_code_used", "setup_code_wrong"})
 _SOCKET_MODE: Final = 0o600
 _FOLDER_MODE: Final = 0o700
 _SHARED_SOCKET_MODE: Final = 0o660
@@ -128,12 +145,45 @@ def _is_persona_ids(value: object) -> bool:
     return isinstance(value, list) and bool(value) and all(isinstance(i, str) for i in value)
 
 
+def _is_code(value: object) -> bool:
+    return isinstance(value, str) and _CODE_PATTERN.fullmatch(value) is not None
+
+
+def _is_installation_id(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 2**63 - 1
+
+
+def _is_verifier(value: object) -> bool:
+    return isinstance(value, str) and _VERIFIER_PATTERN.fullmatch(value) is not None
+
+
+def _is_callback(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) < _CALLBACK_MOST
+        and value.startswith("https://")
+        and re.search(r"\s", value) is None
+    )
+
+
+def _is_web_action(value: object) -> bool:
+    return isinstance(value, str) and value in WEB_ACTIONS
+
+
 _RUN = (_is_run_id, "must be a run id, r_ and 26 of the letters a to z and digits 2 to 7")
 _TEXT = (_is_text, "must be a string")
 _ABSOLUTE = (_is_absolute_path, "must be the tested folder's absolute path")
 _OPTIONAL_TEXT = (_is_optional_text, "must be a string or null")
 _MODE = (_is_mode, "must be full or quick")
 _PERSONA_IDS = (_is_persona_ids, "must be a list of persona ids, at least one")
+_CODE = (_is_code, "must be letters, digits, - and _, up to 100 of them")
+_ID = (_is_installation_id, "must be a whole number from 1 to 9223372036854775807")
+_VERIFIER = (_is_verifier, "must be 43 to 128 letters, digits, - . _ and ~")
+_CALLBACK = (
+    _is_callback,
+    "must be an https address of under 2,000 characters, without spaces",
+)
+_WEB_ACTION = (_is_web_action, f"must be one of {', '.join(sorted(WEB_ACTIONS))}")
 _CEILING = (
     is_cost_ceiling,
     f"must be a number of dollars from 0.01 to {MOST_DOLLARS}, with at most two decimal places",
@@ -155,15 +205,35 @@ _OPS: Final[Mapping[str, Mapping[str, tuple[Callable[[object], bool], str]]]] = 
     "cancel": {"run_id": _RUN},
     "runs": {},
     "doctor": {},
+    "github": {},
+    "create_app": {"code": _CODE},
+    "install": {"installation_id": _ID},
+    "sign_in": {"code": _CODE, "verifier": _VERIFIER, "redirect_uri": _CALLBACK},
+    "person": {"id": _ID},
+    "audit": {"action": _WEB_ACTION},
 }
 
 OPERATIONS: Final = frozenset(_OPS)
-WEB_OPERATIONS: Final = frozenset({"status", "results", "cancel", "runs"})
+WEB_OPERATIONS: Final = frozenset(
+    {
+        "status",
+        "results",
+        "cancel",
+        "runs",
+        "github",
+        "create_app",
+        "install",
+        "sign_in",
+        "person",
+        "audit",
+    }
+)
 
 
 def default_callers() -> dict[int, frozenset[str]]:
     """Who may ask for what: the orchestrator's own user for every operation, and the web
-    process's user for the four that read and cancel runs."""
+    process's user for the ten that read and cancel runs, set up the GitHub App, sign
+    people in, and add the web process's own audit events."""
     # The orchestrator's own user comes last, so that it keeps every operation even if it
     # shares the web user's id.
     return {WEB_UID: WEB_OPERATIONS, os.geteuid(): OPERATIONS}
@@ -246,9 +316,11 @@ class Orchestrator:
         execute: Execute,
         has_key: Callable[[], bool] = _key_in_environment,
         doctor: Callable[[], Awaitable[list[Check]]] = _no_doctor,
+        accounts: Accounts | None = None,
     ) -> None:
         self._limits = limits
         self._doctor = doctor
+        self._accounts = accounts
         self._doctoring = False
         self._has_key = has_key
         self._workspaces = workspaces
@@ -275,8 +347,30 @@ class Orchestrator:
                 return await self.cancel(fields["run_id"])
             case "doctor":
                 return await self.doctor()
-            case _:
+            case "runs":
                 return await sync_to_async(_newest)()
+            case "github":
+                return await self._github().state()
+            case "create_app":
+                return await self._github().create_app(fields["code"])
+            case "install":
+                return await self._github().install(fields["installation_id"])
+            case "sign_in":
+                return await self._github().sign_in(
+                    fields["code"], fields["verifier"], fields["redirect_uri"]
+                )
+            case "person":
+                return await self._github().person(fields["id"])
+            case "audit":
+                await self._github().audit(fields["action"])
+                return None
+            case _:
+                raise AssertionError(op)
+
+    def _github(self) -> Accounts:
+        if self._accounts is None:
+            raise Refused("this orchestrator has no GitHub settings")
+        return self._accounts
 
     async def doctor(self) -> list[dict[str, Any]]:
         """Run the sandbox's checks and return each as a name, whether it passed, and a detail.
@@ -551,7 +645,7 @@ async def _reply(
         return _failure(str(refused))
     try:
         result = await orchestrator.answer(op, fields)
-    except Refused as refused:
+    except (Refused, AccountsError) as refused:
         return _failure(str(refused))
     except Run.DoesNotExist:
         return _failure(f"there is no run {fields['run_id']}")
@@ -710,15 +804,22 @@ async def day_spend(ceiling_usd: float, *, clock: Callable[[], datetime] = _now)
 
 
 async def _sweep_once(limits: Limits, results: Path) -> None:
-    """Sweep the old runs. A database that fails is logged by its error's class, and the
-    next sweep tries again."""
+    """Sweep the old runs, then prune the audit entries past their year. Each step that fails
+    is logged by its error's class and never stops the other; the next sweep tries again."""
     try:
         deleted = await sweep(limits.retention_days, results, timezone.now())
     except DatabaseError as error:
         LOG.warning("the sweep failed (%s); the next one tries again", type(error).__name__)
-        return
-    if deleted:
-        LOG.info("the sweep deleted %d old runs", deleted)
+    else:
+        if deleted:
+            LOG.info("the sweep deleted %d old runs", deleted)
+    try:
+        pruned = await sync_to_async(prune)(timezone.now())
+    except DatabaseError as error:
+        LOG.warning("the audit prune failed (%s); the next one tries again", type(error).__name__)
+    else:
+        if pruned:
+            LOG.info("the audit prune deleted %d old entries", pruned)
 
 
 async def _sweep_hourly(limits: Limits, results: Path) -> None:
@@ -737,6 +838,24 @@ async def _sweep_hourly(limits: Limits, results: Path) -> None:
             )
 
 
+async def _check_hourly(accounts: Accounts) -> None:
+    """Check the people with an open session a minute after the start, so that a restart does
+    not put the check off by an hour, then once an hour for as long as the service runs. A
+    check that fails for any reason is logged by its class and frames, never its message, and
+    tried again next hour."""
+    await asyncio.sleep(FIRST_CHECK)
+    while True:
+        try:
+            await accounts.check_open_sessions()
+        except Exception as error:  # noqa: BLE001  # any kind, logged by class and frames
+            LOG.warning(
+                "the access check failed (%s); the next one tries again\n%s",
+                type(error).__name__,
+                "".join(traceback.format_tb(error.__traceback__)),
+            )
+        await asyncio.sleep(CHECK_EVERY)
+
+
 async def run_service(
     *,
     socket_path: Path,
@@ -746,6 +865,8 @@ async def run_service(
     results: Path,
     workspaces: Path,
     proxy_container: str,
+    keys: Path,
+    github: GitHub | None = None,
     execute: Callable[..., Awaitable[None]] = execute,
     budget: Budget | None = None,
     clock: Callable[[], datetime] = _now,
@@ -757,11 +878,11 @@ async def run_service(
     In order: open the run database, read the limits, start the day's spend from today's
     charges, fail the runs a restart left in progress, queue the queued ones again and delete
     every other workspace, sweep the old runs, then answer on `socket_path`, start runs as
-    the queue allows, and sweep once an hour. A `socket_group` shares
-    the socket with that group. Raises DatabaseOpenError when the database cannot be opened,
-    and LimitsError for a limit it cannot use. Cancelled, it stops
-    accepting, fails the runs under way, each of which stops its containers as it ends, and
-    removes its socket.
+    the queue allows, sweep once an hour, and check who may sign in a minute after the start
+    and once an hour from then. A `socket_group` shares the socket with that group. Raises
+    DatabaseOpenError when the database cannot be opened, and LimitsError for a limit it
+    cannot use. Cancelled, it stops accepting, fails the runs under way, each of which stops
+    its containers as it ends, stops the access check's threads, and removes its socket.
     """
     try:
         await sync_to_async(db.setup)(database, "runs")
@@ -782,6 +903,7 @@ async def run_service(
             proxy_container=proxy_container,
         )
 
+    accounts = Accounts(github or GitHub(), keys)
     orchestrator = Orchestrator(
         limits,
         workspaces=workspaces,
@@ -790,6 +912,7 @@ async def run_service(
         doctor=functools.partial(
             sandbox_checks, runner, workspaces, proxy_container=proxy_container
         ),
+        accounts=accounts,
     )
     await recover(orchestrator.queue, runner, workspaces)
     await _sweep_once(limits, results)
@@ -798,6 +921,7 @@ async def run_service(
         background = [
             asyncio.create_task(orchestrator.queue.serve()),
             asyncio.create_task(_sweep_hourly(limits, results)),
+            asyncio.create_task(_check_hourly(accounts)),
         ]
         try:
             await asyncio.gather(*background)
@@ -806,3 +930,4 @@ async def run_service(
             for task in background:
                 task.cancel()
             await asyncio.gather(*background, return_exceptions=True)
+            accounts.close()

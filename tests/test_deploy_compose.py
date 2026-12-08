@@ -174,6 +174,11 @@ def test_each_database_is_in_a_folder_only_its_process_mounts() -> None:
     assert [n for n in SERVICES if "/var/lib/footfall/web" in BLOCKS[n]] == ["web"]
 
 
+def test_only_the_orchestrator_gets_the_key_folder() -> None:
+    assert "      - FOOTFALL_KEYS=/var/lib/footfall/data/keys" in BLOCKS["orchestrator"]
+    assert [n for n in SERVICES if "FOOTFALL_KEYS" in BLOCKS[n]] == ["orchestrator"]
+
+
 def test_every_image_is_a_release_or_pinned_by_digest() -> None:
     images = re.findall(r"^    image: (\S+)$", COMPOSE, re.MULTILINE)
     assert len(images) == 5
@@ -198,6 +203,27 @@ def test_caddy_has_no_admin_endpoint_and_proxies_to_the_web_process() -> None:
     assert "admin off" in CADDYFILE
     assert re.search(r"^\{\$FOOTFALL_DOMAIN\} \{\n\treverse_proxy web:8000\n\}$", CADDYFILE, re.M)
     assert CADDYFILE.count("reverse_proxy") == 1
+
+
+def test_caddys_log_drops_the_code_and_the_state_from_each_address() -> None:
+    """Caddy logs a request that fails, a 502 while the web process restarts for one, with
+    its address and its headers. GitHub sends the sign-in's code and state, and the setup's,
+    in the query, and a Referer can carry that query on to the next request."""
+    options = CADDYFILE.split("\n}\n", 1)[0]
+    assert (
+        "\tlog default {\n"
+        "\t\tformat filter {\n"
+        "\t\t\tfields {\n"
+        "\t\t\t\trequest>uri query {\n"
+        "\t\t\t\t\tdelete code\n"
+        "\t\t\t\t\tdelete state\n"
+        "\t\t\t\t}\n"
+        "\t\t\t\trequest>headers>Referer replace REDACTED\n"
+        "\t\t\t}\n"
+        "\t\t}\n"
+        "\t}"
+    ) in options
+    assert "wrap" not in CADDYFILE  # Caddy keeps the format it would use without the filter
 
 
 def test_logs_are_capped_and_nothing_shares_the_hosts_namespaces() -> None:

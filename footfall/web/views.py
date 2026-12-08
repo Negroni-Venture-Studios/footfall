@@ -3,14 +3,15 @@
 from functools import cache
 from pathlib import Path
 
+from asgiref.sync import async_to_sync
 from django.db import DatabaseError, connection
-from django.http import HttpRequest, HttpResponse, HttpResponseRedirect
-from django.shortcuts import render
-from django.utils import timezone
+from django.http import HttpRequest, HttpResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 
-from footfall.setup_code import Outcome, check
+from footfall.web import orchestrator
+from footfall.web.pages import page, redirect
+from footfall.web.signin import current_person
 
 TEXT = "text/plain; charset=utf-8"
 
@@ -44,40 +45,16 @@ def stylesheet(request: HttpRequest) -> HttpResponse:
     return response
 
 
-def root(request: HttpRequest) -> HttpResponseRedirect:
-    return HttpResponseRedirect("/setup")
-
-
-def _page(
-    request: HttpRequest, template: str, context: dict[str, str] | None = None, status: int = 200
-) -> HttpResponse:
-    """A page that no cache keeps: it carries a CSRF token or says where the setup stands."""
-    response = render(request, template, context, status=status)
-    response["Cache-Control"] = "no-store"
-    return response
-
-
-@require_http_methods(["GET", "POST"])
-def setup(request: HttpRequest) -> HttpResponse:
-    """The first-run page. What was typed is never logged and never put back in the form. A
-    closed code gets one page whatever the reason, so the page says nothing about which."""
-    if request.method == "GET":
-        return _page(request, "footfall/setup.html")
-    # The typed code has no length cap of its own. Django refuses a body over
-    # DATA_UPLOAD_MAX_MEMORY_SIZE, and the page's field takes 32 characters.
-    typed = request.POST.get("code", "")
-    if not typed.strip():  # not a try: `check` would count it as a wrong one
-        return _page(request, "footfall/setup.html", {"error": "Type the setup code."}, status=400)
-    match check(typed, timezone.now()):
-        case Outcome.ACCEPTED:
-            return _page(request, "footfall/accepted.html")
-        case Outcome.WRONG:
-            return _page(
-                request, "footfall/setup.html", {"error": "That code is wrong."}, status=400
-            )
-        case Outcome.CLOSED:
-            return _page(request, "footfall/closed.html", status=403)
+def root(request: HttpRequest) -> HttpResponse:
+    """The home page for a signed-in person. Before the App is installed the way on is the
+    setup page, and for anyone else it is signing in."""
+    if not async_to_sync(orchestrator.connect().github)().installed:
+        return redirect("/setup")
+    person = current_person(request)
+    if person is None:
+        return redirect("/signin")
+    return page(request, "footfall/home.html", {"person": person})
 
 
 def csrf_failure(request: HttpRequest, reason: str = "") -> HttpResponse:
-    return _page(request, "footfall/csrf.html", status=403)
+    return page(request, "footfall/csrf.html", status=403)

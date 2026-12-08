@@ -3,23 +3,40 @@ answers on."""
 
 import asyncio
 import importlib
+import json
+import logging
+import os
 import re
 import socket
+import subprocess
+import sys
 from collections.abc import AsyncIterator, Iterator
+from dataclasses import replace
+from datetime import timedelta
+from html import unescape
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 import uvicorn
 from asgiref.sync import sync_to_async
+from django.conf import settings
 from django.db import connections
-from django.test import Client, override_settings
+from django.test import AsyncClient, Client, override_settings
 from django.utils import timezone
 
 from footfall import db
+from footfall.orchestrator.client import App, PersonAccess, SignIn
 from footfall.setup_code import issue
-from footfall.web.models import SetupCode
-from footfall.web.server import WEB_PORT, web_config
+from footfall.web import orchestrator as web_orchestrator
+from footfall.web.app import challenge, manifest
+from footfall.web.models import PersonSession, SetupCode
+from footfall.web.server import WEB_PORT, log_paths_only, web_config
+from footfall.web.sessions import PERSON, SessionStore, end_sessions_of
+from footfall.web.setup import MANIFEST_STATE, SETUP
+from footfall.web.signin import SIGN_IN_STATE, SIGN_IN_VERIFIER
 from tests.conftest import UNUSED_DATABASE, UNUSED_WEB_DATABASE
+from tests.web_fakes import FakeOrchestrator
 
 DOMAIN = "footfall.example"
 
@@ -32,8 +49,18 @@ def use_database(name: str) -> None:
 
 @pytest.fixture(autouse=True)
 def the_domain() -> Iterator[None]:
-    with override_settings(ALLOWED_HOSTS=[DOMAIN], CSRF_TRUSTED_ORIGINS=[f"https://{DOMAIN}"]):
+    with override_settings(
+        DOMAIN=DOMAIN, ALLOWED_HOSTS=[DOMAIN], CSRF_TRUSTED_ORIGINS=[f"https://{DOMAIN}"]
+    ):
         yield
+
+
+@pytest.fixture(autouse=True)
+def orchestrator(monkeypatch: pytest.MonkeyPatch) -> FakeOrchestrator:
+    """The orchestrator the web process reaches, which the setup page now asks."""
+    fake = FakeOrchestrator()
+    monkeypatch.setattr(web_orchestrator, "connect", lambda: fake)
+    return fake
 
 
 @pytest.fixture
@@ -173,27 +200,136 @@ async def test_the_web_process_answers_on_its_socket(serving: int) -> None:
     assert b"server:" not in head.lower()
 
 
+@pytest.fixture
+def paths_only() -> Iterator[None]:
+    """Uvicorn's access log with the web process's filter, as `footfall web` sets it, and the
+    filters it had put back afterwards."""
+    logger = logging.getLogger("uvicorn.access")
+    before = list(logger.filters)
+    logger.filters.clear()
+    log_paths_only()
+    try:
+        yield
+    finally:
+        logger.filters[:] = before
+
+
+@pytest.mark.usefixtures("paths_only")
+async def test_the_access_log_of_a_sign_in_callback_holds_no_code(
+    serving: int, caplog: pytest.LogCaptureFixture
+) -> None:
+    reader, writer = await asyncio.open_connection("127.0.0.1", serving)
+    with caplog.at_level(logging.INFO, logger="uvicorn.access"):
+        writer.write(
+            "GET /signin/callback?code=SECRETCODE&state=SECRETSTATE HTTP/1.1\r\n"
+            f"Host: {DOMAIN}\r\nX-Forwarded-Proto: https\r\nConnection: close\r\n\r\n".encode()
+        )
+        await writer.drain()
+        raw = await reader.read()
+        writer.close()
+    assert raw.startswith(b"HTTP/1.1 400")  # no sign-in was begun in this session
+    (line,) = [r.getMessage() for r in caplog.records if r.name == "uvicorn.access"]
+    assert '"GET /signin/callback HTTP/1.1" 400' in line
+    assert "SECRET" not in caplog.text
+
+
 WRONG_CODE = "2222-2222-2222"
 
 
-def every_page(client: Client) -> list[str]:
-    """The form, the accepted page, the closed page, and the CSRF page, each reached as a
-    deployer would reach it."""
+CREATED = App(
+    created=True,
+    installed=False,
+    slug="footfall-test",
+    client_id="Iv1.abc",
+    owner="negroni",
+    organisation=True,
+    settings_url="https://github.com/organizations/negroni/settings/apps/footfall-test",
+)
+INSTALLED = App(**{**CREATED.__dict__, "installed": True})
+
+
+def accept(client: Client) -> None:
+    """Take the setup code, so that the session holds an accepted one."""
+    assert client.post("/setup", {"code": issue(timezone.now())}).status_code == 303
+
+
+def start_creating(client: Client, owner: str = "personal", organisation: str = "") -> str:
+    """Accept the code, ask for the create page, and return the state it put in the session."""
+    accept(client)
+    response = client.post("/setup/owner", {"owner": owner, "organisation": organisation})
+    assert response.status_code == 200
+    state = client.session[MANIFEST_STATE]
+    assert isinstance(state, str)
+    return state
+
+
+OCTOCAT = 583231
+READABLE = "Negroni-Venture-Studios/snug"
+
+
+def start_sign_in(client: Client) -> str:
+    """Ask to sign in, and return the state that went to GitHub."""
+    response = client.get("/signin/github")
+    assert response.status_code == 302
+    state = parse_qs(urlparse(response["Location"]).query)["state"][0]
+    assert client.session[SIGN_IN_STATE] == state
+    return state
+
+
+def sign_in(client: Client, orchestrator: FakeOrchestrator, code: str = "abc123") -> None:
+    """Sign `octocat`, an admin who can read one repository, in through the callback."""
+    orchestrator.app = INSTALLED
+    orchestrator.sign_ins[code] = SignIn(OCTOCAT, "octocat", True, True, "")
+    orchestrator.people[OCTOCAT] = PersonAccess(
+        OCTOCAT, "octocat", True, True, "2026-12-07T10:00:00+00:00", [READABLE]
+    )
+    state = start_sign_in(client)
+    response = client.get("/signin/callback", {"code": code, "state": state})
+    assert (response.status_code, response["Location"]) == (302, "/")
+
+
+def every_page(client: Client, orchestrator: FakeOrchestrator) -> list[str]:
+    """The form, the owner form, the create page, the install page, the failed page, the
+    closed page, and the CSRF page, each reached as a deployer would reach it."""
     pages = [client.get("/setup").content.decode()]
     pages.append(client.post("/setup", {"code": WRONG_CODE}).content.decode())  # closed: no code
     code = issue(timezone.now())
     pages.append(client.post("/setup", {"code": "  "}).content.decode())
     pages.append(client.post("/setup", {"code": WRONG_CODE}).content.decode())
-    pages.append(client.post("/setup", {"code": code}).content.decode())
     checking = Client(enforce_csrf_checks=True, HTTP_HOST=DOMAIN, HTTP_X_FORWARDED_PROTO="https")
     pages.append(checking.post("/setup", {"code": code}).content.decode())
+    assert client.post("/setup", {"code": code}).status_code == 303
+    pages.append(client.get("/setup").content.decode())  # the owner form
+    pages.append(client.post("/setup/owner", {"owner": "personal"}).content.decode())
+    pages.append(client.get("/setup/app", {"state": "wrong", "code": "c0de"}).content.decode())
+    orchestrator.app = CREATED
+    pages.append(client.get("/setup").content.decode())  # the install page
+    orchestrator.app = INSTALLED
+    pages.append(client.get("/signin").content.decode())
+    pages.append(client.get("/signin/callback", {"state": "wrong"}).content.decode())
+    orchestrator.sign_ins["no"] = SignIn(7, "mallory", False, False, "You are not a member.")
+    state = start_sign_in(client)
+    pages.append(client.get("/signin/callback", {"code": "no", "state": state}).content.decode())
+    sign_in(client, orchestrator)
+    pages.append(client.get("/").content.decode())  # home
     return pages
 
 
-def test_the_root_redirects_to_setup(client: Client) -> None:
+def test_the_root_goes_to_setup_then_sign_in_then_home(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
     response = client.get("/")
-    assert response.status_code == 302
-    assert response["Location"] == "/setup"
+    assert (response.status_code, response["Location"]) == (302, "/setup")
+    assert response["Cache-Control"] == "no-store"
+    orchestrator.app = INSTALLED
+    response = client.get("/")
+    assert (response.status_code, response["Location"]) == (302, "/signin")
+    assert response["Cache-Control"] == "no-store"
+    sign_in(client, orchestrator)
+    response = client.get("/")
+    assert response.status_code == 200
+    assert "Signed in as octocat" in response.content.decode()
+    assert response["Cache-Control"] == "no-store"
 
 
 def test_the_form_asks_for_the_setup_code(client: Client) -> None:
@@ -219,8 +355,8 @@ def test_the_form_asks_for_the_setup_code(client: Client) -> None:
 def test_the_right_code_is_accepted(client: Client) -> None:
     code = issue(timezone.now())
     response = client.post("/setup", {"code": code})
-    assert response.status_code == 200
-    assert "Setup code accepted" in response.content.decode()
+    assert response.status_code == 303
+    assert response["Location"] == "/setup"
     assert SetupCode.objects.get().used_at is not None
 
 
@@ -285,9 +421,11 @@ def test_the_pages_carry_the_security_headers(client: Client) -> None:
     assert cookie["secure"] and cookie["httponly"] and cookie["samesite"] == "Lax"
 
 
-def test_no_page_has_a_script_or_an_inline_style(client: Client) -> None:
-    pages = every_page(client)
-    assert len(pages) == 6
+def test_no_page_has_a_script_or_an_inline_style(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    pages = every_page(client, orchestrator)
+    assert len(pages) == 13
     for body in pages:
         assert "<script" not in body
         assert " style=" not in body
@@ -400,3 +538,901 @@ def test_no_setup_page_is_cached(client: Client) -> None:
         client.post("/setup", {"code": code}),
     ]
     assert [r["Cache-Control"] for r in responses] == ["no-store"] * 5
+
+
+def test_the_domain_comes_from_the_environment() -> None:
+    """Read in a process of its own, so that no other test sees a settings module changed."""
+    env = {**os.environ, "FOOTFALL_DOMAIN": "  Test.Footfall.Example "}
+    code = (
+        "from footfall import settings; "
+        "print(settings.DOMAIN, settings.ALLOWED_HOSTS, settings.CSRF_TRUSTED_ORIGINS)"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True
+    )
+    assert done.stdout.strip() == (
+        "test.footfall.example ['test.footfall.example'] ['https://test.footfall.example']"
+    )
+
+
+# ---------------------------------------------------------------- sessions and the orchestrator
+
+
+def test_the_session_settings() -> None:
+    assert (
+        settings.SESSION_COOKIE_NAME,
+        settings.SESSION_COOKIE_SECURE,
+        settings.SESSION_COOKIE_HTTPONLY,
+        settings.SESSION_COOKIE_SAMESITE,
+        settings.SESSION_COOKIE_AGE,
+    ) == ("__Host-footfall-session", True, True, "Lax", 43200)
+    assert settings.SESSION_ENGINE == "footfall.web.sessions"
+
+
+def make_session(person: int | None) -> str:
+    store = SessionStore()
+    if person is not None:
+        store[PERSON] = person
+    store.create()
+    assert store.session_key is not None
+    return store.session_key
+
+
+def test_ending_a_persons_sessions_deletes_every_one_of_theirs(web_database: Path) -> None:
+    mine = [make_session(583231), make_session(583231)]
+    other = make_session(1001)
+    assert end_sessions_of(583231) == 2
+    assert list(PersonSession.objects.values_list("session_key", flat=True)) == [other]
+    assert not set(mine) & {other}
+
+
+def test_a_session_records_whose_it_is(web_database: Path) -> None:
+    key = make_session(583231)
+    anonymous = make_session(None)
+    assert PersonSession.objects.get(session_key=key).person == 583231
+    assert PersonSession.objects.get(session_key=anonymous).person is None
+    assert SessionStore(key).get(PERSON) == 583231
+
+
+def test_a_session_lasts_twelve_hours(web_database: Path) -> None:
+    key = make_session(583231)
+    left = PersonSession.objects.get(session_key=key).expire_date - timezone.now()
+    assert timedelta(hours=11, minutes=59) < left <= timedelta(hours=12)
+
+
+def test_a_page_when_the_orchestrator_is_down_is_503_and_says_so(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    orchestrator.down = True
+    code = issue(timezone.now())
+    response = client.post("/setup", {"code": code})
+    assert response.status_code == 503
+    assert response["Cache-Control"] == "no-store"
+    body = response.content.decode()
+    assert "Footfall is starting or stopping. Try again in a minute." in body
+    assert "nothing answers" not in body
+    assert "<script" not in body
+    assert " style=" not in body
+
+
+def test_an_orchestrator_that_drops_the_connection_is_503_too(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    orchestrator.dropped = True
+    response = client.get("/setup")
+    assert response.status_code == 503
+    assert response["Cache-Control"] == "no-store"
+    body = response.content.decode()
+    assert "Footfall is starting or stopping. Try again in a minute." in body
+    assert "without a reply" not in body
+
+
+def audits(orchestrator: FakeOrchestrator) -> list[tuple[str, dict[str, object]]]:
+    """What was recorded: every setup address also asks for the App's state first."""
+    return [call for call in orchestrator.calls if call[0] == "audit"]
+
+
+def test_a_used_setup_code_is_recorded(client: Client, orchestrator: FakeOrchestrator) -> None:
+    client.post("/setup", {"code": issue(timezone.now())})
+    assert audits(orchestrator) == [("audit", {"action": "setup_code_used"})]
+
+
+def test_a_wrong_setup_code_is_recorded(client: Client, orchestrator: FakeOrchestrator) -> None:
+    issue(timezone.now())
+    client.post("/setup", {"code": WRONG_CODE})
+    assert audits(orchestrator) == [("audit", {"action": "setup_code_wrong"})]
+
+
+def test_a_blank_setup_code_is_not_recorded(client: Client, orchestrator: FakeOrchestrator) -> None:
+    issue(timezone.now())
+    client.post("/setup", {"code": "  "})
+    client.post("/setup", {})
+    assert audits(orchestrator) == []
+
+
+def test_a_closed_setup_code_is_not_recorded(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    client.post("/setup", {"code": WRONG_CODE})
+    assert audits(orchestrator) == []
+
+
+def test_an_accepted_code_leads_to_the_owner_form(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    accept(client)
+    assert ("audit", {"action": "setup_code_used"}) in orchestrator.calls
+    response = client.get("/setup")
+    assert response.status_code == 200
+    body = response.content.decode()
+    assert 'action="/setup/owner"' in body
+    assert 'name="owner"' in body and 'name="organisation"' in body
+    assert "csrfmiddlewaretoken" in body
+    assert "Setup code accepted" in body
+
+
+def test_the_session_cookie_is_secure_http_only_lax_and_host_only(client: Client) -> None:
+    response = client.post("/setup", {"code": issue(timezone.now())})
+    cookie = response.cookies["__Host-footfall-session"]
+    assert cookie["secure"] and cookie["httponly"]
+    assert cookie["samesite"] == "Lax"
+    assert cookie["path"] == "/"
+    assert cookie["domain"] == ""
+
+
+def test_the_session_key_changes_when_the_code_is_accepted(client: Client) -> None:
+    client.get("/setup")
+    session = client.session
+    session["before"] = "x"
+    session.save()
+    key = session.session_key
+    accept(client)
+    assert client.session.session_key != key
+
+
+def test_the_owner_form_needs_an_accepted_code(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    response = client.post("/setup/owner", {"owner": "personal"})
+    assert response.status_code == 403
+    assert "This setup code no longer works" in response.content.decode()
+    assert MANIFEST_STATE not in client.session
+
+
+def test_an_orchestrator_that_is_down_answers_before_the_code_is_spent(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    code = issue(timezone.now())
+    orchestrator.down = True
+    assert client.post("/setup", {"code": code}).status_code == 503
+    assert SetupCode.objects.get().used_at is None
+    orchestrator.down = False
+    assert client.post("/setup", {"code": code}).status_code == 303
+
+
+def test_an_orchestrator_that_is_down_answers_every_setup_address(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    orchestrator.down = True
+    assert client.get("/setup").status_code == 503
+    assert client.post("/setup/owner", {"owner": "personal"}).status_code == 503
+    assert client.get("/setup/app", {"state": "s", "code": "c"}).status_code == 503
+    assert client.get("/setup/installed", {"installation_id": "7"}).status_code == 503
+
+
+def create_page(body: str) -> tuple[str, dict[str, object]]:
+    """The create page's form action and the manifest in its hidden field."""
+    action = unescape(body.split('<form method="post" action="', 1)[1].split('"', 1)[0])
+    raw = unescape(body.split('name="manifest" value="', 1)[1].split('"', 1)[0])
+    parsed: dict[str, object] = json.loads(raw)
+    return action, parsed
+
+
+def test_an_organisations_app_is_created_on_the_organisations_page(client: Client) -> None:
+    accept(client)
+    response = client.post(
+        "/setup/owner", {"owner": "organisation", "organisation": "Negroni-Venture-Studios"}
+    )
+    assert response.status_code == 200
+    state = client.session[MANIFEST_STATE]
+    action, parsed = create_page(response.content.decode())
+    assert action == (
+        f"https://github.com/organizations/Negroni-Venture-Studios/settings/apps/new?state={state}"
+    )
+    assert parsed == manifest(DOMAIN, organisation=True)
+    assert "Create the App on GitHub" in response.content.decode()
+    assert "form-action 'self' https://github.com" in response["Content-Security-Policy"]
+    assert response["Cache-Control"] == "no-store"
+
+
+def test_a_personal_app_is_created_on_the_accounts_page(client: Client) -> None:
+    state = start_creating(client, "personal")
+    response = client.post("/setup/owner", {"owner": "personal"})
+    action, parsed = create_page(response.content.decode())
+    assert action.startswith("https://github.com/settings/apps/new?state=")
+    assert action != f"https://github.com/settings/apps/new?state={state}"  # a new state each time
+    assert parsed == manifest(DOMAIN, organisation=False)
+    permissions = parsed["default_permissions"]
+    assert isinstance(permissions, dict)
+    assert "members" not in permissions
+
+
+def test_the_setup_pages_say_what_happens_next(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    accept(client)
+    owner = unescape(client.get("/setup").content.decode())
+    assert (
+        "Footfall signs people in through a GitHub App, which it creates for you now. "
+        "Choose whether an organisation or your own GitHub account owns it."
+    ) in owner
+    assert "Or create it under your own GitHub account." in owner
+    create = unescape(client.post("/setup/owner", {"owner": "personal"}).content.decode())
+    assert "GitHub shows you the App and asks you to confirm it. It then sends you back here." in (
+        create
+    )
+    orchestrator.app = CREATED
+    install = unescape(client.get("/setup").content.decode())
+    assert (
+        "Footfall has created the App. Install it on the account or organisation that owns it. "
+        "GitHub then sends you back here."
+    ) in install
+
+
+def test_every_other_page_keeps_the_strict_policy(client: Client) -> None:
+    accept(client)
+    policy = client.get("/setup")["Content-Security-Policy"]
+    assert "github.com" not in policy
+    assert "form-action 'self';" in policy
+
+
+@pytest.mark.parametrize("name", ["a/b", "", "a b", "-a", "../x", "a" * 40, "x?y=1"])
+def test_an_organisation_name_with_a_slash_is_refused(client: Client, name: str) -> None:
+    accept(client)
+    response = client.post("/setup/owner", {"owner": "organisation", "organisation": name})
+    assert response.status_code == 400
+    assert "Type the organisation&#x27;s name as it is on GitHub." in response.content.decode()
+    assert MANIFEST_STATE not in client.session
+
+
+def test_an_unknown_kind_of_owner_is_refused(client: Client) -> None:
+    accept(client)
+    for fields in ({}, {"owner": "somebody"}):
+        response = client.post("/setup/owner", fields)
+        assert response.status_code == 400
+        assert MANIFEST_STATE not in client.session
+
+
+def test_the_manifest_callback_without_an_accepted_code_is_refused(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    response = client.get("/setup/app", {"state": "s", "code": "c0de"})
+    assert response.status_code == 400
+    assert "Start again from the setup page." in response.content.decode()
+    assert not [call for call in orchestrator.calls if call[0] == "create_app"]
+
+
+def test_the_manifest_callback_with_another_state_is_refused(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    start_creating(client)
+    response = client.get("/setup/app", {"state": "another", "code": "c0de"})
+    assert response.status_code == 400
+    assert "Start again from the setup page." in response.content.decode()
+    assert not [call for call in orchestrator.calls if call[0] == "create_app"]
+
+
+def test_the_manifest_callback_without_a_state_is_refused(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    start_creating(client)
+    assert client.get("/setup/app", {"code": "c0de"}).status_code == 400
+    assert not [call for call in orchestrator.calls if call[0] == "create_app"]
+
+
+@pytest.mark.parametrize("code", ["", "a b", "a/b", "x" * 101, "c0de\n"])
+def test_a_manifest_code_of_the_wrong_shape_is_refused(
+    client: Client, orchestrator: FakeOrchestrator, code: str
+) -> None:
+    state = start_creating(client)
+    response = client.get("/setup/app", {"state": state, "code": code})
+    assert response.status_code == 400
+    assert not [call for call in orchestrator.calls if call[0] == "create_app"]
+
+
+def test_the_manifest_callback_works_once(client: Client, orchestrator: FakeOrchestrator) -> None:
+    state = start_creating(client)
+    orchestrator.creates = CREATED
+    response = client.get("/setup/app", {"state": state, "code": "c0de"})
+    assert response.status_code == 302
+    assert response["Location"] == "https://github.com/apps/footfall-test/installations/new"
+    assert response["Cache-Control"] == "no-store"
+    assert ("create_app", {"code": "c0de"}) in orchestrator.calls
+    # The orchestrator now reports the App as created, so a reload says to start again.
+    reload = client.get("/setup/app", {"state": state, "code": "c0de"})
+    assert reload.status_code == 400
+    assert "Start again from the setup page." in reload.content.decode()
+    assert [call for call in orchestrator.calls if call[0] == "create_app"] == [
+        ("create_app", {"code": "c0de"})
+    ]
+    orchestrator.app = INSTALLED
+    assert client.get("/setup/app", {"state": state, "code": "c0de"}).status_code == 404
+
+
+def test_a_stale_manifest_state_is_dropped_when_the_setup_hour_has_run_out(
+    client: Client,
+) -> None:
+    start_creating(client)
+    session = client.session
+    session[SETUP] = (timezone.now() - timedelta(hours=1, seconds=1)).isoformat()
+    session.save()
+    assert client.get("/setup/app", {"state": "s", "code": "c0de"}).status_code == 400
+    assert MANIFEST_STATE not in client.session
+
+
+def test_a_manifest_callback_after_the_setup_hour_says_to_delete_the_app(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    state = start_creating(client)
+    session = client.session
+    session[SETUP] = (timezone.now() - timedelta(hours=1, seconds=1)).isoformat()
+    session.save()
+    response = client.get("/setup/app", {"state": state, "code": "c0de"})
+    assert response.status_code == 400
+    assert (
+        unescape(response.content.decode()).count(
+            "The setup's hour ran out before GitHub sent you back. Footfall cannot use the App "
+            "that GitHub created. Delete it in the developer settings of its account on GitHub "
+            "before you start again."
+        )
+        == 1
+    )
+    assert not [call for call in orchestrator.calls if call[0] == "create_app"]
+
+
+def test_the_manifest_state_is_dropped_even_when_the_call_fails(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    state = start_creating(client)
+    orchestrator.refusals["create_app"] = "GitHub did not accept that code."
+    assert client.get("/setup/app", {"state": state, "code": "c0de"}).status_code == 400
+    del orchestrator.refusals["create_app"]
+    reload = client.get("/setup/app", {"state": state, "code": "c0de"})
+    assert reload.status_code == 400
+    assert "Start again from the setup page." in reload.content.decode()
+    assert len([call for call in orchestrator.calls if call[0] == "create_app"]) == 1
+
+
+def test_a_code_github_refused_says_why(client: Client, orchestrator: FakeOrchestrator) -> None:
+    state = start_creating(client)
+    orchestrator.refusals["create_app"] = "GitHub did not accept that code <b>twice</b>."
+    response = client.get("/setup/app", {"state": state, "code": "c0de"})
+    assert response.status_code == 400
+    body = response.content.decode()
+    assert "GitHub did not accept that code &lt;b&gt;twice&lt;/b&gt;." in body
+
+
+def test_the_install_page_is_shown_to_anyone_once_the_app_exists(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    orchestrator.app = CREATED
+    response = client.get("/setup")  # no session, no code
+    assert response.status_code == 200
+    body = response.content.decode()
+    assert 'href="https://github.com/apps/footfall-test/installations/new"' in body
+    assert "Install the App" in body
+    assert response["Cache-Control"] == "no-store"
+
+
+def test_a_post_to_setup_is_not_found_once_the_app_exists(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    orchestrator.app = CREATED
+    code = issue(timezone.now())
+    assert client.post("/setup", {"code": code}).status_code == 404
+    assert SetupCode.objects.get().used_at is None
+    assert client.post("/setup/owner", {"owner": "personal"}).status_code == 404
+    assert client.get("/setup/app", {"state": "s", "code": "c"}).status_code == 400  # start again
+
+
+def test_the_installation_callback_records_the_installation(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    orchestrator.app = CREATED
+    response = client.get("/setup/installed", {"installation_id": "77", "setup_action": "install"})
+    assert response.status_code == 302
+    assert response["Location"] == "/"
+    assert response["Cache-Control"] == "no-store"
+    assert ("install", {"installation_id": 77}) in orchestrator.calls
+
+
+@pytest.mark.parametrize(
+    "value", ["", "x", "-1", "+5", "0", "1e3", " 7", "7 ", "٣", "99999999999999999999"]
+)
+def test_an_installation_id_that_is_not_a_number_is_refused(
+    client: Client, orchestrator: FakeOrchestrator, value: str
+) -> None:
+    orchestrator.app = CREATED
+    response = client.get("/setup/installed", {"installation_id": value})
+    assert response.status_code == 400
+    assert not [call for call in orchestrator.calls if call[0] == "install"]
+
+
+def test_a_missing_installation_id_is_refused(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    orchestrator.app = CREATED
+    assert client.get("/setup/installed").status_code == 400
+
+
+def test_the_largest_installation_id_is_accepted(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    orchestrator.app = CREATED
+    assert client.get("/setup/installed", {"installation_id": str(2**63 - 1)}).status_code == 302
+
+
+def test_an_installation_github_refused_says_why(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    orchestrator.app = CREATED
+    orchestrator.refusals["install"] = "That installation is not on the owner's account."
+    response = client.get("/setup/installed", {"installation_id": "77"})
+    assert response.status_code == 400
+    assert "That installation is not on the owner&#x27;s account." in response.content.decode()
+
+
+def test_the_installation_callback_is_not_found_before_the_app_exists(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    assert client.get("/setup/installed", {"installation_id": "77"}).status_code == 404
+    assert not [call for call in orchestrator.calls if call[0] == "install"]
+
+
+def test_every_setup_address_is_not_found_once_the_app_is_installed(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    orchestrator.app = INSTALLED
+    assert client.get("/setup").status_code == 404
+    assert client.post("/setup", {"code": WRONG_CODE}).status_code == 404
+    assert client.post("/setup/owner", {"owner": "personal"}).status_code == 404
+    assert client.get("/setup/app", {"state": "s", "code": "c"}).status_code == 404
+    assert client.get("/setup/installed", {"installation_id": "77"}).status_code == 404
+
+
+def test_the_setup_session_lasts_an_hour(client: Client) -> None:
+    accept(client)
+    session = client.session
+    session[SETUP] = (timezone.now() - timedelta(hours=1, seconds=1)).isoformat()
+    session.save()
+    assert 'name="code"' in client.get("/setup").content.decode()
+    assert client.post("/setup/owner", {"owner": "personal"}).status_code == 403
+
+
+def test_a_setup_session_just_under_an_hour_old_still_works(client: Client) -> None:
+    accept(client)
+    session = client.session
+    session[SETUP] = (timezone.now() - timedelta(minutes=59)).isoformat()
+    session.save()
+    assert 'name="owner"' in client.get("/setup").content.decode()
+
+
+@pytest.mark.parametrize(
+    "value", ["", "yesterday", 5, None, "2999-01-01T00:00:00+00:00", "2020-01-01T00:00:00"]
+)
+def test_a_setup_mark_that_is_not_a_past_time_is_not_an_accepted_code(
+    client: Client, value: object
+) -> None:
+    accept(client)
+    session = client.session
+    session[SETUP] = value
+    session.save()
+    assert 'name="code"' in client.get("/setup").content.decode()
+
+
+def test_an_app_without_a_slug_is_not_sent_to_install(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    state = start_creating(client)
+    orchestrator.creates = App(**{**CREATED.__dict__, "slug": None})
+    assert client.get("/setup/app", {"state": state, "code": "c0de"}).status_code == 400
+    orchestrator.app = App(**{**CREATED.__dict__, "slug": None})
+    assert client.get("/setup").status_code == 404
+
+
+# ---------------------------------------------------------------- signing in
+
+
+def test_signing_in_sends_the_browser_to_github_with_a_state_and_a_challenge(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    orchestrator.app = INSTALLED
+    page = client.get("/signin")
+    assert page.status_code == 200
+    assert 'href="/signin/github"' in page.content.decode()
+    response = client.get("/signin/github")
+    assert response.status_code == 302
+    target = urlparse(response["Location"])
+    assert (target.scheme, target.netloc, target.path) == (
+        "https",
+        "github.com",
+        "/login/oauth/authorize",
+    )
+    query = parse_qs(target.query)
+    assert query["client_id"] == ["Iv1.abc"]
+    assert query["redirect_uri"] == [f"https://{DOMAIN}/signin/callback"]
+    assert query["code_challenge_method"] == ["S256"]
+    assert query["allow_signup"] == ["false"]
+    session = client.session
+    assert query["state"] == [session[SIGN_IN_STATE]]
+    assert query["code_challenge"] == [challenge(session[SIGN_IN_VERIFIER])]
+    assert len(session[SIGN_IN_STATE]) == 43 and len(session[SIGN_IN_VERIFIER]) == 64
+
+
+def test_a_sign_in_that_is_never_finished_leaves_a_session_of_ten_minutes(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    orchestrator.app = INSTALLED
+    start_sign_in(client)
+    row = PersonSession.objects.get(session_key=client.session.session_key)
+    left = row.expire_date - timezone.now()
+    assert timedelta(minutes=9, seconds=59) < left <= timedelta(minutes=10)
+
+
+def test_a_signed_in_person_who_starts_another_sign_in_keeps_the_end_of_their_session(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    sign_in(client, orchestrator)
+    key = client.session.session_key
+    before = PersonSession.objects.get(session_key=key).expire_date
+    start_sign_in(client)
+    assert PersonSession.objects.get(session_key=key).expire_date == before
+
+
+def test_a_deployer_mid_setup_who_starts_a_sign_in_keeps_the_end_of_their_session(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    """The setup's session has Django's own length, which each save counts again."""
+    accept(client)
+    orchestrator.app = INSTALLED
+    start_sign_in(client)
+    row = PersonSession.objects.get(session_key=client.session.session_key)
+    left = row.expire_date - timezone.now()
+    assert timedelta(hours=11, minutes=59) < left <= timedelta(hours=12)
+
+
+def test_starting_a_sign_in_deletes_every_session_past_its_end(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    orchestrator.app = INSTALLED
+    ended, live = make_session(1001), make_session(OCTOCAT)
+    PersonSession.objects.filter(session_key=ended).update(
+        expire_date=timezone.now() - timedelta(seconds=1)
+    )
+    start_sign_in(client)
+    assert not PersonSession.objects.filter(session_key=ended).exists()
+    assert PersonSession.objects.filter(session_key=live).exists()
+
+
+def test_a_signed_in_person_sees_their_login_role_and_repositories(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    sign_in(client, orchestrator)
+    body = client.get("/").content.decode()
+    assert "Signed in as octocat" in body
+    assert "You&#x27;re an admin." in body or "You're an admin." in body
+    assert READABLE in body
+    assert 'action="/signout"' in body
+    row = PersonSession.objects.get(session_key=client.session.session_key)
+    assert row.person == OCTOCAT
+    left = row.expire_date - timezone.now()
+    assert timedelta(hours=11, minutes=59) < left <= timedelta(hours=12)
+
+
+def test_a_signed_in_person_who_is_no_admin_and_reads_nothing_is_told_so(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    sign_in(client, orchestrator)
+    orchestrator.people[OCTOCAT] = replace(
+        orchestrator.people[OCTOCAT], admin=False, repositories=[]
+    )
+    body = client.get("/").content.decode()
+    assert "admin" not in body.lower()
+    assert "any of the repositories" in body
+
+
+def test_the_session_does_not_slide(client: Client, orchestrator: FakeOrchestrator) -> None:
+    sign_in(client, orchestrator)
+    key = client.session.session_key
+    before = PersonSession.objects.get(session_key=key).expire_date
+    assert client.get("/").status_code == 200
+    session = client.session
+    session["seen"] = True  # a change, so that it is saved as a later request would save it
+    session.save()
+    assert PersonSession.objects.get(session_key=key).expire_date == before
+
+
+def test_a_person_refused_in_a_session_they_hold_sees_why(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    sign_in(client, orchestrator)
+    orchestrator.sign_ins["no"] = SignIn(OCTOCAT, "octocat", False, False, "Not a member here.")
+    state = start_sign_in(client)
+    response = client.get("/signin/callback", {"code": "no", "state": state})
+    assert response.status_code == 403
+    assert "Not a member here." in response.content.decode()
+    assert not PersonSession.objects.filter(person=OCTOCAT).exists()
+
+
+def test_a_callback_with_a_state_and_no_code_is_refused(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    orchestrator.app = INSTALLED
+    state = start_sign_in(client)
+    response = client.get("/signin/callback", {"state": state})
+    assert response.status_code == 400
+    assert "Sign in again." in response.content.decode()
+    assert not [call for call in orchestrator.calls if call[0] == "sign_in"]
+
+
+@pytest.mark.parametrize("code", ["a b", "a/b", "x" * 101, "c0de\n", "c0de?x=1"])
+def test_a_sign_in_code_of_the_wrong_shape_is_refused(
+    client: Client, orchestrator: FakeOrchestrator, code: str
+) -> None:
+    orchestrator.app = INSTALLED
+    state = start_sign_in(client)
+    response = client.get("/signin/callback", {"code": code, "state": state})
+    assert response.status_code == 400
+    assert "Sign in again." in response.content.decode()
+    assert not [call for call in orchestrator.calls if call[0] == "sign_in"]
+
+
+def test_signing_out_needs_the_csrf_token(client: Client, orchestrator: FakeOrchestrator) -> None:
+    """The request comes from the instance's own pages, so it passes the origin check and is
+    refused for want of the token alone."""
+    sign_in(client, orchestrator)
+    assert client.get("/").status_code == 200  # the page with the form sets the CSRF cookie
+    key = client.session.session_key
+    checking = Client(
+        enforce_csrf_checks=True,
+        HTTP_HOST=DOMAIN,
+        HTTP_X_FORWARDED_PROTO="https",
+        HTTP_ORIGIN=f"https://{DOMAIN}",
+        HTTP_REFERER=f"https://{DOMAIN}/",
+    )
+    checking.cookies = client.cookies
+    refused = checking.post("/signout")
+    assert refused.status_code == 403
+    assert PersonSession.objects.filter(session_key=key, person=OCTOCAT).exists()
+    token = client.cookies[settings.CSRF_COOKIE_NAME].value
+    signed_out = checking.post("/signout", {"csrfmiddlewaretoken": token})
+    assert (signed_out.status_code, signed_out["Location"]) == (302, "/")
+    assert not PersonSession.objects.filter(session_key=key).exists()
+
+
+async def test_a_sign_in_succeeds_under_asgi(
+    web_database: Path, orchestrator: FakeOrchestrator
+) -> None:
+    orchestrator.sign_ins["abc123"] = SignIn(OCTOCAT, "octocat", True, False, "")
+    store = SessionStore()
+    await store.aset(SIGN_IN_STATE, "st4te")
+    await store.aset(SIGN_IN_VERIFIER, "v3rifier")
+    await store.asave()
+    assert store.session_key is not None
+    before = store.session_key
+    client = AsyncClient()
+    client.cookies[settings.SESSION_COOKIE_NAME] = store.session_key
+    with override_settings(ALLOWED_HOSTS=["testserver"]):
+        response = await client.get(
+            "/signin/callback", {"code": "abc123", "state": "st4te"}, secure=True
+        )
+    assert (response.status_code, response["Location"]) == (302, "/")
+    assert not await PersonSession.objects.filter(session_key=before).aexists()
+    row = await PersonSession.objects.aget(person=OCTOCAT)
+    left = row.expire_date - timezone.now()
+    assert timedelta(hours=11, minutes=59) < left <= timedelta(hours=12)
+    assert response.cookies[settings.SESSION_COOKIE_NAME].value == row.session_key
+    assert orchestrator.calls[-1] == (
+        "sign_in",
+        {
+            "code": "abc123",
+            "verifier": "v3rifier",
+            "redirect_uri": f"https://{DOMAIN}/signin/callback",
+        },
+    )
+
+
+def test_signing_in_gives_a_new_session_key(client: Client, orchestrator: FakeOrchestrator) -> None:
+    orchestrator.app = INSTALLED
+    state = start_sign_in(client)
+    before = client.session.session_key
+    orchestrator.sign_ins["abc123"] = SignIn(OCTOCAT, "octocat", True, False, "")
+    client.get("/signin/callback", {"code": "abc123", "state": state})
+    assert client.session.session_key != before
+    assert not PersonSession.objects.filter(session_key=before).exists()
+
+
+def test_the_sign_in_callback_sends_the_code_and_the_verifier(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    orchestrator.app = INSTALLED
+    state = start_sign_in(client)
+    verifier = client.session[SIGN_IN_VERIFIER]
+    orchestrator.sign_ins["abc123"] = SignIn(OCTOCAT, "octocat", True, False, "")
+    client.get("/signin/callback", {"code": "abc123", "state": state})
+    assert [call for call in orchestrator.calls if call[0] == "sign_in"] == [
+        (
+            "sign_in",
+            {
+                "code": "abc123",
+                "verifier": verifier,
+                "redirect_uri": f"https://{DOMAIN}/signin/callback",
+            },
+        )
+    ]
+
+
+@pytest.mark.parametrize("given", [None, "another"])
+def test_the_sign_in_callback_with_another_state_is_refused(
+    client: Client, orchestrator: FakeOrchestrator, given: str | None
+) -> None:
+    orchestrator.app = INSTALLED
+    start_sign_in(client)
+    query = {"code": "abc123"} if given is None else {"code": "abc123", "state": given}
+    response = client.get("/signin/callback", query)
+    assert response.status_code == 400
+    assert "Sign in again." in response.content.decode()
+    assert not [call for call in orchestrator.calls if call[0] == "sign_in"]
+    assert SIGN_IN_STATE not in client.session
+
+
+def test_a_callback_with_no_sign_in_begun_is_refused(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    orchestrator.app = INSTALLED
+    response = client.get("/signin/callback", {"code": "abc123", "state": ""})
+    assert response.status_code == 400
+    assert not [call for call in orchestrator.calls if call[0] == "sign_in"]
+
+
+def test_the_sign_in_callback_works_once(client: Client, orchestrator: FakeOrchestrator) -> None:
+    orchestrator.app = INSTALLED
+    state = start_sign_in(client)
+    orchestrator.sign_ins["abc123"] = SignIn(OCTOCAT, "octocat", True, False, "")
+    assert client.get("/signin/callback", {"code": "abc123", "state": state}).status_code == 302
+    again = client.get("/signin/callback", {"code": "abc123", "state": state})
+    assert again.status_code == 400
+    assert len([call for call in orchestrator.calls if call[0] == "sign_in"]) == 1
+
+
+def test_a_refused_person_sees_why_and_loses_every_session(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    sign_in(client, orchestrator)  # the person signs in, and is then refused elsewhere
+    other = Client(HTTP_HOST=DOMAIN, HTTP_X_FORWARDED_PROTO="https")
+    orchestrator.app = INSTALLED
+    orchestrator.sign_ins["no"] = SignIn(OCTOCAT, "octocat", False, False, "Not a member here.")
+    state = start_sign_in(other)
+    response = other.get("/signin/callback", {"code": "no", "state": state})
+    assert response.status_code == 403
+    assert "Not a member here." in response.content.decode()
+    assert not PersonSession.objects.filter(person=OCTOCAT).exists()
+
+
+def test_github_saying_no_is_shown_plainly(client: Client, orchestrator: FakeOrchestrator) -> None:
+    orchestrator.app = INSTALLED
+    state = start_sign_in(client)
+    response = client.get("/signin/callback", {"error": "access_denied", "state": state})
+    assert response.status_code == 400
+    assert "GitHub did not sign you in." in response.content.decode()
+    assert not [call for call in orchestrator.calls if call[0] == "sign_in"]
+
+
+def test_a_refusal_from_the_orchestrator_is_shown(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    orchestrator.app = INSTALLED
+    orchestrator.refusals["sign_in"] = "GitHub would not take that code."
+    state = start_sign_in(client)
+    response = client.get("/signin/callback", {"code": "abc123", "state": state})
+    assert response.status_code == 400
+    assert "GitHub would not take that code." in response.content.decode()
+
+
+def test_someone_refused_by_a_later_check_is_signed_out_everywhere(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    sign_in(client, orchestrator)
+    other = Client(HTTP_HOST=DOMAIN, HTTP_X_FORWARDED_PROTO="https")
+    sign_in(other, orchestrator, code="def456")
+    assert PersonSession.objects.filter(person=OCTOCAT).count() == 2
+    orchestrator.people[OCTOCAT] = replace(orchestrator.people[OCTOCAT], allowed=False)
+    response = client.get("/")
+    assert (response.status_code, response["Location"]) == (302, "/signin")
+    assert not PersonSession.objects.filter(person=OCTOCAT).exists()
+    assert other.get("/")["Location"] == "/signin"
+
+
+def test_a_person_the_orchestrator_does_not_know_is_signed_out(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    sign_in(client, orchestrator)
+    orchestrator.refusals["person"] = "Nobody has that id."
+    response = client.get("/")
+    assert (response.status_code, response["Location"]) == (302, "/signin")
+    assert not PersonSession.objects.filter(person=OCTOCAT).exists()
+
+
+def test_signing_out_ends_the_session(client: Client, orchestrator: FakeOrchestrator) -> None:
+    sign_in(client, orchestrator)
+    key = client.session.session_key
+    response = client.post("/signout")
+    assert (response.status_code, response["Location"]) == (302, "/")
+    assert not PersonSession.objects.filter(session_key=key).exists()
+    assert client.get("/")["Location"] == "/signin"
+
+
+def test_signing_out_needs_a_post(client: Client, orchestrator: FakeOrchestrator) -> None:
+    sign_in(client, orchestrator)
+    assert client.get("/signout").status_code == 405
+    assert client.get("/")["Content-Type"].startswith("text/html")
+
+
+def test_sign_in_waits_for_the_app_to_be_installed(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    orchestrator.app = CREATED
+    for address in ("/signin", "/signin/github"):
+        response = client.get(address)
+        assert (response.status_code, response["Location"]) == (302, "/setup")
+
+
+def test_signing_in_logs_neither_the_code_nor_the_state_nor_the_verifier(
+    client: Client, orchestrator: FakeOrchestrator, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(0)
+    orchestrator.app = INSTALLED
+    orchestrator.sign_ins["s3cretc0de"] = SignIn(OCTOCAT, "octocat", True, False, "")
+    state = start_sign_in(client)
+    verifier = client.session[SIGN_IN_VERIFIER]
+    client.get("/signin/callback", {"code": "s3cretc0de", "state": state})
+    client.get("/signin/callback", {"code": "s3cretc0de", "state": state})
+    for secret in ("s3cretc0de", state, verifier):
+        assert secret not in caplog.text
+
+
+# ---------------------------------------------------------------- the middleware chain
+
+
+def test_every_middleware_can_run_asynchronously() -> None:
+    for name in settings.MIDDLEWARE:
+        module, _, attribute = name.rpartition(".")
+        assert getattr(importlib.import_module(module), attribute).async_capable, name
+
+
+async def test_the_callback_answers_503_when_the_orchestrator_is_down(
+    web_database: Path, orchestrator: FakeOrchestrator
+) -> None:
+    orchestrator.app = INSTALLED
+    orchestrator.down = True
+    store = SessionStore()
+    await store.aset(SIGN_IN_STATE, "st4te")
+    await store.aset(SIGN_IN_VERIFIER, "v3rifier")
+    await store.asave()
+    assert store.session_key is not None
+    client = AsyncClient()  # which sends the host `testserver`, whatever it is told
+    client.cookies[settings.SESSION_COOKIE_NAME] = store.session_key
+    with override_settings(ALLOWED_HOSTS=["testserver"]):
+        response = await client.get(
+            "/signin/callback", {"code": "abc123", "state": "st4te"}, secure=True
+        )
+    assert response.status_code == 503
+    assert "starting or stopping" in response.content.decode()
+
+
+async def test_a_session_saved_asynchronously_records_whose_it_is(web_database: Path) -> None:
+    store = SessionStore()
+    await store.aset(PERSON, OCTOCAT)
+    await store.asave()
+    row = await PersonSession.objects.aget(session_key=store.session_key)
+    assert row.person == OCTOCAT

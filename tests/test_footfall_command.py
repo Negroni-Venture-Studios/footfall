@@ -161,6 +161,10 @@ case $1 in
           echo 'footfall setup-code: the web database is not ready yet' >&2
           exit 1
         fi
+        if [ -n "${FAKE_APP_EXISTS:-}" ]; then
+          echo "$FAKE_APP_EXISTS"
+          exit 3
+        fi
         echo "$FAKE_CODE"
         ;;
     esac
@@ -637,6 +641,20 @@ def test_setup_asks_the_web_process_again_until_it_gives_a_code(host: Host) -> N
     assert len(host.lines("sleep")) == 3
     # While it waits, what the web container says goes nowhere.
     assert "not ready" not in result.stderr
+
+
+def test_setup_says_where_to_change_the_apps_addresses_once_the_app_exists(host: Host) -> None:
+    line = (
+        "The GitHub App exists, so there is no setup code. If the domain has changed, change "
+        "the App's addresses on GitHub at https://github.com/settings/apps/footfall-test"
+    )
+    result = host.setup(env={"FAKE_APP_EXISTS": line})
+    assert result.returncode == 0, result.stderr
+    assert line in result.stdout
+    assert "Open https://" not in result.stdout
+    assert "setup code. It works once" not in result.stdout
+    assert host.lines("docker").count(host.compose("exec -T web footfall setup-code")) == 1
+    assert host.lines("sleep") == []
 
 
 def test_setup_waits_up_to_60_seconds_for_a_setup_code(host: Host) -> None:

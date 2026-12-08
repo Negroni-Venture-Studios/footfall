@@ -31,10 +31,11 @@ import footfall.__main__ as cli
 import footfall.commands as commands
 import footfall.settings
 from footfall.__main__ import ALL_FILES_WARNING, RUNC_WARNING, Settings, SettingsError, main
+from footfall.accounts import Accounts
 from footfall.hosts import parse_addresses
 from footfall.manifest import ManifestError
 from footfall.orchestrator import client as orchestrator_client
-from footfall.orchestrator.client import OrchestratorClient, OrchestratorRefused, RunStatus
+from footfall.orchestrator.client import App, OrchestratorClient, OrchestratorRefused, RunStatus
 from footfall.orchestrator.doctor import Check
 from footfall.orchestrator.run import DatabaseOpenError
 from footfall.orchestrator.server import NO_KEY
@@ -55,6 +56,7 @@ from footfall.web.models import SetupCode
 from footfall.workspace import LocalRunError
 from tests.conftest import forget_the_database
 from tests.folders import two_pages
+from tests.github_fake import client_for, github_fake, new_app
 from tests.orchestrator_fakes import (
     FINISHES,
     LIMITS,
@@ -74,6 +76,7 @@ ENV_NAMES = (
     "FOOTFALL_RUNTIME",
     "FOOTFALL_PROXY_CONTAINER",
     "FOOTFALL_ORCHESTRATOR_CONTAINER",
+    "FOOTFALL_KEYS",
     "ANTHROPIC_API_KEY",
 )
 
@@ -124,6 +127,7 @@ def test_settings_have_the_documented_defaults() -> None:
         results=Path("/var/lib/footfall/results"),
         # In a folder of its own, which only the web process mounts.
         web_database=Path("/var/lib/footfall/web/footfall-web.sqlite3"),
+        keys=Path("/var/lib/footfall/data/keys"),
         domain=None,
         server_addresses=frozenset(),
     )
@@ -219,6 +223,7 @@ def test_settings_come_from_the_environment() -> None:
             "FOOTFALL_DATABASE": "/data/runs.sqlite3",
             "FOOTFALL_RESULTS": "/data/results",
             "FOOTFALL_WEB_DATABASE": "/data/web-2291.sqlite3",
+            "FOOTFALL_KEYS": "/data/keys-2291",
         }
     )
     assert settings == Settings(
@@ -237,6 +242,7 @@ def test_settings_come_from_the_environment() -> None:
         database=Path("/data/runs.sqlite3"),
         results=Path("/data/results"),
         web_database=Path("/data/web-2291.sqlite3"),
+        keys=Path("/data/keys-2291"),
     )
 
 
@@ -631,6 +637,7 @@ async def test_the_orchestrator_serves_with_its_settings(
             "FOOTFALL_RESULTS": "/data/results-3318",
             "FOOTFALL_WORKSPACES": "/data/workspaces-3318",
             "FOOTFALL_PROXY_CONTAINER": "proxy-3318",
+            "FOOTFALL_KEYS": "/data/keys-3318",
         }
     )
     await cli.run_orchestrator(settings)
@@ -646,6 +653,7 @@ async def test_the_orchestrator_serves_with_its_settings(
         "results": Path("/data/results-3318"),
         "workspaces": Path("/data/workspaces-3318"),
         "proxy_container": "proxy-3318",
+        "keys": Path("/data/keys-3318"),
         "socket_group": shared_group(),
     }
 
@@ -1134,6 +1142,7 @@ def orchestrator_for(
     *,
     limits: Limits = LIMITS,
     has_key: Callable[[], bool] = lambda: True,
+    accounts: Accounts | None = None,
 ) -> Iterator[ServedInThread]:
     """An orchestrator in a thread of its own, and the settings that lead the command line to
     it, with a run waited for looked at every hundredth of a second."""
@@ -1142,7 +1151,9 @@ def orchestrator_for(
     monkeypatch.setenv("FOOTFALL_WORKSPACES", str(workspaces))
     monkeypatch.setenv("FOOTFALL_RESULTS", str(tmp_path / "results"))
     monkeypatch.setattr(orchestrator_client, "POLL_SECONDS", 0.01)
-    with served_in_thread(workspaces, execute, limits=limits, has_key=has_key) as served:
+    with served_in_thread(
+        workspaces, execute, limits=limits, has_key=has_key, accounts=accounts
+    ) as served:
         monkeypatch.setenv("FOOTFALL_ORCHESTRATOR_SOCKET", str(served.socket))
         yield served
 
@@ -1616,12 +1627,22 @@ def test_status_cancel_and_runs_say_how_runs_stand(
         ]
 
 
+def _with_github(
+    monkeypatch: pytest.MonkeyPatch, *, created: bool, settings_url: str | None = None
+) -> None:
+    """An orchestrator that says whether the GitHub App exists, with nothing else behind it."""
+
+    async def github(self: OrchestratorClient) -> App:
+        return App(created, False, None, None, None, False, settings_url)
+
+    monkeypatch.setattr(OrchestratorClient, "github", github)
+
+
 def test_setup_code_writes_a_hash_into_the_web_database_and_prints_the_code(
     web_database: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setenv("FOOTFALL_WEB_DATABASE", str(web_database))
-    # It never asks the orchestrator, which is not there.
-    monkeypatch.setenv("FOOTFALL_ORCHESTRATOR_SOCKET", "/nonexistent-7713/o.sock")
+    _with_github(monkeypatch, created=False)
     assert main(["setup-code"]) == 0
     printed = capsys.readouterr()
     assert re.fullmatch(r"[2-9A-Z]{4}-[2-9A-Z]{4}-[2-9A-Z]{4}\n", printed.out)
@@ -1630,6 +1651,86 @@ def test_setup_code_writes_a_hash_into_the_web_database_and_prints_the_code(
     typed = printed.out.strip().replace("-", "")
     assert row.code_hash == hashlib.sha256(typed.encode()).hexdigest()
     assert check(printed.out, datetime.now(UTC)) is Outcome.ACCEPTED
+
+
+@pytest.mark.parametrize("installed", [True, False])
+def test_setup_code_gives_no_code_once_the_app_exists(
+    installed: bool,
+    database: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # The web database is a file that is never made: a test has one database open at a time,
+    # and the orchestrator's thread has the run database.
+    web_file = tmp_path / "web-4417.sqlite3"
+    monkeypatch.setenv("FOOTFALL_WEB_DATABASE", str(web_file))
+    with github_fake() as fake:
+        fake.apps["c0de"] = new_app("c0de", organisation=True)
+        fake.installations[77] = {
+            "id": 77,
+            "app_id": 4242,
+            "account": {"id": 9001, "login": "Negroni-Venture-Studios"},
+        }
+        accounts = Accounts(client_for(fake), tmp_path / "keys")
+        with orchestrator_for(tmp_path, monkeypatch, FakeExecute(), accounts=accounts) as served:
+            served.call(lambda: accounts.create_app("c0de"))
+            if installed:
+                served.call(lambda: accounts.install(77))
+            assert main(["setup-code"]) == 3
+    captured = capsys.readouterr()
+    assert captured.out == (
+        "The GitHub App exists, so there is no setup code. If the domain has changed, change "
+        "the App's addresses on GitHub at "
+        "https://github.com/organizations/Negroni-Venture-Studios/settings/apps/footfall-test\n"
+    )
+    assert captured.err == ""
+    assert not web_file.exists()
+
+
+def test_setup_code_prints_the_apps_address_as_one_clean_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("FOOTFALL_WEB_DATABASE", str(tmp_path / "web-4419.sqlite3"))
+    _with_github(
+        monkeypatch,
+        created=True,
+        settings_url="https://github.com/settings/apps/\x1b[31mfootfall\nforged line",
+    )
+    assert main(["setup-code"]) == 3
+    out = capsys.readouterr().out
+    assert out.endswith("\n")
+    assert out == (
+        "The GitHub App exists, so there is no setup code. If the domain has changed, change "
+        "the App's addresses on GitHub at https://github.com/settings/apps/[31mfootfall "
+        "forged line\n"
+    )
+
+
+def test_setup_code_waits_for_the_orchestrator(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    web_file = tmp_path / "web-4418.sqlite3"
+    monkeypatch.setenv("FOOTFALL_WEB_DATABASE", str(web_file))
+    monkeypatch.setenv("FOOTFALL_ORCHESTRATOR_SOCKET", "/nonexistent-7714/o.sock")
+    assert main(["setup-code"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith("footfall setup-code: ")
+    assert not web_file.exists()
+
+
+def test_setup_code_says_when_the_orchestrator_refuses(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    async def github(self: OrchestratorClient) -> App:
+        raise OrchestratorRefused("this orchestrator has no GitHub settings")
+
+    monkeypatch.setattr(OrchestratorClient, "github", github)
+    assert main(["setup-code"]) == 1
+    assert capsys.readouterr().err == (
+        "footfall setup-code: this orchestrator has no GitHub settings\n"
+    )
 
 
 @pytest.mark.parametrize("found", ["nothing", "an empty file"])
@@ -1642,6 +1743,7 @@ def test_setup_code_fails_cleanly_until_the_web_process_has_made_its_database(
     if found == "an empty file":
         file.touch()
     monkeypatch.setenv("FOOTFALL_WEB_DATABASE", str(file))
+    _with_github(monkeypatch, created=False)
     try:
         assert main(["setup-code"]) == 1
     finally:
@@ -1994,6 +2096,25 @@ def test_the_web_process_will_not_start_on_a_key_of_one_character(
     assert key not in captured.out + captured.err
 
 
+def test_the_web_process_will_not_start_without_a_secret_key(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("FOOTFALL_DOMAIN", "footfall.example")
+    monkeypatch.delenv("FOOTFALL_SECRET_KEY", raising=False)
+    served: list[Any] = []
+
+    async def serve(self: Any, *args: Any, **options: Any) -> None:
+        served.append(self.config)
+
+    monkeypatch.setattr("uvicorn.Server.serve", serve)
+    assert main(["web"]) == 2
+    assert capsys.readouterr().err.splitlines() == [
+        "footfall web: FOOTFALL_SECRET_KEY must be set, to at least 50 characters "
+        "with at least 5 different ones"
+    ]
+    assert served == []
+
+
 @pytest.fixture
 def web_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     """What `footfall web` needs to start, with its database in the test's own folder, and
@@ -2028,6 +2149,52 @@ def test_the_web_process_serves_its_config_when_both_are_set(
     assert [(config.host, config.port) for config in served] == [("0.0.0.0", 8000)]  # noqa: S104
 
 
+@pytest.fixture
+def access_log() -> Iterator[logging.Logger]:
+    """Uvicorn's access logger, with the filters it had put back afterwards."""
+    logger = logging.getLogger("uvicorn.access")
+    before = list(logger.filters)
+    logger.filters.clear()
+    try:
+        yield logger
+    finally:
+        logger.filters[:] = before
+
+
+@pytest.mark.usefixtures("web_settings")
+def test_the_web_process_logs_no_code_from_an_address(
+    monkeypatch: pytest.MonkeyPatch,
+    access_log: logging.Logger,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Uvicorn's access log holds each request's path with its query, where GitHub puts the
+    sign-in's code and state. The record is built as Uvicorn's h11 protocol builds it."""
+    from uvicorn.protocols.utils import get_client_addr, get_path_with_query_string
+
+    scope: Any = {
+        "client": ("172.18.0.4", 51000),
+        "raw_path": b"/signin/callback",
+        "query_string": b"code=SECRETCODE&state=SECRETSTATE",
+    }
+
+    async def serve(self: Any, *args: Any, **options: Any) -> None:
+        access_log.info(
+            '%s - "%s %s HTTP/%s" %d',
+            get_client_addr(scope),
+            "GET",
+            get_path_with_query_string(scope),
+            "1.1",
+            302,
+        )
+
+    monkeypatch.setattr("uvicorn.Server.serve", serve)
+    with caplog.at_level(logging.INFO, logger="uvicorn.access"):
+        assert main(["web"]) == 0
+    (line,) = [r.getMessage() for r in caplog.records if r.name == "uvicorn.access"]
+    assert line == '172.18.0.4:51000 - "GET /signin/callback HTTP/1.1" 302'
+    assert "SECRET" not in caplog.text
+
+
 @pytest.mark.usefixtures("no_umask")
 def test_the_web_process_makes_and_migrates_its_own_database_before_it_serves(
     web_settings: Path, monkeypatch: pytest.MonkeyPatch
@@ -2045,6 +2212,32 @@ def test_the_web_process_makes_and_migrates_its_own_database_before_it_serves(
     assert stat.S_IMODE(web_settings.stat().st_mode) == 0o600
     assert main(["web"]) == 0  # a database that is there is opened and brought up to date
     assert found[1] == tables
+
+
+@pytest.mark.usefixtures("no_umask")
+def test_the_web_process_deletes_every_session_past_its_end_as_it_starts(
+    web_settings: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def serve(self: Any, *args: Any, **options: Any) -> None:
+        return None
+
+    monkeypatch.setattr("uvicorn.Server.serve", serve)
+    assert main(["web"]) == 0  # makes the database
+    with contextlib.closing(sqlite3.connect(web_settings)) as opened, opened:
+        opened.executemany(
+            "INSERT INTO web_personsession (session_key, session_data, expire_date, person) "
+            "VALUES (?, '', ?, NULL)",
+            [("ended", "2026-01-01 00:00:00"), ("live", "2999-01-01 00:00:00")],
+        )
+    found: list[list[str]] = []
+
+    async def look(self: Any, *args: Any, **options: Any) -> None:
+        with contextlib.closing(sqlite3.connect(f"{web_settings.as_uri()}?mode=ro", uri=True)) as f:
+            found.append([key for (key,) in f.execute("SELECT session_key FROM web_personsession")])
+
+    monkeypatch.setattr("uvicorn.Server.serve", look)
+    assert main(["web"]) == 0
+    assert found == [["live"]]
 
 
 def test_the_web_process_will_not_serve_without_its_database(

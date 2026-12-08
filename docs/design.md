@@ -98,14 +98,14 @@ A run is a request to test one commit of one app. Footfall keeps the parts that 
 | Part | What it does | What it holds | What it can reach |
 |---|---|---|---|
 | Caddy | HTTPS and its certificates | Certificates | The internet, and the web process |
-| Web | Pages, sign-in, settings, the MCP endpoint, live updates | Django's secret key and the GitHub App's client secret, for sign-in | Its own database, the screenshots read-only, the orchestrator's local socket, GitHub for sign-in, and OAuth clients' metadata documents through the public-address check |
-| Orchestrator | The queue, cloning, scripted checks, the tester loops, the merge | The Anthropic key and the GitHub App's private key | The run database and the screenshots, the runner's local socket, each run's network (where it listens on nothing), the Anthropic API, GitHub |
+| Web | Pages, sign-in, settings, the MCP endpoint, live updates | Django's secret key | Its own database, the screenshots read-only, the orchestrator's local socket, and OAuth clients' metadata documents through the public-address check |
+| Orchestrator | The queue, cloning, scripted checks, the tester loops, the merge, every call to GitHub | The Anthropic key, and the GitHub App's private key and client secret | The run database and the screenshots, the runner's local socket, each run's network (where it listens on nothing), the Anthropic API, GitHub |
 | Runner | Starts and stops containers with fixed settings | The Docker socket | Docker |
 | App containers, one per persona | Each runs its own copy of the app under test | Nothing | The egress proxy only |
 | Browser container, one per run | Runs Chromium and WebKit, with a separate browser context for each persona | Nothing | That run's app containers, and the egress proxy |
 | Egress proxy | Applies each run's allow list | Nothing | The hosts each run is allowed |
 
-The web process and the orchestrator are separate containers. A flaw in the part that faces the internet then exposes neither the Anthropic key nor the GitHub App's private key. It cannot start a container either.
+The web process and the orchestrator are separate containers. A flaw in the part that faces the internet then exposes neither the Anthropic key nor the GitHub App's secrets. It cannot start a container either.
 
 The orchestrator runs as user 10001, the web process as 10002, and the egress proxy as 10004. Group 10003 owns the screenshots and the orchestrator's socket. The orchestrator and the web process are both in it. Only the orchestrator opens the run database. The web process has a database of its own. Group 10001 owns the runner's socket. Only the orchestrator and the runner are in it. The orchestrator and the runner check which user is calling before they read a request.
 
@@ -276,12 +276,12 @@ Both are also in the repository as HTML: [the live run page](design/mockups/live
 
 Each instance has its own GitHub App. The deployer creates it from Footfall's first-run page through GitHub's [manifest flow](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest). The App is created in one click on GitHub with its permissions already set. GitHub sends its credentials straight back to the server. The App belongs to the deployer's organisation or account and can be installed only there. It asks for read access to repository contents and metadata and to the organisation's members.
 
-People sign in through the App. Footfall uses the person's GitHub token once to learn who signed in and then discards it. The orchestrator makes every access check and reads repositories with short-lived installation tokens. No long-lived repository credential is stored. The App also sets who may sign in:
+People sign in through the App's user authorisation, with PKCE. The web process passes GitHub's code to the orchestrator. The orchestrator exchanges it for the person's GitHub token. It uses the token once to learn who signed in and then discards it. The orchestrator makes every access check and reads repositories with short-lived installation tokens. No long-lived repository credential is stored. A session lasts 12 hours from sign-in. The App also sets who may sign in:
 
 - On an organisation's instance any member of the organisation may sign in. If an admin names a team in Settings, only its members and the organisation's owners may sign in. The organisation's owners are Footfall's admins and can change settings.
 - Each person sees and can start runs only for the installed repositories they can read on GitHub. The runs list, reports, screenshots, MCP tools, and agent tokens are all limited in the same way.
 - On a personal instance only the account that owns it may sign in. It is the admin.
-- Membership and the repositories each person can read are checked at each sign-in. They are checked again at least hourly for open sessions and for tokens in use. Someone who leaves the organisation or loses access to a repository loses it in Footfall too without anyone editing Footfall.
+- Membership and the repositories each person can read are checked at each sign-in. They are checked again every hour for open sessions and for tokens in use. A check that GitHub does not answer keeps the last result. A check that refuses someone ends their sessions at once. Someone who leaves the organisation or loses access to a repository loses it in Footfall too without anyone editing Footfall.
 
 The repositories Footfall can test are exactly those on which the App is installed. An agent cannot point it at anything else.
 
@@ -301,7 +301,7 @@ The `footfall setup` command on the server sets three values once. They are the 
 - the default allowance for a run and the cap on it;
 - the OAuth clients allowed to connect, if not every client.
 
-Keys typed into Settings are write-only. The web process passes them to the orchestrator over its local socket. The orchestrator keeps them in a file on a volume that only it mounts. The page shows only the last four characters. The GitHub App's credentials arrive the same way during setup. The private key goes to the orchestrator and the client secret stays with the web process. Every change to Settings goes in the audit log.
+Keys typed into Settings are write-only. The web process passes them to the orchestrator over its local socket. The orchestrator keeps them in a file on a volume that only it mounts. The page shows only the last four characters. The GitHub App's credentials go to the orchestrator during setup. The web process passes it GitHub's one-use code. The orchestrator exchanges the code and keeps the private key and the client secret in files of its own. Every change to Settings goes in the audit log.
 
 ### Limits and spend
 
@@ -321,7 +321,7 @@ The code under test is untrusted even when the deployer's own agent wrote it. It
 | A tester's text steers the calling agent | Length limits on every field; tool descriptions that call findings observations; the merge sees titles only |
 | A hostile page attacks the browser | Browsers run in their own container per run, under gVisor, with no secrets |
 | Someone on the internet | Sign-in only for the organisation's members; hashed tokens; rate limits; strict security headers and a content security policy; no published ports except Caddy's; a firewall on the droplet and SSH by key only |
-| The web process is compromised | It holds neither the Anthropic key nor the GitHub App's private key; it runs outside the runner's group and cannot start containers; it cannot open the run database; the orchestrator accepts only four kinds of request from it |
+| The web process is compromised | It holds neither the Anthropic key nor the GitHub App's secrets; it runs outside the runner's group and cannot start containers; it cannot open the run database; the orchestrator accepts only a fixed list of requests from it; it holds the sessions and so can end or forge them; through `person` it can read the repositories of anyone who has signed in |
 | Spending runs away | The limits above, checked after every model call |
 
 Hosts in `app.egress` and `browser.assets` must be host names, never addresses or wildcards. The proxy refuses any host that resolves to a private, loopback, or link-local address. It connects to the address it checked and does not look the name up again. Anyone who can push to a tested repository can therefore widen what that repository's runs may reach but only to public hosts. Footfall lists every host a run's containers reached on the run's page.
@@ -441,6 +441,11 @@ I decided these on or before 24 November 2026:
 - The MCP endpoint speaks the 2026-07-28 protocol only.
 - The live wall and the report stay web pages. They are built so they can become an MCP App later.
 - Later work is tracked as GitHub issues.
+
+I decided these on 7 December 2026:
+
+- The orchestrator makes every call to GitHub. The web process asks it over its socket.
+- A check that GitHub does not answer keeps the last result. A check that refuses someone ends their sessions at once.
 
 ## Calls made in this design
 

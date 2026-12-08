@@ -13,6 +13,8 @@ from typing import Any, Final
 
 from django.utils.csp import CSP
 
+from footfall.peers import ORCHESTRATOR_SOCKET_DEFAULT
+
 INSTALLED_APPS: Final = ["footfall.runs", "footfall.web"]
 USE_TZ: Final = True
 TIME_ZONE: Final = "UTC"
@@ -46,19 +48,25 @@ DATABASES: dict[str, dict[str, Any]] = {
 WEB_DATABASE_DEFAULT: Final = "/var/lib/footfall/web/footfall-web.sqlite3"
 WEB_DATABASE: Final = os.environ.get("FOOTFALL_WEB_DATABASE") or WEB_DATABASE_DEFAULT
 
-_DOMAIN: Final = os.environ.get("FOOTFALL_DOMAIN", "").strip().lower()
+DOMAIN: Final = os.environ.get("FOOTFALL_DOMAIN", "").strip().lower()
 
 SECRET_KEY: Final = os.environ.get("FOOTFALL_SECRET_KEY", "")
 DEBUG: Final = False
-ALLOWED_HOSTS: Final = [_DOMAIN] if _DOMAIN else []
-CSRF_TRUSTED_ORIGINS: Final = [f"https://{_DOMAIN}"] if _DOMAIN else []
+# Where the web process asks the orchestrator, over its Unix socket.
+ORCHESTRATOR_SOCKET: Final = (
+    os.environ.get("FOOTFALL_ORCHESTRATOR_SOCKET") or ORCHESTRATOR_SOCKET_DEFAULT
+)
+ALLOWED_HOSTS: Final = [DOMAIN] if DOMAIN else []
+CSRF_TRUSTED_ORIGINS: Final = [f"https://{DOMAIN}"] if DOMAIN else []
 ROOT_URLCONF: Final = "footfall.web.urls"
 MIDDLEWARE: Final = [
     "django.middleware.security.SecurityMiddleware",
     "django.middleware.csp.ContentSecurityPolicyMiddleware",
+    "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
+    "footfall.web.middleware.OrchestratorDown",
 ]
 TEMPLATES: Final = [
     {"BACKEND": "django.template.backends.django.DjangoTemplates", "APP_DIRS": True}
@@ -73,6 +81,13 @@ CSRF_COOKIE_SECURE: Final = True
 CSRF_COOKIE_HTTPONLY: Final = True
 CSRF_FAILURE_VIEW: Final = "footfall.web.views.csrf_failure"
 SESSION_COOKIE_SECURE: Final = True
+# A session lasts twelve hours from sign-in. Its table is the `web` app's own, so
+# `django.contrib.sessions` is not an installed app.
+SESSION_ENGINE: Final = "footfall.web.sessions"
+SESSION_COOKIE_NAME: Final = "__Host-footfall-session"
+SESSION_COOKIE_AGE: Final = 12 * 60 * 60
+SESSION_COOKIE_HTTPONLY: Final = True
+SESSION_COOKIE_SAMESITE: Final = "Lax"
 SECURE_CSP: Final = {
     "default-src": [CSP.NONE],
     "style-src": [CSP.SELF],

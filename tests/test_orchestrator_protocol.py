@@ -18,9 +18,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from asgiref.sync import sync_to_async
 from django.db import OperationalError
+from django.utils import timezone
 
 from footfall import workspace as workspace_module
+from footfall.accounts import Accounts
+from footfall.audit import record
 from footfall.orchestrator import client as orchestrator_client
 from footfall.orchestrator import server
 from footfall.orchestrator.client import (
@@ -28,6 +32,7 @@ from footfall.orchestrator.client import (
     OrchestratorError,
     OrchestratorRefused,
     OrchestratorUnreachable,
+    SignIn,
     submit_folder,
     wait_for,
 )
@@ -43,12 +48,13 @@ from footfall.orchestrator.server import (
     default_callers,
     run_service,
 )
-from footfall.orchestrator.settings import Limits, LimitsError
+from footfall.orchestrator.settings import Limits, LimitsError, load_limits
 from footfall.peers import shared_group
-from footfall.runs.models import Charge, Run, RunPersona
+from footfall.runs.models import AuditEvent, Charge, Run, RunPersona
 from footfall.tester.model import DEFAULT_MODEL
 from footfall.tester.report import OBSERVATIONS
 from tests.folders import two_pages
+from tests.github_fake import client_for, github_fake, new_app
 from tests.orchestrator_fakes import (
     FINISHES,
     LIMITS,
@@ -748,8 +754,225 @@ async def test_the_web_user_may_read_runs_but_not_start_one(
 
 def test_the_default_callers_are_the_orchestrators_own_user_and_the_web_process() -> None:
     assert default_callers() == {os.geteuid(): OPERATIONS, 10002: WEB_OPERATIONS}
-    assert {"start", "status", "results", "cancel", "runs", "doctor"} == OPERATIONS
-    assert {"status", "results", "cancel", "runs"} == WEB_OPERATIONS
+    assert {
+        "start",
+        "status",
+        "results",
+        "cancel",
+        "runs",
+        "doctor",
+        "github",
+        "create_app",
+        "install",
+        "sign_in",
+        "person",
+        "audit",
+    } == OPERATIONS
+    assert {
+        "status",
+        "results",
+        "cancel",
+        "runs",
+        "github",
+        "create_app",
+        "install",
+        "sign_in",
+        "person",
+        "audit",
+    } == WEB_OPERATIONS
+
+
+# ---------------------------------------------------------------- the GitHub operations
+
+
+async def test_a_code_with_a_slash_is_refused_at_the_socket(live: Live) -> None:
+    reply = await request(live.socket, "create_app", code="a/../b")
+    assert reply == {
+        "ok": False,
+        "error": "code must be letters, digits, - and _, up to 100 of them",
+    }
+
+
+@pytest.mark.parametrize("value", [True, 0, -1, 2**63, "7", 1.5, None])
+async def test_an_installation_id_that_is_not_a_whole_id_is_refused(
+    live: Live, value: object
+) -> None:
+    reply = await request(live.socket, "install", installation_id=value)
+    assert reply == {
+        "ok": False,
+        "error": "installation_id must be a whole number from 1 to 9223372036854775807",
+    }
+
+
+async def test_the_github_operations_need_accounts(live: Live) -> None:
+    for op, fields in (
+        ("github", {}),
+        ("create_app", {"code": "c0de"}),
+        ("install", {"installation_id": 7}),
+        ("sign_in", {"code": "c0de", "verifier": "v" * 43, "redirect_uri": "https://a.test/cb"}),
+        ("person", {"id": 7}),
+    ):
+        reply = await request(live.socket, op, **fields)
+        assert reply == {"ok": False, "error": "this orchestrator has no GitHub settings"}
+
+
+async def test_the_web_may_create_and_install_the_app(workspaces: Path, tmp_path: Path) -> None:
+    with github_fake() as fake:
+        fake.apps["c0de"] = new_app("c0de", organisation=True)
+        fake.installations[77] = {
+            "id": 77,
+            "app_id": 4242,
+            "account": {"id": 9001, "login": "Negroni-Venture-Studios"},
+        }
+        accounts = Accounts(client_for(fake), tmp_path / "keys")
+        callers = {os.getuid(): WEB_OPERATIONS}
+        async with serving(
+            workspaces, FakeExecute(), serve_queue=False, callers=callers, accounts=accounts
+        ) as live:
+            assert (await live.client.github()).created is False
+            made = await live.client.create_app("c0de")
+            assert (made.created, made.installed, made.slug) == (True, False, "footfall-test")
+            installed = await live.client.install(77)
+            assert installed.installed is True
+            assert installed.owner == "Negroni-Venture-Studios"
+            with pytest.raises(OrchestratorRefused, match="installed already"):
+                await live.client.install(77)
+            assert (await live.client.github()) == installed
+
+
+async def test_an_accounts_error_reaches_the_caller_as_its_message(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    with github_fake() as fake:
+        accounts = Accounts(client_for(fake), tmp_path / "keys")
+        async with serving(workspaces, FakeExecute(), serve_queue=False, accounts=accounts) as live:
+            reply = await request(live.socket, "install", installation_id=5)
+    assert reply == {"ok": False, "error": "There is no GitHub App yet."}
+
+
+@pytest.mark.parametrize("verifier", ["v" * 42, "v" * 129, "v" * 42 + "/", "v" * 42 + " ", 7])
+async def test_a_verifier_too_short_for_pkce_is_refused(live: Live, verifier: object) -> None:
+    reply = await request(
+        live.socket, "sign_in", code="c0de", verifier=verifier, redirect_uri="https://a.test/cb"
+    )
+    assert reply == {
+        "ok": False,
+        "error": "verifier must be 43 to 128 letters, digits, - . _ and ~",
+    }
+
+
+@pytest.mark.parametrize(
+    "callback",
+    [
+        "http://a.test/cb",
+        "https://a.test/c b",
+        "https://a.test/\n",
+        "ftp://a",
+        "https://" + "a" * 2000,
+        5,
+    ],
+)
+async def test_a_callback_that_is_not_https_is_refused(live: Live, callback: object) -> None:
+    reply = await request(
+        live.socket, "sign_in", code="c0de", verifier="v" * 43, redirect_uri=callback
+    )
+    assert reply == {
+        "ok": False,
+        "error": "redirect_uri must be an https address of under 2,000 characters, without spaces",
+    }
+
+
+@pytest.mark.parametrize(("length", "accepted"), [(1999, True), (2000, False)])
+async def test_a_callback_is_accepted_up_to_1999_characters(
+    live: Live, length: int, accepted: bool
+) -> None:
+    callback = "https://" + "a" * (length - len("https://"))
+    assert len(callback) == length
+    reply = await request(
+        live.socket, "sign_in", code="c0de", verifier="v" * 43, redirect_uri=callback
+    )
+    # Accepted means it got past the checks to an orchestrator that has no GitHub settings.
+    expected = (
+        "this orchestrator has no GitHub settings"
+        if accepted
+        else "redirect_uri must be an https address of under 2,000 characters, without spaces"
+    )
+    assert reply == {"ok": False, "error": expected}
+
+
+async def test_a_person_id_that_is_not_a_whole_id_is_refused(live: Live) -> None:
+    reply = await request(live.socket, "person", id=0)
+    assert reply == {
+        "ok": False,
+        "error": "id must be a whole number from 1 to 9223372036854775807",
+    }
+
+
+async def test_sign_in_and_person_go_through_the_client(workspaces: Path, tmp_path: Path) -> None:
+    with github_fake() as fake:
+        fake.apps["c0de"] = new_app("c0de", organisation=False)
+        fake.installations[77] = {
+            "id": 77,
+            "app_id": 4242,
+            "account": {"id": 583231, "login": "octocat"},
+        }
+        fake.users["sign1"] = (583231, "octocat")
+        fake.repositories = ["octocat/hello"]
+        fake.permissions[("octocat/hello", "octocat")] = "admin"
+        accounts = Accounts(client_for(fake), tmp_path / "keys")
+        callers = {os.getuid(): WEB_OPERATIONS}
+        async with serving(
+            workspaces, FakeExecute(), serve_queue=False, callers=callers, accounts=accounts
+        ) as live:
+            await live.client.create_app("c0de")
+            await live.client.install(77)
+            signed = await live.client.sign_in("sign1", "v" * 43, "https://a.test/cb")
+            assert signed == SignIn(583231, "octocat", True, True, "")
+            access = await live.client.person(583231)
+            assert (access.id, access.login, access.allowed, access.admin) == (
+                583231,
+                "octocat",
+                True,
+                True,
+            )
+            assert access.repositories == ["octocat/hello"]
+            assert datetime.fromisoformat(access.checked_at).tzinfo is not None
+            with pytest.raises(OrchestratorRefused, match="There is no person 9"):
+                await live.client.person(9)
+
+
+async def test_the_web_may_add_only_its_own_events(live: Live) -> None:
+    reply = await request(live.socket, "audit", action="signed_in")
+    assert reply == {
+        "ok": False,
+        "error": "action must be one of setup_code_used, setup_code_wrong",
+    }
+    assert not await AuditEvent.objects.aexists()
+
+
+async def test_an_event_from_the_web_carries_no_detail(live: Live) -> None:
+    reply = await request(live.socket, "audit", action="setup_code_used", detail="free text")
+    assert reply == {"ok": False, "error": "unexpected field: detail"}
+    assert not await AuditEvent.objects.aexists()
+
+
+async def test_an_event_from_the_web_is_recorded_through_the_client(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    with github_fake() as fake:
+        accounts = Accounts(client_for(fake), tmp_path / "keys")
+        callers = {os.getuid(): WEB_OPERATIONS}
+        async with serving(
+            workspaces, FakeExecute(), serve_queue=False, callers=callers, accounts=accounts
+        ) as live:
+            await live.client.audit("setup_code_wrong")
+    event = await AuditEvent.objects.aget()
+    assert (event.action, event.person_id, event.login, event.detail) == (
+        "setup_code_wrong",
+        None,
+        "",
+        "",
+    )
 
 
 # ---------------------------------------------------------------- the socket
@@ -943,6 +1166,7 @@ def service_options(tmp_path: Path, address: Path, **changes: Any) -> dict[str, 
         "results": tmp_path / "results",
         "workspaces": tmp_path / "workspaces",
         "proxy_container": "proxy-7731",
+        "keys": tmp_path / "keys",
     }
     options.update(changes)
     return options
@@ -1111,6 +1335,93 @@ async def test_an_hourly_sweep_that_fails_for_any_reason_leaves_the_service_serv
             assert await OrchestratorClient(address).runs() == []
     assert "the sweep failed (PermissionError)" in caplog.text
     assert "sweep" in caplog.text and "_sweep_hourly" in caplog.text  # the frames
+    assert "secret-path-marker" not in caplog.text
+
+
+class CountingAccounts:
+    """Stands in for `Accounts`, for the service's runs of the hourly check."""
+
+    def __init__(self, *, fail_on: int = 0) -> None:
+        self.calls = 0
+        self.fail_on = fail_on
+        self.closed = False
+
+    async def check_open_sessions(self) -> None:
+        self.calls += 1
+        if self.calls == self.fail_on:
+            raise PermissionError(13, "denied at /var/lib/secret-" + "path-marker")
+
+    def close(self) -> None:
+        self.closed = True
+
+
+async def test_the_access_check_runs_every_hour(
+    tmp_path: Path, async_database: Path, short: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    address = short / "o.sock"
+    accounts = CountingAccounts()
+    monkeypatch.setattr(server, "Accounts", lambda *args, **kwargs: accounts)
+    monkeypatch.setattr(server, "FIRST_CHECK", 0.05)
+    monkeypatch.setattr(server, "CHECK_EVERY", 0.05)
+    async with service(tmp_path, address, database=async_database):
+
+        async def thrice() -> bool:
+            return accounts.calls >= 3
+
+        await eventually(thrice)
+
+
+async def test_the_first_access_check_comes_soon_after_the_start(
+    tmp_path: Path, async_database: Path, short: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    address = short / "o.sock"
+    accounts = CountingAccounts()
+    monkeypatch.setattr(server, "Accounts", lambda *args, **kwargs: accounts)
+    monkeypatch.setattr(server, "FIRST_CHECK", 0.05)
+    monkeypatch.setattr(server, "CHECK_EVERY", 3600.0)
+    async with service(tmp_path, address, database=async_database):
+
+        async def once() -> bool:
+            return accounts.calls == 1
+
+        await eventually(once)
+        await asyncio.sleep(0.2)
+        assert accounts.calls == 1  # and the next waits its hour
+
+
+async def test_the_access_checks_threads_stop_with_the_service(
+    tmp_path: Path, async_database: Path, short: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    address = short / "o.sock"
+    accounts = CountingAccounts()
+    monkeypatch.setattr(server, "Accounts", lambda *args, **kwargs: accounts)
+    async with service(tmp_path, address, database=async_database):
+        assert accounts.closed is False
+    assert accounts.closed is True
+
+
+async def test_a_failing_access_check_is_logged_and_tried_again(
+    tmp_path: Path,
+    async_database: Path,
+    short: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    address = short / "o.sock"
+    accounts = CountingAccounts(fail_on=1)
+    monkeypatch.setattr(server, "Accounts", lambda *args, **kwargs: accounts)
+    monkeypatch.setattr(server, "FIRST_CHECK", 0.05)
+    monkeypatch.setattr(server, "CHECK_EVERY", 0.05)
+    with caplog.at_level(logging.WARNING):
+        async with service(tmp_path, address, database=async_database):
+
+            async def twice() -> bool:
+                return accounts.calls >= 2
+
+            await eventually(twice)
+            assert await OrchestratorClient(address).runs() == []
+    assert "the access check failed (PermissionError)" in caplog.text
+    assert "_check_hourly" in caplog.text  # the frames
     assert "secret-path-marker" not in caplog.text
 
 
@@ -1592,3 +1903,62 @@ async def test_the_hold_ends_when_the_doctor_raises(workspaces: Path, tmp_path: 
             return execute.started == [run]
 
         await eventually(started)
+
+
+async def test_the_sweep_prunes_the_audit_log(
+    tmp_path: Path, async_database: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = timezone.now()
+    await sync_to_async(record)(
+        AuditEvent.Action.SIGNED_IN, at=now - timedelta(days=367), login="old"
+    )
+    await sync_to_async(record)(AuditEvent.Action.SIGNED_IN, at=now, login="new")
+
+    async def sweep(retention_days: int, results: Path, now: datetime) -> int:
+        return 0
+
+    monkeypatch.setattr(server, "sweep", sweep)
+    await server._sweep_once(load_limits({}), tmp_path / "results")
+    logins = [login async for login in AuditEvent.objects.values_list("login", flat=True)]
+    assert logins == ["new"]
+
+
+async def test_a_failing_sweep_still_prunes_the_audit_log(
+    tmp_path: Path,
+    async_database: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    await sync_to_async(record)(
+        AuditEvent.Action.SIGNED_IN, at=timezone.now() - timedelta(days=367), login="old"
+    )
+
+    async def sweep(retention_days: int, results: Path, now: datetime) -> int:
+        raise OperationalError("database is locked")
+
+    monkeypatch.setattr(server, "sweep", sweep)
+    with caplog.at_level(logging.WARNING):
+        await server._sweep_once(load_limits({}), tmp_path / "results")
+    assert await AuditEvent.objects.acount() == 0
+    assert "the sweep failed (OperationalError)" in caplog.text
+
+
+async def test_a_failing_prune_still_logs_what_the_sweep_deleted(
+    tmp_path: Path,
+    async_database: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def sweep(retention_days: int, results: Path, now: datetime) -> int:
+        return 4
+
+    def prune(now: datetime) -> int:
+        raise OperationalError("database is locked at /var/lib/secret-path-marker")
+
+    monkeypatch.setattr(server, "sweep", sweep)
+    monkeypatch.setattr(server, "prune", prune)
+    with caplog.at_level(logging.INFO):
+        await server._sweep_once(load_limits({}), tmp_path / "results")
+    assert "the sweep deleted 4 old runs" in caplog.text
+    assert "the audit prune failed (OperationalError)" in caplog.text
+    assert "secret-path-marker" not in caplog.text

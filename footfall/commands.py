@@ -349,10 +349,28 @@ def _runs(args: argparse.Namespace, settings: RunSettings) -> int:
     return 0
 
 
+# The exit status of `setup-code` when the GitHub App exists and there is no code to give.
+APP_EXISTS: Final = 3
+
+
 def _setup_code(args: argparse.Namespace, settings: RunSettings) -> int:
     """Issue a code into the web database, which `footfall web` makes and migrates when it
     starts. The file is opened read-write and never made or migrated here, so until the web
-    process has done both this fails, and `footfall setup` asks again."""
+    process has done both this fails, and `footfall setup` asks again.
+
+    The orchestrator is asked first. Once the GitHub App exists, installed or not, the code has
+    no use, so none is issued, the web database is left alone, and this prints where to change
+    the App's addresses and exits with status 3, which `footfall setup` takes as an answer."""
+    try:
+        app = until_stopped(_client(settings).github())
+    except OrchestratorError as error:
+        return _refused("setup-code", error)
+    if app.created:
+        print(
+            "The GitHub App exists, so there is no setup code. If the domain has changed, "
+            f"change the App's addresses on GitHub at {_line(app.settings_url or '')}"
+        )
+        return APP_EXISTS
     try:
         db.use(settings.web_database)
         code = issue(datetime.now(UTC))

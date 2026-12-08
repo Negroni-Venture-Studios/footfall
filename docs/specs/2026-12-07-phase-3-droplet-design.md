@@ -81,14 +81,14 @@ The compose file runs five services. Caddy and the web process are new. The orch
 | Service | Runs as | Holds | Reaches |
 |---|---|---|---|
 | Caddy | Caddy's own user | The certificates | The internet on ports 80 and 443, and the web process |
-| Web | 10002, a user of its own | Django's secret key and the App's client secret | Its own database, the results read-only, the orchestrator's socket, and GitHub |
-| Orchestrator | 10001 | The Anthropic key and the App's private key | The run database, the results, the runner's socket, GitHub, and Anthropic's API |
+| Web | 10002, a user of its own | Django's secret key | Its own database, the results read-only, and the orchestrator's socket |
+| Orchestrator | 10001 | The Anthropic key, and the App's private key and client secret | The run database, the results, the runner's socket, GitHub, and Anthropic's API |
 | Runner | root, in group 10001 | Docker's socket | Docker and the egress proxy's control socket |
 | Egress proxy | 10004, a user of its own | The allow lists | Public addresses on ports 80 and 443 |
 
 Only the orchestrator runs as 10001. Only the orchestrator and the runner are in group 10001. Group 10003 owns the results and the orchestrator's socket. The orchestrator and the web process are both in it. Only the orchestrator opens the run database. The web process keeps a database of its own and reaches the orchestrator's data only through the orchestrator's socket. The web process and the egress proxy face hostile input. Neither is in group 10001. Neither could open the runner's socket even with it mounted in their container.
 
-The Anthropic key and the App's private key live on a volume that only the orchestrator mounts. The App's client secret lives on a volume that only the web process mounts. `/opt/footfall/footfall.env` holds the domain, the server's public addresses, and Django's secret key. It belongs to root with mode 0600. Compose passes each service only what it needs from that file. The web process gets the domain and the secret key. The egress proxy gets the domain and the addresses. Caddy gets the domain.
+The Anthropic key, the App's private key, and its client secret live on a volume that only the orchestrator mounts. `/opt/footfall/footfall.env` holds the domain, the server's public addresses, and Django's secret key. It belongs to root with mode 0600. Compose passes each service only what it needs from that file. The web process gets the domain and the secret key. The egress proxy gets the domain and the addresses. Caddy gets the domain.
 
 ### Setting up an instance
 
@@ -144,21 +144,21 @@ The first-run page creates the instance's GitHub App through the manifest flow. 
 
 The App needs a name that is unique on GitHub. The page suggests one that the deployer can change on GitHub's page.
 
-GitHub sends the browser back with a code. The web process exchanges it and keeps the client id and client secret. It passes the App's id and private key to the orchestrator over its socket and records the owner. It then sends the deployer to install the App. GitHub returns the installation's id. The orchestrator checks that the installation belongs to the App's owner before it records it. From then on the first-run page answers 404.
+GitHub sends the browser back with a code. The web process passes the code to the orchestrator over its socket. The orchestrator exchanges it and keeps every credential. The private key and the client secret go to files of its own. The App's id, its client id, and its owner go in the run database. The web process then sends the deployer to install the App. GitHub returns the installation's id. The orchestrator checks that the installation is of this App and on its owner's account before it records it. From then on every setup address answers 404.
 
 Each instance has one installation. Footfall sees repositories added to it or removed from it on GitHub at the next hourly check.
 
 ### Signing in and access
 
-A person signs in through the App's user authorisation. The web process exchanges the code for a user token and calls `GET /user` once for the person's id and login. It then discards the token. Footfall identifies a person by GitHub's numeric id because a login can change.
+A person signs in through the App's user authorisation, with PKCE. The web process passes the code and the verifier to the orchestrator. The orchestrator exchanges them for a user token and calls `GET /user` once for the person's id and login. It then discards the token. No token reaches the web process. Footfall identifies a person by GitHub's numeric id because a login can change.
 
-The web process asks the orchestrator to check the person. The orchestrator makes every check with installation tokens:
+The orchestrator then checks the person. It makes every check with installation tokens:
 
 - On an organisation's instance it reads the person's role. An owner is an admin. A member may sign in unless an admin has named a team in Settings. Then only the team's members and the organisation's owners may sign in.
 - On a personal instance only the App's owner may sign in. That account is the admin.
 - It lists the installation's repositories and asks for the person's permission on each. Read or higher means the person can see the repository and start runs of it.
 
-The orchestrator keeps each result in the run database with the time of the check. The web process asks for them over the orchestrator's socket. The orchestrator checks again at each sign-in and every hour for anyone with an open session. A person who fails a check loses every session at once. The runs list, a run's page, the screenshots, and the start form show only repositories the person can read. Settings and the audit log are for admins.
+The orchestrator keeps each result in the run database with the time of the check. The web process asks for them over the orchestrator's socket. The orchestrator checks again at each sign-in and every hour for anyone with an open session. A check that GitHub does not answer keeps the last result. A person who fails a check loses every session at once. The runs list, a run's page, the screenshots, and the start form show only repositories the person can read. Settings and the audit log are for admins.
 
 The hourly check costs one call for each person on each repository.
 
@@ -339,3 +339,8 @@ Phase 3 is done when I have followed the guide on both passes with nothing from 
 - The scripted checks sign in once when an app asks for a code.
 - The disk limit is a 32 GiB ext4 file mounted at `/var/lib/footfall-runs`.
 - The starting memory limits are 1 GiB for the orchestrator, 512 MiB for the web process, and 256 MiB each for the others.
+
+I made these two calls on 7 December 2026:
+
+- The orchestrator makes every call to GitHub. The web process asks it over its socket.
+- A check that GitHub does not answer keeps the last result. A check that refuses someone ends their sessions at once.

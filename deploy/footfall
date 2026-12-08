@@ -267,10 +267,15 @@ cmd_setup() {
     # then it has no setup code to give. What it says meanwhile is not shown.
     waited=0
     code=
+    app_exists=
     while :; do
         if ! compose exec -T orchestrator footfall runs >/dev/null 2>&1; then
             late="The orchestrator did not answer within 60 seconds. Look at its log with: docker logs footfall-orchestrator"
         elif code=$(compose exec -T web footfall setup-code 2>/dev/null); then
+            break
+        elif [ "$?" -eq 3 ]; then
+            # The GitHub App exists, so setup-code says where to change its addresses.
+            app_exists=1
             break
         else
             late="The web process gave no setup code within 60 seconds. Look at its log with: docker logs footfall-web"
@@ -281,6 +286,10 @@ cmd_setup() {
         fi
         sleep 1
     done
+    if [ -n "$app_exists" ]; then
+        printf '%s\n' "$code"
+        return 0
+    fi
     printf 'Open https://%s/setup and type this setup code. It works once, within 24 hours.\n\n    %s\n' \
         "$domain" "$code"
 }
