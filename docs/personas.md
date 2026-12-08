@@ -55,7 +55,7 @@ The browsers reach each copy of the app over plain HTTP. A browser offers no loc
 
 No persona may have the id `checks` because the scripted checks use a copy of the app by that name.
 
-A run has at most 12 personas. `FOOTFALL_MAX_PERSONAS_PER_RUN` allows up to 32 when `FOOTFALL_MAX_PERSONAS_AT_ONCE` is at least as high. A run whose manifest and command name no personas uses every persona in the file. Footfall refuses that run when the file holds more personas than the limit.
+A run has at most 12 personas. `FOOTFALL_MAX_PERSONAS_PER_RUN` allows up to 32 when `FOOTFALL_MAX_PERSONAS_AT_ONCE` is at least as high. A run whose manifest and command name no personas gets the instance's default personas from Settings. When Settings sets none, it gets every persona in the file, cut to the number a run allows.
 
 Footfall reads both files each time it starts a run. It refuses a missing or unknown field, a duplicate id or name, and a value out of range. Its message gives the file, the entry, and the problem.
 

@@ -294,11 +294,11 @@ def test_no_persona_ticked_sends_a_blank_list(client: Client, admin: FakeOrchest
 def test_a_refused_change_posted_to_the_saved_address_does_not_say_saved(
     client: Client, admin: FakeOrchestrator
 ) -> None:
-    admin.refusals["change_settings"] = "Days to keep a run must be a whole number."
+    admin.refusals["change_settings"] = "Days runs are kept must be a whole number."
     response = client.post("/settings?saved=1", {"retention_days": "x"})
     body = response.content.decode()
     assert response.status_code == 400
-    assert "Days to keep a run must be a whole number." in body
+    assert "Days runs are kept must be a whole number." in body
     assert "Saved." not in body
 
 

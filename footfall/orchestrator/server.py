@@ -1304,7 +1304,7 @@ async def run_service(
     except DatabaseError as error:
         raise DatabaseOpenError("the run database could not be opened") from error
     base = load_limits(environ)
-    # Settings may change any of these; each start reads them again.
+    # Settings may change any of these; each start reads them again, and so does `change_settings`.
     effective_limits = (await sync_to_async(load)(base)).limits()
     day = await day_spend(effective_limits.day_ceiling_usd, clock=clock)
 
