@@ -205,6 +205,25 @@ def test_caddy_has_no_admin_endpoint_and_proxies_to_the_web_process() -> None:
     assert CADDYFILE.count("reverse_proxy") == 1
 
 
+def test_caddys_log_drops_the_code_and_the_state_from_each_address() -> None:
+    """Caddy logs a request that fails, a 502 while the web process restarts for one, with
+    its address. GitHub sends the sign-in's code and state, and the setup's, in the query."""
+    options = CADDYFILE.split("\n}\n", 1)[0]
+    assert (
+        "\tlog default {\n"
+        "\t\tformat filter {\n"
+        "\t\t\tfields {\n"
+        "\t\t\t\trequest>uri query {\n"
+        "\t\t\t\t\tdelete code\n"
+        "\t\t\t\t\tdelete state\n"
+        "\t\t\t\t}\n"
+        "\t\t\t}\n"
+        "\t\t}\n"
+        "\t}"
+    ) in options
+    assert "wrap" not in CADDYFILE  # Caddy keeps the format it would use without the filter
+
+
 def test_logs_are_capped_and_nothing_shares_the_hosts_namespaces() -> None:
     assert 'max-size: "10m"' in COMPOSE
     for key in ("network_mode", "pid", "ipc", "userns_mode"):

@@ -259,7 +259,9 @@ The orchestrator holds every GitHub secret and token. The web process holds Djan
 | The state and the verifier | The person's session, until GitHub sends the browser back |
 | Django's secret key | The web process's environment, from `footfall.env` |
 
-The key folder has mode 0700 and each file mode 0600. Both belong to the orchestrator's user. The orchestrator writes a file through a temporary file and a rename. It refuses a link, or a file or folder that belongs to another user or has another mode. It signs the App's own token with the private key whenever it needs a new installation token. The orchestrator logs the App's slug, its owner's login, each person's login at sign-in, and the installation's id. It logs no code, token, or secret.
+The key folder has mode 0700 and each file mode 0600. Both belong to the orchestrator's user. The orchestrator writes a file through a temporary file and a rename. It refuses a link, or a file or folder that belongs to another user or has another mode. It signs the App's own token with the private key whenever it needs a new installation token.
+
+For the App and sign-in, the orchestrator logs the App's slug, its owner's login, each person's login at sign-in, and the installation's id. GitHub sends a code and a state back in an address's query. The web process's access log keeps each address without its query. When a request fails, Caddy logs its address without the code and the state. No process logs a code, a token, or a secret.
 
 The audit log in the run database records each use of the setup code and each wrong try. It records the App's creation, installation, and removal. It records each sign-in, each refusal, each loss of access, and each change of role. Triggers in the database refuse to change an entry or to delete one less than a year old. The orchestrator deletes the entries older than 366 days when it starts and every hour. The web process can add only the setup code's two events.
 

@@ -92,3 +92,4 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 - The orchestrator refuses a full run when it has no Anthropic API key. `footfall run` and `footfall test` then exit 1 with the orchestrator's message.
 - Footfall puts each finding on one line of the merge's prompt and labels the prompt as observations.
 - `docs/security.md` says what Footfall protects against and what it cannot, for anyone who runs it.
+- The web process's access log keeps each address without its query. Caddy logs a failed request's address without the code and the state that GitHub sends in it.

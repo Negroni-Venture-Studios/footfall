@@ -2096,6 +2096,25 @@ def test_the_web_process_will_not_start_on_a_key_of_one_character(
     assert key not in captured.out + captured.err
 
 
+def test_the_web_process_will_not_start_without_a_secret_key(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("FOOTFALL_DOMAIN", "footfall.example")
+    monkeypatch.delenv("FOOTFALL_SECRET_KEY", raising=False)
+    served: list[Any] = []
+
+    async def serve(self: Any, *args: Any, **options: Any) -> None:
+        served.append(self.config)
+
+    monkeypatch.setattr("uvicorn.Server.serve", serve)
+    assert main(["web"]) == 2
+    assert capsys.readouterr().err.splitlines() == [
+        "footfall web: FOOTFALL_SECRET_KEY must be set, to at least 50 characters "
+        "with at least 5 different ones"
+    ]
+    assert served == []
+
+
 @pytest.fixture
 def web_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     """What `footfall web` needs to start, with its database in the test's own folder, and
@@ -2128,6 +2147,52 @@ def test_the_web_process_serves_its_config_when_both_are_set(
     monkeypatch.setattr("uvicorn.Server.serve", serve)
     assert main(["web"]) == 0
     assert [(config.host, config.port) for config in served] == [("0.0.0.0", 8000)]  # noqa: S104
+
+
+@pytest.fixture
+def access_log() -> Iterator[logging.Logger]:
+    """Uvicorn's access logger, with the filters it had put back afterwards."""
+    logger = logging.getLogger("uvicorn.access")
+    before = list(logger.filters)
+    logger.filters.clear()
+    try:
+        yield logger
+    finally:
+        logger.filters[:] = before
+
+
+@pytest.mark.usefixtures("web_settings")
+def test_the_web_process_logs_no_code_from_an_address(
+    monkeypatch: pytest.MonkeyPatch,
+    access_log: logging.Logger,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Uvicorn's access log holds each request's path with its query, where GitHub puts the
+    sign-in's code and state. The record is built as Uvicorn's h11 protocol builds it."""
+    from uvicorn.protocols.utils import get_client_addr, get_path_with_query_string
+
+    scope: Any = {
+        "client": ("172.18.0.4", 51000),
+        "raw_path": b"/signin/callback",
+        "query_string": b"code=SECRETCODE&state=SECRETSTATE",
+    }
+
+    async def serve(self: Any, *args: Any, **options: Any) -> None:
+        access_log.info(
+            '%s - "%s %s HTTP/%s" %d',
+            get_client_addr(scope),
+            "GET",
+            get_path_with_query_string(scope),
+            "1.1",
+            302,
+        )
+
+    monkeypatch.setattr("uvicorn.Server.serve", serve)
+    with caplog.at_level(logging.INFO, logger="uvicorn.access"):
+        assert main(["web"]) == 0
+    (line,) = [r.getMessage() for r in caplog.records if r.name == "uvicorn.access"]
+    assert line == '172.18.0.4:51000 - "GET /signin/callback HTTP/1.1" 302'
+    assert "SECRET" not in caplog.text
 
 
 @pytest.mark.usefixtures("no_umask")

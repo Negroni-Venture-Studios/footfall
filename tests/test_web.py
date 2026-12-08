@@ -4,6 +4,7 @@ answers on."""
 import asyncio
 import importlib
 import json
+import logging
 import os
 import re
 import socket
@@ -30,7 +31,7 @@ from footfall.setup_code import issue
 from footfall.web import orchestrator as web_orchestrator
 from footfall.web.app import challenge, manifest
 from footfall.web.models import PersonSession, SetupCode
-from footfall.web.server import WEB_PORT, web_config
+from footfall.web.server import WEB_PORT, log_paths_only, web_config
 from footfall.web.sessions import PERSON, SessionStore, end_sessions_of
 from footfall.web.setup import MANIFEST_STATE, SETUP
 from footfall.web.signin import SIGN_IN_STATE, SIGN_IN_VERIFIER
@@ -197,6 +198,39 @@ async def test_the_web_process_answers_on_its_socket(serving: int) -> None:
     assert head.startswith(b"HTTP/1.1 200")
     assert body == b"ok\n"
     assert b"server:" not in head.lower()
+
+
+@pytest.fixture
+def paths_only() -> Iterator[None]:
+    """Uvicorn's access log with the web process's filter, as `footfall web` sets it, and the
+    filters it had put back afterwards."""
+    logger = logging.getLogger("uvicorn.access")
+    before = list(logger.filters)
+    logger.filters.clear()
+    log_paths_only()
+    try:
+        yield
+    finally:
+        logger.filters[:] = before
+
+
+@pytest.mark.usefixtures("paths_only")
+async def test_the_access_log_of_a_sign_in_callback_holds_no_code(
+    serving: int, caplog: pytest.LogCaptureFixture
+) -> None:
+    reader, writer = await asyncio.open_connection("127.0.0.1", serving)
+    with caplog.at_level(logging.INFO, logger="uvicorn.access"):
+        writer.write(
+            "GET /signin/callback?code=SECRETCODE&state=SECRETSTATE HTTP/1.1\r\n"
+            f"Host: {DOMAIN}\r\nX-Forwarded-Proto: https\r\nConnection: close\r\n\r\n".encode()
+        )
+        await writer.drain()
+        raw = await reader.read()
+        writer.close()
+    assert raw.startswith(b"HTTP/1.1 400")  # no sign-in was begun in this session
+    (line,) = [r.getMessage() for r in caplog.records if r.name == "uvicorn.access"]
+    assert '"GET /signin/callback HTTP/1.1" 400' in line
+    assert "SECRET" not in caplog.text
 
 
 WRONG_CODE = "2222-2222-2222"

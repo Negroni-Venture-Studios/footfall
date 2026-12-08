@@ -2,8 +2,22 @@
 # Encrypt, serves HTTPS, and passes every request to the web process, which
 # sets the security headers. It answers no other host name. The admin
 # endpoint is off, so nothing can reconfigure it while it runs.
+#
+# Caddy logs a request that fails, such as a 502 while the web process
+# restarts, with its address. GitHub sends the sign-in's code and state in
+# the address's query, so the log drops both and keeps the rest.
 {
 	admin off
+	log default {
+		format filter {
+			fields {
+				request>uri query {
+					delete code
+					delete state
+				}
+			}
+		}
+	}
 }
 
 {$FOOTFALL_DOMAIN} {
