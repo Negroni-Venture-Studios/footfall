@@ -234,7 +234,7 @@ def _is_body(value: object) -> bool:
         return False
 
 
-def _is_optional_installation_id(value: object) -> bool:
+def _is_optional_id(value: object) -> bool:
     return value is None or _is_installation_id(value)
 
 
@@ -272,7 +272,7 @@ _DELIVERY = (_is_delivery, "must be a delivery's id, up to 64 letters, digits an
 _SIGNATURE = (_is_signature, "must be sha256= and 64 lower-case hexadecimal digits")
 _BODY = (_is_body, "must be a delivery's body in base64, of at most 40 KiB")
 _BEFORE = (
-    _is_optional_installation_id,
+    _is_optional_id,
     "must be a whole number from 1 to 9223372036854775807, or null",
 )
 _VALUES = (
@@ -597,13 +597,24 @@ class Orchestrator:
                 # Its message names a folder or file, never the key.
                 LOG.error("the Anthropic key could not be saved: %s", error)
                 raise Refused(f"The key could not be saved: {error}.") from None
-            audit.record(
-                AuditEvent.Action.KEY_CHANGED,
-                at=self._clock(),
-                person_id=by,
-                login=admin.login,
-                detail=f"ends in {last4}",
-            )
+            try:
+                audit.record(
+                    AuditEvent.Action.KEY_CHANGED,
+                    at=self._clock(),
+                    person_id=by,
+                    login=admin.login,
+                    detail=f"ends in {last4}",
+                )
+            except DatabaseError as error:
+                # The file is written and the entry rolls back, so say so where an operator
+                # looks. The class alone: a database's message can quote the row.
+                LOG.error(
+                    "the Anthropic key ending in %s was saved but its audit entry could not "
+                    "be written (%s)",
+                    last4,
+                    type(error).__name__,
+                )
+                raise
         return {"last4": last4}
 
     def _set_person_ceiling(self, by: int, person_id: int, usd: str) -> dict[str, Any]:

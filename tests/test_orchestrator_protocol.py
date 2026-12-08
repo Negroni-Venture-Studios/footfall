@@ -25,6 +25,7 @@ from django.db import OperationalError
 from django.utils import timezone
 
 from footfall import anthropic_key
+from footfall import audit as audit_module
 from footfall import workspace as workspace_module
 from footfall.accounts import WEBHOOK_SECRET, Accounts
 from footfall.audit import record
@@ -2747,6 +2748,29 @@ async def test_set_key_says_when_the_key_folder_cannot_be_used(
     assert reply["ok"] is False
     assert reply["error"].startswith("The key could not be saved: ")
     assert "SECRETMIDDLE" not in reply["error"]
+    assert not await AuditEvent.objects.aexists()
+
+
+async def test_a_key_saved_whose_audit_entry_fails_is_logged_and_still_a_failure(
+    admin_live: Live,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def broken(*args: object, **fields: object) -> None:
+        raise OperationalError(f"database is locked: {A_KEY}")
+
+    monkeypatch.setattr(audit_module, "record", broken)
+    with caplog.at_level(logging.DEBUG):
+        reply = await request(admin_live.socket, "set_key", by=1, key=A_KEY)
+    assert reply == {"ok": False, "error": "the run database failed (OperationalError)"}
+    assert (
+        "the Anthropic key ending in wxyz was saved but its audit entry could not be written"
+        in (caplog.text)
+    )
+    assert "(OperationalError)" in caplog.text
+    assert "SECRETMIDDLE" not in caplog.text
+    assert "SECRETMIDDLE" not in json.dumps(reply)
     assert not await AuditEvent.objects.aexists()
 
 

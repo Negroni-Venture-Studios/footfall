@@ -189,6 +189,8 @@ class SettingsView:
 
 @dataclass(frozen=True)
 class AuditEntry:
+    """One entry of the audit log: who did what, and when."""
+
     id: int
     at: str  # ISO 8601, in UTC
     action: str
