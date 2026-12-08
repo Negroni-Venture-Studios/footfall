@@ -992,7 +992,8 @@ async def execute(
     starts; the run's testers and its merge make their clients from it, and a run it finds
     none for fails with `NO_RUN_KEY`. A run of a repository on GitHub has no workspace when
     it leaves the queue: `fetch`, given its id and its workspace's path, downloads the files
-    there once the row is preparing, and a `FetchFailed` fails the run with its reason. A run
+    there once the row is preparing, and a `FetchFailed` fails the run with its reason. A
+    cancel stops the download, and the run is recorded as cancelled. A run
     of a local folder never calls it. Raises
     when it is cancelled itself, as the orchestrator does when it is stopped, once the run is
     stopped and recorded as failed, or as cancelled when `cancelled` was set. Raises when a
@@ -1023,26 +1024,30 @@ async def execute(
                     raise LocalRunError(NO_RUN_KEY)
             row.state, row.started_at = Run.State.PREPARING, timezone.now()
             await row.asave(update_fields=["state", "started_at"])
+            fetched = True
             if row.repository:
                 if fetch is None:
                     raise RuntimeError("a run of a repository on GitHub was given no fetch")
-                await fetch(run_id, workspace)
-            run = _Run(
-                row,
-                _load(row, workspace),
-                saver=saver,
-                runner=runner,
-                day=day,
-                person=person,
-                connect=connect,
-                merger=merger,
-                results=results,
-                workspace=workspace,
-                budget=budget or Budget(max_actions=row.max_actions),
-                proxy_url=f"http://{proxy_container}:{PROXY_PORT}",
-                api_key=api_key,
-            )
-            state, reason = await run.go(cancelled)
+                fetched = await _fetch_unless_cancelled(fetch, run_id, workspace, cancelled)
+            if not fetched:
+                state, reason = Run.State.CANCELLED, CANCELLED
+            else:
+                run = _Run(
+                    row,
+                    _load(row, workspace),
+                    saver=saver,
+                    runner=runner,
+                    day=day,
+                    person=person,
+                    connect=connect,
+                    merger=merger,
+                    results=results,
+                    workspace=workspace,
+                    budget=budget or Budget(max_actions=row.max_actions),
+                    proxy_url=f"http://{proxy_container}:{PROXY_PORT}",
+                    api_key=api_key,
+                )
+                state, reason = await run.go(cancelled)
     except asyncio.CancelledError as error:
         # The orchestrator cancels `execute` itself only when it is stopped. The run then
         # fails. A run fails too when the orchestrator is killed and restarts. A run someone
@@ -1083,6 +1088,38 @@ async def execute(
     LOG.info("run %s: %s", run_id, state)
     if interrupted is not None:
         raise interrupted
+
+
+async def _fetch_unless_cancelled(
+    fetch: Callable[[str, Path], Awaitable[None]],
+    run_id: str,
+    workspace: Path,
+    cancelled: asyncio.Event,
+) -> bool:
+    """Download the run's files with `fetch`, and say whether they came. A person's cancel
+    stops the download at once, as it stops the stages: the fetch is cancelled, which stops
+    and waits for its unpacking thread, and `False` is returned; so it is for a fetch that
+    fails after the cancel. A failure of the fetch otherwise is raised."""
+    work = asyncio.ensure_future(fetch(run_id, workspace))
+    stop = asyncio.ensure_future(cancelled.wait())
+    try:
+        await asyncio.wait({work, stop}, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        # The fetch ends before anything else happens, even when this task is cancelled
+        # again meanwhile: its thread may still be writing into the workspace.
+        for task in (work, stop):
+            task.cancel()
+        while not (work.done() and stop.done()):
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait({work, stop})
+    if work.cancelled():
+        return False
+    error = work.exception()
+    if error is None:
+        return True
+    if cancelled.is_set() and isinstance(error, Exception):
+        return False
+    raise error
 
 
 async def _finish(runner: Runner, run_id: str, workspaces: Path, *, quiet: bool) -> None:

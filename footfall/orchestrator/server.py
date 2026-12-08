@@ -163,6 +163,10 @@ NO_KEY: Final = (
 )
 
 _READ_TIMEOUT: Final = 30.0
+# The most downloads of a run's files at once. Each holds a thread of asyncio's default
+# executor for up to some minutes, and that executor has few threads (eight on a 4 vCPU
+# host), which every other `to_thread` call shares.
+MOST_DOWNLOADS: Final = 2
 _DISCARD_LIMIT: Final = 1024 * 1024
 _MAX_ERROR: Final = 4000
 _CODE_PATTERN: Final = re.compile(r"[A-Za-z0-9_-]{1,100}")
@@ -531,6 +535,7 @@ class Orchestrator:
         self._workspaces = workspaces
         self._execute = execute
         self._cancels: dict[str, asyncio.Event] = {}
+        self._downloads = asyncio.Semaphore(MOST_DOWNLOADS)
         self.queue = Queue(limits, self._start, self._refuse_queued)
 
     def running(self) -> list[str]:
@@ -874,8 +879,10 @@ class Orchestrator:
 
     async def _fetch(self, run_id: str, workspace: Path) -> None:
         """Download the files of a run of a repository on GitHub into `workspace`, which must
-        not exist, as the run leaves the queue. The token is minted now, not when the run
-        started, because a run may wait in the queue for longer than a token lives. Raises
+        not exist, as the run leaves the queue, once one of `MOST_DOWNLOADS` places is free. The
+        token is one that is good now, not the one from when the run started, because a run may
+        wait in the queue for longer than a token lives: the kept token is used while it has
+        more than five minutes left, and a new one is made otherwise. Raises
         `FetchFailed` with the reason to show; the token is in no reason, and a failure is
         logged by its class alone. No workspace is left behind on a failure."""
         row = await Run.objects.aget(id=run_id)
@@ -910,7 +917,9 @@ class Orchestrator:
                 raise
 
         try:
-            await accounts.with_installation_token(ask)
+            # A place is waited for before the token is asked for, and held to the end.
+            async with self._downloads:
+                await accounts.with_installation_token(ask)
         except TarballError as error:
             raise FetchFailed(error.reason) from None
         except InstallationGone:

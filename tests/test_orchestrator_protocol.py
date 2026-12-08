@@ -3585,10 +3585,11 @@ async def test_a_run_cancelled_during_the_download_leaves_no_workspace_to_reappe
                 )
             )
 
-            async def first_file_is_down() -> bool:
-                return (workspace / "footfall.toml").exists()
+            async def unpacking_has_begun() -> bool:
+                # The folder is made before the first read, so the download is under way.
+                return workspace.exists()
 
-            await eventually(first_file_is_down)
+            await eventually(unpacking_has_begun)
             for _ in range(cancels):  # a second cancel arrives while the thread is awaited
                 running.cancel()
                 await asyncio.sleep(0)
@@ -3634,18 +3635,154 @@ async def test_a_second_cancel_waits_for_the_unpacking_thread_too(
             async def thread_is_held() -> bool:
                 return entered.is_set()
 
-            await eventually(thread_is_held)
-            running.cancel()
-            await asyncio.sleep(0.05)
-            running.cancel()  # the thread is still inside its read
-            await asyncio.sleep(0.2)
-            assert not running.done()
-            assert workspace.exists()
-            release.set()
+            try:
+                await eventually(thread_is_held)
+                running.cancel()
+                await asyncio.sleep(0.05)
+                running.cancel()  # the thread is still inside its read
+                await asyncio.sleep(0.2)
+                assert not running.done()
+                assert workspace.exists()
+            finally:
+                release.set()  # a failed assertion must not leave the thread held
             (outcome,) = await asyncio.gather(running, return_exceptions=True)
             assert isinstance(outcome, asyncio.CancelledError)
             assert not workspace.exists()
     assert runner.called("prepare") == []
+
+
+async def test_a_persons_cancel_stops_a_download_and_ends_the_run_cancelled(
+    workspaces: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entered, release = threading.Event(), threading.Event()
+    reads: list[int] = []
+    real_read = server._Stoppable.read
+
+    def held(self: server._Stoppable, size: int = -1) -> bytes:
+        reads.append(size)
+        entered.set()
+        assert release.wait(10), "the test never let the thread go"
+        return real_read(self, size)
+
+    monkeypatch.setattr(server._Stoppable, "read", held)
+    runner = RecordingRunner()
+    with github_fake() as fake:
+        fake.tarballs[(SHOP, SHOP_HEAD)] = shop_tarball(SHOP_FILES)
+        async with downloading(workspaces, tmp_path, fake, runner) as live:
+            run = await start_quick(live)
+            serving_queue = asyncio.create_task(live.orchestrator.queue.serve())
+            try:
+
+                async def thread_is_held() -> bool:
+                    return entered.is_set()
+
+                await eventually(thread_is_held)
+                assert (await live.orchestrator.cancel(run))["state"] == "preparing"
+                await asyncio.sleep(0.1)
+                # The thread has to end before the workspace goes, so the run waits for it.
+                assert (await Run.objects.aget(id=run)).state == "preparing"
+                release.set()
+
+                async def over() -> bool:
+                    return (await Run.objects.aget(id=run)).state in Run.OVER
+
+                await eventually(over)
+            finally:
+                release.set()
+                serving_queue.cancel()
+                await asyncio.gather(serving_queue, return_exceptions=True)
+            ended = await Run.objects.aget(id=run)
+    assert (ended.state, ended.reason) == ("cancelled", "the run was cancelled")
+    assert len(reads) == 1  # the held read was the last: the thread was stopped, not let run on
+    assert runner.called("prepare") == []
+    assert list(workspaces.iterdir()) == []
+
+
+async def test_a_download_that_fails_after_the_cancel_is_recorded_as_cancelled(
+    workspaces: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entered, release = threading.Event(), threading.Event()
+
+    def failing(self: server._Stoppable, size: int = -1) -> bytes:
+        entered.set()
+        assert release.wait(10), "the test never let the thread go"
+        raise OSError("the disk filled up")
+
+    monkeypatch.setattr(server._Stoppable, "read", failing)
+    runner = RecordingRunner()
+    with github_fake() as fake:
+        fake.tarballs[(SHOP, SHOP_HEAD)] = shop_tarball(SHOP_FILES)
+        async with downloading(workspaces, tmp_path, fake, runner) as live:
+            run = await start_quick(live)
+            serving_queue = asyncio.create_task(live.orchestrator.queue.serve())
+            try:
+
+                async def thread_is_held() -> bool:
+                    return entered.is_set()
+
+                await eventually(thread_is_held)
+                await live.orchestrator.cancel(run)
+                release.set()
+
+                async def over() -> bool:
+                    return (await Run.objects.aget(id=run)).state in Run.OVER
+
+                await eventually(over)
+            finally:
+                release.set()
+                serving_queue.cancel()
+                await asyncio.gather(serving_queue, return_exceptions=True)
+            ended = await Run.objects.aget(id=run)
+    assert ended.state == "cancelled"
+
+
+async def test_only_two_downloads_run_at_once_and_a_cancel_reaches_one_that_waits(
+    workspaces: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert server.MOST_DOWNLOADS == 2
+    release = threading.Event()
+    held: list[int] = []
+    real_read = server._Stoppable.read
+
+    def holding(self: server._Stoppable, size: int = -1) -> bytes:
+        held.append(size)
+        assert release.wait(10), "the test never let the thread go"
+        return real_read(self, size)
+
+    monkeypatch.setattr(server._Stoppable, "read", holding)
+    runner = RecordingRunner()
+    with github_fake() as fake:
+        fake.tarballs[(SHOP, SHOP_HEAD)] = shop_tarball(SHOP_FILES)
+        async with downloading(workspaces, tmp_path, fake, runner) as live:
+            runs = [await start_quick(live) for _ in range(3)]
+            fetches = [
+                asyncio.create_task(live.orchestrator._fetch(run, workspaces / run)) for run in runs
+            ]
+
+            def tarball_requests() -> int:
+                return len([r for r in fake.requests if "/tarball/" in r.path])
+
+            try:
+
+                async def two_are_downloading() -> bool:
+                    return len(held) >= 2
+
+                await eventually(two_are_downloading)
+                await asyncio.sleep(0.2)
+                assert tarball_requests() == 2  # the third waits for a place
+                assert not fetches[2].done()
+                fetches[2].cancel()  # a cancel reaches a run that waits for a place
+                (outcome,) = await asyncio.gather(fetches[2], return_exceptions=True)
+                assert isinstance(outcome, asyncio.CancelledError)
+                assert not (workspaces / runs[2]).exists()
+            finally:
+                release.set()
+            await asyncio.gather(fetches[0], fetches[1])
+            assert tarball_requests() == 2
+            # The places are given back: the third download goes ahead.
+            await live.orchestrator._fetch(runs[2], workspaces / runs[2])
+            assert tarball_requests() == 3
+    assert (workspaces / runs[2] / "footfall.toml").exists()
 
 
 async def test_members_that_clash_on_disk_fail_the_run_as_unreadable(
