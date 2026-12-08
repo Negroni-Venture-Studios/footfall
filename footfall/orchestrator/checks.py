@@ -27,6 +27,7 @@ from footfall.webhook import (
     REMEMBERED,
     RecentDeliveries,
     Revoke,
+    Throttle,
     action_of,
     signed,
 )
@@ -48,11 +49,12 @@ async def wait_or_wake(woken: asyncio.Event, seconds: float) -> None:
 
 
 class CheckLoop:
-    """Runs `check(fresh)` when one is due: hourly, or soon after `ask`."""
+    """Runs `check(fresh)` when one is due: hourly, or soon after `ask`. A check gives True
+    when it ran to the end and False when it stopped on an error it logged itself."""
 
     def __init__(
         self,
-        check: Callable[[bool], Awaitable[None]],
+        check: Callable[[bool], Awaitable[bool]],
         *,
         clock: Callable[[], float] = time.monotonic,
         wait: Wait = wait_or_wake,
@@ -79,7 +81,8 @@ class CheckLoop:
     async def run(self) -> None:
         """Run checks until cancelled. A fresh check that fails raises the flag again, so that
         the delivery that asked for it is not lost: the retry comes `GAP` seconds after the
-        failed check began. A check that was not fresh waits for the next hourly one."""
+        failed check began. A fresh check fails when it raises or returns False. A check that was
+        not fresh waits for the next hourly one."""
         while True:
             self._woken.clear()  # first, so that a delivery after this still wakes the wait
             now = self._clock()
@@ -96,16 +99,17 @@ class CheckLoop:
             self._last_began = now
             hourly = now >= self._hourly_due
             try:
-                await self._check(fresh)
+                ran = await self._check(fresh)
             except Exception as error:  # noqa: BLE001  # any kind, logged by class and frames
                 LOG.warning(
                     "the access check failed (%s); the next one tries again\n%s",
                     type(error).__name__,
                     "".join(traceback.format_tb(error.__traceback__)),
                 )
-                if fresh:
-                    self._asked = True
-                    self._first = now
+                ran = False
+            if fresh and not ran:
+                self._asked = True
+                self._first = now
             if hourly:
                 self._hourly_due = self._clock() + CHECK_EVERY
 
@@ -124,11 +128,13 @@ class Deliveries:
         revoke: Callable[[int], Awaitable[bool]],
         ask: Callable[[], None],
         remembered: int = REMEMBERED,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._secret = secret
         self._revoke = revoke
         self._ask = ask
         self._recent = RecentDeliveries(remembered)
+        self._throttle = Throttle(clock=clock)
         self._revocations: set[asyncio.Task[None]] = set()
 
     async def take(self, event: str, delivery: str, signature: str, body: bytes) -> bool:
@@ -137,12 +143,16 @@ class Deliveries:
         runs on after this returns."""
         secret = await self._secret()
         if not secret:
-            LOG.warning(
-                "refused delivery %s (%s): the orchestrator has no webhook secret", delivery, event
+            self._refused(
+                "no secret",
+                f"refused delivery {delivery} ({event}): the orchestrator has no webhook secret",
             )
             return False
         if not signed(secret, body, signature):
-            LOG.warning("refused delivery %s (%s): its signature does not match", delivery, event)
+            self._refused(
+                "signature",
+                f"refused delivery {delivery} ({event}): its signature does not match",
+            )
             return False
         if not self._recent.first(delivery):
             LOG.info("skipped delivery %s (%s): taken already", delivery, event)
@@ -157,16 +167,23 @@ class Deliveries:
             self._ask()
         return True
 
+    def _refused(self, reason: str, line: str) -> None:
+        """Anyone can post to the webhook address, so one line a minute per reason is logged."""
+        held = self._throttle.let_through(reason)
+        if held is not None:
+            LOG.warning("%s%s", line, f"; {held} more like it since the last line" if held else "")
+
     async def _revoking(self, delivery: str, person_id: int) -> None:
         try:
             await self._revoke(person_id)
         except Exception as error:  # noqa: BLE001  # any kind, logged by class and frames
-            LOG.warning(
+            LOG.error(
                 "the revocation failed (%s)\n%s",
                 type(error).__name__,
                 "".join(traceback.format_tb(error.__traceback__)),
             )
-            # GitHub redelivers on a failure to answer; the redelivery must be acted on.
+            # GitHub has seen 202 already. Someone may send the delivery again from the App's page,
+            # and that must act.
             self._recent.forget(delivery)
 
     async def finish(self) -> None:

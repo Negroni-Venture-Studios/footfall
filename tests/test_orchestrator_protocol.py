@@ -1959,7 +1959,11 @@ async def test_the_doctor_fails_without_a_webhook_secret(workspaces: Path, tmp_p
     assert result[:2] == _as_json(DOCTOR_CHECKS)
     assert result[2]["name"] == WEBHOOK_CHECK_NAME
     assert result[2]["passed"] is False
-    assert result[2]["detail"].startswith("there is none")
+    assert result[2]["detail"] == (
+        "there is none, so Footfall refuses GitHub's deliveries and sees a change on GitHub only "
+        "at the hourly check. An App made before Footfall had a webhook has none. Delete that "
+        "App on GitHub and set Footfall up again from empty volumes"
+    )
 
 
 async def test_the_doctor_names_a_webhook_secret_it_cannot_use(

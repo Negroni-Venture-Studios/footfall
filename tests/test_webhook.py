@@ -10,6 +10,7 @@ from footfall.webhook import (
     ENCODED_MOST,
     RecentDeliveries,
     Revoke,
+    Throttle,
     action_of,
     signed,
 )
@@ -121,3 +122,31 @@ def test_every_other_event_asks_for_a_check(event: str) -> None:
 
 def test_the_largest_body_fits_the_encoded_limit() -> None:
     assert len(base64.b64encode(bytes(BODY_MOST))) == ENCODED_MOST
+
+
+def test_the_first_line_of_a_reason_is_let_through() -> None:
+    assert Throttle(60.0, clock=lambda: 0.0).let_through("a") == 0
+
+
+def test_a_second_line_within_the_time_is_held_back_and_counted() -> None:
+    now = [0.0]
+    throttle = Throttle(60.0, clock=lambda: now[0])
+    assert throttle.let_through("a") == 0
+    now[0] = 59.0
+    assert throttle.let_through("a") is None
+    assert throttle.let_through("a") is None
+    now[0] = 60.0
+    assert throttle.let_through("a") == 2
+    assert throttle.let_through("a") is None
+    now[0] = 121.0
+    assert throttle.let_through("a") == 1
+    now[0] = 200.0
+    assert throttle.let_through("a") == 0
+
+
+def test_each_reason_has_its_own_time() -> None:
+    throttle = Throttle(60.0, clock=lambda: 5.0)
+    assert throttle.let_through("a") == 0
+    assert throttle.let_through("b") == 0
+    assert throttle.let_through("a") is None
+    assert throttle.let_through("b") is None

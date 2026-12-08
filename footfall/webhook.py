@@ -9,7 +9,9 @@ import hashlib
 import hmac
 import json
 import re
+import time
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Final, Literal
 
@@ -24,6 +26,7 @@ __all__ = [
     "SIGNATURE",
     "RecentDeliveries",
     "Revoke",
+    "Throttle",
     "action_of",
     "signed",
 ]
@@ -69,6 +72,27 @@ class RecentDeliveries:
     def forget(self, delivery: str) -> None:
         """Forget an id, so that a redelivery of it is new again. A stranger is no error."""
         self._seen.pop(delivery, None)
+
+
+class Throttle:
+    """One log line per reason per `every` seconds; counts the lines held back."""
+
+    def __init__(self, every: float = 60.0, clock: Callable[[], float] = time.monotonic) -> None:
+        self._every = every
+        self._clock = clock
+        self._last: dict[str, float] = {}
+        self._held: dict[str, int] = {}
+
+    def let_through(self, reason: str) -> int | None:
+        """None while this reason's line is held back; otherwise how many were held back
+        since its last line."""
+        now = self._clock()
+        last = self._last.get(reason)
+        if last is not None and now - last < self._every:
+            self._held[reason] = self._held.get(reason, 0) + 1
+            return None
+        self._last[reason] = now
+        return self._held.pop(reason, 0)
 
 
 @dataclass(frozen=True)

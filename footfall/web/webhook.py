@@ -23,6 +23,7 @@ ORCHESTRATOR_WAIT = 5.0  # seconds, read when used
 
 NOT_SIGNED = "The signature does not match.\n"
 TOO_LARGE = "The body is larger than 40 KiB. Footfall's hourly check will catch up.\n"
+REFUSED = "Footfall's orchestrator could not take the delivery. Its hourly check will catch up.\n"
 NO_ANSWER = "Footfall's orchestrator did not answer. Its hourly check will catch up.\n"
 
 
@@ -52,7 +53,7 @@ async def receive(request: HttpRequest) -> HttpResponse:
         async with asyncio.timeout(ORCHESTRATOR_WAIT):
             taken = await orchestrator.connect().deliver(event, delivery, signature, body)
     except OrchestratorRefused:
-        return _plain(400, "The orchestrator refused the delivery.\n")
+        return _plain(503, REFUSED)
     except (OrchestratorError, TimeoutError):
         return _plain(503, NO_ANSWER)
     if not taken:

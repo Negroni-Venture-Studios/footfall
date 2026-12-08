@@ -1566,14 +1566,14 @@ def test_an_orchestrator_that_does_not_answer_in_time_is_503(
     )
 
 
-def test_a_delivery_the_orchestrator_refuses_is_400(
+def test_a_delivery_the_orchestrator_refuses_is_503(
     client: Client, orchestrator: FakeOrchestrator
 ) -> None:
     orchestrator.refusals["deliver"] = "no"
     response = deliver(client)
     assert (response.status_code, response.content) == (
-        400,
-        b"The orchestrator refused the delivery.\n",
+        503,
+        b"Footfall's orchestrator could not take the delivery. Its hourly check will catch up.\n",
     )
 
 

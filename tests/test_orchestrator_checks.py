@@ -22,6 +22,7 @@ class Script:
     stop_after: int = 3  # checks, then CancelledError
     asks_during_check: bool = False  # a delivery arrives during each fresh check
     fails: set[int] = field(default_factory=set)  # numbers of the checks that raise
+    stops: set[int] = field(default_factory=set)  # numbers of the checks that return False
     now: float = 0.0
     waits: list[float] = field(default_factory=list)
     checks: list[tuple[float, bool]] = field(default_factory=list)
@@ -38,7 +39,7 @@ class Script:
         if upcoming:
             self.loop.ask()
 
-    async def check(self, fresh: bool) -> None:
+    async def check(self, fresh: bool) -> bool:
         self.checks.append((self.now, fresh))
         if fresh and self.asks_during_check:
             self.loop.ask()
@@ -47,6 +48,7 @@ class Script:
             raise asyncio.CancelledError
         if len(self.checks) in self.fails:
             raise RuntimeError("the check failed")
+        return len(self.checks) not in self.stops
 
 
 async def played(script: Script) -> Script:
@@ -98,12 +100,24 @@ async def test_a_fresh_check_that_fails_is_tried_again_five_minutes_after_it_beg
     assert script.checks == [(60.0, False), (1010.0, True), (1310.0, True)]
 
 
+async def test_a_fresh_check_that_returns_false_is_tried_again_five_minutes_after_it_began() -> (
+    None
+):
+    script = await played(Script(deliveries=[1000.0], stops={2}, takes=7.0))
+    assert script.checks == [(60.0, False), (1010.0, True), (1310.0, True)]
+
+
+async def test_an_hourly_check_that_returns_false_waits_for_the_next_hour() -> None:
+    script = await played(Script(stops={1}, takes=1.0))
+    assert script.checks == [(60.0, False), (3661.0, False), (7262.0, False)]
+
+
 async def test_a_check_that_fails_is_logged_and_the_next_one_runs(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     calls: list[bool] = []
 
-    async def check(fresh: bool) -> None:
+    async def check(fresh: bool) -> bool:
         calls.append(fresh)
         if len(calls) == 1:
             raise PermissionError(13, "denied at /var/lib/secret-" + "path-marker")
@@ -154,7 +168,10 @@ class Fake:
         self.gate: asyncio.Event | None = None
         self.fails: Exception | None = None
         self.ticks: dict[int, int] = {}  # event-loop turns a person's revocation takes
-        self.deliveries = Deliveries(secret=self._secret, revoke=self._revoke, ask=self._ask)
+        self.now = 0.0
+        self.deliveries = Deliveries(
+            secret=self._secret, revoke=self._revoke, ask=self._ask, clock=lambda: self.now
+        )
 
     async def _secret(self) -> str | None:
         return self.secret
@@ -202,6 +219,50 @@ async def test_every_delivery_is_refused_without_a_secret(caplog: pytest.LogCapt
         assert await fake.deliveries.take("ping", ID, signature_for(SECRET, body), body) is False
     assert fake.asked == 0
     assert f"refused delivery {ID} (ping): the orchestrator has no webhook secret" in caplog.text
+
+
+async def test_forged_deliveries_write_one_line_a_minute_with_a_count_of_the_rest(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fake = Fake()
+    body = b"{}"
+    wrong = signature_for("another", body)
+    with caplog.at_level(logging.INFO):
+        assert not await fake.deliveries.take("ping", "one", wrong, body)
+        fake.now = 30.0
+        assert not await fake.deliveries.take("ping", "two", wrong, body)
+        first = [r for r in caplog.records if "refused" in r.getMessage()]
+        assert [r.levelno for r in first] == [logging.WARNING]
+        assert not first[0].getMessage().endswith("since the last line")
+        fake.now = 60.0
+        assert not await fake.deliveries.take("ping", "three", wrong, body)
+    refused = [r.getMessage() for r in caplog.records if "refused" in r.getMessage()]
+    assert len(refused) == 2
+    assert refused[1] == (
+        "refused delivery three (ping): its signature does not match"
+        "; 1 more like it since the last line"
+    )
+
+
+async def test_a_missing_secret_and_a_bad_signature_each_write_their_own_line(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    body = b"{}"
+    wrong = signature_for("another", body)
+    fake = Fake()
+    other = Fake(secret=None)
+    other.deliveries = Deliveries(
+        secret=other._secret, revoke=other._revoke, ask=other._ask, clock=lambda: 0.0
+    )
+    with caplog.at_level(logging.INFO):
+        assert not await fake.deliveries.take("ping", "one", wrong, body)
+        assert not await fake.deliveries.take("ping", "two", wrong, body)
+        assert not await other.deliveries.take("ping", "three", wrong, body)
+        assert not await other.deliveries.take("ping", "four", wrong, body)
+    refused = [r.getMessage() for r in caplog.records if "refused" in r.getMessage()]
+    assert len(refused) == 2
+    assert "its signature does not match" in refused[0]
+    assert "has no webhook secret" in refused[1]
 
 
 async def test_a_delivery_seen_already_is_taken_and_does_nothing_more(
@@ -259,6 +320,9 @@ async def test_a_revocation_that_fails_is_logged_by_its_class(
         )
         await fake.deliveries.finish()
     assert "the revocation failed (DatabaseError)" in caplog.text
+    failed = [r for r in caplog.records if "the revocation failed" in r.getMessage()]
+    assert [r.levelno for r in failed] == [logging.ERROR]
+    assert "in _revoking" in caplog.text
     assert "secret-row-marker" not in caplog.text
 
 

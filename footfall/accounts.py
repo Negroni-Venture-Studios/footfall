@@ -26,6 +26,7 @@ from footfall.access import AT_ONCE, InstallationGone, Verdict, check
 from footfall.github import GitHub, GitHubRefused, GitHubUnavailable, Installation, app_token
 from footfall.keyfiles import KeyFileError, KeyFileMissing, read_key, write_key
 from footfall.runs.models import AuditEvent, Instance, Person, Readable
+from footfall.webhook import Throttle
 
 __all__ = [
     "APP_KEY",
@@ -57,7 +58,8 @@ class AccountsError(Exception):
 
 _NONE_THERE: Final = (
     "there is none, so Footfall refuses GitHub's deliveries and sees a change on GitHub only at "
-    "the hourly check. An App made before Footfall had a webhook has none"
+    "the hourly check. An App made before Footfall had a webhook has none. Delete that App on "
+    "GitHub and set Footfall up again from empty volumes"
 )
 
 
@@ -122,6 +124,7 @@ class Accounts:
         self._setup = asyncio.Lock()
         self._token_lock = asyncio.Lock()
         self._token: tuple[str, datetime] | None = None
+        self._throttle = Throttle()
         # The access check's permission calls run here, so that they number `AT_ONCE` at most
         # on any machine, whatever else the default threads are doing.
         self._pool = ThreadPoolExecutor(max_workers=AT_ONCE, thread_name_prefix="access")
@@ -403,17 +406,19 @@ class Accounts:
         _log.info("%s revoked the GitHub App's authorisation; their access ended", login)
         return True
 
-    async def check_open_sessions(self, *, fresh: bool = False) -> None:
+    async def check_open_sessions(self, *, fresh: bool = False) -> bool:
         """Ask GitHub about the installation, then again about each person whose session is
         open, one at a time, under their login now, and save what it says. With `fresh` the
         kept installation token is dropped first, so no token minted before a change on GitHub
         answers. When GitHub does not answer, or refuses the App for a reason that is not about
         the person, the rows stay as they were and the next check tries again; people already
         checked keep their new verdicts. When the installation is gone or suspended, everyone's
-        access ends."""
+        access ends. True when it ran to the end, including when there is no App or installation
+        to check and when the installation turned out to be gone; False when it stopped on one of
+        the errors above, so that a caller can try again."""
         instance = await sync_to_async(_instance)()
         if instance is None or instance.installation_id is None:
-            return
+            return True
         if fresh:
             await self._drop_token()
         now = self._clock()
@@ -430,6 +435,7 @@ class Accounts:
             await self._drop_token()
             ended = await sync_to_async(_end_access)(gone, now, instance.installation_id)
             _log.warning("the GitHub App is gone (%s); %d people lost access", gone.reason, ended)
+            return True
         except (GitHubUnavailable, GitHubRefused, AccountsError) as error:
             status = getattr(error, "status", None)
             _log.warning(
@@ -437,6 +443,8 @@ class Accounts:
                 type(error).__name__,
                 "" if status is None else f", status {status}",
             )
+            return False
+        return True
 
     async def _refresh(self, instance: Instance, installation_id: int) -> Instance:
         """Read the installation from GitHub with the App's own token. Raises
@@ -478,7 +486,10 @@ class Accounts:
         except KeyFileMissing:
             return None
         except KeyFileError as error:
-            _log.error("the App's webhook secret could not be used (%s)", error)
+            held = self._throttle.let_through("secret unusable")
+            if held is not None:
+                more = f"; {held} more like it since the last line" if held else ""
+                _log.error("the App's webhook secret could not be used (%s)%s", error, more)
             return None
 
     async def webhook_state(self) -> tuple[bool, str] | None:
@@ -594,9 +605,11 @@ def _rename_owner(pk: int, login: str) -> None:
 @transaction.atomic
 def _save_check(person_id: int, login: str, verdict: Verdict, started: datetime) -> None:
     """Keep one person's login now, their new verdict, their readable repositories, and what
-    it changed, unless they signed in again after the check began: that sign-in is newer."""
+    it changed. It writes nothing for someone who signed in again after the check began, since
+    that sign-in is newer, nor for someone with no open session, since a revocation or another
+    check ended it after the check read its list."""
     person = Person.objects.filter(github_id=person_id).first()
-    if person is None or person.checked_at > started:
+    if person is None or person.checked_at > started or person.session_until is None:
         return
     lost = person.allowed and not verdict.allowed
     changed = person.admin != verdict.admin and verdict.allowed

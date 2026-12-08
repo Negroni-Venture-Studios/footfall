@@ -24,6 +24,7 @@ from footfall.accounts import (
 )
 from footfall.keyfiles import read_key, write_key
 from footfall.runs.models import AuditEvent, Instance, Person, Readable
+from footfall.webhook import Throttle
 from tests.github_fake import FakeGitHub, client_for, github_fake, new_app, test_key
 
 pytestmark = pytest.mark.usefixtures("async_database")
@@ -137,6 +138,29 @@ async def test_a_whitespace_only_webhook_secret_file_is_no_secret_and_is_logged(
     errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
     assert len(errors) == 1
     assert WEBHOOK_SECRET in errors[0] and "is empty" in errors[0]
+
+
+async def test_an_unusable_webhook_secret_writes_one_line_a_minute_with_a_count(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    with github_fake() as fake:
+        fake.apps["c0de"] = new_app("c0de", organisation=True)
+        subject = accounts(fake, tmp_path)
+        now = [0.0]
+        subject._throttle = Throttle(60.0, clock=lambda: now[0])
+        await subject.create_app("c0de")
+        (tmp_path / "keys" / WEBHOOK_SECRET).chmod(0o644)
+        assert await subject.webhook_secret() is None
+        now[0] = 30.0
+        assert await subject.webhook_secret() is None
+        assert len([r for r in caplog.records if r.levelno == logging.ERROR]) == 1
+        now[0] = 60.0
+        assert await subject.webhook_secret() is None
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 2
+    assert errors[1].endswith("; 1 more like it since the last line")
+    assert "mode 0600" in errors[1]
 
 
 async def test_a_personal_app_links_to_the_personal_settings(tmp_path: Path) -> None:
@@ -865,6 +889,49 @@ async def test_a_check_that_began_before_a_revocation_does_not_undo_it(tmp_path:
     assert mona.allowed is False
     assert mona.session_until is None
     assert not await Readable.objects.filter(person=mona).aexists()
+
+
+async def test_a_check_cannot_restore_someone_revoked_after_it_read_the_list(
+    tmp_path: Path,
+) -> None:
+    real = accounts_module._open_sessions
+    with github_fake() as fake:
+        subject, clock = await members_signed_in(fake, tmp_path, (1001, "mona", "member"))
+        clock[0] = NOW + timedelta(hours=1)
+
+        def read_then_revoke(now: datetime) -> list[tuple[int, str]]:
+            people = real(now)
+            accounts_module._revoke(1001, clock[0])
+            return people
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(accounts_module, "_open_sessions", read_then_revoke)
+            await subject.check_open_sessions()
+    mona = await Person.objects.aget(github_id=1001)
+    assert mona.allowed is False
+    assert mona.session_until is None
+    assert not await Readable.objects.filter(person=mona).aexists()
+    assert await AuditEvent.objects.filter(action="access_lost").acount() == 1
+
+
+async def test_a_check_returns_true_when_it_ran_to_the_end(tmp_path: Path) -> None:
+    with github_fake() as fake:
+        subject, _ = await members_signed_in(fake, tmp_path, (1001, "mona", "member"))
+        assert await subject.check_open_sessions() is True
+
+
+async def test_a_check_returns_false_when_github_does_not_answer(tmp_path: Path) -> None:
+    with github_fake() as fake:
+        subject, clock = await members_signed_in(fake, tmp_path, (1001, "mona", "member"))
+        fake.fail["/installation/repositories"] = (502, {})
+        clock[0] = NOW + timedelta(hours=1)
+        assert await subject.check_open_sessions() is False
+        assert await subject.check_open_sessions(fresh=True) is False
+
+
+async def test_a_check_with_no_app_to_check_returns_true(tmp_path: Path) -> None:
+    with github_fake() as fake:
+        assert await accounts(fake, tmp_path).check_open_sessions() is True
 
 
 async def test_a_fresh_check_asks_for_a_new_installation_token(tmp_path: Path) -> None:
