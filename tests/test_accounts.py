@@ -785,6 +785,87 @@ async def test_someone_removed_from_the_organisation_loses_access_at_the_next_ch
     assert [r.repository async for r in Readable.objects.filter(person=hubot)] == [REPOS[0]]
 
 
+async def test_a_revoked_authorisation_ends_the_persons_access(tmp_path: Path) -> None:
+    with github_fake() as fake:
+        subject, clock = await members_signed_in(
+            fake, tmp_path, (1001, "mona", "member"), (2002, "hubot", "member")
+        )
+        before = len(fake.requests)
+        clock[0] = NOW + timedelta(minutes=20)
+        assert await subject.revoke(1001) is True
+        assert len(fake.requests) == before  # no call to GitHub
+    mona = await Person.objects.aget(github_id=1001)
+    reason = "mona revoked the GitHub App's authorisation."
+    assert (mona.allowed, mona.session_until, mona.checked_at, mona.reason) == (
+        False,
+        None,
+        clock[0],
+        reason,
+    )
+    assert not await Readable.objects.filter(person=mona).aexists()
+    lost = [e async for e in AuditEvent.objects.filter(action="access_lost")]
+    assert [(e.person_id, e.login, e.detail) for e in lost] == [(1001, "mona", reason)]
+    assert (await Person.objects.aget(github_id=2002)).allowed is True
+
+
+async def test_revoking_someone_footfall_has_never_seen_does_nothing(tmp_path: Path) -> None:
+    with github_fake() as fake:
+        subject, _ = await members_signed_in(fake, tmp_path, (1001, "mona", "member"))
+        assert await subject.revoke(424242) is False
+    assert (await Person.objects.aget(github_id=1001)).allowed is True
+    assert await Person.objects.acount() == 1
+    assert not await AuditEvent.objects.filter(action="access_lost").aexists()
+
+
+async def test_revoking_someone_already_refused_records_nothing_more(tmp_path: Path) -> None:
+    with github_fake() as fake:
+        subject, _ = await members_signed_in(fake, tmp_path, (1001, "mona", "member"))
+        assert await subject.revoke(1001) is True
+        assert await subject.revoke(1001) is False
+    assert await AuditEvent.objects.filter(action="access_lost").acount() == 1
+
+
+async def test_a_revoked_person_can_sign_in_again(tmp_path: Path) -> None:
+    with github_fake() as fake:
+        subject, clock = await members_signed_in(fake, tmp_path, (1001, "mona", "member"))
+        clock[0] = NOW + timedelta(minutes=20)
+        assert await subject.revoke(1001) is True
+        clock[0] = NOW + timedelta(minutes=30)
+        result = await subject.sign_in("mona", VERIFIER, CALLBACK)
+    assert result["allowed"] is True
+    mona = await Person.objects.aget(github_id=1001)
+    assert (mona.allowed, mona.reason) == (True, "")
+    assert mona.session_until == NOW + timedelta(minutes=30, hours=12)
+
+
+async def test_a_check_that_began_before_a_revocation_does_not_undo_it(tmp_path: Path) -> None:
+    with github_fake() as fake:
+        subject, clock = await members_signed_in(fake, tmp_path, (1001, "mona", "member"))
+        clock[0] = NOW + timedelta(hours=1)
+        assert await subject.revoke(1001) is True
+    await sync_to_async(accounts_module._save_check)(
+        1001, "mona", Verdict(True, False, "", REPOS), NOW + timedelta(minutes=30)
+    )
+    mona = await Person.objects.aget(github_id=1001)
+    assert mona.allowed is False
+    assert mona.session_until is None
+    assert not await Readable.objects.filter(person=mona).aexists()
+
+
+async def test_a_fresh_check_asks_for_a_new_installation_token(tmp_path: Path) -> None:
+    with github_fake() as fake:
+        subject, _ = await members_signed_in(fake, tmp_path, (1001, "mona", "member"))
+
+        def minted() -> int:
+            return sum(1 for r in fake.requests if r.method == "POST" and r.path == TOKENS)
+
+        before = minted()
+        await subject.check_open_sessions()
+        assert minted() == before  # the kept token is still good
+        await subject.check_open_sessions(fresh=True)
+        assert minted() == before + 1
+
+
 async def test_a_check_github_does_not_answer_keeps_the_last_result(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:

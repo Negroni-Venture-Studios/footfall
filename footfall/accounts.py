@@ -377,15 +377,29 @@ class Accounts:
             "reason": verdict.reason,
         }
 
-    async def check_open_sessions(self) -> None:
+    async def revoke(self, person_id: int) -> bool:
+        """End the access of the person with GitHub id `person_id`, who revoked the App's
+        authorisation. True when it ended an allowed person's access; false for someone
+        Footfall has not seen or has already refused. It makes no call to GitHub."""
+        login = await sync_to_async(_revoke)(person_id, self._clock())
+        if login is None:
+            return False
+        _log.info("%s revoked the GitHub App's authorisation; their access ended", login)
+        return True
+
+    async def check_open_sessions(self, *, fresh: bool = False) -> None:
         """Ask GitHub about the installation, then again about each person whose session is
-        open, one at a time, under their login now, and save what it says. When GitHub does
-        not answer, or refuses the App for a reason that is not about the person, the rows
-        stay as they were and the next hour tries again; people already checked keep their new
-        verdicts. When the installation is gone or suspended, everyone's access ends."""
+        open, one at a time, under their login now, and save what it says. With `fresh` the
+        kept installation token is dropped first, so no token minted before a change on GitHub
+        answers. When GitHub does not answer, or refuses the App for a reason that is not about
+        the person, the rows stay as they were and the next check tries again; people already
+        checked keep their new verdicts. When the installation is gone or suspended, everyone's
+        access ends."""
         instance = await sync_to_async(_instance)()
         if instance is None or instance.installation_id is None:
             return
+        if fresh:
+            await self._drop_token()
         now = self._clock()
         try:
             instance = await self._refresh(instance, instance.installation_id)
@@ -403,7 +417,7 @@ class Accounts:
         except (GitHubUnavailable, GitHubRefused, AccountsError) as error:
             status = getattr(error, "status", None)
             _log.warning(
-                "the hourly access check stopped (%s%s); the rows are as they were",
+                "the access check stopped (%s%s); the rows are as they were",
                 type(error).__name__,
                 "" if status is None else f", status {status}",
             )
@@ -587,6 +601,29 @@ def _save_check(person_id: int, login: str, verdict: Verdict, started: datetime)
             login=login,
             detail=_role_change(verdict.admin),
         )
+
+
+@transaction.atomic
+def _revoke(person_id: int, now: datetime) -> str | None:
+    """End one allowed person's access and give their login, or give `None` when there is no
+    such person or they were refused already. `checked_at` is now, so a check that began
+    earlier does not undo it."""
+    person = Person.objects.filter(github_id=person_id).first()
+    if person is None or not person.allowed:
+        return None
+    reason = f"{person.login} revoked the GitHub App's authorisation."
+    person.allowed, person.session_until = False, None
+    person.reason, person.checked_at = reason, now
+    person.save()
+    Readable.objects.filter(person=person).delete()
+    audit.record(
+        AuditEvent.Action.ACCESS_LOST,
+        at=now,
+        person_id=person_id,
+        login=person.login,
+        detail=reason,
+    )
+    return person.login
 
 
 @transaction.atomic
