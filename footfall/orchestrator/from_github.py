@@ -28,6 +28,7 @@ __all__ = [
     "CANNOT_READ",
     "GONE",
     "MOST_COMPARES",
+    "MOST_LISTED_PAGES",
     "NOT_INSTALLED",
     "NOT_SENT",
     "Resolved",
@@ -40,6 +41,10 @@ __all__ = [
 # The most compares that a commit given by its SHA costs, so that a repository with a great
 # many branches and tags cannot turn one request into hundreds of calls to GitHub.
 MOST_COMPARES = 25
+
+# The most pages of branches, and of tags, that the fork check reads: 1,000 of each. A commit
+# that only a branch or a tag past those holds is refused, which fails safe.
+MOST_LISTED_PAGES = 10
 
 NOT_INSTALLED = "Footfall's GitHub App is not installed on {repository}."
 NOT_SENT = "GitHub did not send the files at {sha7}."
@@ -81,9 +86,11 @@ class Resolved:
 
 
 def _a_name_git_can_hold(name: str) -> bool:
-    """Whether `name` passes the rules of `git check-ref-format` that GitHub applies."""
+    """Whether `name` passes the rules of `git check-ref-format` that GitHub applies, and
+    can be written in UTF-8: `json.loads` gives a lone surrogate, which cannot."""
     return (
         0 < len(name) <= _MOST_NAME
+        and _encodes(name)
         and name != "@"
         and not name.startswith(("/", "-"))
         and not name.endswith(("/", "."))
@@ -91,6 +98,14 @@ def _a_name_git_can_hold(name: str) -> bool:
         and not any(bad in name for bad in ("..", "//", "@{"))
         and _BAD_NAME_CHARACTER.search(name) is None
     )
+
+
+def _encodes(name: str) -> bool:
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 def resolve(
@@ -141,25 +156,29 @@ def resolve(
     sha = github.commit(token, repository, name.lower())
     if sha is None:
         raise SourceRefused(_NO_SUCH_REF.format(repository=repository, ref=given))
-    if not _reached_by_a_branch_or_tag(github, token, repository, sha):
+    if not _reached_by_a_branch_or_tag(github, token, repository, sha, default_branch):
         raise SourceRefused(_UNREACHED.format(repository=repository, sha7=sha[:7]))
     return Resolved("", sha)
 
 
-def _reached_by_a_branch_or_tag(github: GitHub, token: str, repository: str, sha: str) -> bool:
+def _reached_by_a_branch_or_tag(
+    github: GitHub, token: str, repository: str, sha: str, default_branch: str | None
+) -> bool:
     """Whether a branch or a tag of `repository` has `sha` at its head or in its history.
 
     A head is compared by its SHA and not by its name, since a tag and a branch may share a
-    name. The default branch is compared first, as the likeliest to hold the commit.
+    name. The default branch is compared first, as the likeliest to hold the commit; it is
+    the caller's `default_branch` when that has it, and asked for otherwise. Only the first
+    `MOST_LISTED_PAGES` pages of branches and of tags are read.
     """
-    branches = github.branches(token, repository)
-    tags = github.tags(token, repository)
+    branches = github.branches(token, repository, most_pages=MOST_LISTED_PAGES)
+    tags = github.tags(token, repository, most_pages=MOST_LISTED_PAGES)
     heads = [head for _, head in branches] + [head for _, head in tags]
     if sha in heads:
         return True
 
     first: list[str] = []
-    default = github.default_branch(token, repository)
+    default = default_branch or github.default_branch(token, repository)
     if default is not None:
         listed = dict(branches).get(default)
         head = listed or github.commit(token, repository, f"refs/heads/{default}")

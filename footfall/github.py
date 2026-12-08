@@ -388,22 +388,30 @@ class GitHub:
                 raise
         return None
 
-    def branches(self, token: str, repository: str) -> list[tuple[str, str]]:
-        """Each branch's name and its head commit's SHA."""
-        return self._named(token, repository, "/repos/{owner}/{name}/branches")
+    def branches(
+        self, token: str, repository: str, *, most_pages: int | None = None
+    ) -> list[tuple[str, str]]:
+        """Each branch's name and its head commit's SHA, from at most `most_pages` pages of
+        100 (`MOST_PAGES` unless given)."""
+        return self._named(token, repository, "/repos/{owner}/{name}/branches", most_pages)
 
-    def tags(self, token: str, repository: str) -> list[tuple[str, str]]:
-        """Each tag's name and its commit's SHA."""
-        return self._named(token, repository, "/repos/{owner}/{name}/tags")
+    def tags(
+        self, token: str, repository: str, *, most_pages: int | None = None
+    ) -> list[tuple[str, str]]:
+        """Each tag's name and its commit's SHA, from at most `most_pages` pages of 100
+        (`MOST_PAGES` unless given)."""
+        return self._named(token, repository, "/repos/{owner}/{name}/tags", most_pages)
 
-    def _named(self, token: str, repository: str, route: str) -> list[tuple[str, str]]:
+    def _named(
+        self, token: str, repository: str, route: str, most_pages: int | None
+    ) -> list[tuple[str, str]]:
         owner, name = _owner_and_name(repository, route)
 
         def parse(data: Any) -> list[tuple[str, str]]:
             return [(_text(entry["name"]), _sha(entry["commit"]["sha"])) for entry in data]
 
         found: list[tuple[str, str]] = []
-        for page in range(1, MOST_PAGES + 1):
+        for page in range(1, (MOST_PAGES if most_pages is None else most_pages) + 1):
             entries = self._call(
                 "GET",
                 route,
@@ -418,7 +426,7 @@ class GitHub:
         else:
             _log.warning(
                 "The repository may have more of %s than Footfall reads; "
-                "it read %d, the most it reads.",
+                "it read %d, the most it was asked to read.",
                 route.rsplit("/", 1)[1],
                 len(found),
             )
@@ -449,7 +457,13 @@ class GitHub:
             return False
 
     def file(self, token: str, repository: str, path: str, ref: str) -> bytes | None:
-        """The file at `path` as it is at `ref`, or `None` for a 404 and for what is not a file."""
+        """The file at `path` as it is at `ref`, or `None` for a 404 and for what is not a file.
+
+        The contents API answers a symlink to a file in the repository with that file's
+        content, so such a symlink reads as the file here. The object media type is asked for
+        because GitHub answers 403 to a file of 1 to 100 MB without it, and a file over 1 MiB
+        then comes with no content, which is `AnswerTooLarge`.
+        """
         route = "/repos/{owner}/{name}/contents/{path}"
         owner, name = _owner_and_name(repository, route)
 
@@ -471,6 +485,7 @@ class GitHub:
             token=token,
             query=urllib.parse.urlencode({"ref": ref}),
             absent_ok=True,
+            accept="application/vnd.github.object+json",
         )
 
     @contextlib.contextmanager
@@ -569,12 +584,14 @@ class GitHub:
         form: dict[str, str] | None = None,
         query: str = "",
         absent_ok: bool = False,
+        accept: str | None = None,
     ) -> T:
         """Make one call, and give `parse` the JSON that comes back.
 
         `route` is the template that errors name. Its `{...}` places take `values`, each
         escaped as one path segment. With `absent_ok`, `parse` is given `None` for a 404.
         A `form` is sent as the body, and the call then asks for JSON as the sign-in does.
+        `accept` replaces the default media type of a call without a form.
         """
         if any(value in ("", ".", "..") for value in values):
             raise GitHubRefused(400, f"not a usable name in {route}")
@@ -588,7 +605,7 @@ class GitHub:
             headers["Content-Type"] = "application/x-www-form-urlencoded"
             data = urllib.parse.urlencode(form).encode()
         else:
-            headers["Accept"] = "application/vnd.github+json"
+            headers["Accept"] = accept or "application/vnd.github+json"
             headers["X-GitHub-Api-Version"] = API_VERSION
         named = f"{method} {route}"
         if token is not None:

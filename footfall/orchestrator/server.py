@@ -168,7 +168,10 @@ _MAX_ERROR: Final = 4000
 _CODE_PATTERN: Final = re.compile(r"[A-Za-z0-9_-]{1,100}")
 _VERIFIER_PATTERN: Final = re.compile(r"[A-Za-z0-9._~-]{43,128}")  # RFC 7636
 _CALLBACK_MOST: Final = 2000
-_REPOSITORY_PATTERN: Final = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}")
+# The name is not `.` or `..`, which no repository has and `GitHub._call` refuses.
+_REPOSITORY_PATTERN: Final = re.compile(
+    r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}"
+)
 _REF_MOST: Final = 255
 _BRIEF_PATTERN: Final = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")  # as `footfall.manifest` names it
 _GITHUB_DOWN: Final = "GitHub did not answer. Try again in a minute."

@@ -4,6 +4,8 @@ import json
 import logging
 import socket
 import time
+import urllib.error
+import urllib.request
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from urllib.parse import parse_qs
@@ -632,6 +634,22 @@ def test_branches_and_tags_page_through_every_page() -> None:
     assert len(fake.requests) == 4
 
 
+def test_branches_and_tags_stop_at_the_pages_asked_for() -> None:
+    with github_fake() as fake:
+        token = _installation_token(fake)
+        fake.branch_list[APP] = [(f"b{n}", f"{n:040x}") for n in range(450)]
+        fake.tag_list[APP] = [(f"v{n}", f"{n + 7:040x}") for n in range(450)]
+        client = client_for(fake)
+        branches = client.branches(token, APP, most_pages=3)
+        tags = client.tags(token, APP, most_pages=2)
+        queries = [(r.path, r.query) for r in fake.requests]
+    assert branches == fake.branch_list[APP][:300]
+    assert tags == fake.tag_list[APP][:200]
+    assert [q for p, q in queries if p.endswith("/branches")][-1] == "per_page=100&page=3"
+    assert [q for p, q in queries if p.endswith("/tags")][-1] == "per_page=100&page=2"
+    assert len(queries) == 5
+
+
 def test_reaches_only_when_the_head_is_behind_or_identical(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -779,6 +797,30 @@ def test_a_file_over_a_mebibyte_is_too_large_and_not_an_outage() -> None:
         fake.files[(APP, SHA_A, "footfall.toml")] = "large"
         with pytest.raises(AnswerTooLarge):
             client_for(fake).file(token, APP, "footfall.toml", SHA_A)
+
+
+def test_a_file_is_asked_for_with_the_object_media_type() -> None:
+    # GitHub answers 403 to a file of 1 to 100 MB unless the request asks for the object type.
+    with github_fake() as fake:
+        token = _installation_token(fake)
+        fake.files[(APP, SHA_A, "footfall.toml")] = b"name = 'x'\n"
+        assert client_for(fake).file(token, APP, "footfall.toml", SHA_A) == b"name = 'x'\n"
+        headers = {k.lower(): v for k, v in fake.requests[-1].headers.items()}
+    assert headers["accept"] == "application/vnd.github.object+json"
+
+
+def test_the_fake_refuses_a_large_file_asked_for_without_the_object_media_type() -> None:
+    with github_fake() as fake:
+        token = _installation_token(fake)
+        fake.files[(APP, SHA_A, "footfall.toml")] = "large"
+        request = urllib.request.Request(  # noqa: S310
+            f"{fake.url}/repos/{APP}/contents/footfall.toml?ref={SHA_A}",
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+        )
+        with pytest.raises(urllib.error.HTTPError) as refused:
+            urllib.request.urlopen(request, timeout=2)  # noqa: S310
+    refused.value.close()
+    assert refused.value.code == 403
 
 
 def test_a_large_read_still_stops_at_the_deadline(monkeypatch: pytest.MonkeyPatch) -> None:

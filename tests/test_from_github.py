@@ -152,6 +152,7 @@ def test_pull_request_refs_and_other_refs_are_refused() -> None:
         ".a",
         "a/.b",
         "@",
+        "a\ud800b",  # a lone surrogate, which json.loads can produce and UTF-8 cannot hold
     ],
 )
 def test_names_git_cannot_hold_are_refused_without_asking_github(name: str) -> None:
@@ -209,6 +210,50 @@ def test_the_default_branch_head_is_asked_for_when_the_list_leaves_it_out() -> N
         fake.refs[(REPO, SHA_A)] = SHA_A
         fake.reachable.add((REPO, HEAD_TRUNK, SHA_A))
         assert _resolve(fake, SHA_A) == Resolved("", SHA_A)
+
+
+def test_a_sha_does_not_ask_again_for_the_default_branch_that_resolve_has() -> None:
+    with github_fake() as fake:
+        _fake_with_token(fake)
+        fake.default_branches[REPO] = "trunk"
+        fake.branch_list[REPO] = [("trunk", HEAD_TRUNK)]
+        fake.refs[(REPO, SHA_A)] = SHA_A
+        fake.reachable.add((REPO, HEAD_TRUNK, SHA_A))
+        # source_for has asked already, and gives the answer to resolve.
+        found = resolve(client_for(fake), TOKEN, REPO, SHA_A, default_branch="trunk")
+        assert found == Resolved("", SHA_A)
+        assert not [r for r in fake.requests if r.path == f"/repos/{REPO}"]
+
+
+def test_branches_and_tags_are_listed_to_ten_pages_each_for_the_fork_check() -> None:
+    with github_fake() as fake:
+        _fake_with_token(fake)
+        fake.default_branches[REPO] = "b0"
+        fake.branch_list[REPO] = [(f"b{n}", f"{n + 1:040x}") for n in range(1230)]
+        fake.tag_list[REPO] = [(f"v{n}", f"{n + 5000:040x}") for n in range(1230)]
+        fake.refs[(REPO, SHA_A)] = SHA_A
+        assert _refused(fake, SHA_A).startswith("No branch or tag of")
+        listed = [
+            (r.path, r.query) for r in fake.requests if r.path.endswith(("/branches", "/tags"))
+        ]
+    assert len(listed) == 20
+    assert [q for p, q in listed if p.endswith("/branches")][-1] == "per_page=100&page=10"
+    assert [q for p, q in listed if p.endswith("/tags")][-1] == "per_page=100&page=10"
+
+
+def test_a_sha_at_the_head_of_a_branch_past_the_thousandth_is_refused() -> None:
+    with github_fake() as fake:
+        _fake_with_token(fake)
+        fake.default_branches[REPO] = "b0"
+        heads = [f"{n + 1:040x}" for n in range(1230)]
+        heads[1100] = SHA_A
+        fake.branch_list[REPO] = [(f"b{n}", head) for n, head in enumerate(heads)]
+        fake.refs[(REPO, SHA_A)] = SHA_A
+        assert _refused(fake, SHA_A).startswith("No branch or tag of")
+        heads[900] = SHA_B  # a head within the first thousand is found
+        fake.branch_list[REPO] = [(f"b{n}", head) for n, head in enumerate(heads)]
+        fake.refs[(REPO, SHA_B)] = SHA_B
+        assert _resolve(fake, SHA_B) == Resolved("", SHA_B)
 
 
 def test_a_sha_from_a_fork_is_refused() -> None:
@@ -317,6 +362,9 @@ def test_read_source_refusals() -> None:
         assert refusal() == f"footfall.toml at {sha7} is larger than 64 KiB."
         fake.files[(REPO, SHA_A, "footfall.toml")] = b"\xc3\x28"
         assert refusal() == f"footfall.toml at {sha7} is not UTF-8 text."
+        # Only a symlink that GitHub does not follow reads as one here. The contents API
+        # answers a symlink to a file in the repository with that file's content, so such a
+        # manifest passes this read, and the reader of the unpacked folder refuses it later.
         fake.files[(REPO, SHA_A, "footfall.toml")] = "symlink"
         assert refusal() == f"{REPO} has no footfall.toml at {sha7}."
         del fake.files[(REPO, SHA_A, "footfall.toml")]

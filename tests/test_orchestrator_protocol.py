@@ -3261,6 +3261,21 @@ async def test_a_request_from_github_with_a_bad_field_is_refused(
             assert not await Run.objects.aexists()
 
 
+@pytest.mark.parametrize("name", [".", ".."])
+async def test_a_repository_named_dot_or_dotdot_is_a_bad_field_and_not_a_github_outage(
+    workspaces: Path, tmp_path: Path, name: str
+) -> None:
+    with github_fake() as fake:
+        async with github_live(workspaces, tmp_path, fake) as live:
+            before = len(fake.requests)
+            reply = await request(
+                live.socket, "start_from_github", **from_github(repository=f"octo/{name}")
+            )
+            assert reply["ok"] is False
+            assert "must be a repository's owner and name" in reply["error"]
+            assert len(fake.requests) == before
+
+
 async def test_a_refused_person_and_a_repository_they_cannot_read_are_refused(
     workspaces: Path, tmp_path: Path
 ) -> None:

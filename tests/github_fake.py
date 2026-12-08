@@ -229,9 +229,14 @@ class FakeGitHub:
                 if held is None:
                     return _not_found()
                 if held == "large":
+                    # GitHub sends a file of 1 to 100 MB only to a request for the raw or the
+                    # object media type, and answers 403 to the default one.
+                    accept = {k.lower(): v for k, v in request.headers.items()}.get("accept", "")
+                    if "object" not in accept:
+                        return 403, {}, {"message": "This API returns blobs up to 1 MB"}
                     return 200, {}, {"type": "file", "encoding": "none", "content": ""}
                 if isinstance(held, str):
-                    return 200, {}, {"type": held}
+                    return 200, {}, {"type": held, "entries": []}
                 wrapped = textwrap.fill(base64.b64encode(held).decode(), 60)
                 return 200, {}, {"type": "file", "encoding": "base64", "content": wrapped + "\n"}
             case "GET", ["repos", owner, name, "tarball", commit]:
