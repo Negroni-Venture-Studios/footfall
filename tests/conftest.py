@@ -18,6 +18,8 @@ UNUSED_DATABASE = Path(tempfile.gettempdir()) / "footfall-tests-unused.sqlite3"
 os.environ["FOOTFALL_DATABASE"] = str(UNUSED_DATABASE)
 UNUSED_WEB_DATABASE = Path(tempfile.gettempdir()) / "footfall-tests-unused-web.sqlite3"
 os.environ["FOOTFALL_WEB_DATABASE"] = str(UNUSED_WEB_DATABASE)
+# A key for signing sessions, which Django reads when the settings load.
+os.environ["FOOTFALL_SECRET_KEY"] = "test-only-key-" + "0123456789abcdef" * 4
 
 from django.db import connections  # noqa: E402
 

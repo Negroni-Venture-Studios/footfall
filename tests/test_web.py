@@ -3,8 +3,11 @@ answers on."""
 
 import asyncio
 import importlib
+import os
 import re
 import socket
+import subprocess
+import sys
 from collections.abc import AsyncIterator, Iterator
 from datetime import timedelta
 from pathlib import Path
@@ -415,6 +418,21 @@ def test_no_setup_page_is_cached(client: Client) -> None:
     assert [r["Cache-Control"] for r in responses] == ["no-store"] * 5
 
 
+def test_the_domain_comes_from_the_environment() -> None:
+    """Read in a process of its own, so that no other test sees a settings module changed."""
+    env = {**os.environ, "FOOTFALL_DOMAIN": "  Test.Footfall.Example "}
+    code = (
+        "from footfall import settings; "
+        "print(settings.DOMAIN, settings.ALLOWED_HOSTS, settings.CSRF_TRUSTED_ORIGINS)"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True
+    )
+    assert done.stdout.strip() == (
+        "test.footfall.example ['test.footfall.example'] ['https://test.footfall.example']"
+    )
+
+
 # ---------------------------------------------------------------- sessions and the orchestrator
 
 
@@ -429,15 +447,6 @@ def test_the_session_settings() -> None:
     assert settings.SESSION_ENGINE == "footfall.web.sessions"
 
 
-@pytest.fixture
-def signing(web_database: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """The web database, and the key that signs a session's data, which only the web process
-    has in production. It is set on the loaded settings themselves: `override_settings` reads
-    the empty key back when it ends, and Django refuses that."""
-    monkeypatch.setattr(vars(settings)["_wrapped"], "SECRET_KEY", "k" * 50)
-    return web_database
-
-
 def make_session(person: int | None) -> str:
     store = SessionStore()
     if person is not None:
@@ -447,7 +456,7 @@ def make_session(person: int | None) -> str:
     return store.session_key
 
 
-def test_ending_a_persons_sessions_deletes_every_one_of_theirs(signing: Path) -> None:
+def test_ending_a_persons_sessions_deletes_every_one_of_theirs(web_database: Path) -> None:
     mine = [make_session(583231), make_session(583231)]
     other = make_session(1001)
     assert end_sessions_of(583231) == 2
@@ -455,7 +464,7 @@ def test_ending_a_persons_sessions_deletes_every_one_of_theirs(signing: Path) ->
     assert not set(mine) & {other}
 
 
-def test_a_session_records_whose_it_is(signing: Path) -> None:
+def test_a_session_records_whose_it_is(web_database: Path) -> None:
     key = make_session(583231)
     anonymous = make_session(None)
     assert PersonSession.objects.get(session_key=key).person == 583231
@@ -463,7 +472,7 @@ def test_a_session_records_whose_it_is(signing: Path) -> None:
     assert SessionStore(key).get(PERSON) == 583231
 
 
-def test_a_session_lasts_twelve_hours(signing: Path) -> None:
+def test_a_session_lasts_twelve_hours(web_database: Path) -> None:
     key = make_session(583231)
     left = PersonSession.objects.get(session_key=key).expire_date - timezone.now()
     assert timedelta(hours=11, minutes=59) < left <= timedelta(hours=12)

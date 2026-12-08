@@ -48,7 +48,7 @@ DATABASES: dict[str, dict[str, Any]] = {
 WEB_DATABASE_DEFAULT: Final = "/var/lib/footfall/web/footfall-web.sqlite3"
 WEB_DATABASE: Final = os.environ.get("FOOTFALL_WEB_DATABASE") or WEB_DATABASE_DEFAULT
 
-DOMAIN: Final = os.environ.get("FOOTFALLDOMAIN", "").strip().lower()
+DOMAIN: Final = os.environ.get("FOOTFALL_DOMAIN", "").strip().lower()
 
 SECRET_KEY: Final = os.environ.get("FOOTFALL_SECRET_KEY", "")
 DEBUG: Final = False
