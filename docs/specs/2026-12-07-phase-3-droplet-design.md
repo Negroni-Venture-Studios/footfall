@@ -217,6 +217,8 @@ Settings is a page for admins. It holds:
 
 The page shows only the last four characters of the key. Each person's daily ceiling is $25 unless an admin sets another. The page also shows each person's spend for today and for this month.
 
+The hourly sweep deletes a run's charges with the run. Footfall therefore keeps one total for each person and month ([issue #75](https://github.com/Negroni-Venture-Studios/footfall/issues/75)). The sweep adds a run's charges to the totals of the person who started it. Each charge goes into its own month's total. The sweep adds them and deletes the run in one transaction. A person's spend for this month is that month's total plus the charges on the runs still kept. A day's spend needs no total because the sweep keeps every run for at least a day after it ends.
+
 The web process sends the key and each other value to the orchestrator over its socket. The orchestrator writes the key to its own volume with mode 0600. It checks each other value and keeps it in the run database. It reads them as each run starts. A value not set in Settings comes from its `FOOTFALL_` setting or else its default. The runner's run lifetime stays in the runner's own environment. The disk budget is in the runner's environment and the orchestrator's.
 
 Whoever asks, the orchestrator refuses a full run when it has no key ([issue #40](https://github.com/Negroni-Venture-Studios/footfall/issues/40)). In the development stack it reads `ANTHROPIC_API_KEY` when Settings holds no key.
@@ -340,6 +342,8 @@ Phase 3 is done when I have followed the guide on both passes with nothing from 
 - **Accounts and access:** sign-in discards the person's GitHub token. The orchestrator checks access with installation tokens. An organisation's owners may sign in when Settings names a team.
 - **The manifest:** the two code fields.
 - **Settings:** each person's daily ceiling of $25 and the keys on the orchestrator's own volume.
+- **Limits and spend:** each person's total for each month, kept by the sweep.
+- **Data and retention:** the monthly totals outlast the runs.
 - **Overview and Isolation and security:** the users and groups of the web process and the egress proxy, the orchestrator's checks with GitHub, and the authenticator secret in the seed step.
 - **Deployment:** the host command, the release files, the disk limit, the memory limits, and a branch installed only on request.
 - **Setup guided by an agent:** the last step becomes a manifest for one of the person's own repositories.
@@ -369,6 +373,7 @@ Phase 3 is done when I have followed the guide on both passes with nothing from 
 - An App made before the webhook is deleted and made again. Footfall has no command that adds a webhook to it.
 - An organisation's owners may sign in when Settings names a team.
 - Each person's daily ceiling is $25 unless set.
+- Footfall keeps one spend total for each person and month. The sweep adds a run's charges to it as it deletes the run.
 - Settings values override `FOOTFALL_` settings. The runner's own settings stay in its environment.
 - The audit log has a page for admins.
 - The orchestrator reads the manifest and the brief through GitHub's contents API before it queues a run.

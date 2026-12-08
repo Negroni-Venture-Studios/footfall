@@ -111,6 +111,7 @@ from footfall.runs.models import (
     AuditEvent,
     Charge,
     Instance,
+    MonthSpend,
     Person,
     Run,
     RunPersona,
@@ -133,6 +134,7 @@ __all__ = [
     "run_service",
     "serve",
     "spent_by",
+    "spent_this_month",
 ]
 
 LOG = logging.getLogger(__name__)
@@ -531,7 +533,6 @@ class Orchestrator:
             found = load(self._base)
             now = self._clock().astimezone(UTC)
             today = _start_of_day(now)
-            month = datetime(now.year, now.month, 1, tzinfo=UTC)
             values = {
                 name: {
                     "value": _text_of(getattr(found, name)),
@@ -555,7 +556,7 @@ class Orchestrator:
                     if one.day_ceiling_usd is None
                     else _text_of(one.day_ceiling_usd),
                     "today_usd": _text_of(spent_by(one.github_id, today)),
-                    "month_usd": _text_of(spent_by(one.github_id, month)),
+                    "month_usd": _text_of(spent_this_month(one.github_id, now)),
                 }
                 for one in Person.objects.filter(allowed=True).order_by("login")
             ]
@@ -1182,9 +1183,19 @@ async def day_spend(ceiling_usd: float, *, clock: Callable[[], datetime] = _now)
 
 
 def spent_by(person_id: int, since: datetime) -> Decimal:
-    """What the runs the person started have been charged at or after `since`."""
+    """What the runs the person started and Footfall still keeps have been charged at or after
+    `since`. The sweep keeps every run for at least a day, so this is all of a day's spend."""
     charges = Charge.objects.filter(run__started_by=person_id, at__gte=since)
     return sum(charges.values_list("usd", flat=True), Decimal(0))
+
+
+def spent_this_month(person_id: int, now: datetime) -> Decimal:
+    """What the runs the person started have been charged since the month of `now` began, in
+    UTC: the sweep's total for the month plus the charges on the runs still kept."""
+    start = now.astimezone(UTC).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    swept = MonthSpend.objects.filter(person=person_id, month=start.date())
+    total = swept.values_list("usd", flat=True).first()
+    return (total or Decimal(0)) + spent_by(person_id, start)
 
 
 def _ceiling_of(run_id: str) -> tuple[int | None, Decimal]:

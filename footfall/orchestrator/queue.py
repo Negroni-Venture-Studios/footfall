@@ -17,12 +17,14 @@ import shutil
 import stat
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable
-from datetime import datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Final
 
 from asgiref.sync import sync_to_async
 from django.db import transaction
+from django.db.models import F
 from django.utils import timezone
 
 # Importing footfall.db configures Django, which the models need before they are imported.
@@ -30,7 +32,7 @@ from footfall import db  # noqa: F401
 from footfall.orchestrator.records import end_persona_rows
 from footfall.orchestrator.run import FAILED_FIRST, Runner
 from footfall.orchestrator.settings import Limits
-from footfall.runs.models import RUN_ID_PATTERN, Run
+from footfall.runs.models import RUN_ID_PATTERN, Charge, MonthSpend, Run
 
 __all__ = ["RESTARTED", "Queue", "QueueFull", "recover", "remove_workspace", "sweep"]
 
@@ -304,7 +306,7 @@ def _sweep(retention_days: int, results: Path, now: datetime) -> int:
         return 0  # Further back than any date: nothing is old enough to delete.
     old = Run.objects.filter(state__in=Run.OVER, finished_at__lt=cutoff)
     deleted = 0
-    for run_id in list(old.values_list("id", flat=True)):
+    for run_id, person in list(old.values_list("id", "started_by")):
         folder = results / run_id
         # Only a real folder directly under `results`, named as a run is: never a link, which
         # could lead anywhere, and never a name that could climb out.
@@ -314,13 +316,31 @@ def _sweep(retention_days: int, results: Path, now: datetime) -> int:
             except OSError as error:
                 LOG.warning("could not delete a run's results: %s", type(error).__name__)
                 continue  # Its row stays, so that the next sweep tries again.
-        Run.objects.filter(id=run_id).delete()
+        with transaction.atomic():
+            if person is not None:
+                _keep_spend(run_id, person)
+            Run.objects.filter(id=run_id).delete()
         deleted += 1
     return deleted
+
+
+def _keep_spend(run_id: str, person: int) -> None:
+    """Add the run's charges to the person's total for each charge's month, before the delete
+    takes the charges. A run from the command line has no person and keeps nothing."""
+    months: dict[date, Decimal] = {}
+    for at, usd in Charge.objects.filter(run_id=run_id).values_list("at", "usd"):
+        month = at.astimezone(UTC).date().replace(day=1)
+        months[month] = months.get(month, Decimal(0)) + usd
+    # Only the sweep writes these rows, so nothing comes between making a row and adding to it.
+    # SQLite adds in floating point. Django rounds the total to six places when it reads it.
+    for month, usd in months.items():
+        MonthSpend.objects.get_or_create(person=person, month=month)
+        MonthSpend.objects.filter(person=person, month=month).update(usd=F("usd") + usd)
 
 
 async def sweep(retention_days: int, results: Path, now: datetime) -> int:
     """Delete the finished, failed and cancelled runs that ended more than `retention_days`
     before `now`, each with its results folder, and return how many. A run with no finish time
-    is kept. A folder already gone does no harm; one that cannot be deleted keeps its run."""
+    is kept. A folder already gone does no harm; one that cannot be deleted keeps its run. The
+    charges of each run deleted go into the monthly totals of the person who started it."""
     return await sync_to_async(_sweep)(retention_days, results, now)

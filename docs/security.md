@@ -52,7 +52,7 @@ The orchestrator keeps each run in a SQLite database. The database holds what ea
 
 Each run's screenshots, reports, and traces go in a folder in `/var/lib/footfall/results`. Only the orchestrator's user can read them.
 
-Footfall deletes a run and its files 14 days after the run ends. You can change that with `FOOTFALL_RETENTION_DAYS`.
+Footfall deletes a run and its files 14 days after the run ends. You can change that with `FOOTFALL_RETENTION_DAYS`. Footfall keeps what each person's runs cost in each month after it deletes the runs.
 
 The orchestrator deletes a run's copy of the tested folder when the run ends. After a restart it deletes the copies left by the runs that were under way.
 

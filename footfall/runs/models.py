@@ -6,6 +6,7 @@ models cannot be imported until that is done.
 
 import re
 import secrets
+from decimal import Decimal
 from typing import ClassVar, Final
 
 from django.db import models
@@ -157,6 +158,20 @@ class Charge(models.Model):
     cache_read_tokens = models.IntegerField()
     cache_write_tokens = models.IntegerField()
     at = models.DateTimeField(db_index=True)
+
+
+class MonthSpend(models.Model):
+    """What a person's runs were charged in one month, counted as the sweep deletes the runs.
+    The charges on the runs still kept are not in it. Nothing deletes a total."""
+
+    person = models.BigIntegerField()  # the GitHub id, as in `Run.started_by`
+    month = models.DateField()  # the month's first day, in UTC
+    usd = models.DecimalField(max_digits=14, decimal_places=6, default=Decimal(0))
+
+    class Meta:
+        constraints: ClassVar = [
+            models.UniqueConstraint(fields=["person", "month"], name="one_total_per_month"),
+        ]
 
 
 class Instance(models.Model):
