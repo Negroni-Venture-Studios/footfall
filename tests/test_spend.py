@@ -8,6 +8,7 @@ from footfall.spend import MOST_DOLLARS, DaySpend, ModelCharge, RunSpend, is_cos
 from footfall.tester.pricing import Usage
 
 DAY = "the day's spend ceiling of $5.00"
+PERSON = "this person's daily ceiling of $2.00"
 USAGE = Usage(
     input_tokens=1200, output_tokens=310, cache_creation_input_tokens=0, cache_read_input_tokens=0
 )
@@ -147,3 +148,35 @@ def test_a_cost_ceiling_is_dollars_from_a_cent_to_the_most_with_two_decimals(
 ) -> None:
     assert is_cost_ceiling(value) is ok
     assert MOST_DOLLARS == 1000
+
+
+def person_spend(ceiling: float, spent: float) -> DaySpend:
+    return DaySpend(ceiling, spent, clock=Clock(NOON), name="this person's daily ceiling")
+
+
+def test_a_person_stops_at_their_own_daily_ceiling() -> None:
+    person = person_spend(2.0, 1.5)
+    run = RunSpend(12.0, day=DaySpend(100.0, 0.0, clock=Clock(NOON)), person=person)
+    run.add("low-vision", 0.25, "claude-sonnet-5-5", USAGE)
+    assert not run.reached()
+    run.add("low-vision", 0.25, "claude-sonnet-5-5", USAGE)
+    assert run.reached()
+    assert PERSON in run.reason
+    assert run.reason.endswith("was reached before the tester called finish")
+    assert person.spent_usd == 2.0
+
+
+def test_the_reason_names_the_runs_own_ceiling_then_the_persons_then_the_days() -> None:
+    day = DaySpend(5.0, 5.0, clock=Clock(NOON))
+    person = person_spend(2.0, 2.0)
+    assert PERSON in RunSpend(12.0, day=day, person=person).reason
+    assert DAY in RunSpend(12.0, day=day, person=person_spend(2.0, 1.0)).reason
+    own = RunSpend(0.5, day=day, person=person)
+    own.add("low-vision", 0.5, "claude-sonnet-5-5", USAGE)
+    assert own.reason.startswith("the run's cost ceiling of $0.50")
+
+
+def test_a_person_without_a_ceiling_reached_does_not_stop_the_run() -> None:
+    run = RunSpend(12.0, person=person_spend(25.0, 24.0))
+    run.add("low-vision", 0.5, "claude-sonnet-5-5", USAGE)
+    assert not run.reached()

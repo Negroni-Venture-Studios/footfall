@@ -270,6 +270,7 @@ async def run_row(
     budget: Budget | None = None,
     cost_ceiling_usd: float = 12.0,
     day: DaySpend | None = None,
+    person: DaySpend | None = None,
     cancelled: asyncio.Event | None = None,
     merger: Any = None,
     proxy_container: str = "footfall-proxy",
@@ -288,6 +289,7 @@ async def run_row(
         row.id,
         runner=runner,
         day=day or DaySpend(100.0, 0.0),
+        person=person,
         cancelled=cancelled or asyncio.Event(),
         connect=connect_browser,
         merger=merger,
@@ -1500,6 +1502,21 @@ async def test_a_run_whose_day_is_spent_fails_before_preparing(
     assert row.finished_at is not None
     assert list((tmp_path / "workspaces").iterdir()) == []
     assert connect[1] == []
+
+
+async def test_a_full_run_fails_at_once_when_its_person_has_reached_their_ceiling(
+    tmp_path: Path, connect: tuple[Connect, list[tuple[str, str]]]
+) -> None:
+    person = DaySpend(2.0, 2.0, name="this person's daily ceiling")
+    runner = FakeRunner(lambda copy: "127.0.0.1:9")
+    day = DaySpend(2.0, 2.0)  # reached too; the person's is named first
+    row = await run_row(two_pages(tmp_path), runner, connect[0], tmp_path, day=day, person=person)
+    assert (row.state, row.reason) == (
+        "failed",
+        "this person's daily ceiling of $2.00 had been reached before the run started",
+    )
+    assert "prepare" not in runner.ops()
+    assert row.started_at is None
 
 
 async def test_a_quick_run_still_runs_when_the_day_is_spent(

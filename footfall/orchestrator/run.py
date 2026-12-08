@@ -310,6 +310,7 @@ class _Run:
         saver: Saver,
         runner: Runner,
         day: DaySpend,
+        person: DaySpend | None,
         connect: ConnectBrowser | None,
         merger: MergeClient | None,
         results: Path,
@@ -336,7 +337,7 @@ class _Run:
         self.budget = budget
         self.proxy_url = proxy_url
         self.spend = RunSpend(
-            float(row.cost_ceiling_usd), run_id=row.id, day=day, record=self._charged
+            float(row.cost_ceiling_usd), run_id=row.id, day=day, person=person, record=self._charged
         )
         self.descriptors: Mapping[str, Any] = {}
         self.records: dict[str, RunPersona] = {}
@@ -932,6 +933,7 @@ async def execute(
     *,
     runner: Runner,
     day: DaySpend,
+    person: DaySpend | None = None,
     cancelled: asyncio.Event,
     connect: ConnectBrowser | None = None,
     merger: MergeClient | None = None,
@@ -946,8 +948,9 @@ async def execute(
     The row moves through preparing, checking, running and merging to finished, or from
     checking to finished in a quick run. A failure at any stage ends it failed, with a reason
     cleaned of the password, and setting `cancelled` ends it cancelled. A persona that had not
-    ended then fails. A full run fails at once when `day`, the service's spend for the day,
-    has reached its ceiling, and a quick run, which makes no model call, goes ahead. However
+    ended then fails. A full run fails at once when `person`, the day's spend of whoever
+    started it, has reached its ceiling, or `day`, the service's spend for the day, has, and a
+    quick run, which makes no model call, goes ahead. However
     the run ends, the runner is asked to stop it, and its workspace is deleted.
 
     `connect` takes an engine and the run's Playwright endpoint and returns a browser; by
@@ -967,12 +970,9 @@ async def execute(
     interrupted: BaseException | None = None
     state, reason = Run.State.FINISHED, ""
     try:
-        if row.mode == Run.Mode.FULL and day.reached():
-            state = Run.State.FAILED
-            reason = (
-                f"the day's spend ceiling of ${day.ceiling_usd:.2f} had been reached before "
-                "the run started"
-            )
+        over = next((s for s in (person, day) if s is not None and s.reached()), None)
+        if row.mode == Run.Mode.FULL and over is not None:
+            state, reason = Run.State.FAILED, over.reason_before_start
         else:
             row.state, row.started_at = Run.State.PREPARING, timezone.now()
             await row.asave(update_fields=["state", "started_at"])
@@ -982,6 +982,7 @@ async def execute(
                 saver=saver,
                 runner=runner,
                 day=day,
+                person=person,
                 connect=connect,
                 merger=merger,
                 results=results,

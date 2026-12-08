@@ -47,14 +47,16 @@ from footfall.orchestrator.server import (
     NO_KEY,
     OPERATIONS,
     WEB_OPERATIONS,
+    PersonSpends,
     day_spend,
     default_callers,
     run_service,
+    spent_by,
 )
 from footfall.orchestrator.settings import Limits, LimitsError, load_limits
 from footfall.peers import shared_group
 from footfall.personas import load_devices, load_personas
-from footfall.runs.models import AuditEvent, Charge, InstanceSettings, Run, RunPersona
+from footfall.runs.models import AuditEvent, Charge, InstanceSettings, Person, Run, RunPersona
 from footfall.spend import DaySpend
 from footfall.tester.model import DEFAULT_MODEL
 from footfall.tester.report import OBSERVATIONS
@@ -1364,6 +1366,107 @@ async def test_the_day_starts_from_todays_charges() -> None:
     assert not day.reached()
     day.add(1.25)
     assert day.reached()
+
+
+# ---------------------------------------------------------------- each person's day
+
+
+NOW = datetime(2026, 12, 2, 9, 30, tzinfo=UTC)
+
+
+async def charged(usd: str, at: datetime, *, by: int | None) -> Run:
+    run = await Run.objects.acreate(
+        mode="full",
+        app_name="a",
+        source="/s",
+        brief="default",
+        model=FINISHES,
+        cost_ceiling_usd=Decimal(1),
+        started_by=by,
+    )
+    await Charge.objects.acreate(
+        run=run,
+        spender="p",
+        model="m",
+        usd=Decimal(usd),
+        input_tokens=1,
+        output_tokens=1,
+        cache_read_tokens=0,
+        cache_write_tokens=0,
+        at=at,
+    )
+    return run
+
+
+async def a_person(github_id: int, ceiling: str | None) -> Person:
+    return await Person.objects.acreate(
+        github_id=github_id,
+        login=f"person-{github_id}",
+        allowed=True,
+        checked_at=NOW,
+        day_ceiling_usd=None if ceiling is None else Decimal(ceiling),
+    )
+
+
+async def test_spent_by_counts_only_that_persons_runs_since_the_time_given() -> None:
+    midnight = datetime(2026, 12, 2, 0, 0, tzinfo=UTC)
+    first = datetime(2026, 12, 1, 0, 0, tzinfo=UTC)
+    await charged("1.25", midnight, by=7)  # at midnight: counted
+    await charged("0.5", datetime(2026, 12, 2, 8, 0, tzinfo=UTC), by=7)
+    await charged("40", datetime(2026, 12, 1, 23, 59, 59, tzinfo=UTC), by=7)  # yesterday
+    await charged("3", datetime(2026, 11, 30, 12, 0, tzinfo=UTC), by=7)  # last month
+    await charged("9", datetime(2026, 12, 2, 8, 0, tzinfo=UTC), by=8)  # someone else
+    await charged("11", datetime(2026, 12, 2, 8, 0, tzinfo=UTC), by=None)  # the command line
+    assert await sync_to_async(spent_by)(7, midnight) == Decimal("1.75")
+    assert await sync_to_async(spent_by)(7, first) == Decimal("41.75")
+    assert await sync_to_async(spent_by)(8, midnight) == Decimal(9)
+    assert await sync_to_async(spent_by)(99, midnight) == Decimal(0)
+
+
+async def test_a_person_stops_at_their_own_ceiling_from_what_they_spent_today() -> None:
+    await a_person(7, "2.00")
+    await charged("1.50", datetime(2026, 12, 2, 8, 0, tzinfo=UTC), by=7)
+    await charged("40", datetime(2026, 12, 1, 23, 0, tzinfo=UTC), by=7)
+    run = await charged("0", datetime(2026, 12, 2, 9, 0, tzinfo=UTC), by=7)
+    spends = PersonSpends(clock=lambda: NOW)
+    person = await spends.of(run.id)
+    assert person is not None
+    assert (person.ceiling_usd, person.spent_usd) == (2.0, 1.5)
+    assert not person.reached()
+    person.add(0.5)
+    assert person.reached()
+    assert person.reason.startswith("this person's daily ceiling of $2.00")
+
+
+async def test_a_person_without_a_ceiling_of_their_own_has_25_dollars() -> None:
+    await a_person(7, None)
+    known = await charged("0", NOW, by=7)
+    unknown = await charged("0", NOW, by=12)  # no row for them at all
+    spends = PersonSpends(clock=lambda: NOW)
+    for run in (known, unknown):
+        person = await spends.of(run.id)
+        assert person is not None
+        assert person.ceiling_usd == 25.0
+
+
+async def test_a_run_from_the_command_line_has_no_person_ceiling() -> None:
+    run = await charged("30", NOW, by=None)
+    assert await PersonSpends(clock=lambda: NOW).of(run.id) is None
+
+
+async def test_each_of_a_persons_runs_shares_one_spend_and_reads_their_ceiling_again() -> None:
+    person_row = await a_person(7, "2.00")
+    first = await charged("1", NOW, by=7)
+    second = await charged("0", NOW, by=7)
+    spends = PersonSpends(clock=lambda: NOW)
+    one = await spends.of(first.id)
+    assert one is not None
+    one.add(0.75)
+    person_row.day_ceiling_usd = Decimal("3.50")
+    await person_row.asave()
+    two = await spends.of(second.id)
+    assert two is one
+    assert (two.ceiling_usd, two.spent_usd) == (3.5, 1.75)
 
 
 # ---------------------------------------------------------------- the service

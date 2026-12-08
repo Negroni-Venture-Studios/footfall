@@ -52,7 +52,8 @@ class ModelCharge:
 
 
 class DaySpend:
-    """What every run of the service has spent today, against the day's cost ceiling.
+    """What every run of the service has spent today, against the day's cost ceiling. A person's
+    day is one too, named in its reasons by `name`: their runs share it.
 
     The starting amount belongs to the UTC date of the clock when this is made. The first
     use on a later UTC date starts the total again from nothing.
@@ -63,6 +64,7 @@ class DaySpend:
         ceiling_usd: float,
         spent_usd: float,
         *,
+        name: str = "the day's spend ceiling",
         clock: Callable[[], datetime] = _utc_now,
     ) -> None:
         if not is_amount(ceiling_usd):
@@ -77,6 +79,7 @@ class DaySpend:
                 "the day's spend so far must be a finite number of dollars, not below zero"
             )
         self.ceiling_usd = float(ceiling_usd)
+        self.name = name
         self._clock = clock
         self._day = self._today()
         self._spent = float(spent_usd)
@@ -107,10 +110,11 @@ class DaySpend:
 
     @property
     def reason(self) -> str:
-        return (
-            f"the day's spend ceiling of ${self.ceiling_usd:.2f} was reached before the tester "
-            "called finish"
-        )
+        return f"{self.name} of ${self.ceiling_usd:.2f} was reached before the tester called finish"
+
+    @property
+    def reason_before_start(self) -> str:
+        return f"{self.name} of ${self.ceiling_usd:.2f} had been reached before the run started"
 
 
 class RunSpend:
@@ -118,8 +122,9 @@ class RunSpend:
 
     Every persona of a run shares one, on one event loop. Each adds what each of its model
     calls cost, and asks before each turn whether the ceiling has been reached. When the run
-    is given the service's `DaySpend`, each charge counts against the day's ceiling too, and
-    either one reached ends the run. When both are, the reason names the run's own.
+    is given the service's `DaySpend`, and the `DaySpend` of the person who started it, each
+    charge counts against both ceilings too, and any one reached ends the run. When more than
+    one is, the reason names the run's own, then the person's, then the day's.
     """
 
     def __init__(
@@ -128,6 +133,7 @@ class RunSpend:
         *,
         run_id: str = "",
         day: DaySpend | None = None,
+        person: DaySpend | None = None,
         record: Callable[[ModelCharge], None] | None = None,
         clock: Callable[[], datetime] = _utc_now,
     ) -> None:
@@ -136,6 +142,7 @@ class RunSpend:
         self.ceiling_usd = float(ceiling_usd)
         self.run_id = run_id
         self._day = day
+        self._person = person
         self._record = record
         self._clock = clock
         self._spent: dict[str, float] = {}
@@ -144,6 +151,8 @@ class RunSpend:
         self._spent[spender] = self._spent.get(spender, 0.0) + usd
         if self._day is not None:
             self._day.add(usd)
+        if self._person is not None:
+            self._person.add(usd)
         if self._record is not None:
             self._record(ModelCharge(self.run_id, spender, model, usd, usage, self._clock()))
 
@@ -154,14 +163,19 @@ class RunSpend:
     def spent_usd(self) -> float:
         return sum(self._spent.values())
 
+    def _others(self) -> list[DaySpend]:
+        return [spend for spend in (self._person, self._day) if spend is not None]
+
     def reached(self) -> bool:
-        return self.spent_usd >= self.ceiling_usd or (self._day is not None and self._day.reached())
+        return self.spent_usd >= self.ceiling_usd or any(s.reached() for s in self._others())
 
     @property
     def reason(self) -> str:
-        if self.spent_usd >= self.ceiling_usd or self._day is None or not self._day.reached():
-            return (
-                f"the run's cost ceiling of ${self.ceiling_usd:.2f} was reached before the "
-                "tester called finish"
-            )
-        return self._day.reason
+        if self.spent_usd < self.ceiling_usd:
+            for spend in self._others():
+                if spend.reached():
+                    return spend.reason
+        return (
+            f"the run's cost ceiling of ${self.ceiling_usd:.2f} was reached before the "
+            "tester called finish"
+        )

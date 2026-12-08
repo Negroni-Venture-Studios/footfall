@@ -67,7 +67,7 @@ from footfall.github import GitHub
 from footfall.manifest import ManifestError, load_brief, load_manifest
 from footfall.orchestrator.checks import CheckLoop, Deliveries
 from footfall.orchestrator.doctor import Check, sandbox_checks
-from footfall.orchestrator.instance_settings import Effective, load
+from footfall.orchestrator.instance_settings import PERSON_DAY_CEILING_USD, Effective, load
 from footfall.orchestrator.queue import (
     Queue,
     QueueFull,
@@ -88,7 +88,7 @@ from footfall.orchestrator.run import (
 from footfall.orchestrator.settings import Limits, load_limits
 from footfall.peers import WEB_UID, peer_uid
 from footfall.personas import PersonaError, load_devices, load_personas, select
-from footfall.runs.models import RUN_ID_PATTERN, Charge, Run, RunPersona
+from footfall.runs.models import RUN_ID_PATTERN, Charge, Person, Run, RunPersona
 from footfall.spend import MOST_DOLLARS, DaySpend, is_cost_ceiling
 from footfall.tester.loop import Budget
 from footfall.tester.model import ModelSpecError, model_from_spec
@@ -99,12 +99,14 @@ __all__ = [
     "OPERATIONS",
     "WEB_OPERATIONS",
     "Orchestrator",
+    "PersonSpends",
     "Refused",
     "day_spend",
     "default_callers",
     "listening",
     "run_service",
     "serve",
+    "spent_by",
 ]
 
 LOG = logging.getLogger(__name__)
@@ -896,8 +898,12 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
+def _start_of_day(now: datetime) -> datetime:
+    return datetime.combine(now.astimezone(UTC).date(), time.min, tzinfo=UTC)
+
+
 def _spent_on(now: datetime) -> float:
-    start = datetime.combine(now.astimezone(UTC).date(), time.min, tzinfo=UTC)
+    start = _start_of_day(now)
     charges = Charge.objects.filter(at__gte=start, at__lt=start + timedelta(days=1))
     return float(sum(charges.values_list("usd", flat=True), Decimal(0)))
 
@@ -908,6 +914,56 @@ async def day_spend(ceiling_usd: float, *, clock: Callable[[], datetime] = _now)
     now = clock()
     spent = await sync_to_async(_spent_on)(now)
     return DaySpend(ceiling_usd, spent, clock=clock)
+
+
+def spent_by(person_id: int, since: datetime) -> Decimal:
+    """What the runs the person started have been charged at or after `since`."""
+    charges = Charge.objects.filter(run__started_by=person_id, at__gte=since)
+    return sum(charges.values_list("usd", flat=True), Decimal(0))
+
+
+def _ceiling_of(run_id: str) -> tuple[int | None, Decimal]:
+    """Who started the run, and their ceiling for a day: their own, else the instance's."""
+    person = Run.objects.values_list("started_by", flat=True).get(id=run_id)
+    if person is None:
+        return None, PERSON_DAY_CEILING_USD
+    own = Person.objects.filter(github_id=person).values_list("day_ceiling_usd", flat=True)
+    found = next(iter(own), None)
+    return person, PERSON_DAY_CEILING_USD if found is None else found
+
+
+class PersonSpends:
+    """Each person's spend for the day, one `DaySpend` for all the runs they start.
+
+    A person's is made when their first run starts after the orchestrator does, from what
+    their runs have been charged today, and it takes their ceiling again as each run starts.
+    """
+
+    def __init__(self, *, clock: Callable[[], datetime] = _now) -> None:
+        self._clock = clock
+        self._spends: dict[int, DaySpend] = {}
+
+    async def of(self, run_id: str) -> DaySpend | None:
+        """The spend of whoever started the run, or None for a run nobody started: a run
+        from the command line has no person's ceiling."""
+        person, ceiling = await sync_to_async(_ceiling_of)(run_id)
+        if person is None:
+            return None
+        if person not in self._spends:
+            spent = await sync_to_async(spent_by)(person, _start_of_day(self._clock()))
+            # Another of their runs may have made it while this one read; keep that one.
+            self._spends.setdefault(
+                person,
+                DaySpend(
+                    float(ceiling),
+                    float(spent),
+                    name="this person's daily ceiling",
+                    clock=self._clock,
+                ),
+            )
+        spend = self._spends[person]
+        spend.ceiling_usd = float(ceiling)
+        return spend
 
 
 async def _sweep_once(limits: Limits, results: Path) -> None:
@@ -985,11 +1041,14 @@ async def run_service(
     effective_limits = (await sync_to_async(load)(base)).limits()
     day = await day_spend(effective_limits.day_ceiling_usd, clock=clock)
 
+    people = PersonSpends(clock=clock)
+
     async def go(run_id: str, cancelled: asyncio.Event) -> None:
         await execute(
             run_id,
             runner=runner,
             day=day,
+            person=await people.of(run_id),
             cancelled=cancelled,
             results=results,
             workspaces=workspaces,
