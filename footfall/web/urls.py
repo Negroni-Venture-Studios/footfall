@@ -17,6 +17,7 @@ urlpatterns = [
     path("settings", admin.settings_page),
     path("settings/key", admin.settings_key),
     path("settings/people/<int:person>", admin.settings_person),
+    path("audit", admin.audit_page),
     path("static/footfall.css", views.stylesheet),
     path("github/webhook", webhook.receive),
     path("health", views.health),

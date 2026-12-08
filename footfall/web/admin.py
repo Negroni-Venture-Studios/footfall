@@ -1,6 +1,7 @@
 """The Settings page, for admins. Every address checks the person first; the orchestrator
 checks again, because the page is only a view of what it holds."""
 
+import re
 from dataclasses import dataclass
 from typing import Final
 
@@ -8,13 +9,28 @@ from asgiref.sync import async_to_sync
 from django.http import HttpRequest, HttpResponse
 from django.views.decorators.http import require_http_methods
 
-from footfall.orchestrator.client import OrchestratorRefused, PersonAccess, SettingsView
+from footfall.orchestrator.client import AuditEntry, OrchestratorRefused, PersonAccess, SettingsView
 from footfall.orchestrator.instance_settings import ENVIRONMENT
 from footfall.web import orchestrator
-from footfall.web.pages import page, redirect
+from footfall.web.pages import page, plain, redirect
 from footfall.web.signin import current_person
 
 _SAVED: Final = "/settings?saved=1"
+_BEFORE: Final = re.compile(r"[1-9][0-9]{0,17}", re.ASCII)
+_BAD_BEFORE: Final = "The before value must be the number of an entry in the log.\n"
+_ACTIONS: Final = {
+    "setup_code_used": "Setup code used",
+    "setup_code_wrong": "Wrong setup code",
+    "app_created": "App created",
+    "app_installed": "App installed",
+    "app_uninstalled": "App uninstalled",
+    "signed_in": "Signed in",
+    "sign_in_refused": "Sign-in refused",
+    "access_lost": "Access lost",
+    "role_changed": "Role changed",
+    "setting_changed": "Setting changed",
+    "key_changed": "Anthropic key replaced",
+}
 _ADMINS_ONLY: Final = "Only an admin can see this page."
 # The inputs, in the order the page shows them: the name, its label, and whether it is a
 # whole number or an amount, which only chooses the keyboard a phone offers.
@@ -168,3 +184,33 @@ def settings_person(request: HttpRequest, person: int) -> HttpResponse:
     except OrchestratorRefused as refusal:
         return _render(request, admin, status=400, message=str(refusal), ceilings={person: typed})
     return redirect(_SAVED)
+
+
+def _row(entry: AuditEntry) -> tuple[str, str, str, str]:
+    when = entry.at[:16].replace("T", " ")
+    return (
+        when,
+        entry.login or "Not signed in",
+        _ACTIONS.get(entry.action, entry.action),
+        entry.detail,
+    )
+
+
+@require_http_methods(["GET"])
+def audit_page(request: HttpRequest) -> HttpResponse:
+    """The audit log, 50 entries at a time, newest first."""
+    person = admin_or_refusal(request)
+    if isinstance(person, HttpResponse):
+        return person
+    before = None
+    if "before" in request.GET:
+        asked = request.GET["before"]
+        if not _BEFORE.fullmatch(asked):
+            return plain(400, _BAD_BEFORE)
+        before = int(asked)
+    log = async_to_sync(orchestrator.connect().audit_log)(person.id, before)
+    context = {
+        "rows": [_row(one) for one in log.entries],
+        "older": log.entries[-1].id if log.more and log.entries else None,
+    }
+    return page(request, "footfall/audit.html", context)

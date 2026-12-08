@@ -7,6 +7,8 @@ from django.conf import settings
 from django.test import Client
 
 from footfall.orchestrator.client import (
+    AuditEntry,
+    AuditPage,
     KeyView,
     PersonAccess,
     PersonSpend,
@@ -310,7 +312,7 @@ def test_each_persons_ceiling_form_belongs_to_that_person(
     body = client.get("/settings").content.decode()
     first = body.index('action="/settings/people/7"')
     second = body.index('action="/settings/people/42"')
-    assert 'value="40.00" aria-label' not in body[first:second]
+    assert 'value="40.00"' not in body[first:second]
     assert 'placeholder="25.00"' in body[first:second]
     assert 'value="40.00" placeholder="40.00"' in body[second:]
     client.post("/settings/people/42", {"ceiling": "30"})
@@ -339,3 +341,91 @@ def test_the_pages_default_ceiling_text_matches_the_orchestrators(
 ) -> None:
     body = client.get("/settings").content.decode()
     assert f"A blank ceiling means the default of ${PERSON_DAY_CEILING_USD:.0f}." in body
+
+
+def entry(number: int, action: str, login: str = "octocat", detail: str = "") -> AuditEntry:
+    return AuditEntry(number, f"2026-12-08T14:03:{number % 60:02d}+00:00", action, login, detail)
+
+
+def test_the_audit_log_is_for_admins_only(client: Client, orchestrator: FakeOrchestrator) -> None:
+    orchestrator.app = INSTALLED
+    assert client.get("/audit").status_code == 302
+    sign_in(client, orchestrator)
+    orchestrator.people[OCTOCAT] = PersonAccess(OCTOCAT, "octocat", True, False, "", [])
+    response = client.get("/audit")
+    assert response.status_code == 403
+    assert response["Cache-Control"] == "no-store"
+    assert "Only an admin can see this page." in response.content.decode()
+    assert not calls(orchestrator, "audit_log")
+    assert client.post("/audit").status_code == 405
+
+
+def test_the_audit_log_shows_entries_newest_first_with_readable_actions(
+    client: Client, admin: FakeOrchestrator
+) -> None:
+    names = [
+        ("setup_code_used", "Setup code used"),
+        ("setup_code_wrong", "Wrong setup code"),
+        ("app_created", "App created"),
+        ("app_installed", "App installed"),
+        ("app_uninstalled", "App uninstalled"),
+        ("signed_in", "Signed in"),
+        ("sign_in_refused", "Sign-in refused"),
+        ("access_lost", "Access lost"),
+        ("role_changed", "Role changed"),
+        ("setting_changed", "Setting changed"),
+        ("key_changed", "Anthropic key replaced"),
+    ]
+    entries = [entry(60 - n, action) for n, (action, _) in enumerate(names)]
+    entries[0] = AuditEntry(99, "2026-12-08T14:03:59+00:00", "setup_code_used", "", "<b>x</b> & y")
+    entries.append(entry(5, "brand_new_action"))
+    admin.audit_pages[None] = AuditPage(entries=entries, more=False)
+    response = client.get("/audit")
+    body = response.content.decode()
+    assert response.status_code == 200
+    assert response["Cache-Control"] == "no-store"
+    assert calls(admin, "audit_log") == [{"by": OCTOCAT, "before": None}]
+    assert "<h1>Audit log</h1>" in body
+    for heading in ("When (UTC)", "Who", "What", "Detail"):
+        assert f'<th scope="col">{heading}</th>' in body
+    assert "2026-12-08 14:03" in body
+    assert "2026-12-08T14" not in body
+    positions = [body.index(f"<td>{label}</td>") for _, label in names]
+    assert positions == sorted(positions)
+    assert "Not signed in" in body
+    assert "<td>brand_new_action</td>" in body
+    assert "&lt;b&gt;x&lt;/b&gt; &amp; y" in body
+    assert "<b>x</b>" not in body
+    assert "Older entries" not in body
+    assert "Nothing yet." not in body
+
+
+def test_an_empty_audit_log_says_so(client: Client, admin: FakeOrchestrator) -> None:
+    body = client.get("/audit").content.decode()
+    assert "Nothing yet." in body
+    assert "<table" not in body
+
+
+def test_older_entries_follow_the_before_link(client: Client, admin: FakeOrchestrator) -> None:
+    admin.audit_pages[None] = AuditPage(
+        entries=[entry(80, "signed_in"), entry(31, "role_changed")], more=True
+    )
+    admin.audit_pages[31] = AuditPage(entries=[entry(30, "app_created")], more=False)
+    first = client.get("/audit").content.decode()
+    assert '<a href="/audit?before=31">Older entries</a>' in first
+    second = client.get("/audit?before=31").content.decode()
+    assert "<td>App created</td>" in second
+    assert "Older entries" not in second
+    assert calls(admin, "audit_log") == [
+        {"by": OCTOCAT, "before": None},
+        {"by": OCTOCAT, "before": 31},
+    ]
+
+
+@pytest.mark.parametrize("before", ["0", "x", "-3", "", "1.5", "+4", "٣"])
+def test_a_bad_before_value_gets_400(client: Client, admin: FakeOrchestrator, before: str) -> None:
+    response = client.get("/audit", {"before": before})
+    assert response.status_code == 400
+    assert response["Cache-Control"] == "no-store"
+    assert "before" in response.content.decode()
+    assert not calls(admin, "audit_log")
