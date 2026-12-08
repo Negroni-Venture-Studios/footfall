@@ -76,6 +76,13 @@ async def test_a_stream_of_deliveries_costs_a_check_every_five_minutes() -> None
     assert script.checks == [(60.0, True), (360.0, True), (660.0, True), (3660.0, False)]
 
 
+async def test_a_stream_after_a_quiet_spell_is_checked_five_minutes_after_its_first_delivery() -> (
+    None
+):
+    script = await played(Script(deliveries=[float(t) for t in range(1000, 1405, 5)]))
+    assert script.checks == [(60.0, False), (1300.0, True), (1600.0, True)]
+
+
 async def test_a_delivery_during_a_check_asks_for_another() -> None:
     script = await played(Script(deliveries=[1000.0], asks_during_check=True))
     assert script.checks == [(60.0, False), (1010.0, True), (1310.0, True)]

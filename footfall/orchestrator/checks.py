@@ -1,11 +1,12 @@
 """The loop that runs every access check.
 
 One check runs a minute after the start, so that a restart does not put it off by an hour, and
-then once an hour. A webhook delivery asks for an extra, fresh one through `ask`. The loop
-waits `SETTLE` seconds after the latest delivery, so that a burst of them costs one check, and
-never begins one within `GAP` seconds of the last, so that a stream of them costs one every
-`GAP` seconds. A check that fails for any reason is logged by its class and frames, never its
-message, and the loop carries on.
+then once an hour. A webhook delivery asks for an extra, fresh one through `ask`. The check
+waits `SETTLE` seconds after the latest delivery, so that a burst of them costs one check, but
+never longer than `GAP` seconds after the first delivery it has not yet answered, so that a
+stream of them cannot put it off for ever. No check begins within `GAP` seconds of the start of
+the last, so a stream costs at most twelve an hour. A check that fails for any reason is logged
+by its class and frames, never its message, and the loop carries on.
 """
 
 import asyncio
@@ -49,12 +50,16 @@ class CheckLoop:
         self._woken = asyncio.Event()
         self._hourly_due = clock() + FIRST_CHECK
         self._asked = False
-        self._asked_at = 0.0
+        self._first = 0.0  # the first delivery not yet answered
+        self._latest = 0.0  # the latest delivery
         self._last_began = -math.inf
 
     def ask(self) -> None:
-        """A delivery: ask for a fresh check soon."""
-        self._asked_at = self._clock()
+        """A delivery: ask for a fresh check soon. It waits `SETTLE` seconds for more
+        deliveries, and no longer than `GAP` seconds from the first one unanswered."""
+        self._latest = self._clock()
+        if not self._asked:
+            self._first = self._latest
         self._asked = True
         self._woken.set()
 
@@ -63,14 +68,16 @@ class CheckLoop:
         while True:
             self._woken.clear()  # first, so that a delivery after this still wakes the wait
             now = self._clock()
-            asked_due = self._asked_at + SETTLE if self._asked else math.inf
+            asked_due = min(self._latest + SETTLE, self._first + GAP) if self._asked else math.inf
             due = max(min(self._hourly_due, asked_due), self._last_began + GAP)
             if due > now:
                 await self._wait(self._woken, due - now)
                 continue
             fresh = self._asked
-            if now >= asked_due:
+            if now >= self._latest + SETTLE:
                 self._asked = False
+            else:  # deliveries still arriving: the next check answers those from here on
+                self._first = now
             self._last_began = now
             hourly = now >= self._hourly_due
             try:
