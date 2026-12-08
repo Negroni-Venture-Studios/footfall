@@ -332,7 +332,7 @@ Footfall cannot protect against someone with root on the droplet, against Digita
 
 State lives in two SQLite databases in WAL mode. The orchestrator's run database holds runs, the personas in each run, findings, recorded steps, spend, hashed tokens, people and their cached roles, settings other than keys, and an append-only audit log protected by triggers. The web process's own database holds sessions and the setup code. Screenshots are files on a volume. Runs are deleted after 14 days by default and the audit log after a year.
 
-Version 1 has no backups. Everything except settings and tokens expires within two weeks. Settings and tokens can both be made again in a few minutes. DigitalOcean's own droplet backups are an option for anyone who wants them.
+Version 1 has no backups. Everything except settings, tokens, and the GitHub App's keys expires within two weeks. Settings and tokens can both be made again in a few minutes. GitHub makes the App a new private key and client secret on its settings page. Footfall has no command yet to install them ([issue #71](https://github.com/Negroni-Venture-Studios/footfall/issues/71)). DigitalOcean's own droplet backups are an option for anyone who wants them.
 
 ### Deployment
 

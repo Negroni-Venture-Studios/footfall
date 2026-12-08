@@ -226,6 +226,8 @@ The first-run page at `/setup` creates the App and has the deployer install it.
 4. The web process passes the code to the orchestrator. The orchestrator converts it through GitHub's API into the App's id, client id, private key, and client secret. It writes the key and the secret to files in the folder `FOOTFALL_KEYS` names. It records the rest in the run database and the App's creation in the audit log.
 5. The web process sends the deployer to install the App. GitHub sends them back to `/setup/installed` with the installation's id. The orchestrator checks that the installation is of this App and on its owner's account before it records it.
 
+GitHub creates the App before it sends the browser back to `/setup/app`. If step 4 fails, the App stays on GitHub and Footfall cannot use it. The deployer deletes it in the developer settings of its account on GitHub before starting again. The page says so when the orchestrator cannot write the key files or the setup's hour has passed.
+
 Every setup address answers 404 once the App is installed. `footfall setup` and `footfall setup-code` then give no code. They say where to change the App's addresses on GitHub.
 
 <picture>
