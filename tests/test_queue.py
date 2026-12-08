@@ -4,6 +4,7 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -11,7 +12,7 @@ from asgiref.sync import sync_to_async
 
 from footfall.orchestrator.queue import Queue, QueueFull, recover, remove_workspace, sweep
 from footfall.orchestrator.run import FAILED_FIRST
-from footfall.orchestrator.settings import Limits, load_limits
+from footfall.orchestrator.settings import Limits, LimitsError, load_limits
 from footfall.runs.models import Charge, Finding, FindingGroup, Run, RunPersona, Step
 
 LIMITS = Limits(
@@ -305,7 +306,41 @@ def test_the_limits_are_read_from_the_environment() -> None:
         "FOOTFALL_DAILY_SPEND_USD": "12.5",
         "FOOTFALL_RETENTION_DAYS": "30",
     }
-    assert load_limits(environ) == Limits(3, 7, 9, 12.5, 30)
+    assert load_limits(environ) == Limits(
+        3,
+        7,
+        9,
+        12.5,
+        30,
+        from_environment=frozenset(
+            {
+                "personas_per_run",
+                "personas_at_once",
+                "queued_runs",
+                "day_ceiling_usd",
+                "retention_days",
+            }
+        ),
+    )
+
+
+def test_the_run_ceiling_comes_from_the_environment() -> None:
+    assert load_limits({}).run_ceiling_usd == Decimal("12")
+    found = load_limits({"FOOTFALL_RUN_COST_CEILING_USD": "7.5"}).run_ceiling_usd
+    assert found == Decimal("7.50")
+    assert str(found) == "7.50"
+
+
+@pytest.mark.parametrize("value", ["0", "0.001", "1000.01", "1.234", "", "lots", "-2", "nan"])
+def test_a_run_ceiling_the_command_line_would_refuse_stops_the_service(value: str) -> None:
+    with pytest.raises(LimitsError, match="FOOTFALL_RUN_COST_CEILING_USD"):
+        load_limits({"FOOTFALL_RUN_COST_CEILING_USD": value})
+
+
+def test_limits_say_which_values_the_environment_set() -> None:
+    assert load_limits({}).from_environment == frozenset()
+    environ = {"FOOTFALL_RETENTION_DAYS": "30", "FOOTFALL_RUN_COST_CEILING_USD": "5"}
+    assert load_limits(environ).from_environment == {"retention_days", "run_ceiling_usd"}
 
 
 def test_a_limit_that_is_not_a_whole_number_stops_the_service() -> None:
