@@ -1,16 +1,19 @@
-"""A stand-in for the orchestrator, for the web process's tests: it answers the seven calls the
+"""A stand-in for the orchestrator, for the web process's tests: it answers the twelve calls the
 web process makes from state a test sets, and records each call."""
 
 import asyncio
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
 from footfall.orchestrator.client import (
     App,
+    AuditPage,
     OrchestratorError,
     OrchestratorRefused,
     OrchestratorUnreachable,
     PersonAccess,
+    SettingsView,
     SignIn,
 )
 
@@ -36,6 +39,10 @@ class FakeOrchestrator:
     people: dict[int, PersonAccess] = field(default_factory=dict)
     sign_ins: dict[str, SignIn] = field(default_factory=dict)
     refusals: dict[str, str] = field(default_factory=dict)
+    settings_view: SettingsView | None = None  # what `settings` gives
+    changes: list[str] = field(default_factory=list)  # what `change_settings` says it changed
+    last4: str = "wxyz"  # what `set_key` gives
+    audit_pages: dict[int | None, AuditPage] = field(default_factory=dict)  # by `before`
     taken: bool = True  # what `deliver` gives: whether the orchestrator took the delivery
     stalls: bool = False  # makes `deliver` wait for ever, as an orchestrator that never answers
     down: bool = False
@@ -81,3 +88,23 @@ class FakeOrchestrator:
         if self.stalls:
             await asyncio.Event().wait()
         return self.taken
+
+    async def settings(self, by: int) -> SettingsView:
+        self._call("settings", by=by)
+        assert self.settings_view is not None, "a test must set settings_view"
+        return self.settings_view
+
+    async def change_settings(self, by: int, values: Mapping[str, str]) -> list[str]:
+        self._call("change_settings", by=by, values=dict(values))
+        return self.changes
+
+    async def set_key(self, by: int, key: str) -> str:
+        self._call("set_key", by=by, key=key)
+        return self.last4
+
+    async def set_person_ceiling(self, by: int, person: int, usd: str) -> None:
+        self._call("set_person_ceiling", by=by, person=person, usd=usd)
+
+    async def audit_log(self, by: int, before: int | None = None) -> AuditPage:
+        self._call("audit_log", by=by, before=before)
+        return self.audit_pages.get(before, AuditPage(entries=[], more=False))

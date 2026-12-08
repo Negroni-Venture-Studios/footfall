@@ -24,7 +24,7 @@ import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Final, TextIO
+from typing import Any, Final, TextIO, cast
 
 from footfall.manifest import load_brief, load_manifest, require_listed
 from footfall.orchestrator.doctor import Check
@@ -34,6 +34,7 @@ from footfall.orchestrator.export import (
     prepare_results,
     reports_from,
 )
+from footfall.orchestrator.instance_settings import Source
 from footfall.orchestrator.run import APP_OUTPUT
 from footfall.personas import Persona, load_devices, load_personas, select
 from footfall.runs.models import Run, new_run_id
@@ -143,6 +144,67 @@ class PersonAccess:
 
 
 @dataclass(frozen=True)
+class SettingValue:
+    """A value in Settings as it stands: the effective `value` as text, `set` the text held in
+    Settings (empty when it is not set there), and where `value` comes from."""
+
+    value: str
+    set: str
+    source: Source
+
+
+@dataclass(frozen=True)
+class KeyView:
+    """The Anthropic key, as far as Settings may show it: its last four characters and where
+    it comes from."""
+
+    last4: str
+    source: Source
+
+
+@dataclass(frozen=True)
+class PersonSpend:
+    """An allowed person, their ceiling for a day, the part of it their own setting holds
+    (empty when there is none), and what their runs have cost today and this month, all in
+    dollars as text with two decimals."""
+
+    id: int
+    login: str
+    ceiling_usd: str
+    ceiling_set: str
+    today_usd: str
+    month_usd: str
+
+
+@dataclass(frozen=True)
+class SettingsView:
+    """What the Settings page shows."""
+
+    values: dict[str, SettingValue]
+    key: KeyView | None
+    people: list[PersonSpend]
+    personas: list[str]
+    organisation: bool
+
+
+@dataclass(frozen=True)
+class AuditEntry:
+    id: int
+    at: str  # ISO 8601, in UTC
+    action: str
+    login: str
+    detail: str
+
+
+@dataclass(frozen=True)
+class AuditPage:
+    """Up to 50 entries, newest first, and whether older ones remain."""
+
+    entries: list[AuditEntry]
+    more: bool
+
+
+@dataclass(frozen=True)
 class PersonaStatus:
     persona: str
     status: str
@@ -214,6 +276,55 @@ def _number(data: Mapping[str, Any], name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, int | float):
         raise OrchestratorError(_GARBLED)
     return float(value)
+
+
+def _source(data: Mapping[str, Any]) -> Source:
+    value = data.get("source")
+    if value not in ("settings", "environment", "default"):
+        raise OrchestratorError(_GARBLED)
+    return cast("Source", value)
+
+
+def _setting(value: object) -> SettingValue:
+    data = _object(value)
+    return SettingValue(_text(data, "value"), _text(data, "set"), _source(data))
+
+
+def _key(value: object) -> KeyView | None:
+    if value is None:
+        return None
+    data = _object(value)
+    return KeyView(_text(data, "last4"), _source(data))
+
+
+def _person_spend(value: object) -> PersonSpend:
+    data = _object(value)
+    return PersonSpend(
+        id=_whole(data, "id"),
+        login=_text(data, "login"),
+        ceiling_usd=_text(data, "ceiling_usd"),
+        ceiling_set=_text(data, "ceiling_set"),
+        today_usd=_text(data, "today_usd"),
+        month_usd=_text(data, "month_usd"),
+    )
+
+
+def _audit_entry(value: object) -> AuditEntry:
+    data = _object(value)
+    return AuditEntry(
+        id=_whole(data, "id"),
+        at=_text(data, "at"),
+        action=_text(data, "action"),
+        login=_text(data, "login"),
+        detail=_text(data, "detail"),
+    )
+
+
+def _texts(value: object) -> list[str]:
+    items = _list(value)
+    if not all(isinstance(item, str) for item in items):
+        raise OrchestratorError(_GARBLED)
+    return items
 
 
 def _app(value: object) -> App:
@@ -401,6 +512,39 @@ class OrchestratorClient:
             )
         )
         return _bool(data, "taken")
+
+    async def settings(self, by: int) -> SettingsView:
+        """What Settings shows an admin, `by` their id: each value and where it comes from, the
+        key's last four characters, each person's spend, and the personas there are."""
+        data = _object(await self._call("settings", by=by))
+        return SettingsView(
+            values={name: _setting(one) for name, one in _object(data.get("values")).items()},
+            key=_key(data.get("key")),
+            people=[_person_spend(one) for one in _list(data.get("people"))],
+            personas=_texts(data.get("personas")),
+            organisation=_bool(data, "organisation"),
+        )
+
+    async def change_settings(self, by: int, values: Mapping[str, str]) -> list[str]:
+        """Set each named value from its text, blank to clear it. Returns the names changed."""
+        data = _object(await self._call("change_settings", by=by, values=dict(values)))
+        return _texts(data.get("changed"))
+
+    async def set_key(self, by: int, key: str) -> str:
+        """Keep the Anthropic key. Returns its last four characters."""
+        return _text(_object(await self._call("set_key", by=by, key=key)), "last4")
+
+    async def set_person_ceiling(self, by: int, person: int, usd: str) -> None:
+        """Set a person's ceiling for a day in dollars, or clear it with blank text."""
+        await self._call("set_person_ceiling", by=by, person=person, usd=usd)
+
+    async def audit_log(self, by: int, before: int | None = None) -> AuditPage:
+        """A page of the audit log: the 50 newest entries, or the 50 before the entry `before`."""
+        data = _object(await self._call("audit_log", by=by, before=before))
+        return AuditPage(
+            entries=[_audit_entry(one) for one in _list(data.get("entries"))],
+            more=_bool(data, "more"),
+        )
 
     async def doctor(self) -> list[Check]:
         """Run the sandbox's checks, which take up to a minute or two, and return them."""

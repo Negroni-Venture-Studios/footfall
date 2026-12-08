@@ -141,11 +141,20 @@ def _refuse(name: str, reason: str) -> SettingsRefused:
     return SettingsRefused(f"{LABELS[name].capitalize()} {reason}")
 
 
+def _day_ceiling(text: str) -> Decimal | None:
+    """Dollars to the cent, any amount above 0 the column holds, or None for text that is not."""
+    amount = dollars(text)
+    cents = Decimal(text).quantize(_CENT, rounding=ROUND_HALF_UP) if amount is not None else None
+    if cents is None or cents <= 0 or cents > _MOST_DOLLARS_STORED:
+        return None
+    return cents
+
+
 def _dollars(name: str, text: str, *, run_ceiling: bool) -> Decimal:
     """Dollars to the cent. The run's ceiling has the range `is_cost_ceiling` allows and no
     more than two decimal places; the day's ceiling is any amount above 0 the column holds."""
-    amount = dollars(text)
     if run_ceiling:
+        amount = dollars(text)
         if amount is None or not is_cost_ceiling(amount):
             raise _refuse(
                 name,
@@ -153,9 +162,24 @@ def _dollars(name: str, text: str, *, run_ceiling: bool) -> Decimal:
                 f"not {text!r}.",
             )
         return Decimal(text).quantize(_CENT)
-    cents = Decimal(text).quantize(_CENT, rounding=ROUND_HALF_UP) if amount is not None else None
-    if cents is None or cents <= 0 or cents > _MOST_DOLLARS_STORED:
+    cents = _day_ceiling(text)
+    if cents is None:
         raise _refuse(name, f"must be a number of dollars above 0, such as 50, not {text!r}.")
+    return cents
+
+
+def person_ceiling(text: str) -> Decimal | None:
+    """A person's ceiling for a day from the form's text: None for blank text, which clears
+    it, else an amount held to the rule of the day's ceiling, or `SettingsRefused`."""
+    text = text.strip()
+    if not text:
+        return None
+    cents = _day_ceiling(text)
+    if cents is None:
+        raise SettingsRefused(
+            f"A person's daily ceiling must be a number of dollars above 0, such as 25, "
+            f"not {text!r}."
+        )
     return cents
 
 

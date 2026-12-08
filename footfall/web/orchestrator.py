@@ -1,12 +1,20 @@
 """How the web process reaches the orchestrator: over its Unix socket, through the client the
 command line uses. Views are synchronous, so they call these through `async_to_sync`."""
 
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Protocol
 
 from django.conf import settings
 
-from footfall.orchestrator.client import App, OrchestratorClient, PersonAccess, SignIn
+from footfall.orchestrator.client import (
+    App,
+    AuditPage,
+    OrchestratorClient,
+    PersonAccess,
+    SettingsView,
+    SignIn,
+)
 
 
 class Orchestrator(Protocol):
@@ -17,6 +25,11 @@ class Orchestrator(Protocol):
     async def person(self, person_id: int) -> PersonAccess: ...
     async def audit(self, action: str) -> None: ...
     async def deliver(self, event: str, delivery: str, signature: str, body: bytes) -> bool: ...
+    async def settings(self, by: int) -> SettingsView: ...
+    async def change_settings(self, by: int, values: Mapping[str, str]) -> list[str]: ...
+    async def set_key(self, by: int, key: str) -> str: ...
+    async def set_person_ceiling(self, by: int, person: int, usd: str) -> None: ...
+    async def audit_log(self, by: int, before: int | None = None) -> AuditPage: ...
 
 
 def connect() -> Orchestrator:
