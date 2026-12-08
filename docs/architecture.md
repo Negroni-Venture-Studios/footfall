@@ -48,7 +48,7 @@ On the server, `/usr/local/bin/footfall` is a shell script that wraps those comm
 | `footfall setup` | Asks for the domain name and checks that its A record, and its AAAA record when the droplet has an IPv6 address, point at the droplet and nowhere else. It writes `footfall.env` with the domain, the server's addresses, and a secret key, which it keeps on later runs. It then prepares the folders below and starts the stack. It waits up to 60 seconds for the orchestrator to answer and the web process to give a setup code. It prints the code for the first-run page. Once the GitHub App exists it prints where to change the App's addresses on GitHub instead, with the four addresses, the webhook's among them |
 | `FOOTFALL_REF=<branch> footfall update --build` | Clones the branch, builds the four images, and only when all four build replaces `compose.yaml`, `Caddyfile`, `version.env`, and the script itself. A failed build changes nothing. When `footfall.env` exists it restarts the stack. `version.env` holds `FOOTFALL_VERSION`, which names the images `build-` and the first 12 characters of the commit, and `FOOTFALL_REF` and `FOOTFALL_COMMIT`, which `footfall version` prints |
 | `footfall version` | Prints the branch, the commit, and the id of each of the four images |
-| `footfall doctor` | Checks that `/var/lib/footfall-runs` is an ext4 mount, that `/` has at least 5 GiB free, that each of the five containers has a memory limit, and that `https://<domain>/health` answers `ok` with a valid certificate. It prints a line for each, then runs `footfall doctor` in the orchestrator for the sandbox's six and, once the GitHub App exists, the webhook secret's, and exits with 1 when any fails |
+| `footfall doctor` | Checks that `/var/lib/footfall-runs` is an ext4 mount, that `/` has at least 5 GiB free, that each of the five containers has a memory limit, and that `https://<domain>/health` answers `ok` with a valid certificate. It prints a line for each, then runs `footfall doctor` in the orchestrator for the sandbox's six. Once the GitHub App exists it also prints the webhook secret's line. It exits with 1 when any fails |
 | `footfall setup-code` | Runs in the web process's container and prints a new setup code |
 | anything else | Runs in the orchestrator's container, for example `footfall runs` |
 
@@ -271,7 +271,7 @@ The audit log in the run database records each use of the setup code and each wr
 
 The App's webhook tells Footfall about a change on GitHub within about 10 seconds. The manifest sets its address, `https://<domain>/github/webhook`, and its events. They are `repository`, and for an organisation's instance `organization`, `membership`, `member`, and `team` as well. GitHub also sends `github_app_authorization` to every App.
 
-Caddy passes a delivery to the web process like any other request. It refuses a body over 1 MB with 413. The web process holds no GitHub secret. Its answer to a delivery is one of these six statuses:
+Caddy passes a delivery to the web process like any other request. It refuses a body over 1 MB with 413. The web process holds no GitHub secret. It answers a delivery 202, 400, 401, 405, 413, or 503.
 
 - 202 once the orchestrator has taken the delivery.
 - 400 for a delivery without the event and delivery headers, or one the orchestrator refuses.
@@ -280,7 +280,7 @@ Caddy passes a delivery to the web process like any other request. It refuses a 
 - 413 when the body is over 40 KiB.
 - 503 when the orchestrator does not answer.
 
-For a body of 40 KiB or less the web process passes the orchestrator the body and the event, delivery, and signature headers through the `deliver` operation. The orchestrator checks the signature in constant time. It takes only a delivery whose signature is right. It remembers the last 1,000 delivery ids and skips one it has seen. It answers the web process at once, and these are what it does afterwards:
+For a body of 40 KiB or less the web process passes the orchestrator the body and the event, delivery, and signature headers through the `deliver` operation. The orchestrator checks the signature in constant time. It takes only a delivery whose signature is right. It remembers the last 1,000 delivery ids and skips one it has seen. It answers the web process at once and then acts on the event.
 
 - `github_app_authorization` with `revoked` refuses the person who revoked it, as a check that refuses them does. Their sessions end and their list of repositories empties. The audit log records that they lost access. A delivery about someone Footfall has never seen does nothing. When ending the person's access fails, the orchestrator forgets the delivery's id. Sending the same delivery again from the App's page then acts on it.
 - `ping` does nothing.
