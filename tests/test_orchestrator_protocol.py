@@ -1450,6 +1450,7 @@ class CountingAccounts:
         self.closed = False
         self.order: list[str] = []
         self.revoking = asyncio.Event()
+        self.gate = asyncio.Event()  # a revocation ends when the test opens this
 
     async def check_open_sessions(self, *, fresh: bool = False) -> None:
         self.fresh.append(fresh)
@@ -1459,7 +1460,7 @@ class CountingAccounts:
 
     async def revoke(self, person_id: int) -> bool:
         self.revoking.set()
-        await asyncio.sleep(0.2)  # long enough that the service is stopping meanwhile
+        await self.gate.wait()
         self.order.append("revoked")
         return True
 
@@ -1543,7 +1544,17 @@ async def test_a_revocation_under_way_ends_before_the_accounts_close(
         async with asyncio.timeout(5):
             await accounts.revoking.wait()
         task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+
+        async def open_gate_when_stopped() -> None:
+            # Counted in loop turns, not seconds: a service that closes its accounts without
+            # waiting for the revocation records "closed" within these.
+            for _ in range(100):
+                if accounts.order:
+                    break
+                await asyncio.sleep(0)
+            accounts.gate.set()
+
+        await asyncio.gather(task, open_gate_when_stopped(), return_exceptions=True)
     assert accounts.order == ["revoked", "closed"]
 
 
