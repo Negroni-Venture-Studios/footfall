@@ -1302,6 +1302,58 @@ async def test_an_hourly_sweep_that_fails_for_any_reason_leaves_the_service_serv
     assert "secret-path-marker" not in caplog.text
 
 
+class CountingAccounts:
+    """Stands in for `Accounts`, for the service's runs of the hourly check."""
+
+    def __init__(self, *, fail_on: int = 0) -> None:
+        self.calls = 0
+        self.fail_on = fail_on
+
+    async def check_open_sessions(self) -> None:
+        self.calls += 1
+        if self.calls == self.fail_on:
+            raise PermissionError(13, "denied at /var/lib/secret-" + "path-marker")
+
+
+async def test_the_access_check_runs_every_hour(
+    tmp_path: Path, async_database: Path, short: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    address = short / "o.sock"
+    accounts = CountingAccounts()
+    monkeypatch.setattr(server, "Accounts", lambda *args, **kwargs: accounts)
+    monkeypatch.setattr(server, "CHECK_EVERY", 0.05)
+    async with service(tmp_path, address, database=async_database):
+
+        async def thrice() -> bool:
+            return accounts.calls >= 3
+
+        await eventually(thrice)
+
+
+async def test_a_failing_access_check_is_logged_and_tried_again(
+    tmp_path: Path,
+    async_database: Path,
+    short: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    address = short / "o.sock"
+    accounts = CountingAccounts(fail_on=1)
+    monkeypatch.setattr(server, "Accounts", lambda *args, **kwargs: accounts)
+    monkeypatch.setattr(server, "CHECK_EVERY", 0.05)
+    with caplog.at_level(logging.WARNING):
+        async with service(tmp_path, address, database=async_database):
+
+            async def twice() -> bool:
+                return accounts.calls >= 2
+
+            await eventually(twice)
+            assert await OrchestratorClient(address).runs() == []
+    assert "the access check failed (PermissionError)" in caplog.text
+    assert "_check_hourly" in caplog.text  # the frames
+    assert "secret-path-marker" not in caplog.text
+
+
 async def test_the_service_stops_cleanly(tmp_path: Path, async_database: Path, short: Path) -> None:
     execute = FakeExecute()
 

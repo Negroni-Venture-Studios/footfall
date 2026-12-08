@@ -11,9 +11,19 @@ from typing import Final
 from footfall.github import GitHub
 from footfall.runs.models import Instance
 
-__all__ = ["AT_ONCE", "Verdict", "check"]
+__all__ = ["AT_ONCE", "InstallationGone", "Verdict", "check"]
 
 AT_ONCE: Final = 8  # permission checks in flight at once
+
+
+class InstallationGone(Exception):
+    """GitHub no longer lets the App act: `deleted` is true when the installation is gone for
+    good, false when it is suspended. `reason` is for the person on the page."""
+
+    def __init__(self, reason: str, *, deleted: bool) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.deleted = deleted
 
 
 @dataclass(frozen=True)

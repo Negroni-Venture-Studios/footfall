@@ -19,7 +19,7 @@ from django.conf import settings
 from django.db import transaction
 
 from footfall import audit
-from footfall.access import Verdict, check
+from footfall.access import InstallationGone, Verdict, check
 from footfall.github import GitHub, GitHubRefused, GitHubUnavailable, app_token
 from footfall.keyfiles import KeyFileError, read_key, write_key
 from footfall.runs.models import AuditEvent, Instance, Person, Readable
@@ -39,6 +39,8 @@ TOKEN_MARGIN: Final = timedelta(minutes=5)
 SIGN_IN_DEADLINE: Final = 60.0  # seconds; read when used
 _log = logging.getLogger(__name__)
 _UNAVAILABLE: Final = "GitHub did not answer. Try again in a minute."
+_GONE: Final = "Footfall's GitHub App is no longer installed."
+_SUSPENDED: Final = "Footfall's GitHub App is suspended on GitHub."
 _KEYS: Final = "The orchestrator cannot use the GitHub App's key files. See its log."
 
 
@@ -214,7 +216,11 @@ class Accounts:
                 )
             except GitHubUnavailable:
                 raise AccountsError(_UNAVAILABLE) from None
-            except GitHubRefused:
+            except GitHubRefused as refused:
+                if refused.status in (403, 404):
+                    self._token = None
+                    gone = refused.status == 404
+                    raise InstallationGone(_GONE if gone else _SUSPENDED, deleted=gone) from None
                 raise AccountsError("GitHub refused the App's token. Check the App.") from None
             return self._token[0]
 
@@ -254,6 +260,10 @@ class Accounts:
                         "GitHub refused the App's access check. "
                         "Ask an admin to look at the App's permissions on GitHub."
                     ) from None
+        except InstallationGone as gone:
+            if gone.deleted:
+                await sync_to_async(_end_access)(gone, self._clock(), everyone=False)
+            raise AccountsError(gone.reason) from None
         except GitHubUnavailable:
             raise AccountsError(_UNAVAILABLE) from None
         except TimeoutError:
@@ -268,6 +278,33 @@ class Accounts:
             "admin": verdict.admin,
             "reason": verdict.reason,
         }
+
+    async def check_open_sessions(self) -> None:
+        """Ask GitHub again about each person whose session is open, one at a time, and save
+        what it says. When GitHub does not answer, or refuses the App for a reason that is not
+        about the person, the rows stay as they were and the next hour tries again; people
+        already checked keep their new verdicts. When the installation is gone, everyone's
+        access ends."""
+        instance = await sync_to_async(_instance)()
+        if instance is None or instance.installation_id is None:
+            return
+        now = self._clock()
+        try:
+            token = await self.installation_token()
+            people = await sync_to_async(_open_sessions)(now)
+            for person_id, login in people:
+                verdict = await check(self._github, token, instance, person_id, login)
+                await sync_to_async(_save_check)(person_id, login, verdict, now)
+        except InstallationGone as gone:
+            ended = await sync_to_async(_end_access)(gone, now, everyone=True)
+            _log.warning("the GitHub App is gone (%s); %d people lost access", gone.reason, ended)
+        except (GitHubUnavailable, GitHubRefused, AccountsError) as error:
+            status = getattr(error, "status", None)
+            _log.warning(
+                "the hourly access check stopped (%s%s); the rows are as they were",
+                type(error).__name__,
+                "" if status is None else f", status {status}",
+            )
 
     async def _client_secret(self) -> str:
         try:
@@ -335,3 +372,71 @@ def _save_sign_in(person_id: int, login: str, verdict: Verdict, now: datetime) -
             login=login,
             detail=f"{login} is {now_admin}",
         )
+
+
+def _open_sessions(now: datetime) -> list[tuple[int, str]]:
+    return list(
+        Person.objects.filter(session_until__gt=now)
+        .order_by("checked_at", "github_id")
+        .values_list("github_id", "login")
+    )
+
+
+@transaction.atomic
+def _save_check(person_id: int, login: str, verdict: Verdict, now: datetime) -> None:
+    """Keep one person's new verdict, their readable repositories, and what it changed."""
+    person = Person.objects.filter(github_id=person_id).first()
+    if person is None:
+        return
+    lost = person.allowed and not verdict.allowed
+    changed = person.admin != verdict.admin
+    person.allowed, person.admin = verdict.allowed, verdict.admin
+    person.reason, person.checked_at = verdict.reason, now
+    if not verdict.allowed:
+        person.session_until = None
+    person.save()
+    Readable.objects.filter(person=person).delete()
+    Readable.objects.bulk_create(
+        Readable(person=person, repository=name) for name in verdict.repositories
+    )
+    if lost:
+        audit.record(
+            AuditEvent.Action.ACCESS_LOST,
+            at=now,
+            person_id=person_id,
+            login=login,
+            detail=verdict.reason,
+        )
+    if changed:
+        audit.record(
+            AuditEvent.Action.ROLE_CHANGED,
+            at=now,
+            person_id=person_id,
+            login=login,
+            detail="now an admin" if verdict.admin else "no longer an admin",
+        )
+
+
+@transaction.atomic
+def _end_access(gone: InstallationGone, now: datetime, *, everyone: bool) -> int:
+    """End the access of everyone with an open session, when `everyone`, and forget an
+    installation that is deleted. Returns how many people lost access."""
+    count = 0
+    if everyone:
+        for person in Person.objects.filter(session_until__gt=now):
+            person.allowed, person.session_until = False, None
+            person.reason, person.checked_at = gone.reason, now
+            person.save()
+            Readable.objects.filter(person=person).delete()
+            audit.record(
+                AuditEvent.Action.ACCESS_LOST,
+                at=now,
+                person_id=person.github_id,
+                login=person.login,
+                detail=gone.reason,
+            )
+            count += 1
+    if gone.deleted:
+        Instance.objects.update(installation_id=None, installed_at=None)
+        audit.record(AuditEvent.Action.APP_UNINSTALLED, at=now, detail=gone.reason)
+    return count

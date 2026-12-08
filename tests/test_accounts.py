@@ -315,7 +315,7 @@ async def test_a_token_github_refuses_is_a_message_for_the_person(tmp_path: Path
         subject = accounts(fake, tmp_path)
         await subject.create_app("c0de")
         await subject.install(77)
-        fake.fail["/app/installations/77/access_tokens"] = (403, {})
+        fake.fail["/app/installations/77/access_tokens"] = (401, {})
         with pytest.raises(AccountsError, match="refused the App's token"):
             await subject.installation_token()
 
@@ -628,3 +628,230 @@ async def test_a_save_that_fails_leaves_everything_as_it_was(
     )
     assert after == before
     assert await Person.objects.acount() == 1
+
+
+# ---------------------------------------------------------------- the hourly check
+
+GONE = "Footfall's GitHub App is no longer installed."
+SUSPENDED = "Footfall's GitHub App is suspended on GitHub."
+TOKENS = "/app/installations/77/access_tokens"
+
+
+async def members_signed_in(
+    fake: FakeGitHub, tmp_path: Path, *people: tuple[int, str, str]
+) -> tuple[Accounts, list[datetime]]:
+    """An installed Accounts with a clock that can be moved, and each of `people` (id, login,
+    role in the organisation) signed in with read access to the first repository."""
+    fake.expires_at = (NOW + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    clock = [NOW]
+    subject = await installed(fake, tmp_path)
+    subject._clock = lambda: clock[0]
+    for number, login, role in people:
+        fake.users[login] = (number, login)
+        fake.members[(OWNER, login)] = {"state": "active", "role": role}
+        fake.permissions[(REPOS[0], login)] = "read"
+        await subject.sign_in(login, VERIFIER, CALLBACK)
+    return subject, clock
+
+
+def asked_about(fake: FakeGitHub, login: str) -> list[str]:
+    return [r.path for r in fake.requests if r.path.endswith(f"/{login}")]
+
+
+async def test_someone_removed_from_the_organisation_loses_access_at_the_next_check(
+    tmp_path: Path,
+) -> None:
+    with github_fake() as fake:
+        subject, clock = await members_signed_in(
+            fake, tmp_path, (1001, "mona", "member"), (2002, "hubot", "member")
+        )
+        del fake.members[(OWNER, "mona")]
+        clock[0] = NOW + timedelta(hours=1)
+        await subject.check_open_sessions()
+    mona = await Person.objects.aget(github_id=1001)
+    assert (mona.allowed, mona.session_until, mona.checked_at) == (False, None, clock[0])
+    assert mona.reason == f"mona is not a member of {OWNER}."
+    assert not await Readable.objects.filter(person=mona).aexists()
+    lost = [e async for e in AuditEvent.objects.filter(action="access_lost")]
+    assert [(e.person_id, e.login, e.detail) for e in lost] == [(1001, "mona", mona.reason)]
+    hubot = await Person.objects.aget(github_id=2002)
+    assert (hubot.allowed, hubot.checked_at) == (True, clock[0])
+    assert hubot.session_until == NOW + timedelta(hours=12)
+    assert [r.repository async for r in Readable.objects.filter(person=hubot)] == [REPOS[0]]
+
+
+async def test_a_check_github_does_not_answer_keeps_the_last_result(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    with github_fake() as fake:
+        subject, clock = await members_signed_in(fake, tmp_path, (1001, "mona", "member"))
+        before = (
+            await Person.objects.values().aget(),
+            [r.repository async for r in Readable.objects.all()],
+        )
+        fake.fail["/installation/repositories"] = (502, {})
+        clock[0] = NOW + timedelta(hours=1)
+        with caplog.at_level(logging.WARNING):
+            await subject.check_open_sessions()
+    after = (
+        await Person.objects.values().aget(),
+        [r.repository async for r in Readable.objects.all()],
+    )
+    assert after == before
+    assert "GitHubUnavailable" in caplog.text
+    assert not await AuditEvent.objects.filter(action="access_lost").aexists()
+
+
+async def test_a_refusal_that_is_not_about_the_person_keeps_the_rows_and_names_its_status(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    with github_fake() as fake:
+        subject, clock = await members_signed_in(fake, tmp_path, (1001, "mona", "member"))
+        before = await Person.objects.values().aget()
+        fake.fail[f"/orgs/{OWNER}/memberships/mona"] = (403, {})
+        clock[0] = NOW + timedelta(hours=1)
+        with caplog.at_level(logging.WARNING):
+            await subject.check_open_sessions()
+    assert await Person.objects.values().aget() == before
+    assert "GitHubRefused" in caplog.text
+    assert "403" in caplog.text
+
+
+async def test_key_files_that_cannot_be_used_keep_the_rows_and_are_logged(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    with github_fake() as fake:
+        subject, clock = await members_signed_in(fake, tmp_path, (1001, "mona", "member"))
+        before = await Person.objects.values().aget()
+        (tmp_path / "keys" / APP_KEY).unlink()
+        clock[0] = NOW + timedelta(minutes=6)  # the cached token is due for a new one
+        with caplog.at_level(logging.WARNING):
+            await subject.check_open_sessions()
+    assert await Person.objects.values().aget() == before
+    assert "AccountsError" in caplog.text
+
+
+async def test_a_check_that_fails_part_way_keeps_what_it_saved_and_stops(
+    tmp_path: Path,
+) -> None:
+    with github_fake() as fake:
+        subject, clock = await members_signed_in(
+            fake, tmp_path, (1001, "mona", "member"), (2002, "hubot", "member")
+        )
+        fake.fail[f"/orgs/{OWNER}/memberships/hubot"] = (503, {})
+        del fake.members[(OWNER, "mona")]
+        clock[0] = NOW + timedelta(hours=1)
+        await subject.check_open_sessions()
+        hubot = await Person.objects.aget(github_id=2002)
+        mona = await Person.objects.aget(github_id=1001)
+    # The people are checked in the order they signed in: mona is saved, hubot is not reached.
+    assert (mona.allowed, hubot.allowed, hubot.checked_at) == (False, True, NOW)
+
+
+@pytest.mark.parametrize(
+    ("status", "reason", "deleted"), [(404, GONE, True), (403, SUSPENDED, False)]
+)
+async def test_an_installation_that_is_gone_ends_everyones_access(
+    tmp_path: Path, status: int, reason: str, deleted: bool
+) -> None:
+    with github_fake() as fake:
+        subject, clock = await members_signed_in(
+            fake, tmp_path, (1001, "mona", "member"), (2002, "hubot", "admin")
+        )
+        assert await Readable.objects.acount() == 2
+        fake.fail[TOKENS] = (status, {})
+        clock[0] = NOW + timedelta(minutes=6)  # past the token's margin: ask for another
+        await subject.check_open_sessions()
+        assert (await subject.state())["installed"] is not deleted
+    async for person in Person.objects.all():
+        assert (person.allowed, person.session_until, person.reason) == (False, None, reason)
+        assert person.checked_at == clock[0]
+    assert await Readable.objects.acount() == 0
+    lost = [e async for e in AuditEvent.objects.filter(action="access_lost")]
+    assert sorted((e.person_id, e.detail) for e in lost) == [(1001, reason), (2002, reason)]
+    instance = await Instance.objects.aget()
+    assert (instance.installation_id is None) is deleted
+    assert (instance.installed_at is None) is deleted
+    uninstalled = await AuditEvent.objects.filter(action="app_uninstalled").acount()
+    assert uninstalled == (1 if deleted else 0)
+
+
+async def test_signing_in_after_the_app_is_uninstalled_says_so(tmp_path: Path) -> None:
+    with github_fake() as fake:
+        subject, clock = await members_signed_in(fake, tmp_path, (1001, "mona", "member"))
+        before = await Person.objects.values().aget()
+        fake.fail[TOKENS] = (404, {})
+        clock[0] = NOW + timedelta(minutes=6)
+        fake.users["again"] = (1001, "mona")
+        with pytest.raises(AccountsError) as caught:
+            await subject.sign_in("again", VERIFIER, CALLBACK)
+    assert str(caught.value) == GONE
+    assert await Person.objects.values().aget() == before
+    assert (await Instance.objects.aget()).installation_id is None
+    assert await AuditEvent.objects.filter(action="app_uninstalled").acount() == 1
+
+
+async def test_signing_in_to_a_suspended_app_says_so_and_keeps_it_recorded(
+    tmp_path: Path,
+) -> None:
+    with github_fake() as fake:
+        subject, _ = await members_signed_in(fake, tmp_path)
+        fake.fail[TOKENS] = (403, {})
+        fake.users["one"] = (1001, "mona")
+        with pytest.raises(AccountsError) as caught:
+            await subject.sign_in("one", VERIFIER, CALLBACK)
+    assert str(caught.value) == SUSPENDED
+    assert (await Instance.objects.aget()).installation_id == 77
+    assert not await AuditEvent.objects.filter(action="app_uninstalled").aexists()
+
+
+async def test_a_check_with_no_installation_asks_github_nothing(tmp_path: Path) -> None:
+    with github_fake() as fake:
+        fake.apps["c0de"] = new_app("c0de", organisation=True)
+        subject = accounts(fake, tmp_path)
+        await subject.check_open_sessions()
+        await subject.create_app("c0de")
+        before = len(fake.requests)
+        await subject.check_open_sessions()
+        assert len(fake.requests) == before
+
+
+async def test_a_person_whose_session_has_ended_is_not_checked(tmp_path: Path) -> None:
+    with github_fake() as fake:
+        subject, _ = await members_signed_in(
+            fake, tmp_path, (1001, "mona", "member"), (2002, "hubot", "member")
+        )
+        await Person.objects.filter(github_id=1001).aupdate(session_until=NOW)
+        fake.requests.clear()
+        await subject.check_open_sessions()
+        assert asked_about(fake, "mona") == []
+        assert asked_about(fake, "hubot") != []
+
+
+async def test_a_role_change_is_recorded_once(tmp_path: Path) -> None:
+    with github_fake() as fake:
+        subject, clock = await members_signed_in(fake, tmp_path, (1001, "mona", "member"))
+        fake.members[(OWNER, "mona")] = {"state": "active", "role": "admin"}
+        clock[0] = NOW + timedelta(hours=1)
+        await subject.check_open_sessions()
+        await subject.check_open_sessions()
+        fake.members[(OWNER, "mona")] = {"state": "active", "role": "member"}
+        await subject.check_open_sessions()
+    changes = [e async for e in AuditEvent.objects.filter(action="role_changed").order_by("id")]
+    assert [(e.person_id, e.login, e.detail) for e in changes] == [
+        (1001, "mona", "now an admin"),
+        (1001, "mona", "no longer an admin"),
+    ]
+
+
+async def test_a_repository_removed_from_the_installation_disappears_from_the_list(
+    tmp_path: Path,
+) -> None:
+    with github_fake() as fake:
+        subject, _ = await members_signed_in(fake, tmp_path, (1001, "mona", "member"))
+        fake.permissions[(REPOS[1], "mona")] = "read"
+        await subject.check_open_sessions()
+        assert (await subject.person(1001))["repositories"] == sorted(REPOS)
+        fake.repositories = [REPOS[1]]
+        await subject.check_open_sessions()
+        assert (await subject.person(1001))["repositories"] == [REPOS[1]]

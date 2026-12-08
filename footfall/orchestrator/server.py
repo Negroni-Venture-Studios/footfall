@@ -99,6 +99,7 @@ MAX_REQUEST: Final = 64 * 1024
 MAX_CONNECTIONS: Final = 64
 RUNS_LISTED: Final = 50
 SWEEP_EVERY = 3600.0  # seconds between sweeps; read when used, so that a test can shorten it
+CHECK_EVERY = 3600.0  # seconds between access checks; read when used, for the same reason
 NO_KEY: Final = (
     "the orchestrator has no Anthropic API key; set ANTHROPIC_API_KEY for it, "
     "or start a quick run or one with a fake: model"
@@ -813,6 +814,22 @@ async def _sweep_hourly(limits: Limits, results: Path) -> None:
             )
 
 
+async def _check_hourly(accounts: Accounts) -> None:
+    """Check the people with an open session once an hour, for as long as the service runs.
+    A check that fails for any reason is logged by its class and frames, never its message,
+    and tried again next hour."""
+    while True:
+        await asyncio.sleep(CHECK_EVERY)
+        try:
+            await accounts.check_open_sessions()
+        except Exception as error:  # noqa: BLE001  # any kind, logged by class and frames
+            LOG.warning(
+                "the access check failed (%s); the next one tries again\n%s",
+                type(error).__name__,
+                "".join(traceback.format_tb(error.__traceback__)),
+            )
+
+
 async def run_service(
     *,
     socket_path: Path,
@@ -860,6 +877,7 @@ async def run_service(
             proxy_container=proxy_container,
         )
 
+    accounts = Accounts(github or GitHub(), keys)
     orchestrator = Orchestrator(
         limits,
         workspaces=workspaces,
@@ -868,7 +886,7 @@ async def run_service(
         doctor=functools.partial(
             sandbox_checks, runner, workspaces, proxy_container=proxy_container
         ),
-        accounts=Accounts(github or GitHub(), keys),
+        accounts=accounts,
     )
     await recover(orchestrator.queue, runner, workspaces)
     await _sweep_once(limits, results)
@@ -877,6 +895,7 @@ async def run_service(
         background = [
             asyncio.create_task(orchestrator.queue.serve()),
             asyncio.create_task(_sweep_hourly(limits, results)),
+            asyncio.create_task(_check_hourly(accounts)),
         ]
         try:
             await asyncio.gather(*background)
