@@ -32,11 +32,14 @@ def _fits(text: str) -> bool:
 
 
 def _folder_exists(keys: Path) -> bool:
-    """False for a folder that is not there yet, which is no file and no fault."""
+    """False for a folder that is not there yet, which is no file and no fault. A folder that
+    cannot be looked at is logged as an error, naming it and why, and raises KeyFileError."""
     try:
         keys.lstat()
     except FileNotFoundError:
         return False
+    except OSError as error:
+        raise KeyFileError(f"the key folder {keys} cannot be read ({error.strerror})") from None
     return True
 
 
@@ -64,6 +67,8 @@ def read(keys: Path, environ: Mapping[str, str]) -> tuple[str, Source] | None:
         LOG.error("the Anthropic key is not used: %s", error)
         return None
     if text is None:
+        # Not shape-checked: the environment's key is the operator's own setting, for the
+        # development stack.
         found = environ.get("ANTHROPIC_API_KEY", "")
         return (found, "environment") if found else None
     if not _fits(text):

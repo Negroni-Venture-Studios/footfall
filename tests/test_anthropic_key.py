@@ -81,3 +81,16 @@ def test_a_file_that_holds_text_of_the_wrong_shape_is_no_key_and_is_not_logged(
         assert read(tmp_path / "keys", {}) is None
     assert "with spaces" not in caplog.text
     assert anthropic_key.KEY_FILE in caplog.text
+
+
+def test_a_key_folder_that_cannot_be_looked_at_is_no_key_and_is_logged(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    (tmp_path / "plain").write_text("a file, not a folder")
+    keys = tmp_path / "plain" / "keys"
+    with caplog.at_level(logging.DEBUG):
+        assert read(keys, {"ANTHROPIC_API_KEY": "sk-ant-test-from-the-environment"}) is None
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1
+    assert str(keys) in errors[0].getMessage()
+    assert "sk-ant-test" not in caplog.text
