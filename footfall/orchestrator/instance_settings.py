@@ -20,8 +20,8 @@ from footfall.orchestrator.settings import Limits, dollars, whole_number
 from footfall.personas import load_devices, load_personas
 from footfall.runner.spec import MAX_PERSONAS
 from footfall.runs.models import AuditEvent, Instance, InstanceSettings
-from footfall.spend import is_cost_ceiling
-from footfall.tester.model import DEFAULT_MODEL, ModelSpecError, model_from_spec
+from footfall.spend import MOST_DOLLARS, is_cost_ceiling
+from footfall.tester.model import DEFAULT_MODEL, REQUESTABLE, ModelSpecError, model_from_spec
 
 NAMES: Final = (
     "model",
@@ -141,16 +141,21 @@ def _refuse(name: str, reason: str) -> SettingsRefused:
     return SettingsRefused(f"{LABELS[name].capitalize()} {reason}")
 
 
-def _dollars(name: str, text: str, *, most: Decimal | None) -> Decimal:
+def _dollars(name: str, text: str, *, run_ceiling: bool) -> Decimal:
+    """Dollars to the cent. The run's ceiling has the range `is_cost_ceiling` allows and no
+    more than two decimal places; the day's ceiling is any amount above 0 the column holds."""
     amount = dollars(text)
+    if run_ceiling:
+        if amount is None or not is_cost_ceiling(amount):
+            raise _refuse(
+                name,
+                f"must be dollars from 0.01 to {MOST_DOLLARS}, with at most two decimal places, "
+                f"not {text!r}.",
+            )
+        return Decimal(text).quantize(_CENT)
     cents = Decimal(text).quantize(_CENT, rounding=ROUND_HALF_UP) if amount is not None else None
     if cents is None or cents <= 0 or cents > _MOST_DOLLARS_STORED:
         raise _refuse(name, f"must be a number of dollars above 0, such as 50, not {text!r}.")
-    if most is not None and (not is_cost_ceiling(amount) or cents != Decimal(text)):
-        raise _refuse(
-            name,
-            f"must be dollars from 0.01 to {most}, with at most two decimal places, not {text!r}.",
-        )
     return cents
 
 
@@ -181,16 +186,18 @@ def parse(
                 )
             return actions
         case "run_ceiling_usd":
-            return _dollars(name, text, most=Decimal(1000))
+            return _dollars(name, text, run_ceiling=True)
         case "day_ceiling_usd":
-            return _dollars(name, text, most=None)
+            return _dollars(name, text, run_ceiling=False)
         case "model":
             if text.startswith("fake:"):
                 raise _refuse(name, "must be a Claude model, not a script.")
             try:
                 model_from_spec(text)
             except ModelSpecError as error:
-                raise _refuse(name, f"is not one Footfall can run: {error}.") from error
+                raise _refuse(
+                    name, f"must be one of {', '.join(REQUESTABLE)}, not {text!r}."
+                ) from error
             return text
         case "team":
             if not organisation:
@@ -294,7 +301,8 @@ def change(
         if not changed:
             return []
 
-        stored.save()
+        if any(name != "team" for name in changed):
+            stored.save()
         if "team" in changed:
             Instance.objects.filter(pk=1).update(team=new_team)
         for name in changed:
@@ -303,17 +311,41 @@ def change(
                 at=now,
                 person_id=by,
                 login=login,
-                detail=f"{LABELS[name]}: {_describe(name, before, after)}",
+                detail=_detail(name, before, after),
             )
         return changed
 
 
+def _list_change(before: tuple[str, ...], after: tuple[str, ...]) -> str:
+    added = [one for one in after if one not in before]
+    removed = [one for one in before if one not in after]
+    parts = [
+        f"{word} {', '.join(ids)}" for word, ids in (("added", added), ("removed", removed)) if ids
+    ]
+    return "; ".join(parts) or "reordered"
+
+
 def _describe(name: str, before: Effective, after: Effective) -> str:
     new = getattr(after, name)
+    if name == "default_personas" and (
+        set(new) == set(_every_persona()) or after.sources[name] == "default"
+    ):
+        return "back to every persona"
     match after.sources[name]:
+        case "settings" if name == "default_personas":
+            return _list_change(before.default_personas, after.default_personas)
         case "settings":
             return f"{_show(getattr(before, name))} to {_show(new)}"
         case "environment":
             return f"back to {_show(new)} from {ENVIRONMENT[name]}"
         case "default":
             return f"back to the default, {_show(new)}"
+
+
+def _detail(name: str, before: Effective, after: Effective) -> str:
+    """The audit entry's detail, never past the log's limit: a value too long to fit is cut
+    with an ellipsis, as a last resort."""
+    detail = f"{LABELS[name]}: {_describe(name, before, after)}"
+    if len(detail) > audit.DETAIL_MOST:
+        return detail[: audit.DETAIL_MOST - 3] + "..."
+    return detail

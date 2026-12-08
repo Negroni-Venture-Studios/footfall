@@ -214,3 +214,105 @@ def test_a_team_on_a_personal_instance_is_refused() -> None:
     )
     with pytest.raises(SettingsRefused, match=r"Only an organisation's instance has a team."):
         change(1, "octocat", {"team": "qa-team"}, load_limits({}), now=NOW)
+
+
+def _organisation() -> None:
+    Instance.objects.create(
+        app_id=1,
+        slug="footfall",
+        client_id="x",
+        owner_id=2,
+        owner_login="negroni",
+        organisation=True,
+        created_at=NOW,
+    )
+
+
+@pytest.mark.usefixtures("database")
+def test_a_default_personas_change_from_every_persona_names_what_was_removed() -> None:
+    base = load_limits({})
+    kept = PERSONA_IDS[:2]
+
+    change(1, "octocat", {"default_personas": ",".join(kept)}, base, now=NOW)
+
+    detail = AuditEvent.objects.get().detail
+    assert len(detail) <= 200
+    assert detail.startswith("default personas: removed ")
+    assert PERSONA_IDS[-1] in detail
+    assert "added" not in detail
+
+
+@pytest.mark.usefixtures("database")
+def test_a_default_personas_change_names_what_was_added_and_what_was_removed() -> None:
+    base = load_limits({})
+    InstanceSettings.objects.create(default_personas=[PERSONA_IDS[0], PERSONA_IDS[1]])
+
+    change(1, "octocat", {"default_personas": f"{PERSONA_IDS[1]},{PERSONA_IDS[2]}"}, base, now=NOW)
+
+    assert AuditEvent.objects.get().detail == (
+        f"default personas: added {PERSONA_IDS[2]}; removed {PERSONA_IDS[0]}"
+    )
+
+
+@pytest.mark.usefixtures("database")
+def test_clearing_the_default_personas_says_every_persona() -> None:
+    InstanceSettings.objects.create(default_personas=[PERSONA_IDS[0]])
+
+    changed = change(1, "octocat", {"default_personas": " "}, load_limits({}), now=NOW)
+
+    assert changed == ["default_personas"]
+    assert AuditEvent.objects.get().detail == "default personas: back to every persona"
+    assert InstanceSettings.objects.get().default_personas is None
+
+
+@pytest.mark.usefixtures("database")
+def test_default_personas_equal_to_the_effective_default_are_saved_and_say_every_persona() -> None:
+    changed = change(
+        1, "octocat", {"default_personas": ",".join(PERSONA_IDS)}, load_limits({}), now=NOW
+    )
+
+    assert changed == ["default_personas"]
+    assert AuditEvent.objects.get().detail == "default personas: back to every persona"
+    assert InstanceSettings.objects.get().default_personas == list(PERSONA_IDS)
+
+
+@pytest.mark.usefixtures("database")
+def test_personas_in_a_run_can_drop_below_the_default_personas_not_set_in_settings() -> None:
+    base = load_limits({})
+    assert len(PERSONA_IDS) > 6
+
+    assert change(1, "octocat", {"personas_per_run": "6"}, base, now=NOW) == ["personas_per_run"]
+
+    assert load(base).personas_per_run == 6
+
+
+@pytest.mark.usefixtures("database")
+def test_no_detail_runs_past_the_audit_log_s_limit() -> None:
+    long = "x" * 100
+    InstanceSettings.objects.create(model=long)  # an old value of any length
+
+    change(1, "octocat", {"model": "claude-opus-5-5"}, load_limits({}), now=NOW)
+
+    assert len(AuditEvent.objects.get().detail) <= 200
+
+
+@pytest.mark.usefixtures("database")
+def test_a_team_change_alone_makes_no_settings_row() -> None:
+    _organisation()
+
+    assert change(1, "octocat", {"team": "qa-team"}, load_limits({}), now=NOW) == ["team"]
+
+    assert not InstanceSettings.objects.exists()
+
+
+def test_a_model_the_admin_cannot_choose_is_refused_without_naming_scripts() -> None:
+    with pytest.raises(SettingsRefused) as refused:
+        parse("model", "claude-9-9", persona_ids=PERSONA_IDS, organisation=True)
+    assert "claude-opus-5-5" in str(refused.value)
+    assert "fake" not in str(refused.value)
+
+
+@pytest.mark.parametrize("text", ["0.001", "lots", "-2", "0", "1000.01", "1.234"])
+def test_a_bad_run_ceiling_always_states_its_range(text: str) -> None:
+    with pytest.raises(SettingsRefused, match=r"from 0\.01 to 1000"):
+        parse("run_ceiling_usd", text, persona_ids=PERSONA_IDS, organisation=True)
