@@ -479,7 +479,7 @@ I settled these while writing the design. They are listed so they can be revisit
 - Keys live on volumes that only their owner mounts.
 - The setup code has 12 characters and works once within 24 hours, with 10 tries.
 - The `footfall` command runs `setup-code` in the web process's container and passes any other command it does not know to the orchestrator's container. With `FOOTFALL_REF` and `--build` it puts a branch on the server.
-- The GitHub App has no webhooks. Access is checked at sign-in and hourly.
+- The GitHub App's webhook asks for an access check after each change on GitHub. Access is also checked at sign-in and hourly.
 - An organisation's owners may sign in when Settings names a team.
 - Each person's daily ceiling is $25 unless set.
 - Values in Settings override `FOOTFALL_` settings. The runner's own settings stay in its environment.

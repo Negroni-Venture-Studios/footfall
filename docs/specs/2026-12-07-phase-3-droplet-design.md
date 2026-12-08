@@ -39,11 +39,12 @@ Footfall is meant to run on each organisation's own server with its own GitHub A
 
 ## Constraints
 
-I checked GitHub's documentation on 7 December 2026.
+I checked GitHub's documentation on 7 December 2026. I checked its pages on webhooks on 8 December.
 
 - The [manifest flow](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest) creates an organisation's App from a form posted to `https://github.com/organizations/<org>/settings/apps/new`. Only an owner of the organisation can complete it. A personal account's App comes from `https://github.com/settings/apps/new`. The form takes a `state` parameter. GitHub returns it.
 - GitHub then sends the browser back with a temporary code. Footfall must exchange it within an hour with [`POST /app-manifests/{code}/conversions`](https://docs.github.com/en/rest/apps/apps#create-a-github-app-from-a-manifest). The answer holds the App's id, slug, owner, client id, client secret, webhook secret, and private key.
-- A manifest's `hook_attributes` are optional. A webhook is turned off with `active: false`.
+- A manifest's `hook_attributes` give the App's webhook its address. GitHub makes the webhook secret itself. `default_events` names the App's subscriptions. GitHub sends `installation`, `installation_repositories`, and `github_app_authorization` to every App without a subscription.
+- GitHub waits 10 seconds for an answer to a delivery and does not try a failed one again by itself. A delivery that someone sends again by hand keeps its `X-GitHub-Delivery` id. The `X-Hub-Signature-256` header holds `sha256=` and the HMAC-SHA256 of the body, keyed with the webhook secret.
 - An App [signs its own tokens](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-json-web-token-jwt-for-a-github-app) with RS256. Each lasts at most 10 minutes. Its issue time should be 60 seconds in the past to allow for clock drift.
 - An installation token lasts an hour. A user access token lasts 8 hours.
 - GitHub's list of [the permission each endpoint needs](https://docs.github.com/en/rest/authentication/permissions-required-for-github-apps) shows that all of these work with an installation token:
@@ -71,6 +72,12 @@ I considered three approaches. The first two split phase 3 into seven pull reque
 - **Droplet first (chosen).** A thin Footfall goes on the droplet in the second pull request. It serves only the first-run page. Each later pull request is tried on the droplet once it passes CI. Tests cannot reach the riskiest parts of phase 3: GitHub sending a browser back to a real address, the web server [Caddy](https://caddyserver.com/) getting a certificate, and `cloud-init` installing gVisor and the disk limit on a fresh droplet. This order meets them first. It costs an extra rebuild of the droplet and a restart of its stack for each pull request. For a few weeks a half-built Footfall faces the internet. Only the setup code protects it.
 - **Deploy last.** The web process is built and tested locally. The tests stub GitHub. I try it by hand against a development App. The deployment comes together just before the release. The droplet stays untouched until the first pass. Every deployment surprise then turns up during the passes. By then the guide should be finished.
 - **One pull request for the whole phase.** Phase 2 had one. Phase 3 covers security, deployment, and a web front end. That is too much for one review.
+
+For the webhook I considered three ways for a delivery to change what Footfall knows.
+
+- **Each delivery asks for the hourly check (chosen).** The check that already runs each hour runs again. That check is the only path. It has already run on the droplet. The check asks GitHub how things stand. A delivery that arrives late, out of order, twice, or never therefore changes nothing.
+- **A check for each kind of event.** A change to the repositories checks everyone. Someone leaving the organisation or the team checks that one person. It makes fewer calls when one person leaves. It adds a second kind of check with its own handling of bursts.
+- **Act on the delivery's own contents.** Footfall would remove a repository from each person's list without asking GitHub. GitHub does not deliver events in order. A delivery that adds a repository does not say who can read it. That case still needs calls.
 
 ## The design
 
@@ -140,13 +147,14 @@ The first-run page creates the instance's GitHub App through the manifest flow. 
 - `redirect_url`, `callback_urls`, and `setup_url`: pages on the instance.
 - `public`: false.
 - `default_permissions`: contents read and metadata read, plus members read for an organisation.
-- `hook_attributes`: `active: false`. Footfall checks access on a timer and needs no webhooks.
+- `hook_attributes`: the instance's `/github/webhook`, active.
+- `default_events`: `repository`, plus `organization`, `membership`, `member`, and `team` for an organisation. Those four need the members permission.
 
 The App needs a name that is unique on GitHub. The page suggests one that the deployer can change on GitHub's page.
 
-GitHub sends the browser back with a code. The web process passes the code to the orchestrator over its socket. The orchestrator exchanges it and keeps every credential. The private key and the client secret go to files of its own. The App's id, its client id, and its owner go in the run database. The web process then sends the deployer to install the App. GitHub returns the installation's id. The orchestrator checks that the installation is of this App and on its owner's account before it records it. From then on every setup address answers 404.
+GitHub sends the browser back with a code. The web process passes the code to the orchestrator over its socket. The orchestrator exchanges it and keeps every credential. The private key, the client secret, and the webhook secret go to files of its own. The App's id, its client id, and its owner go in the run database. The web process then sends the deployer to install the App. GitHub returns the installation's id. The orchestrator checks that the installation is of this App and on its owner's account before it records it. From then on every setup address answers 404.
 
-Each instance has one installation. Footfall sees repositories added to it or removed from it on GitHub at the next hourly check.
+Each instance has one installation. GitHub tells Footfall when repositories are added to it or removed from it, as [Changes on GitHub](#changes-on-github) describes.
 
 ### Signing in and access
 
@@ -158,11 +166,40 @@ The orchestrator then checks the person. It makes every check with installation 
 - On a personal instance only the App's owner may sign in. That account is the admin.
 - It lists the installation's repositories and asks for the person's permission on each. Read or higher means the person can see the repository and start runs of it.
 
-The orchestrator keeps each result in the run database with the time of the check. The web process asks for them over the orchestrator's socket. The orchestrator checks again at each sign-in and every hour for anyone with an open session. A check that GitHub does not answer keeps the last result. A person who fails a check loses every session at once. The runs list, a run's page, the screenshots, and the start form show only repositories the person can read. Settings and the audit log are for admins.
+The orchestrator keeps each result in the run database with the time of the check. The web process asks for them over the orchestrator's socket. The orchestrator checks again at each sign-in. It checks everyone with an open session every hour and after each change on GitHub. A check that GitHub does not answer keeps the last result. A person who fails a check loses every session at once. The runs list, a run's page, the screenshots, and the start form show only repositories the person can read. Settings and the audit log are for admins.
 
 The hourly check costs one call for each person on each repository.
 
 Django keeps the sessions in the web process's own database. Their cookie is `Secure`, `HttpOnly`, and `SameSite=Lax`.
+
+### Changes on GitHub
+
+The App's webhook tells Footfall about a change on GitHub within seconds. I added it after trying pull request 3 on the droplet. I cut the installation from 45 repositories to two. The home page listed all 45 until the hourly check ([issue #70](https://github.com/Negroni-Venture-Studios/footfall/issues/70)). The hourly check stays and catches any delivery that fails.
+
+GitHub makes the webhook secret when it creates the App and returns it with the App's other credentials. The orchestrator writes it to a file of its own beside the private key and the client secret. An App made before the webhook has no secret. Footfall refuses every delivery to it. Its hourly check goes on as before.
+
+Caddy passes a delivery to the web process like any other request. The web process holds no GitHub secret. It reads a body of at most 40 KiB and passes the orchestrator the body with three headers: `X-GitHub-Event`, `X-GitHub-Delivery`, and `X-Hub-Signature-256`. The socket takes 64 KiB at most in one request. A body of 40 KiB fits once it is encoded in base64. A larger body gets 413. The hourly check catches up with it.
+
+The orchestrator checks the signature against the secret in constant time and refuses a delivery whose signature is wrong. It remembers the last 1,000 delivery ids and skips one it has seen. It answers at once and acts afterwards:
+
+- `github_app_authorization` with `revoked` refuses the person who revoked it, as a check that refuses them does. Their sessions end and their list of repositories empties. The audit log records that they lost access. They can sign in again. A delivery about someone Footfall has never seen does nothing.
+- `ping` does nothing.
+- Every other event asks for a check of everyone with an open session.
+
+One loop in the orchestrator runs every check, the hourly one included. A delivery raises a flag. The loop runs one check for the flag, however many deliveries raised it. It waits 10 seconds after a delivery because GitHub's API can lag behind its own events. It starts a check no sooner than 5 minutes after the last one began. The first change after a quiet spell therefore reaches Footfall in about 10 seconds. A stream of changes costs at most 12 checks an hour on top of the hourly one. A check that a delivery asked for first drops the kept installation token. Its new token then covers the repositories the installation has now.
+
+A check asks GitHub how things stand when it runs. The order of the deliveries therefore does not matter. It costs what the hourly check costs: one call for each person on each repository.
+
+The web process answers with one of four statuses:
+
+- 202 once the orchestrator has taken the delivery.
+- 401 when the signature is wrong.
+- 413 when the body is too large.
+- 503 when the orchestrator does not answer.
+
+GitHub shows each delivery and its answer on the App's settings page. Footfall logs each delivery's event and id. It never logs the body or the signature. Someone who learned the secret could end a person's sessions or start checks. They could not give anyone access.
+
+`footfall doctor` says whether the orchestrator has the webhook secret. The App's settings page on GitHub lists each delivery with Footfall's answer. The guide sends the deployer there to see the webhook work. When the domain changes, `footfall setup` names the webhook's address among the App's addresses to change on GitHub.
 
 ### Settings and the audit log
 
@@ -273,17 +310,18 @@ The authenticator codes need only the standard library. AGENTS.md's ninth rule t
 
 ### The pull requests
 
-Phase 3 lands in seven pull requests. Each leaves the suite green, updates the documents it touches, and adds its lines to the changelog.
+Phase 3 lands in eight pull requests. Each leaves the suite green, updates the documents it touches, and adds its lines to the changelog.
 
 1. **Security.** Issues #11, #10, and #40, and the egress proxy's own user.
 2. **On the droplet.** The production compose file with Caddy and the memory limits, `cloud-init` with the disk limit, and the `footfall` command's `setup`, `doctor`, `version`, and `update --build`. The web process serves a health check and the first-run page. That page accepts the setup code. The droplet is then rebuilt from this branch.
 3. **The GitHub App and sign-in.** The manifest flow, the installation, sign-in, the hourly access checks, admins and the team, and the audit log.
-4. **Settings.** The page, the key on the orchestrator's volume, each person's ceiling, and the audit log's page.
-5. **Runs from GitHub.** Reading the manifest and brief before the queue, the tarball, the run's new fields, the start form, the runs list, and the run's page.
-6. **Authenticator codes.** The manifest fields, the seed step's secret, typing the code, the scripted checks' single sign-in, and the changes to AGENTS.md and `docs/security.md`.
-7. **The release.** The release workflow, `footfall update` for releases, `docs/deploy-digitalocean.md`, `docs/configuration.md`, and the setup section of AGENTS.md that an agent can follow.
+4. **Webhooks.** The App's webhook, its secret, the delivery's path from Caddy to the orchestrator, and the checks that deliveries start.
+5. **Settings.** The page, the key on the orchestrator's volume, each person's ceiling, and the audit log's page.
+6. **Runs from GitHub.** Reading the manifest and brief before the queue, the tarball, the run's new fields, the start form, the runs list, and the run's page.
+7. **Authenticator codes.** The manifest fields, the seed step's secret, typing the code, the scripted checks' single sign-in, and the changes to AGENTS.md and `docs/security.md`.
+8. **The release.** The release workflow, `footfall update` for releases, `docs/deploy-digitalocean.md`, `docs/configuration.md`, and the setup section of AGENTS.md that an agent can follow.
 
-Pull requests 3 to 6 are each tried on the droplet with `footfall update --build` once they pass CI. After the seventh I cut 0.3.0.
+Pull requests 3 to 7 are each tried on the droplet with `footfall update --build` once they pass CI. After the eighth I cut 0.3.0.
 
 ### The two passes
 
@@ -325,7 +363,8 @@ Phase 3 is done when I have followed the guide on both passes with nothing from 
 - The setup code has 12 characters and works once within 24 hours, with 10 tries.
 - The host command runs `setup-code` in the web process's container and passes any other command it does not know to the orchestrator's container.
 - `footfall update --build` with `FOOTFALL_REF` puts a branch on the droplet while phase 3 is built.
-- The App has no webhooks. Access is checked at sign-in and hourly.
+- The App has a webhook. Each delivery asks for the hourly check. That check still runs each hour as well. Access is checked at sign-in too.
+- An App made before the webhook is deleted and made again. Footfall has no command that adds a webhook to it.
 - An organisation's owners may sign in when Settings names a team.
 - Each person's daily ceiling is $25 unless set.
 - Settings values override `FOOTFALL_` settings. The runner's own settings stay in its environment.
