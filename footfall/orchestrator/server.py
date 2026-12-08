@@ -68,7 +68,14 @@ from footfall.manifest import ManifestError, load_brief, load_manifest
 from footfall.orchestrator.checks import CheckLoop, Deliveries
 from footfall.orchestrator.doctor import Check, sandbox_checks
 from footfall.orchestrator.instance_settings import Effective, load
-from footfall.orchestrator.queue import Queue, QueueFull, recover, remove_workspace, sweep
+from footfall.orchestrator.queue import (
+    Queue,
+    QueueFull,
+    fail_queued,
+    recover,
+    remove_workspace,
+    sweep,
+)
 from footfall.orchestrator.records import end_persona_rows, results_of, when
 from footfall.orchestrator.run import (
     CANCELLED,
@@ -373,7 +380,7 @@ class Orchestrator:
         self._workspaces = workspaces
         self._execute = execute
         self._cancels: dict[str, asyncio.Event] = {}
-        self.queue = Queue(limits, self._start)
+        self.queue = Queue(limits, self._start, self._refuse_queued)
 
     def running(self) -> list[str]:
         """The runs that have an event to stop them, in the order it was made: those started
@@ -585,6 +592,11 @@ class Orchestrator:
         finally:
             self._cancels.pop(run_id, None)
 
+    async def _refuse_queued(self, run_id: str, why: str) -> None:
+        """Fail a queued run the queue can never start, and delete its workspace."""
+        await sync_to_async(fail_queued)(run_id, why)
+        await asyncio.to_thread(remove_workspace, self._workspaces, run_id)
+
     async def _fail(self, run_id: str, why: str) -> None:
         try:
             await sync_to_async(_fail_row)(run_id, why)
@@ -604,6 +616,8 @@ def _filled(fields: Mapping[str, Any], found: Effective) -> dict[str, Any]:
         filled["cost_ceiling_usd"] = float(found.run_ceiling_usd)
     if not filled["personas"]:
         filled["personas"] = list(found.default_personas[: found.personas_per_run])
+        if not filled["personas"]:
+            raise Refused("This instance has no default personas, and the run names none.")
     return filled
 
 
@@ -897,9 +911,9 @@ async def day_spend(ceiling_usd: float, *, clock: Callable[[], datetime] = _now)
 
 
 async def _sweep_once(limits: Limits, results: Path) -> None:
-    """Sweep the old runs, for the days Settings says, else `limits` does, then prune the audit
-    entries past their year. Each step that fails
-    is logged by its error's class and never stops the other; the next sweep tries again."""
+    """Sweep the old runs, keeping them for the days Settings says, else `limits` says, then
+    prune the audit entries past their year. Each step that fails is logged by its error's
+    class and never stops the other; the next sweep tries again."""
     try:
         found = await sync_to_async(load)(limits)
         deleted = await sweep(found.retention_days, results, timezone.now())
@@ -968,8 +982,8 @@ async def run_service(
         raise DatabaseOpenError("the run database could not be opened") from error
     base = load_limits(environ)
     # Settings may change any of these; each start reads them again.
-    limits = (await sync_to_async(load)(base)).limits()
-    day = await day_spend(limits.day_ceiling_usd, clock=clock)
+    effective_limits = (await sync_to_async(load)(base)).limits()
+    day = await day_spend(effective_limits.day_ceiling_usd, clock=clock)
 
     async def go(run_id: str, cancelled: asyncio.Event) -> None:
         await execute(
@@ -998,7 +1012,9 @@ async def run_service(
         accounts=accounts,
         deliveries=deliveries,
     )
-    orchestrator.queue.limits = limits  # as Settings has them now, not only the environment's
+    orchestrator.queue.limits = (
+        effective_limits  # as Settings has them now, not only the environment's
+    )
     await recover(orchestrator.queue, runner, workspaces)
     await _sweep_once(base, results)
     async with listening(orchestrator, socket_path, callers=callers, group=socket_group) as server:

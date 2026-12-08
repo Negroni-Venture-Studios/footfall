@@ -54,9 +54,15 @@ class QueueFull(Exception):
 class Queue:
     """Runs in the order they were submitted, started by `serve` as their slots come free."""
 
-    def __init__(self, limits: Limits, start: Callable[[str], Awaitable[None]]) -> None:
+    def __init__(
+        self,
+        limits: Limits,
+        start: Callable[[str], Awaitable[None]],
+        refuse: Callable[[str, str], Awaitable[None]] | None = None,
+    ) -> None:
         self.limits = limits  # read at each submit and start, so a change applies to the next
         self._start = start
+        self._refuse = refuse or _mark_failed
         self._waiting: deque[tuple[str, int]] = deque()
         self._used = 0  # slots the running runs hold
         self._changed = asyncio.Event()
@@ -125,12 +131,18 @@ class Queue:
         try:
             while True:
                 self._changed.clear()
-                while (
-                    not self._holds
-                    and self._waiting
-                    and self._waiting[0][1] <= self.limits.personas_at_once - self._used
-                ):
-                    run_id, slots = self._waiting.popleft()
+                while not self._holds and self._waiting:
+                    run_id, slots = self._waiting[0]
+                    most = self.limits.personas_at_once
+                    if slots > most:
+                        # Lowered since it was queued: it could never start, and would hold
+                        # up every run behind it. A run already running is never touched.
+                        self._waiting.popleft()
+                        await self._give_up(run_id, too_many(most, slots))
+                        continue
+                    if slots > most - self._used:
+                        break
+                    self._waiting.popleft()
                     self._used += slots
                     task = asyncio.create_task(self._run(run_id, slots))
                     running.add(task)
@@ -140,6 +152,12 @@ class Queue:
             for task in running:
                 task.cancel()
             await asyncio.gather(*running, return_exceptions=True)
+
+    async def _give_up(self, run_id: str, why: str) -> None:
+        try:
+            await self._refuse(run_id, why)
+        except Exception as error:  # noqa: BLE001  # any kind, logged by class only
+            LOG.error("could not fail a run that can never start (%s)", type(error).__name__)
 
     async def _run(self, run_id: str, slots: int) -> None:
         try:
@@ -182,11 +200,20 @@ def _queued() -> list[tuple[str, int]]:
             queued.append((run.id, _slots(run)))
         else:
             LOG.error("a queued row has an id that is not a run id; it was failed")
-            _refuse(run.id, BAD_ID)
+            fail_queued(run.id, BAD_ID)
     return queued
 
 
-def _refuse(run_id: str, why: str) -> None:
+def too_many(most: int, slots: int) -> str:
+    """Why a queued run fails when personas running at once falls below its personas."""
+    return f"Personas running at once is now {most}, fewer than this run's {slots} personas."
+
+
+async def _mark_failed(run_id: str, why: str) -> None:
+    await sync_to_async(fail_queued)(run_id, why)
+
+
+def fail_queued(run_id: str, why: str) -> None:
     with transaction.atomic():
         Run.objects.filter(id=run_id, state=Run.State.QUEUED).update(
             state=Run.State.FAILED, reason=why, finished_at=timezone.now()
@@ -243,10 +270,13 @@ async def recover(queue: Queue, runner: Runner, workspaces: Path) -> None:
             )
     kept: set[str] = set()
     for run_id, slots in await sync_to_async(_queued)():
+        if slots > queue.limits.personas_at_once:
+            await sync_to_async(fail_queued)(run_id, too_many(queue.limits.personas_at_once, slots))
+            continue
         try:
             queue.submit(run_id, slots)
         except (QueueFull, ValueError) as refusal:
-            await sync_to_async(_refuse)(run_id, str(refusal))
+            await sync_to_async(fail_queued)(run_id, str(refusal))
         else:
             kept.add(run_id)
     await asyncio.to_thread(_remove_workspaces, workspaces, kept)

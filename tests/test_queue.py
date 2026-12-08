@@ -548,6 +548,60 @@ async def test_a_queued_run_that_no_longer_fits_is_failed_and_the_rest_are_submi
     assert recorder.submitted == [(_id(1), 2)]
 
 
+REASON = "Personas running at once is now 2, fewer than this run's 4 personas."
+
+
+async def test_lowering_personas_at_once_below_a_queued_run_fails_it_and_starts_the_next(
+    async_database: Path,
+) -> None:
+    await sync_to_async(_row)(0, "queued", personas=4)
+    await sync_to_async(_row)(1, "queued", personas=2)
+    gates = Gates()
+    queue = Queue(Limits(4, 4, 20, 50.0, 14), gates.start)
+    queue.submit(_id(0), 4)
+    queue.submit(_id(1), 2)
+    queue.limits = Limits(2, 2, 20, 50.0, 14)
+    serving = await _serving(queue)
+    for _ in range(20):
+        await asyncio.sleep(0.01)
+    failed = await Run.objects.aget(id=_id(0))
+    assert (failed.state, failed.reason) == ("failed", REASON)
+    assert failed.finished_at is not None
+    assert gates.started == [_id(1)]
+    assert queue.place(_id(0)) is None
+    assert (await Run.objects.aget(id=_id(1))).state == "queued"  # `start` is the fake's
+    await _stop(serving)
+
+
+async def test_a_run_already_running_is_left_when_personas_at_once_is_lowered(
+    async_database: Path,
+) -> None:
+    await sync_to_async(_row)(0, "queued", personas=4)
+    gates = Gates()
+    queue = Queue(Limits(4, 4, 20, 50.0, 14), gates.start)
+    queue.submit(_id(0), 4)
+    serving = await _serving(queue)
+    queue.limits = Limits(2, 2, 20, 50.0, 14)
+    await _settle()
+    assert gates.started == [_id(0)]
+    assert (await Run.objects.aget(id=_id(0))).state == "queued"  # untouched by the queue
+    await _stop(serving)
+
+
+async def test_a_queued_run_too_big_for_personas_at_once_is_failed_after_a_restart_too(
+    async_database: Path,
+) -> None:
+    await sync_to_async(_row)(0, "queued", personas=4)
+    await sync_to_async(_row)(1, "queued", personas=2)
+    await Run.objects.filter(id=_id(0)).aupdate(created_at=NOW - timedelta(hours=2))
+    await Run.objects.filter(id=_id(1)).aupdate(created_at=NOW - timedelta(hours=1))
+    recorder = Recorder(Limits(2, 2, 20, 50.0, 14))
+    await recover(recorder.queue, FakeRunner(), NO_WORKSPACES)
+    failed = await Run.objects.aget(id=_id(0))
+    assert (failed.state, failed.reason) == ("failed", REASON)
+    assert recorder.submitted == [(_id(1), 2)]
+
+
 async def test_a_queued_run_past_the_queue_limit_is_failed(async_database: Path) -> None:
     for n in range(3):
         await sync_to_async(_row)(n, "queued", personas=1)

@@ -740,7 +740,10 @@ async def submit_folder(
         await wait_for(client, started.run_id, said=said)
         found = await client.results(started.run_id)
         if exported is not None:
-            if not prepared.personas:  # the instance chose them
+            if not prepared.personas:
+                # The instance chose the personas, so their folders are made only now, once the
+                # run says which ran. The results folder itself, and the summary and checks
+                # names in it, were checked before the run.
                 names = [_text(p, "persona") for p in map(_object, _list(found.get("personas")))]
                 exported.add_personas(names)
             export_run(results / started.run_id, exported)

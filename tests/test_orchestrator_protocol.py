@@ -451,6 +451,37 @@ async def test_a_full_run_with_no_key_is_refused_and_leaves_nothing(
         assert live.orchestrator.queue.place(run) is None
 
 
+async def test_a_full_run_with_no_model_named_and_no_key_is_refused(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    """The null model becomes the instance's real model, which needs the key."""
+    await InstanceSettings.objects.acreate(model="claude-opus-5-5")
+    run = run_id(26)
+    workspace_for(workspaces, run, tmp_path)
+    async with serving(workspaces, FakeExecute(), has_key=lambda: False) as live:
+        with pytest.raises(OrchestratorRefused, match="no Anthropic API key") as caught:
+            await live.client.start(**start_fields(run, model=None))
+        assert str(caught.value) == NO_KEY
+        assert not await Run.objects.filter(id=run).aexists()
+        # With the key's absence the only difference, a quick run takes the same null.
+        quick = run_id(27)
+        workspace_for(workspaces, quick, tmp_path)
+        await live.client.start(**start_fields(quick, model=None, mode="quick"))
+        assert (await row(quick)).model == "claude-opus-5-5"
+
+
+async def test_a_run_naming_no_personas_on_an_instance_with_none_is_refused_clearly(
+    live: Live, workspaces: Path, tmp_path: Path
+) -> None:
+    await InstanceSettings.objects.acreate(default_personas=[])
+    run = run_id(28)
+    workspace_for(workspaces, run, tmp_path)
+    with pytest.raises(OrchestratorRefused) as caught:
+        await live.client.start(**start_fields(run, personas=[]))
+    assert str(caught.value) == "This instance has no default personas, and the run names none."
+    assert not await Run.objects.aexists()
+
+
 async def test_a_full_run_of_a_real_model_with_a_key_is_queued(
     workspaces: Path, tmp_path: Path
 ) -> None:

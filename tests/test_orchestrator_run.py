@@ -60,7 +60,7 @@ from footfall.orchestrator.run import (
 )
 from footfall.personas import load_devices, load_personas, select
 from footfall.runner.service import RunnerError
-from footfall.runs.models import Charge, FindingGroup, Run, RunPersona
+from footfall.runs.models import Charge, FindingGroup, InstanceSettings, Run, RunPersona
 from footfall.runs.models import Finding as FindingRow
 from footfall.runs.models import Step as StepRow
 from footfall.spend import DaySpend
@@ -2226,6 +2226,35 @@ async def test_a_bad_manifest_starts_nothing(
         await run_folder(folder, runner, connect[0], tmp_path)
     assert runner.calls == []
     assert not (tmp_path / "workspaces").exists()
+
+
+async def test_footfall_test_with_out_and_no_personas_named_writes_the_instances_personas(
+    tmp_path: Path, app_server: AppServer, connect: tuple[Connect, list[tuple[str, str]]]
+) -> None:
+    serve_two_pages(app_server)
+    await InstanceSettings.objects.acreate(default_personas=CHROMIUM_PERSONAS)
+    runner = FakeRunner(lambda copy: f"127.0.0.1:{app_server.port}")
+    reports = await run_folder(two_pages(tmp_path), runner, connect[0], tmp_path, personas=[])
+    assert [r.persona for r in reports] == CHROMIUM_PERSONAS
+    out = tmp_path / "out"
+    for persona in CHROMIUM_PERSONAS:
+        assert json.loads((out / persona / "report.json").read_text())["status"] == "finished"
+
+
+async def test_a_persona_folder_in_out_that_the_instance_chose_is_refused_without_overwriting(
+    tmp_path: Path, app_server: AppServer, connect: tuple[Connect, list[tuple[str, str]]]
+) -> None:
+    """With no personas named, the folders can be made only once the run says which ran, so
+    a folder already there is found after the run; nothing in it is overwritten."""
+    serve_two_pages(app_server)
+    await InstanceSettings.objects.acreate(default_personas=CHROMIUM_PERSONAS)
+    (tmp_path / "out" / "low-vision").mkdir(parents=True)
+    (tmp_path / "out" / "low-vision" / "mine.txt").write_text("keep")
+    runner = FakeRunner(lambda copy: f"127.0.0.1:{app_server.port}")
+    with pytest.raises(OutputError, match="low-vision already exists"):
+        await run_folder(two_pages(tmp_path), runner, connect[0], tmp_path, personas=[])
+    assert (tmp_path / "out" / "low-vision" / "mine.txt").read_text() == "keep"
+    assert not (tmp_path / "out" / "low-vision" / "report.json").exists()
 
 
 async def test_the_results_folder_is_left_out_of_the_copy(
