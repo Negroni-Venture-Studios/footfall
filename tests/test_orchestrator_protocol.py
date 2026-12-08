@@ -2708,7 +2708,7 @@ async def test_change_settings_refuses_an_unknown_name_and_a_refused_value_with_
     )
     assert refused == {
         "ok": False,
-        "error": "Queued runs must be a whole number from 1 to 999999999, not '0'.",
+        "error": "Runs waiting in the queue must be a whole number from 1 to 999999999, not '0'.",
     }
     assert not await InstanceSettings.objects.aexists()
     assert not await AuditEvent.objects.aexists()
@@ -2727,8 +2727,8 @@ async def test_change_settings_saves_the_values_and_audits_each_in_the_admins_na
     saved = await InstanceSettings.objects.aget(pk=1)
     assert (saved.queued_runs, saved.max_actions) == (7, 44)
     assert await audit_rows() == [
-        ("setting_changed", 1, "root", "queued runs: 20 to 7"),
-        ("setting_changed", 1, "root", "actions for each tester: 30 to 44"),
+        ("setting_changed", 1, "root", "Runs waiting in the queue: 20 to 7"),
+        ("setting_changed", 1, "root", "Actions for each persona: 30 to 44"),
     ]
     again = await request(admin_live.socket, "change_settings", by=1, values={"queued_runs": "7"})
     assert again == {"ok": True, "result": {"changed": []}}

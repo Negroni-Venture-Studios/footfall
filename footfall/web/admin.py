@@ -11,7 +11,7 @@ from django.http import HttpRequest, HttpResponse
 from django.views.decorators.http import require_http_methods
 
 from footfall.orchestrator.client import AuditEntry, OrchestratorRefused, PersonAccess, SettingsView
-from footfall.orchestrator.instance_settings import ENVIRONMENT
+from footfall.orchestrator.instance_settings import ENVIRONMENT, LABELS
 from footfall.web import orchestrator
 from footfall.web.pages import page, plain, redirect
 from footfall.web.signin import current_person
@@ -34,23 +34,18 @@ _ACTIONS: Final = {
     "key_changed": "Anthropic key replaced",
 }
 _ADMINS_ONLY: Final = "Only an admin can see this page."
-# The inputs, in the order the page shows them: the name, its label, and whether it is a
-# whole number or an amount, which only chooses the keyboard a phone offers.
+# The inputs, in the order the page shows them: the name and whether it is a text, a whole
+# number or an amount, which only chooses the keyboard a phone offers. `LABELS` names each.
 _RUNS: Final = (
-    ("model", "Default model", "text"),
-    ("personas_per_run", "Personas in a run", "numeric"),
-    ("personas_at_once", "Personas running at once", "numeric"),
-    ("queued_runs", "Runs waiting in the queue", "numeric"),
-    ("max_actions", "Actions for each persona", "numeric"),
+    ("model", "text"),
+    ("personas_per_run", "numeric"),
+    ("personas_at_once", "numeric"),
+    ("queued_runs", "numeric"),
+    ("max_actions", "numeric"),
 )
-_SPENDING: Final = (
-    ("run_ceiling_usd", "Cost ceiling for a run, in dollars", "decimal"),
-    ("day_ceiling_usd", "Daily ceiling for this instance, in dollars", "decimal"),
-)
-_ACCESS: Final = (
-    ("team", "Team that may sign in", "text"),
-    ("retention_days", "Days runs are kept", "numeric"),
-)
+_SPENDING: Final = (("run_ceiling_usd", "decimal"), ("day_ceiling_usd", "decimal"))
+_ACCESS: Final = (("team", "text"), ("retention_days", "numeric"))
+_DOLLARS: Final = ("run_ceiling_usd", "day_ceiling_usd")
 
 
 @dataclass(frozen=True)
@@ -83,13 +78,14 @@ def admin_or_refusal(request: HttpRequest) -> PersonAccess | HttpResponse:
 
 
 def _fields(
-    view: SettingsView, rows: tuple[tuple[str, str, str], ...], typed: dict[str, str] | None
+    view: SettingsView, rows: tuple[tuple[str, str], ...], typed: dict[str, str] | None
 ) -> list[_Field]:
     fields = []
-    for name, label, mode in rows:
+    for name, mode in rows:
         if name == "team" and not view.organisation:
             continue
         one = view.values[name]
+        label = f"{LABELS[name]}, in dollars" if name in _DOLLARS else LABELS[name]
         note = "Leave it empty to let every member sign in." if name == "team" else ""
         fields.append(
             _Field(
@@ -146,7 +142,7 @@ def settings_page(request: HttpRequest) -> HttpResponse:
     if request.method == "GET":
         return _render(request, person)
     view = async_to_sync(orchestrator.connect().settings)(person.id)
-    names = [name for name, _, _ in (*_RUNS, *_SPENDING, *_ACCESS)]
+    names = [name for name, _ in (*_RUNS, *_SPENDING, *_ACCESS)]
     if not view.organisation:
         names.remove("team")
     typed = {name: request.POST.get(name, "").strip() for name in names}

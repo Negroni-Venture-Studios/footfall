@@ -52,17 +52,18 @@ type Source = Literal["settings", "environment", "default"]
 
 # What the page and the audit log call each value.
 LABELS: Final[Mapping[str, str]] = {
-    "model": "model",
-    "personas_per_run": "personas in a run",
-    "personas_at_once": "personas running at once",
-    "queued_runs": "queued runs",
-    "run_ceiling_usd": "a run's cost ceiling",
-    "day_ceiling_usd": "the day's spending ceiling",
-    "team": "team",
-    "retention_days": "days to keep a run",
-    "default_personas": "default personas",
-    "max_actions": "actions for each tester",
+    "model": "Default model",
+    "personas_per_run": "Personas in a run",
+    "personas_at_once": "Personas running at once",
+    "queued_runs": "Runs waiting in the queue",
+    "max_actions": "Actions for each persona",
+    "default_personas": "Default personas",
+    "run_ceiling_usd": "Cost ceiling for a run",
+    "day_ceiling_usd": "Daily ceiling for this instance",
+    "team": "Team that may sign in",
+    "retention_days": "Days runs are kept",
 }
+_AMOUNTS: Final = ("run_ceiling_usd", "day_ceiling_usd")
 
 _CENT: Final = Decimal("0.01")
 _MOST_DOLLARS_STORED: Final = Decimal("99999999.99")  # what ten digits with two decimals hold
@@ -138,7 +139,7 @@ def resolve(row: InstanceSettings | None, team: str, base: Limits) -> Effective:
 
 
 def _refuse(name: str, reason: str) -> SettingsRefused:
-    return SettingsRefused(f"{LABELS[name].capitalize()} {reason}")
+    return SettingsRefused(f"{LABELS[name]} {reason}")
 
 
 def _day_ceiling(text: str) -> Decimal | None:
@@ -277,8 +278,10 @@ def load(base: Limits) -> Effective:
     return resolve(row, team, base)
 
 
-def _show(value: object) -> str:
+def _show(name: str, value: object) -> str:
     match value:
+        case Decimal() if name in _AMOUNTS:
+            return f"${value:.2f}"
         case Decimal():
             return format(value.normalize(), "f")
         case tuple() | list():
@@ -360,11 +363,11 @@ def _describe(name: str, before: Effective, after: Effective) -> str:
         case "settings" if name == "default_personas":
             return _list_change(before.default_personas, after.default_personas)
         case "settings":
-            return f"{_show(getattr(before, name))} to {_show(new)}"
+            return f"{_show(name, getattr(before, name))} to {_show(name, new)}"
         case "environment":
-            return f"back to {_show(new)} from {ENVIRONMENT[name]}"
+            return f"back to {_show(name, new)} from {ENVIRONMENT[name]}"
         case "default":
-            return f"back to the default, {_show(new)}"
+            return f"back to the default, {_show(name, new)}"
 
 
 def _detail(name: str, before: Effective, after: Effective) -> str:

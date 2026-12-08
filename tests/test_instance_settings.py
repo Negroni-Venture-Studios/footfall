@@ -155,11 +155,37 @@ def test_a_change_records_one_audit_entry_per_value_it_changes() -> None:
         (AuditEvent.Action.SETTING_CHANGED, 583231, "octocat", NOW)
     ] * 2
     assert [e.detail for e in entries] == [
-        "personas running at once: 12 to 8",
-        "days to keep a run: 14 to 21",
+        "Personas running at once: 12 to 8",
+        "Days runs are kept: 14 to 21",
     ]
     row = InstanceSettings.objects.get()
     assert (row.personas_at_once, row.retention_days, row.queued_runs) == (8, 21, 4)
+
+
+@pytest.mark.usefixtures("database")
+def test_an_amount_is_audited_in_dollars_to_the_cent() -> None:
+    base = load_limits({"FOOTFALL_RUN_COST_CEILING_USD": "12"})
+    texts = {"run_ceiling_usd": "7.5", "day_ceiling_usd": "80"}
+
+    change(583231, "octocat", texts, base, now=NOW)
+
+    assert [e.detail for e in AuditEvent.objects.order_by("id")] == [
+        "Cost ceiling for a run: $12.00 to $7.50",
+        "Daily ceiling for this instance: $50.00 to $80.00",
+    ]
+    change(583231, "octocat", {"run_ceiling_usd": ""}, base, now=NOW)
+    details = [e.detail for e in AuditEvent.objects.order_by("id")]
+    assert (
+        details[-1] == "Cost ceiling for a run: back to $12.00 from FOOTFALL_RUN_COST_CEILING_USD"
+    )
+
+
+def test_a_refusal_reads_as_a_sentence_with_the_page_label() -> None:
+    with pytest.raises(SettingsRefused) as refused:
+        parse("queued_runs", "0", persona_ids=PERSONA_IDS, organisation=True)
+    assert str(refused.value) == (
+        "Runs waiting in the queue must be a whole number from 1 to 999999999, not '0'."
+    )
 
 
 @pytest.mark.usefixtures("database")
@@ -175,8 +201,8 @@ def test_clearing_a_value_says_where_it_falls_back_to() -> None:
 
     assert changed == ["personas_at_once", "retention_days"]
     assert [e.detail for e in AuditEvent.objects.order_by("id")] == [
-        "personas running at once: back to 12 from FOOTFALL_MAX_PERSONAS_AT_ONCE",
-        "days to keep a run: back to the default, 14",
+        "Personas running at once: back to 12 from FOOTFALL_MAX_PERSONAS_AT_ONCE",
+        "Days runs are kept: back to the default, 14",
     ]
     row = InstanceSettings.objects.get()
     assert (row.personas_at_once, row.retention_days) == (None, None)
@@ -204,7 +230,10 @@ def test_the_team_is_saved_on_the_instance_and_load_reads_it_back() -> None:
     found = load(base)
     assert (found.team, found.sources["team"]) == ("qa-team", "settings")
     assert (found.max_actions, found.sources["max_actions"]) == (50, "settings")
-    assert AuditEvent.objects.get(detail__startswith="team").detail == "team: none to qa-team"
+    assert (
+        AuditEvent.objects.get(detail__startswith="Team").detail
+        == "Team that may sign in: none to qa-team"
+    )
 
 
 @pytest.mark.usefixtures("database")
@@ -243,7 +272,7 @@ def test_a_default_personas_change_from_every_persona_names_what_was_removed() -
 
     detail = AuditEvent.objects.get().detail
     assert len(detail) <= 200
-    assert detail.startswith("default personas: removed ")
+    assert detail.startswith("Default personas: removed ")
     assert PERSONA_IDS[-1] in detail
     assert "added" not in detail
 
@@ -256,7 +285,7 @@ def test_a_default_personas_change_names_what_was_added_and_what_was_removed() -
     change(1, "octocat", {"default_personas": f"{PERSONA_IDS[1]},{PERSONA_IDS[2]}"}, base, now=NOW)
 
     assert AuditEvent.objects.get().detail == (
-        f"default personas: added {PERSONA_IDS[2]}; removed {PERSONA_IDS[0]}"
+        f"Default personas: added {PERSONA_IDS[2]}; removed {PERSONA_IDS[0]}"
     )
 
 
@@ -267,7 +296,7 @@ def test_clearing_the_default_personas_says_every_persona() -> None:
     changed = change(1, "octocat", {"default_personas": " "}, load_limits({}), now=NOW)
 
     assert changed == ["default_personas"]
-    assert AuditEvent.objects.get().detail == "default personas: back to every persona"
+    assert AuditEvent.objects.get().detail == "Default personas: back to every persona"
     assert InstanceSettings.objects.get().default_personas is None
 
 
@@ -278,7 +307,7 @@ def test_default_personas_equal_to_the_effective_default_are_saved_and_say_every
     )
 
     assert changed == ["default_personas"]
-    assert AuditEvent.objects.get().detail == "default personas: back to every persona"
+    assert AuditEvent.objects.get().detail == "Default personas: back to every persona"
     assert InstanceSettings.objects.get().default_personas == list(PERSONA_IDS)
 
 
