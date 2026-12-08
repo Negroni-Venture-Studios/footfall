@@ -48,7 +48,7 @@ Tiny Tasks has nothing to install. Its seed step makes an account and a dozen ta
 | `login` | The app's sign-in page, the labels of its two fields, and the text of its button | No sign-in |
 | `test.pages` | The paths the scripted checks load | `["/"]` |
 | `test.briefs` | The folder in the repository that holds the briefs | `footfall/briefs` |
-| `test.personas` | The ids of the personas a run uses unless it names others | Every persona |
+| `test.personas` | The ids of the personas a run uses unless it names others | The instance's default personas, else every persona up to the personas allowed in a run |
 
 A command has at most 2,000 characters. A list has at most 64 entries. A path starts with a single `/` and may have a query string. It holds no spaces, backslashes, or `#`. It has no `.` or `..` segment.
 

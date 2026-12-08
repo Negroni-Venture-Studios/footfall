@@ -81,7 +81,7 @@ model calls, is `--cost-ceiling`, else the one in Settings, else the orchestrato
 together reach it, none starts another turn. The tested repository cannot raise it.
 `FOOTFALL_DATABASE` is the run database, which only the
 orchestrator opens and migrates, `FOOTFALL_KEYS` the folder of the GitHub App's private key,
-client secret and webhook secret, which only the orchestrator reads, and `FOOTFALL_RESULTS` the
+client secret, webhook secret and the Anthropic key, which only the orchestrator reads, and `FOOTFALL_RESULTS` the
 folder each run's screenshots and exports are written to, which `--out` copies from.
 `FOOTFALL_WEB_DATABASE` is the web process's own database, which only it opens, and which
 `footfall setup-code` writes a code's hash to.
