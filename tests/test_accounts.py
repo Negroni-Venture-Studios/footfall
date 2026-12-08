@@ -14,9 +14,17 @@ from footfall import accounts as accounts_module
 from footfall import audit
 from footfall.access import InstallationGone, Verdict
 from footfall.access import check as real_check
-from footfall.accounts import APP_KEY, CLIENT_SECRET, Accounts, AccountsError, _end_access
+from footfall.accounts import (
+    APP_KEY,
+    CLIENT_SECRET,
+    WEBHOOK_SECRET,
+    Accounts,
+    AccountsError,
+    _end_access,
+)
 from footfall.keyfiles import read_key, write_key
 from footfall.runs.models import AuditEvent, Instance, Person, Readable
+from footfall.webhook import Throttle
 from tests.github_fake import FakeGitHub, client_for, github_fake, new_app, test_key
 
 pytestmark = pytest.mark.usefixtures("async_database")
@@ -56,10 +64,103 @@ async def test_creating_the_app_keeps_its_secrets_in_key_files_and_the_rest_in_t
     }
     assert read_key(tmp_path / "keys", APP_KEY) == test_key()
     assert read_key(tmp_path / "keys", CLIENT_SECRET) == "s3cret-client"
+    assert read_key(tmp_path / "keys", WEBHOOK_SECRET) == "hook-c0de"
     row = await Instance.objects.aget()
     assert (row.app_id, row.owner_id, row.created_at) == (4242, 9001, NOW)
     event = await AuditEvent.objects.aget()
     assert (event.action, event.detail) == ("app_created", f"footfall-test, owned by {OWNER}")
+
+
+async def test_the_webhook_secret_is_read_from_its_file(tmp_path: Path) -> None:
+    with github_fake() as fake:
+        fake.apps["c0de"] = new_app("c0de", organisation=True)
+        subject = accounts(fake, tmp_path)
+        await subject.create_app("c0de")
+        assert await subject.webhook_secret() == "hook-c0de"
+
+
+async def test_an_app_without_a_webhook_secret_writes_no_file(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    with github_fake() as fake:
+        fake.apps["c0de"] = {**new_app("c0de", organisation=True), "webhook_secret": None}
+        subject = accounts(fake, tmp_path)
+        await subject.create_app("c0de")
+        assert await subject.webhook_secret() is None
+    assert not (tmp_path / "keys" / WEBHOOK_SECRET).exists()
+    assert read_key(tmp_path / "keys", APP_KEY) == test_key()
+    assert read_key(tmp_path / "keys", CLIENT_SECRET) == "s3cret-client"
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+async def test_an_unusable_webhook_secret_is_no_secret_and_is_logged(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    with github_fake() as fake:
+        fake.apps["c0de"] = new_app("c0de", organisation=True)
+        subject = accounts(fake, tmp_path)
+        await subject.create_app("c0de")
+        (tmp_path / "keys" / WEBHOOK_SECRET).chmod(0o644)
+        assert await subject.webhook_secret() is None
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1
+    assert WEBHOOK_SECRET in errors[0] and "mode 0600" in errors[0]
+    assert "hook-c0de" not in caplog.text
+
+
+async def test_an_empty_webhook_secret_file_is_no_secret_and_is_logged(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    with github_fake() as fake:
+        fake.apps["c0de"] = new_app("c0de", organisation=True)
+        subject = accounts(fake, tmp_path)
+        await subject.create_app("c0de")
+        write_key(tmp_path / "keys", WEBHOOK_SECRET, "")
+        assert await subject.webhook_secret() is None
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1
+    assert WEBHOOK_SECRET in errors[0] and "is empty" in errors[0]
+
+
+async def test_a_whitespace_only_webhook_secret_file_is_no_secret_and_is_logged(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    with github_fake() as fake:
+        fake.apps["c0de"] = new_app("c0de", organisation=True)
+        subject = accounts(fake, tmp_path)
+        await subject.create_app("c0de")
+        write_key(tmp_path / "keys", WEBHOOK_SECRET, " \n\t ")
+        assert await subject.webhook_secret() is None
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1
+    assert WEBHOOK_SECRET in errors[0] and "is empty" in errors[0]
+
+
+async def test_an_unusable_webhook_secret_writes_one_line_a_minute_with_a_count(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    with github_fake() as fake:
+        fake.apps["c0de"] = new_app("c0de", organisation=True)
+        subject = accounts(fake, tmp_path)
+        now = [0.0]
+        subject._throttle = Throttle(60.0, clock=lambda: now[0])
+        await subject.create_app("c0de")
+        (tmp_path / "keys" / WEBHOOK_SECRET).chmod(0o644)
+        assert await subject.webhook_secret() is None
+        now[0] = 30.0
+        assert await subject.webhook_secret() is None
+        assert len([r for r in caplog.records if r.levelno == logging.ERROR]) == 1
+        now[0] = 60.0
+        assert await subject.webhook_secret() is None
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 2
+    assert errors[1].endswith("; 1 more like it since the last line")
+    assert "mode 0600" in errors[1]
 
 
 async def test_a_personal_app_links_to_the_personal_settings(tmp_path: Path) -> None:
@@ -142,7 +243,7 @@ async def test_creating_the_app_logs_no_secret(
         f"{record.getMessage()} {record.exc_text or ''} {record.exc_info or ''}"
         for record in caplog.records
     )
-    for secret in ("c0de", "s3cret-client", "PRIVATE KEY"):
+    for secret in ("c0de", "s3cret-client", "hook-c0de", "PRIVATE KEY"):
         assert secret not in text
 
 
@@ -721,6 +822,130 @@ async def test_someone_removed_from_the_organisation_loses_access_at_the_next_ch
     assert (hubot.allowed, hubot.checked_at) == (True, clock[0])
     assert hubot.session_until == NOW + timedelta(hours=12)
     assert [r.repository async for r in Readable.objects.filter(person=hubot)] == [REPOS[0]]
+
+
+async def test_a_revoked_authorisation_ends_the_persons_access(tmp_path: Path) -> None:
+    with github_fake() as fake:
+        subject, clock = await members_signed_in(
+            fake, tmp_path, (1001, "mona", "member"), (2002, "hubot", "member")
+        )
+        before = len(fake.requests)
+        clock[0] = NOW + timedelta(minutes=20)
+        assert await subject.revoke(1001) is True
+        assert len(fake.requests) == before  # no call to GitHub
+    mona = await Person.objects.aget(github_id=1001)
+    reason = "mona revoked the GitHub App's authorisation."
+    assert (mona.allowed, mona.session_until, mona.checked_at, mona.reason) == (
+        False,
+        None,
+        clock[0],
+        reason,
+    )
+    assert not await Readable.objects.filter(person=mona).aexists()
+    lost = [e async for e in AuditEvent.objects.filter(action="access_lost")]
+    assert [(e.person_id, e.login, e.detail) for e in lost] == [(1001, "mona", reason)]
+    assert (await Person.objects.aget(github_id=2002)).allowed is True
+
+
+async def test_revoking_someone_footfall_has_never_seen_does_nothing(tmp_path: Path) -> None:
+    with github_fake() as fake:
+        subject, _ = await members_signed_in(fake, tmp_path, (1001, "mona", "member"))
+        assert await subject.revoke(424242) is False
+    assert (await Person.objects.aget(github_id=1001)).allowed is True
+    assert await Person.objects.acount() == 1
+    assert not await AuditEvent.objects.filter(action="access_lost").aexists()
+
+
+async def test_revoking_someone_already_refused_records_nothing_more(tmp_path: Path) -> None:
+    with github_fake() as fake:
+        subject, _ = await members_signed_in(fake, tmp_path, (1001, "mona", "member"))
+        assert await subject.revoke(1001) is True
+        assert await subject.revoke(1001) is False
+    assert await AuditEvent.objects.filter(action="access_lost").acount() == 1
+
+
+async def test_a_revoked_person_can_sign_in_again(tmp_path: Path) -> None:
+    with github_fake() as fake:
+        subject, clock = await members_signed_in(fake, tmp_path, (1001, "mona", "member"))
+        clock[0] = NOW + timedelta(minutes=20)
+        assert await subject.revoke(1001) is True
+        clock[0] = NOW + timedelta(minutes=30)
+        result = await subject.sign_in("mona", VERIFIER, CALLBACK)
+    assert result["allowed"] is True
+    mona = await Person.objects.aget(github_id=1001)
+    assert (mona.allowed, mona.reason) == (True, "")
+    assert mona.session_until == NOW + timedelta(minutes=30, hours=12)
+
+
+async def test_a_check_that_began_before_a_revocation_does_not_undo_it(tmp_path: Path) -> None:
+    with github_fake() as fake:
+        subject, clock = await members_signed_in(fake, tmp_path, (1001, "mona", "member"))
+        clock[0] = NOW + timedelta(hours=1)
+        assert await subject.revoke(1001) is True
+    await sync_to_async(accounts_module._save_check)(
+        1001, "mona", Verdict(True, False, "", REPOS), NOW + timedelta(minutes=30)
+    )
+    mona = await Person.objects.aget(github_id=1001)
+    assert mona.allowed is False
+    assert mona.session_until is None
+    assert not await Readable.objects.filter(person=mona).aexists()
+
+
+async def test_a_check_cannot_restore_someone_revoked_after_it_read_the_list(
+    tmp_path: Path,
+) -> None:
+    real = accounts_module._open_sessions
+    with github_fake() as fake:
+        subject, clock = await members_signed_in(fake, tmp_path, (1001, "mona", "member"))
+        clock[0] = NOW + timedelta(hours=1)
+
+        def read_then_revoke(now: datetime) -> list[tuple[int, str]]:
+            people = real(now)
+            accounts_module._revoke(1001, clock[0])
+            return people
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(accounts_module, "_open_sessions", read_then_revoke)
+            await subject.check_open_sessions()
+    mona = await Person.objects.aget(github_id=1001)
+    assert mona.allowed is False
+    assert mona.session_until is None
+    assert not await Readable.objects.filter(person=mona).aexists()
+    assert await AuditEvent.objects.filter(action="access_lost").acount() == 1
+
+
+async def test_a_check_returns_true_when_it_ran_to_the_end(tmp_path: Path) -> None:
+    with github_fake() as fake:
+        subject, _ = await members_signed_in(fake, tmp_path, (1001, "mona", "member"))
+        assert await subject.check_open_sessions() is True
+
+
+async def test_a_check_returns_false_when_github_does_not_answer(tmp_path: Path) -> None:
+    with github_fake() as fake:
+        subject, clock = await members_signed_in(fake, tmp_path, (1001, "mona", "member"))
+        fake.fail["/installation/repositories"] = (502, {})
+        clock[0] = NOW + timedelta(hours=1)
+        assert await subject.check_open_sessions() is False
+        assert await subject.check_open_sessions(fresh=True) is False
+
+
+async def test_a_check_with_no_app_to_check_returns_true(tmp_path: Path) -> None:
+    with github_fake() as fake:
+        assert await accounts(fake, tmp_path).check_open_sessions() is True
+
+
+async def test_a_fresh_check_asks_for_a_new_installation_token(tmp_path: Path) -> None:
+    with github_fake() as fake:
+        subject, _ = await members_signed_in(fake, tmp_path, (1001, "mona", "member"))
+
+        def minted() -> int:
+            return sum(1 for r in fake.requests if r.method == "POST" and r.path == TOKENS)
+
+        before = minted()
+        await subject.check_open_sessions()
+        assert minted() == before  # the kept token is still good
+        await subject.check_open_sessions(fresh=True)
+        assert minted() == before + 1
 
 
 async def test_a_check_github_does_not_answer_keeps_the_last_result(

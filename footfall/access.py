@@ -88,7 +88,7 @@ async def check(
     names = await asyncio.to_thread(github.repositories, token)
     loop = asyncio.get_running_loop()
     # Each check takes at most `AT_ONCE` places in the pool's queue, so that a sign-in waits
-    # behind no more of an hourly check's calls than that.
+    # behind no more of a check's calls than that.
     slots = asyncio.Semaphore(AT_ONCE)
 
     async def permission(name: str) -> str:

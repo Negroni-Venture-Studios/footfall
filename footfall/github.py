@@ -111,6 +111,7 @@ class NewApp:
     client_id: str
     client_secret: str = field(repr=False)
     pem: str = field(repr=False)
+    webhook_secret: str | None = field(repr=False)
     owner_id: int
     owner_login: str
     organisation: bool
@@ -138,6 +139,13 @@ def _text(value: Any) -> str:
     if not isinstance(value, str):
         raise TypeError("not text")
     return value
+
+
+def _optional_text(value: Any) -> str | None:
+    """Text, or `None` for null or empty. Anything else is not text."""
+    if value is None or value == "":
+        return None
+    return _text(value)
 
 
 def _number(value: Any) -> int:
@@ -176,6 +184,7 @@ class GitHub:
                 client_id=_text(data["client_id"]),
                 client_secret=_text(data["client_secret"]),
                 pem=_text(data["pem"]),
+                webhook_secret=_optional_text(data.get("webhook_secret")),
                 owner_id=_number(owner["id"]),
                 owner_login=_text(owner["login"]),
                 organisation=owner["type"] == "Organization",

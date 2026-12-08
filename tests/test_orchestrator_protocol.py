@@ -2,6 +2,7 @@
 `OrchestratorClient`, and the service that serves them, `run_service`."""
 
 import asyncio
+import base64
 import contextlib
 import gc
 import json
@@ -23,10 +24,12 @@ from django.db import OperationalError
 from django.utils import timezone
 
 from footfall import workspace as workspace_module
-from footfall.accounts import Accounts
+from footfall.accounts import WEBHOOK_SECRET, Accounts
 from footfall.audit import record
+from footfall.keyfiles import write_key
 from footfall.orchestrator import client as orchestrator_client
 from footfall.orchestrator import server
+from footfall.orchestrator.checks import Deliveries
 from footfall.orchestrator.client import (
     OrchestratorClient,
     OrchestratorError,
@@ -54,7 +57,7 @@ from footfall.runs.models import AuditEvent, Charge, Run, RunPersona
 from footfall.tester.model import DEFAULT_MODEL
 from footfall.tester.report import OBSERVATIONS
 from tests.folders import two_pages
-from tests.github_fake import client_for, github_fake, new_app
+from tests.github_fake import client_for, github_fake, new_app, signature_for
 from tests.orchestrator_fakes import (
     FINISHES,
     LIMITS,
@@ -767,6 +770,7 @@ def test_the_default_callers_are_the_orchestrators_own_user_and_the_web_process(
         "sign_in",
         "person",
         "audit",
+        "deliver",
     } == OPERATIONS
     assert {
         "status",
@@ -779,10 +783,111 @@ def test_the_default_callers_are_the_orchestrators_own_user_and_the_web_process(
         "sign_in",
         "person",
         "audit",
+        "deliver",
     } == WEB_OPERATIONS
 
 
 # ---------------------------------------------------------------- the GitHub operations
+
+SECRET = "hook-c0de"
+EVENT_REFUSAL = "event must be a GitHub event's name, up to 64 lower-case letters and _"
+DELIVERY_REFUSAL = "delivery must be a delivery's id, up to 64 letters, digits and -"
+SIGNATURE_REFUSAL = "signature must be sha256= and 64 lower-case hexadecimal digits"
+BODY_REFUSAL = "body must be a delivery's body in base64, of at most 40 KiB"
+
+
+class AskCounter:
+    def __init__(self) -> None:
+        self.asked = 0
+
+    def ask(self) -> None:
+        self.asked += 1
+
+
+def deliveries_for(secret: str | None = SECRET) -> tuple[Deliveries, AskCounter]:
+    counter = AskCounter()
+
+    async def known() -> str | None:
+        return secret
+
+    async def revoke(person_id: int) -> bool:
+        return False
+
+    return Deliveries(secret=known, revoke=revoke, ask=counter.ask), counter
+
+
+def delivery_fields(body: bytes, secret: str = SECRET) -> dict[str, Any]:
+    return {
+        "event": "installation",
+        "delivery": "9f1c0e7a-5b1d-11ee-8c99",
+        "signature": signature_for(secret, body),
+        "body": base64.b64encode(body).decode(),
+    }
+
+
+async def test_the_largest_delivery_fits_on_the_socket(workspaces: Path) -> None:
+    body = bytes(range(256)) * 160  # 40,960 bytes
+    fields = {
+        "event": "e" * 64,
+        "delivery": "d" * 64,
+        "signature": signature_for(SECRET, body),
+        "body": base64.b64encode(body).decode(),
+    }
+    assert len(json.dumps({"op": "deliver", **fields}).encode()) + 1 <= MAX_REQUEST
+    deliveries, counter = deliveries_for()
+    callers = {os.getuid(): WEB_OPERATIONS}
+    async with serving(
+        workspaces, FakeExecute(), serve_queue=False, callers=callers, deliveries=deliveries
+    ) as live:
+        reply = await request(live.socket, "deliver", **fields)
+    assert reply == {"ok": True, "result": {"taken": True}}
+    assert counter.asked == 1
+
+
+@pytest.mark.parametrize("size", [40_961, 40_962, 40_963])
+async def test_a_body_over_40_kib_is_refused_at_the_socket(live: Live, size: int) -> None:
+    fields = delivery_fields(bytes(size))
+    reply = await request(live.socket, "deliver", **fields)
+    assert reply == {"ok": False, "error": BODY_REFUSAL}
+
+
+@pytest.mark.parametrize(
+    "field, value, error",
+    [
+        ("event", "Ping", EVENT_REFUSAL),
+        ("event", "a-b", EVENT_REFUSAL),
+        ("event", "e" * 65, EVENT_REFUSAL),
+        ("delivery", "a/b", DELIVERY_REFUSAL),
+        ("delivery", "d" * 65, DELIVERY_REFUSAL),
+        ("signature", "sha1=" + "a" * 40, SIGNATURE_REFUSAL),
+        ("signature", "sha256=" + "A" * 64, SIGNATURE_REFUSAL),
+        ("signature", "sha256=" + "a" * 63, SIGNATURE_REFUSAL),
+        ("body", "@@@@", BODY_REFUSAL),
+        ("body", 7, BODY_REFUSAL),
+    ],
+)  # fmt: skip
+async def test_a_delivery_of_the_wrong_shape_is_refused(
+    live: Live, field: str, value: object, error: str
+) -> None:
+    fields = {**delivery_fields(b"{}"), field: value}
+    reply = await request(live.socket, "deliver", **fields)
+    assert reply == {"ok": False, "error": error}
+
+
+async def test_deliver_needs_the_github_settings(live: Live) -> None:
+    reply = await request(live.socket, "deliver", **delivery_fields(b"{}"))
+    assert reply == {"ok": False, "error": "this orchestrator has no GitHub settings"}
+
+
+async def test_a_delivery_goes_through_the_client(workspaces: Path) -> None:
+    deliveries, counter = deliveries_for()
+    body = b'{"action": "added"}'
+    async with serving(workspaces, FakeExecute(), serve_queue=False, deliveries=deliveries) as live:
+        assert await live.client.deliver("installation", "d-1", signature_for(SECRET, body), body)
+        assert not await live.client.deliver(
+            "installation", "d-2", signature_for("another", body), body
+        )
+    assert counter.asked == 1
 
 
 async def test_a_code_with_a_slash_is_refused_at_the_socket(live: Live) -> None:
@@ -1339,54 +1444,120 @@ async def test_an_hourly_sweep_that_fails_for_any_reason_leaves_the_service_serv
 
 
 class CountingAccounts:
-    """Stands in for `Accounts`, for the service's runs of the hourly check."""
+    """Stands in for `Accounts`, for the service's runs of the access check."""
 
-    def __init__(self, *, fail_on: int = 0) -> None:
-        self.calls = 0
-        self.fail_on = fail_on
+    def __init__(self) -> None:
+        self.fresh: list[bool] = []
         self.closed = False
+        self.order: list[str] = []
+        self.revoking = asyncio.Event()
+        self.gate = asyncio.Event()  # a revocation ends when the test opens this
 
-    async def check_open_sessions(self) -> None:
-        self.calls += 1
-        if self.calls == self.fail_on:
-            raise PermissionError(13, "denied at /var/lib/secret-" + "path-marker")
+    async def check_open_sessions(self, *, fresh: bool = False) -> bool:
+        self.fresh.append(fresh)
+        return True
+
+    async def webhook_secret(self) -> str | None:
+        return SECRET
+
+    async def revoke(self, person_id: int) -> bool:
+        self.revoking.set()
+        await self.gate.wait()
+        self.order.append("revoked")
+        return True
 
     def close(self) -> None:
         self.closed = True
+        self.order.append("closed")
 
 
-async def test_the_access_check_runs_every_hour(
+class RecordingLoop:
+    """Stands in for `CheckLoop`: keeps the check it was given and runs until cancelled."""
+
+    def __init__(self, check: Any) -> None:
+        self.check = check
+        self.asked = 0
+        self.running = asyncio.Event()
+
+    def ask(self) -> None:
+        self.asked += 1
+
+    async def run(self) -> None:
+        self.running.set()
+        await asyncio.Event().wait()
+
+
+async def test_the_service_runs_one_check_loop_on_the_accounts_check(
+    tmp_path: Path, async_database: Path, short: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    address = short / "o.sock"
+    accounts = CountingAccounts()
+    loops: list[RecordingLoop] = []
+
+    def make(check: Any) -> RecordingLoop:
+        loops.append(RecordingLoop(check))
+        return loops[-1]
+
+    monkeypatch.setattr(server, "Accounts", lambda *args, **kwargs: accounts)
+    monkeypatch.setattr(server, "CheckLoop", make)
+    async with service(tmp_path, address, database=async_database):
+        assert len(loops) == 1
+        async with asyncio.timeout(5):
+            await loops[0].running.wait()
+        await loops[0].check(True)
+        assert accounts.fresh == [True]
+        await loops[0].check(False)
+        assert accounts.fresh == [True, False]
+
+
+async def test_a_delivery_to_the_service_asks_the_loop_for_a_check(
+    tmp_path: Path, async_database: Path, short: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    address = short / "o.sock"
+    loops: list[RecordingLoop] = []
+
+    def make(check: Any) -> RecordingLoop:
+        loops.append(RecordingLoop(check))
+        return loops[-1]
+
+    monkeypatch.setattr(server, "Accounts", lambda *args, **kwargs: CountingAccounts())
+    monkeypatch.setattr(server, "CheckLoop", make)
+    body = b'{"action": "removed"}'
+    async with service(tmp_path, address, database=async_database):
+        taken = await OrchestratorClient(address).deliver(
+            "installation_repositories", "d-1", signature_for(SECRET, body), body
+        )
+        assert taken is True
+        assert loops[0].asked == 1
+
+
+async def test_a_revocation_under_way_ends_before_the_accounts_close(
     tmp_path: Path, async_database: Path, short: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     address = short / "o.sock"
     accounts = CountingAccounts()
     monkeypatch.setattr(server, "Accounts", lambda *args, **kwargs: accounts)
-    monkeypatch.setattr(server, "FIRST_CHECK", 0.05)
-    monkeypatch.setattr(server, "CHECK_EVERY", 0.05)
-    async with service(tmp_path, address, database=async_database):
+    monkeypatch.setattr(server, "CheckLoop", RecordingLoop)
+    body = b'{"action": "revoked", "sender": {"id": 583231}}'
+    async with service(tmp_path, address, database=async_database) as task:
+        assert await OrchestratorClient(address).deliver(
+            "github_app_authorization", "d-1", signature_for(SECRET, body), body
+        )
+        async with asyncio.timeout(5):
+            await accounts.revoking.wait()
+        task.cancel()
 
-        async def thrice() -> bool:
-            return accounts.calls >= 3
+        async def open_gate_when_stopped() -> None:
+            # Counted in loop turns, not seconds: a service that closes its accounts without
+            # waiting for the revocation records "closed" within these.
+            for _ in range(100):
+                if accounts.order:
+                    break
+                await asyncio.sleep(0)
+            accounts.gate.set()
 
-        await eventually(thrice)
-
-
-async def test_the_first_access_check_comes_soon_after_the_start(
-    tmp_path: Path, async_database: Path, short: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    address = short / "o.sock"
-    accounts = CountingAccounts()
-    monkeypatch.setattr(server, "Accounts", lambda *args, **kwargs: accounts)
-    monkeypatch.setattr(server, "FIRST_CHECK", 0.05)
-    monkeypatch.setattr(server, "CHECK_EVERY", 3600.0)
-    async with service(tmp_path, address, database=async_database):
-
-        async def once() -> bool:
-            return accounts.calls == 1
-
-        await eventually(once)
-        await asyncio.sleep(0.2)
-        assert accounts.calls == 1  # and the next waits its hour
+        await asyncio.gather(task, open_gate_when_stopped(), return_exceptions=True)
+    assert accounts.order == ["revoked", "closed"]
 
 
 async def test_the_access_checks_threads_stop_with_the_service(
@@ -1398,31 +1569,6 @@ async def test_the_access_checks_threads_stop_with_the_service(
     async with service(tmp_path, address, database=async_database):
         assert accounts.closed is False
     assert accounts.closed is True
-
-
-async def test_a_failing_access_check_is_logged_and_tried_again(
-    tmp_path: Path,
-    async_database: Path,
-    short: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    address = short / "o.sock"
-    accounts = CountingAccounts(fail_on=1)
-    monkeypatch.setattr(server, "Accounts", lambda *args, **kwargs: accounts)
-    monkeypatch.setattr(server, "FIRST_CHECK", 0.05)
-    monkeypatch.setattr(server, "CHECK_EVERY", 0.05)
-    with caplog.at_level(logging.WARNING):
-        async with service(tmp_path, address, database=async_database):
-
-            async def twice() -> bool:
-                return accounts.calls >= 2
-
-            await eventually(twice)
-            assert await OrchestratorClient(address).runs() == []
-    assert "the access check failed (PermissionError)" in caplog.text
-    assert "_check_hourly" in caplog.text  # the frames
-    assert "secret-path-marker" not in caplog.text
 
 
 async def test_the_service_stops_cleanly(tmp_path: Path, async_database: Path, short: Path) -> None:
@@ -1761,6 +1907,127 @@ async def test_the_orchestrators_own_user_gets_the_checks_as_json(workspaces: Pa
         ],
     }
     assert checks == DOCTOR_CHECKS
+
+
+WEBHOOK_CHECK_NAME = "The orchestrator has the GitHub App's webhook secret"
+
+
+async def _doctor_with_app(
+    workspaces: Path, tmp_path: Path, *, secret: str | bool | None = True, mode: int = 0o600
+) -> list[dict[str, Any]]:
+    """The doctor's reply from an orchestrator whose App was made with `secret` as its webhook
+    secret: `True` for the fake's own, `None` for an App that has none, or text to write."""
+    with github_fake() as fake:
+        made = new_app("c0de", organisation=True)
+        if secret is None:
+            made = {**made, "webhook_secret": None}
+        fake.apps["c0de"] = made
+        accounts = Accounts(client_for(fake), tmp_path / "keys")
+        async with serving(
+            workspaces, FakeExecute(), serve_queue=False, doctor=fake_doctor, accounts=accounts
+        ) as live:
+            await live.client.create_app("c0de")
+            if isinstance(secret, str):
+                write_key(tmp_path / "keys", WEBHOOK_SECRET, secret)
+            if (tmp_path / "keys" / WEBHOOK_SECRET).exists():
+                (tmp_path / "keys" / WEBHOOK_SECRET).chmod(mode)
+            reply = await request(live.socket, "doctor")
+    assert reply["ok"] is True
+    result: list[dict[str, Any]] = reply["result"]
+    return result
+
+
+def _as_json(checks: list[Check]) -> list[dict[str, Any]]:
+    return [{"name": c.name, "passed": c.passed, "detail": c.detail} for c in checks]
+
+
+async def test_the_doctor_says_the_orchestrator_has_the_webhook_secret(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    result = await _doctor_with_app(workspaces, tmp_path)
+    assert result == [
+        *_as_json(DOCTOR_CHECKS),
+        {
+            "name": "The orchestrator has the GitHub App's webhook secret",
+            "passed": True,
+            "detail": "GitHub's deliveries are checked against it",
+        },
+    ]
+
+
+async def test_the_doctor_fails_without_a_webhook_secret(workspaces: Path, tmp_path: Path) -> None:
+    result = await _doctor_with_app(workspaces, tmp_path, secret=None)
+    assert result[:2] == _as_json(DOCTOR_CHECKS)
+    assert result[2]["name"] == WEBHOOK_CHECK_NAME
+    assert result[2]["passed"] is False
+    assert result[2]["detail"] == (
+        "there is none, so Footfall refuses GitHub's deliveries and sees a change on GitHub only "
+        "at the hourly check. An App made before Footfall had a webhook has none. Delete that "
+        "App on GitHub and set Footfall up again from empty volumes"
+    )
+
+
+async def test_the_doctor_names_a_webhook_secret_it_cannot_use(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    result = await _doctor_with_app(workspaces, tmp_path, mode=0o644)
+    assert result[2]["name"] == WEBHOOK_CHECK_NAME
+    assert result[2]["passed"] is False
+    assert "mode 0600" in result[2]["detail"]
+    assert "hook-c0de" not in result[2]["detail"]
+
+
+@pytest.mark.parametrize("held", ["", " \n\t "])
+async def test_the_doctor_fails_a_webhook_secret_that_is_empty(
+    held: str, workspaces: Path, tmp_path: Path
+) -> None:
+    result = await _doctor_with_app(workspaces, tmp_path, secret=held)
+    assert result[2]["passed"] is False
+    assert "is empty" in result[2]["detail"]
+    assert WEBHOOK_SECRET in result[2]["detail"]
+
+
+async def test_the_doctor_keeps_its_other_checks_when_the_webhooks_cannot_be_read(
+    workspaces: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    marker = "marker-5150 the database is locked"
+    with github_fake() as fake:
+        accounts = Accounts(client_for(fake), tmp_path / "keys")
+
+        async def broken() -> tuple[bool, str] | None:
+            raise OperationalError(marker)
+
+        accounts.webhook_state = broken  # type: ignore[method-assign]
+        async with serving(
+            workspaces, FakeExecute(), serve_queue=False, doctor=fake_doctor, accounts=accounts
+        ) as live:
+            reply = await request(live.socket, "doctor")
+    assert reply == {
+        "ok": True,
+        "result": [
+            *_as_json(DOCTOR_CHECKS),
+            {
+                "name": WEBHOOK_CHECK_NAME,
+                "passed": False,
+                "detail": "the orchestrator could not read its database (OperationalError)",
+            },
+        ],
+    }
+    assert "OperationalError" in caplog.text
+    assert "marker-5150" not in caplog.text
+
+
+async def test_the_doctor_says_nothing_of_the_webhook_before_the_app_exists(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    with github_fake() as fake:
+        accounts = Accounts(client_for(fake), tmp_path / "keys")
+        async with serving(
+            workspaces, FakeExecute(), serve_queue=False, doctor=fake_doctor, accounts=accounts
+        ) as live:
+            reply = await request(live.socket, "doctor")
+    assert reply == {"ok": True, "result": _as_json(DOCTOR_CHECKS)}
 
 
 async def test_the_web_user_may_not_ask_for_the_doctor(workspaces: Path) -> None:

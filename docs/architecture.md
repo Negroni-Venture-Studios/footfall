@@ -6,9 +6,9 @@ Footfall runs on one Linux machine as five services: Caddy, the web process, the
 
 Docker Compose starts the development stack from [`deploy/dev/compose.yaml`](../deploy/dev/compose.yaml). It has three services, the runner, the egress proxy, and the orchestrator, from the `footfall:dev` image. [images/README.md](../images/README.md) says how to build it. A server runs all five from [`deploy/compose.yaml`](../deploy/compose.yaml), with the images of one version. `footfall update --build` builds them on the server from a branch and tags them `build-` and the first 12 characters of the commit.
 
-- **Caddy** is the only service with ports on the host: 80 and 443. It gets the certificate for your domain, serves HTTPS, and passes every request to the web process. It answers no other host name and has no admin endpoint. It runs as a user of its own.
+- **Caddy** is the only service with ports on the host: 80 and 443. It gets the certificate for your domain, serves HTTPS, and passes every request to the web process. It refuses a request body over 1 MB with 413. It answers no other host name and has no admin endpoint. It runs as a user of its own.
 - **The web process** runs `footfall web`, which serves the pages. It keeps the setup code and the sessions in a database of its own. It makes and migrates that database when it starts. It has the results folder mounted read-only. Each run's folder there belongs to the orchestrator's user with mode 0700. The web process cannot open it. It reaches the orchestrator's data only over the orchestrator's Unix socket. It is on an internal network with Caddy and nothing else. It reaches no address outside the stack. It asks the orchestrator for everything about GitHub. It holds Django's secret key and no GitHub secret.
-- **The orchestrator** runs `footfall orchestrator`, the service that keeps the queue and the run database. Only the orchestrator opens the run database. It makes every call to GitHub. It keeps the GitHub App's private key and client secret in files in the folder `FOOTFALL_KEYS` names. It reaches the Anthropic API and GitHub over Docker's default bridge. The runner connects it to each run's network so that it can drive the browsers. It listens on no port.
+- **The orchestrator** runs `footfall orchestrator`, the service that keeps the queue and the run database. Only the orchestrator opens the run database. It makes every call to GitHub. It keeps the GitHub App's private key, client secret, and webhook secret in files in the folder `FOOTFALL_KEYS` names. It reaches the Anthropic API and GitHub over Docker's default bridge. The runner connects it to each run's network so that it can drive the browsers. It listens on no port.
 - **The runner** is the only part of Footfall that talks to Docker. It runs as root because it holds the Docker socket and gives each run's files to the containers' user. It has no network. The orchestrator asks it to start and stop things over a Unix socket.
 - **The egress proxy** is the only route from a run to the internet. It runs as a user of its own, outside the runner's group, so it cannot reach the runner's socket. It sits on Docker's default bridge. The runner also connects it to each run's network. It refuses your server's own addresses.
 
@@ -16,7 +16,7 @@ Each service has a memory limit: 1 GiB for the orchestrator, 512 MiB for the web
 
 ## The commands
 
-You run Footfall's commands in the orchestrator's container with `docker compose exec orchestrator footfall`. They run as the orchestrator's own user. They reach the service over its Unix socket. Without a shared group the socket's mode is 0600, so only that user can reach it. On a server the socket is 0660 in the shared group 10003, so that the web process (user 10002) can connect too. The orchestrator asks the kernel which user is calling and refuses any user it does not know. It answers the web process's user only the operations in `WEB_OPERATIONS`: `status`, `results`, `cancel`, `runs`, `github`, `create_app`, `install`, `sign_in`, `person`, and `audit`. [Signing in](#signing-in) says what the last six do. `footfall setup-code` runs in the web process's container instead. It runs as the web process's user and writes to the web process's own database.
+You run Footfall's commands in the orchestrator's container with `docker compose exec orchestrator footfall`. They run as the orchestrator's own user. They reach the service over its Unix socket. Without a shared group the socket's mode is 0600, so only that user can reach it. On a server the socket is 0660 in the shared group 10003, so that the web process (user 10002) can connect too. The orchestrator asks the kernel which user is calling and refuses any user it does not know. It answers the web process's user only the operations in `WEB_OPERATIONS`: `status`, `results`, `cancel`, `runs`, `github`, `create_app`, `install`, `sign_in`, `person`, `audit`, and `deliver`. [Signing in](#signing-in) and [Changes on GitHub](#changes-on-github) say what the last seven do. `footfall setup-code` runs in the web process's container instead. It runs as the web process's user and writes to the web process's own database.
 
 | Command | What it does |
 |---|---|
@@ -25,8 +25,8 @@ You run Footfall's commands in the orchestrator's container with `docker compose
 | `footfall results <run>` | Prints the run's table of personas and how many problems the scripted checks found. For a run that has not finished it says how the run stands and exits with 1. `--json` prints its findings and their groups. `--out` copies its files into a folder once the run has ended |
 | `footfall cancel <run>` | Takes a waiting run out of the queue, or stops a run under way |
 | `footfall runs` | Lists the newest fifty runs |
-| `footfall setup-code` | Prints a one-time setup code for the first-run page and keeps only its hash, in the web process's database. It fails until `footfall web` has made that database. The code has 12 characters, works once within 24 hours, and stops working after 10 wrong tries. A new code replaces the old one. Once the GitHub App exists it gives no code. It says where to change the App's addresses on GitHub and exits with 3 |
-| `footfall doctor` | Checks the sandbox with a test run of a small probe app, and prints a line for each of six checks, `ok` or `FAIL` with the reason. It exits with 1 when one fails. The orchestrator refuses it while a run is under way, and while another doctor is running |
+| `footfall setup-code` | Prints a one-time setup code for the first-run page and keeps only its hash, in the web process's database. It fails until `footfall web` has made that database. The code has 12 characters, works once within 24 hours, and stops working after 10 wrong tries. A new code replaces the old one. Once the GitHub App exists it gives no code. It says where to change the App's addresses on GitHub, lists the four addresses, the webhook's among them, and exits with 3 |
+| `footfall doctor` | Checks the sandbox with a test run of a small probe app, and prints a line for each of six checks, `ok` or `FAIL` with the reason. Once the GitHub App exists it prints a seventh line, which fails when the orchestrator has no usable webhook secret. A missing secret file, one it cannot use, one that is empty or holds only whitespace, and a database it cannot read all fail it. It exits with 1 when one fails. The orchestrator refuses it while a run is under way, and while another doctor is running |
 | `footfall test <folder>` | Queues a run, waits for it to end, prints its table, and copies its files into `--out` |
 
 `footfall run --wait` waits for the run to end and then prints its table. A line after the table says how many problems the scripted checks found. When they found any, the line includes the command that lists them. While it waits it prints each new state on standard error. `footfall run --quick` runs the scripted checks alone and needs no API key. `footfall run --quick --wait` prints that line alone. `footfall test` also waits for the run and prints the same table. It prints the run's place in the queue and the line on the scripted checks on standard error. It exits with 1 when a persona failed.
@@ -45,10 +45,10 @@ On the server, `/usr/local/bin/footfall` is a shell script that wraps those comm
 
 | Command | What it does |
 |---|---|
-| `footfall setup` | Asks for the domain name and checks that its A record, and its AAAA record when the droplet has an IPv6 address, point at the droplet and nowhere else. It writes `footfall.env` with the domain, the server's addresses, and a secret key, which it keeps on later runs. It then prepares the folders below and starts the stack. It waits up to 60 seconds for the orchestrator to answer and the web process to give a setup code. It prints the code for the first-run page. Once the GitHub App exists it prints where to change the App's addresses on GitHub instead |
+| `footfall setup` | Asks for the domain name and checks that its A record, and its AAAA record when the droplet has an IPv6 address, point at the droplet and nowhere else. It writes `footfall.env` with the domain, the server's addresses, and a secret key, which it keeps on later runs. It then prepares the folders below and starts the stack. It waits up to 60 seconds for the orchestrator to answer and the web process to give a setup code. It prints the code for the first-run page. Once the GitHub App exists it prints where to change the App's addresses on GitHub instead, with the four addresses, the webhook's among them |
 | `FOOTFALL_REF=<branch> footfall update --build` | Clones the branch, builds the four images, and only when all four build replaces `compose.yaml`, `Caddyfile`, `version.env`, and the script itself. A failed build changes nothing. When `footfall.env` exists it restarts the stack. `version.env` holds `FOOTFALL_VERSION`, which names the images `build-` and the first 12 characters of the commit, and `FOOTFALL_REF` and `FOOTFALL_COMMIT`, which `footfall version` prints |
 | `footfall version` | Prints the branch, the commit, and the id of each of the four images |
-| `footfall doctor` | Checks that `/var/lib/footfall-runs` is an ext4 mount, that `/` has at least 5 GiB free, that each of the five containers has a memory limit, and that `https://<domain>/health` answers `ok` with a valid certificate. It prints a line for each, then runs `footfall doctor` in the orchestrator for the sandbox's six, and exits with 1 when any fails |
+| `footfall doctor` | Checks that `/var/lib/footfall-runs` is an ext4 mount, that `/` has at least 5 GiB free, that each of the five containers has a memory limit, and that `https://<domain>/health` answers `ok` with a valid certificate. It prints a line for each, then runs `footfall doctor` in the orchestrator for the sandbox's six. Once the GitHub App exists it also prints the webhook secret's line. It exits with 1 when any fails |
 | `footfall setup-code` | Runs in the web process's container and prints a new setup code |
 | anything else | Runs in the orchestrator's container, for example `footfall runs` |
 
@@ -223,7 +223,7 @@ The first-run page at `/setup` creates the App and has the deployer install it.
 1. The deployer types the setup code that `footfall setup` printed. The web process checks it against the hash in its own database. It asks the orchestrator to record each use and each wrong try in the audit log.
 2. The deployer chooses who owns the App: an organisation they name, or their own account.
 3. The page posts the App's manifest to GitHub for that owner. The manifest sets the App's permissions and its addresses on the instance. The deployer creates the App there. GitHub sends the browser back to `/setup/app` with a code.
-4. The web process passes the code to the orchestrator. The orchestrator converts it through GitHub's API into the App's id, client id, private key, and client secret. It writes the key and the secret to files in the folder `FOOTFALL_KEYS` names. It records the rest in the run database and the App's creation in the audit log.
+4. The web process passes the code to the orchestrator. The orchestrator converts it through GitHub's API into the App's id, client id, private key, client secret, and webhook secret. It writes the key and the two secrets to three files in the folder `FOOTFALL_KEYS` names. It records the rest in the run database and the App's creation in the audit log.
 5. The web process sends the deployer to install the App. GitHub sends them back to `/setup/installed` with the installation's id. The orchestrator checks that the installation is of this App and on its owner's account before it records it.
 
 GitHub creates the App before it sends the browser back to `/setup/app`. If step 4 fails, the App stays on GitHub and Footfall cannot use it. The deployer deletes it in the developer settings of its account on GitHub before starting again. The page says so when the orchestrator cannot write the key files or the setup's hour has passed.
@@ -247,15 +247,15 @@ A sign-in uses the App's user authorisation with PKCE.
 6. The orchestrator keeps the result in the run database and records the sign-in or the refusal in the audit log. It answers the web process with the person's id and login, whether they may sign in, whether they are an admin, and the reason for a refusal.
 7. The web process starts a session of 12 hours. A refused person sees the reason and loses every session they hold.
 
-Footfall knows a person by GitHub's numeric id because a login can change. Each sign-in and each hourly check updates the login. Django keeps the sessions in the web process's own database. A session lasts 12 hours from sign-in and is not extended. Its cookie is `Secure`, `HttpOnly`, and `SameSite=Lax`.
+Footfall knows a person by GitHub's numeric id because a login can change. Each sign-in and each check updates the login. Django keeps the sessions in the web process's own database. A session lasts 12 hours from sign-in and is not extended. Its cookie is `Secure`, `HttpOnly`, and `SameSite=Lax`.
 
-The orchestrator checks each person with an open session again a minute after it starts and every hour from then. It first reads the installation with the App's own token. When the account that owns the App has been renamed, the orchestrator saves the new login. It then checks one person at a time. It asks GitHub for the person's login by their id and checks them under that login. A check that GitHub does not answer keeps the last result. A check that refuses someone ends their access at once. The web process asks the orchestrator about the signed-in person on every page. It ends every session of a person whom the last check refused. When the App is uninstalled or suspended on GitHub, the next check ends everyone's access.
+The orchestrator checks each person with an open session a minute after it starts, every hour from then, and after a change on GitHub, as [Changes on GitHub](#changes-on-github) describes. It first reads the installation with the App's own token. When the account that owns the App has been renamed, the orchestrator saves the new login. It then checks one person at a time. It asks GitHub for the person's login by their id and checks them under that login. A check that GitHub does not answer keeps the last result. A check that refuses someone ends their access at once. The web process asks the orchestrator about the signed-in person on every page. It ends every session of a person whom the last check refused. When the App is uninstalled or suspended on GitHub, the next check ends everyone's access.
 
 The orchestrator holds every GitHub secret and token. The web process holds Django's secret key and keeps the state and the verifier in the person's session.
 
 | Secret | Where it lives |
 |---|---|
-| The App's private key and client secret | Two files in the folder `FOOTFALL_KEYS` names, in the orchestrator's container |
+| The App's private key, client secret, and webhook secret | Three files in the folder `FOOTFALL_KEYS` names, in the orchestrator's container |
 | An installation token | The orchestrator's memory, until five minutes before it expires |
 | A person's user token | The orchestrator's memory, for one sign-in |
 | The state and the verifier | The person's session, until GitHub sends the browser back. A new session that holds only them ends after ten minutes |
@@ -263,9 +263,34 @@ The orchestrator holds every GitHub secret and token. The web process holds Djan
 
 The key folder has mode 0700 and each file mode 0600. Both belong to the orchestrator's user. The orchestrator writes a file through a temporary file and a rename. It refuses a link, or a file or folder that belongs to another user or has another mode. It signs the App's own token with the private key whenever it needs a new installation token.
 
-For the App and sign-in the orchestrator logs the App's slug, its owner's login, each person's login at sign-in, and the installation's id. GitHub sends a code and a state back in an address's query. The web process logs each request's address without its query. When a request fails, Caddy logs its address without the code and the state. No process logs a code, a token, or a secret.
+For the App and sign-in the orchestrator logs the App's slug, its owner's login, each person's login at sign-in, and the installation's id. GitHub sends a code and a state back in an address's query. The web process logs each request's address without its query. When a request fails, Caddy logs its address without the code and the state. Its log drops the webhook's signature. The orchestrator logs each delivery's event and id. It never logs a body or a signature. No process logs a code, a token, or a secret.
 
 The audit log in the run database records each use of the setup code and each wrong try. It records the App's creation, installation, and removal. It records each sign-in, each refusal, each loss of access, and each change of role. Triggers in the database refuse to change an entry or to delete one less than a year old. The orchestrator deletes the entries older than 366 days when it starts and every hour. The web process can add only the setup code's two events.
+
+## Changes on GitHub
+
+The App's webhook tells Footfall about a change on GitHub within about 10 seconds. The manifest sets its address, `https://<domain>/github/webhook`, and its events. They are `repository`, and for an organisation's instance `organization`, `membership`, `member`, and `team` as well. GitHub also sends `github_app_authorization` to every App.
+
+Caddy passes a delivery to the web process like any other request. It refuses a body over 1 MB with 413. The web process holds no GitHub secret. It answers a delivery 202, 400, 401, 405, 413, or 503.
+
+- 202 once the orchestrator has taken the delivery.
+- 400 for a delivery without the event and delivery headers.
+- 401 when the signature is wrong.
+- 405 for any method but POST.
+- 413 when the body is over 40 KiB.
+- 503 when the orchestrator does not answer or refuses the delivery. The web process has checked every header's shape by then. A refusal means it failed.
+
+For a body of 40 KiB or less the web process passes the orchestrator the body and the event, delivery, and signature headers through the `deliver` operation. The orchestrator checks the signature in constant time. It takes only a delivery whose signature is right. It remembers the last 1,000 delivery ids and skips one it has seen. It answers the web process at once and then acts on the event.
+
+- `github_app_authorization` with `revoked` refuses the person who revoked it, as a check that refuses them does. Their sessions end and their list of repositories empties. The audit log records that they lost access. A delivery about someone Footfall has never seen does nothing. When ending the person's access fails, the orchestrator writes an ERROR line in its log and forgets the delivery's id. GitHub has seen 202 by then. Sending the same delivery again from the App's page then acts on it.
+- `ping` does nothing.
+- Every other event asks for a check of everyone with an open session.
+
+One loop in the orchestrator runs every check, the hourly one included. It runs a delivery's check 10 seconds after the latest delivery because GitHub's API can lag behind its own events. A stream of deliveries waits at most 5 minutes for its check, counted from the first delivery still unanswered. No check starts sooner than 5 minutes after the last one began. A stream therefore costs a check every 5 minutes. A check that a delivery asked for first drops the kept installation token. The new token then covers the repositories the installation has now. When that check fails, whether it raises or GitHub does not answer it, the loop tries it again 5 minutes after it began. A failed hourly check waits for the next hour.
+
+GitHub sends a failed delivery again only when someone asks it to on the App's page. The hourly check catches up with it. GitHub's first `ping` can arrive before the orchestrator has the webhook secret. Footfall answers it 401. The orchestrator logs refused deliveries as one line per reason a minute, with a count of those held back. It does the same for a webhook secret it cannot use. The App's page on GitHub lists each delivery with Footfall's answer, and the deployer can send the `ping` again from there.
+
+`footfall doctor` says whether the orchestrator has the webhook secret.
 
 ## Settings
 
@@ -286,7 +311,7 @@ Footfall reads its settings from the environment. Set each in the environment of
 | `FOOTFALL_SERVER_ADDRESSES` | none | A comma-separated list of your server's own IP addresses, which the proxy refuses |
 | `FOOTFALL_DATABASE` | `/var/lib/footfall/footfall.sqlite3` | The run database |
 | `FOOTFALL_WEB_DATABASE` | `/var/lib/footfall/web/footfall-web.sqlite3` | The web process's own database |
-| `FOOTFALL_KEYS` | `/var/lib/footfall/data/keys` | The orchestrator's folder for the GitHub App's private key and client secret |
+| `FOOTFALL_KEYS` | `/var/lib/footfall/data/keys` | The orchestrator's folder for the GitHub App's private key, client secret, and webhook secret |
 | `FOOTFALL_RESULTS` | `/var/lib/footfall/results` | The folder for each run's files |
 | `FOOTFALL_WORKSPACES` | `/var/lib/footfall/workspaces` | The folder for the copies of the folders under test |
 | `FOOTFALL_RUNS` | `/var/lib/footfall-runs` | The runner's folder for each run |

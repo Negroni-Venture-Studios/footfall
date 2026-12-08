@@ -1,10 +1,10 @@
 """The GitHub App and who may use this instance, kept by the orchestrator.
 
-The orchestrator makes every call to GitHub and holds the App's private key and client secret
-in key files of its own (`footfall.keyfiles`). The database holds the rest: the App's id, slug,
-client id and owner, and the installation. Nothing here logs a code, a secret, a key, a token
-or a signed token; a log line names an App's slug, an owner's login, an installation's id, or
-an error's class.
+The orchestrator makes every call to GitHub and holds the App's private key, client secret and
+webhook secret in key files of its own (`footfall.keyfiles`). The database holds the rest: the
+App's id, slug, client id and owner, and the installation. Nothing here logs a code, a secret,
+a key, a token or a signed token; a log line names an App's slug, an owner's login, an
+installation's id, or an error's class.
 """
 
 import asyncio
@@ -24,20 +24,23 @@ from django.db import transaction
 from footfall import audit
 from footfall.access import AT_ONCE, InstallationGone, Verdict, check
 from footfall.github import GitHub, GitHubRefused, GitHubUnavailable, Installation, app_token
-from footfall.keyfiles import KeyFileError, read_key, write_key
+from footfall.keyfiles import KeyFileError, KeyFileMissing, read_key, write_key
 from footfall.runs.models import AuditEvent, Instance, Person, Readable
+from footfall.webhook import Throttle
 
 __all__ = [
     "APP_KEY",
     "CLIENT_SECRET",
     "SIGN_IN_DEADLINE",
     "TOKEN_MARGIN",
+    "WEBHOOK_SECRET",
     "Accounts",
     "AccountsError",
 ]
 
 APP_KEY: Final = "github-app.pem"
 CLIENT_SECRET: Final = "github-client-secret"  # noqa: S105  # a file name, not a secret
+WEBHOOK_SECRET: Final = "github-webhook-secret"  # noqa: S105  # a file name, not a secret
 TOKEN_MARGIN: Final = timedelta(minutes=5)
 SIGN_IN_DEADLINE: Final = 60.0  # seconds; read when used
 _log = logging.getLogger(__name__)
@@ -51,6 +54,23 @@ _REFUSED: Final = "GitHub refused the App's token. Check the App on GitHub."
 class AccountsError(Exception):
     """A request about the App or a person that the orchestrator will not carry out. Its
     message is for the person on the page."""
+
+
+_NONE_THERE: Final = (
+    "there is none, so Footfall refuses GitHub's deliveries and sees a change on GitHub only at "
+    "the hourly check. An App made before Footfall had a webhook has none. Delete that App on "
+    "GitHub and set Footfall up again from empty volumes"
+)
+
+
+def _read_webhook_secret(keys: Path) -> str:
+    """The webhook secret's file as it is, unchanged. Raises KeyFileMissing for a missing
+    file, the KeyFileError that `read_key` raises for one it cannot use, and a KeyFileError
+    for one that is empty or holds white space alone."""
+    text = read_key(keys, WEBHOOK_SECRET)
+    if not text.strip():
+        raise KeyFileError(f"the key file {keys / WEBHOOK_SECRET} is empty")
+    return text
 
 
 def _now() -> datetime:
@@ -104,6 +124,7 @@ class Accounts:
         self._setup = asyncio.Lock()
         self._token_lock = asyncio.Lock()
         self._token: tuple[str, datetime] | None = None
+        self._throttle = Throttle()
         # The access check's permission calls run here, so that they number `AT_ONCE` at most
         # on any machine, whatever else the default threads are doing.
         self._pool = ThreadPoolExecutor(max_workers=AT_ONCE, thread_name_prefix="access")
@@ -118,10 +139,10 @@ class Accounts:
         return _state(await sync_to_async(_instance)())
 
     async def create_app(self, code: str) -> dict[str, Any]:
-        """Turn the manifest's one-use `code` into the App. The key and the client secret go
-        to their files before the row that says the App exists is made, so that a failed write
-        leaves no row. A row that fails after the files are written leaves them, for the next
-        attempt to overwrite."""
+        """Turn the manifest's one-use `code` into the App. The key, the client secret and the
+        webhook secret, when GitHub gave one, go to their files before the row that says the App
+        exists is made, so that a failed write leaves no row. A row that fails after the files are
+        written leaves them, for the next attempt to overwrite."""
         async with self._setup:
             if await sync_to_async(_instance)() is not None:
                 raise AccountsError("The GitHub App exists already.")
@@ -136,6 +157,10 @@ class Accounts:
             try:
                 await asyncio.to_thread(write_key, self._keys, APP_KEY, app.pem)
                 await asyncio.to_thread(write_key, self._keys, CLIENT_SECRET, app.client_secret)
+                if app.webhook_secret is not None:
+                    await asyncio.to_thread(
+                        write_key, self._keys, WEBHOOK_SECRET, app.webhook_secret
+                    )
             except KeyFileError as error:
                 _log.error("the App's key files could not be written (%s)", error)
                 # GitHub has made the App, and Footfall cannot use it: the deployer deletes it
@@ -371,15 +396,31 @@ class Accounts:
             "reason": verdict.reason,
         }
 
-    async def check_open_sessions(self) -> None:
+    async def revoke(self, person_id: int) -> bool:
+        """End the access of the person with GitHub id `person_id`, who revoked the App's
+        authorisation. True when it ended an allowed person's access; false for someone
+        Footfall has not seen or has already refused. It makes no call to GitHub."""
+        login = await sync_to_async(_revoke)(person_id, self._clock())
+        if login is None:
+            return False
+        _log.info("%s revoked the GitHub App's authorisation; their access ended", login)
+        return True
+
+    async def check_open_sessions(self, *, fresh: bool = False) -> bool:
         """Ask GitHub about the installation, then again about each person whose session is
-        open, one at a time, under their login now, and save what it says. When GitHub does
-        not answer, or refuses the App for a reason that is not about the person, the rows
-        stay as they were and the next hour tries again; people already checked keep their new
-        verdicts. When the installation is gone or suspended, everyone's access ends."""
+        open, one at a time, under their login now, and save what it says. With `fresh` the
+        kept installation token is dropped first, so no token minted before a change on GitHub
+        answers. When GitHub does not answer, or refuses the App for a reason that is not about
+        the person, the rows stay as they were and the next check tries again; people already
+        checked keep their new verdicts. When the installation is gone or suspended, everyone's
+        access ends. True when it ran to the end, including when there is no App or installation
+        to check and when the installation turned out to be gone; False when it stopped on one of
+        the errors above, so that a caller can try again."""
         instance = await sync_to_async(_instance)()
         if instance is None or instance.installation_id is None:
-            return
+            return True
+        if fresh:
+            await self._drop_token()
         now = self._clock()
         try:
             instance = await self._refresh(instance, instance.installation_id)
@@ -394,13 +435,16 @@ class Accounts:
             await self._drop_token()
             ended = await sync_to_async(_end_access)(gone, now, instance.installation_id)
             _log.warning("the GitHub App is gone (%s); %d people lost access", gone.reason, ended)
+            return True
         except (GitHubUnavailable, GitHubRefused, AccountsError) as error:
             status = getattr(error, "status", None)
             _log.warning(
-                "the hourly access check stopped (%s%s); the rows are as they were",
+                "the access check stopped (%s%s); the rows are as they were",
                 type(error).__name__,
                 "" if status is None else f", status {status}",
             )
+            return False
+        return True
 
     async def _refresh(self, instance: Instance, installation_id: int) -> Instance:
         """Read the installation from GitHub with the App's own token. Raises
@@ -430,6 +474,38 @@ class Accounts:
             return login, Verdict(False, False, f"GitHub has no account for {login}.", ())
         verdict = await check(self._github, token, instance, person_id, current, pool=self._pool)
         return current, verdict
+
+    async def webhook_secret(self) -> str | None:
+        """The secret that signs GitHub's deliveries, or `None` when there is none to check
+        against. A missing file is no secret and no log line. A file that cannot be used is no
+        secret too, with an ERROR line that names the file and why, never what it holds. An
+        empty file, or one of white space alone, is one that cannot be used: a signature keyed
+        with nothing can be forged."""
+        try:
+            return await asyncio.to_thread(_read_webhook_secret, self._keys)
+        except KeyFileMissing:
+            return None
+        except KeyFileError as error:
+            held = self._throttle.let_through("secret unusable")
+            if held is not None:
+                more = f"; {held} more like it since the last line" if held else ""
+                _log.error("the App's webhook secret could not be used (%s)%s", error, more)
+            return None
+
+    async def webhook_state(self) -> tuple[bool, str] | None:
+        """Whether the orchestrator has the webhook secret, and what to tell the operator of
+        it, for the doctor. `None` before the App exists. It agrees with `webhook_secret`: the
+        two read the file the same way, so the doctor never calls a secret fine that refuses
+        every delivery. Nothing it returns holds the secret."""
+        if await sync_to_async(_instance)() is None:
+            return None
+        try:
+            await asyncio.to_thread(_read_webhook_secret, self._keys)
+        except KeyFileMissing:
+            return False, _NONE_THERE
+        except KeyFileError as error:
+            return False, str(error)
+        return True, "GitHub's deliveries are checked against it"
 
     async def _client_secret(self) -> str:
         try:
@@ -529,9 +605,11 @@ def _rename_owner(pk: int, login: str) -> None:
 @transaction.atomic
 def _save_check(person_id: int, login: str, verdict: Verdict, started: datetime) -> None:
     """Keep one person's login now, their new verdict, their readable repositories, and what
-    it changed, unless they signed in again after the check began: that sign-in is newer."""
+    it changed. It writes nothing for someone who signed in again after the check began, since
+    that sign-in is newer, nor for someone with no open session, since a revocation or another
+    check ended it after the check read its list."""
     person = Person.objects.filter(github_id=person_id).first()
-    if person is None or person.checked_at > started:
+    if person is None or person.checked_at > started or person.session_until is None:
         return
     lost = person.allowed and not verdict.allowed
     changed = person.admin != verdict.admin and verdict.allowed
@@ -561,6 +639,29 @@ def _save_check(person_id: int, login: str, verdict: Verdict, started: datetime)
             login=login,
             detail=_role_change(verdict.admin),
         )
+
+
+@transaction.atomic
+def _revoke(person_id: int, now: datetime) -> str | None:
+    """End one allowed person's access and give their login, or give `None` when there is no
+    such person or they were refused already. `checked_at` is now, so a check that began
+    earlier does not undo it."""
+    person = Person.objects.filter(github_id=person_id).first()
+    if person is None or not person.allowed:
+        return None
+    reason = f"{person.login} revoked the GitHub App's authorisation."
+    person.allowed, person.session_until = False, None
+    person.reason, person.checked_at = reason, now
+    person.save()
+    Readable.objects.filter(person=person).delete()
+    audit.record(
+        AuditEvent.Action.ACCESS_LOST,
+        at=now,
+        person_id=person_id,
+        login=person.login,
+        detail=reason,
+    )
+    return person.login
 
 
 @transaction.atomic

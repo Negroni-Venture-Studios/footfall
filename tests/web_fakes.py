@@ -1,6 +1,7 @@
-"""A stand-in for the orchestrator, for the web process's tests: it answers the six calls the
+"""A stand-in for the orchestrator, for the web process's tests: it answers the seven calls the
 web process makes from state a test sets, and records each call."""
 
+import asyncio
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -35,6 +36,8 @@ class FakeOrchestrator:
     people: dict[int, PersonAccess] = field(default_factory=dict)
     sign_ins: dict[str, SignIn] = field(default_factory=dict)
     refusals: dict[str, str] = field(default_factory=dict)
+    taken: bool = True  # what `deliver` gives: whether the orchestrator took the delivery
+    stalls: bool = False  # makes `deliver` wait for ever, as an orchestrator that never answers
     down: bool = False
     dropped: bool = False
     calls: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
@@ -72,3 +75,9 @@ class FakeOrchestrator:
 
     async def audit(self, action: str) -> None:
         self._call("audit", action=action)
+
+    async def deliver(self, event: str, delivery: str, signature: str, body: bytes) -> bool:
+        self._call("deliver", event=event, delivery=delivery, signature=signature, body=body)
+        if self.stalls:
+            await asyncio.Event().wait()
+        return self.taken

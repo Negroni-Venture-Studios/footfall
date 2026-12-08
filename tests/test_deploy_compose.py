@@ -201,14 +201,21 @@ def test_the_networks_keep_the_web_process_off_the_internet() -> None:
 
 def test_caddy_has_no_admin_endpoint_and_proxies_to_the_web_process() -> None:
     assert "admin off" in CADDYFILE
-    assert re.search(r"^\{\$FOOTFALL_DOMAIN\} \{\n\treverse_proxy web:8000\n\}$", CADDYFILE, re.M)
+    assert re.search(r"^\treverse_proxy web:8000\n\}$", CADDYFILE, re.M)
     assert CADDYFILE.count("reverse_proxy") == 1
 
 
-def test_caddys_log_drops_the_code_and_the_state_from_each_address() -> None:
+def test_caddy_caps_every_request_body_at_one_megabyte() -> None:
+    assert (
+        "{$FOOTFALL_DOMAIN} {\n\trequest_body {\n\t\tmax_size 1MB\n\t}\n\treverse_proxy web:8000\n}"
+    ) in CADDYFILE
+
+
+def test_caddys_log_drops_the_code_the_state_and_the_signature() -> None:
     """Caddy logs a request that fails, a 502 while the web process restarts for one, with
     its address and its headers. GitHub sends the sign-in's code and state, and the setup's,
-    in the query, and a Referer can carry that query on to the next request."""
+    in the query, and a Referer can carry that query on to the next request. The webhook's
+    signature header is dropped too."""
     options = CADDYFILE.split("\n}\n", 1)[0]
     assert (
         "\tlog default {\n"
@@ -219,6 +226,7 @@ def test_caddys_log_drops_the_code_and_the_state_from_each_address() -> None:
         "\t\t\t\t\tdelete state\n"
         "\t\t\t\t}\n"
         "\t\t\t\trequest>headers>Referer replace REDACTED\n"
+        "\t\t\t\trequest>headers>X-Hub-Signature-256 delete\n"
         "\t\t\t}\n"
         "\t\t}\n"
         "\t}"

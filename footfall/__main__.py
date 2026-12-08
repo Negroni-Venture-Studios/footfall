@@ -80,11 +80,11 @@ whether or not its caller is still there. `FOOTFALL_RUN_COST_CEILING_USD`, which
 `--cost-ceiling` overrides, is the most a run may spend on model calls, in dollars from 0.01
 to 1000: once its personas together reach it, none starts another turn. The tested
 repository cannot raise it. `FOOTFALL_DATABASE` is the run database, which only the
-orchestrator opens and migrates, `FOOTFALL_KEYS` the folder of the GitHub App's private key and
-client secret, which only the orchestrator reads, and `FOOTFALL_RESULTS` the folder each run's
-screenshots and exports are written to, which `--out` copies from. `FOOTFALL_WEB_DATABASE` is
-the web process's own database, which only it opens, and which `footfall setup-code` writes a
-code's hash to.
+orchestrator opens and migrates, `FOOTFALL_KEYS` the folder of the GitHub App's private key,
+client secret and webhook secret, which only the orchestrator reads, and `FOOTFALL_RESULTS` the
+folder each run's screenshots and exports are written to, which `--out` copies from.
+`FOOTFALL_WEB_DATABASE` is the web process's own database, which only it opens, and which
+`footfall setup-code` writes a code's hash to.
 Each database file has mode 0600 and must be a regular file of the user that opens it.
 `FOOTFALL_PROXY_CONNECTIONS_PER_RUN` is the most connections one run may hold open through the
 egress proxy at once; the proxy refuses the next with a 503, so that one run cannot starve the
@@ -204,7 +204,8 @@ _DEFAULTS: Final = {
     "FOOTFALL_PROXY_CONNECTIONS_PER_RUN": "256",
     "FOOTFALL_DATABASE": "/var/lib/footfall/footfall.sqlite3",
     "FOOTFALL_RESULTS": "/var/lib/footfall/results",
-    # The GitHub App's private key and client secret, which only the orchestrator reads.
+    # The GitHub App's private key, client secret and webhook secret, which only the
+    # orchestrator reads.
     "FOOTFALL_KEYS": "/var/lib/footfall/data/keys",
     # A folder of its own, which only the web process mounts.
     "FOOTFALL_WEB_DATABASE": WEB_DATABASE_DEFAULT,

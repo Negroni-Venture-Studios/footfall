@@ -6,6 +6,8 @@ should know and reads back what it was sent.
 """
 
 import base64
+import hashlib
+import hmac
 import json
 import threading
 from collections.abc import Iterator
@@ -319,3 +321,8 @@ def new_app(code: str, *, organisation: bool) -> dict[str, Any]:
         "owner": owner,
         "html_url": "https://github.com/apps/footfall-test",
     }
+
+
+def signature_for(secret: str, body: bytes) -> str:
+    """The `X-Hub-Signature-256` header GitHub would send for this body."""
+    return "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()

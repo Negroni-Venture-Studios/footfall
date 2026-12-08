@@ -5,6 +5,7 @@ import pytest
 from footfall.web.app import (
     GITHUB,
     MOST_NAME,
+    app_addresses,
     authorize_url,
     callback_url,
     challenge,
@@ -19,6 +20,7 @@ DOMAIN = "footfall.example"
 
 
 def expected(domain: str, members: bool) -> dict[str, object]:
+    events = ["member", "membership", "organization", "repository", "team"]
     permissions = {"contents": "read", "metadata": "read"}
     if members:
         permissions["members"] = "read"
@@ -30,7 +32,8 @@ def expected(domain: str, members: bool) -> dict[str, object]:
         "setup_url": f"https://{domain}/setup/installed",
         "public": False,
         "default_permissions": permissions,
-        "hook_attributes": {"url": f"https://{domain}/", "active": False},
+        "hook_attributes": {"url": f"https://{domain}/github/webhook", "active": True},
+        "default_events": events if members else ["repository"],
         "request_oauth_on_install": False,
         "setup_on_update": False,
     }
@@ -110,3 +113,13 @@ def test_the_authorize_address() -> None:
         "&redirect_uri=https%3A%2F%2Ffootfall.example%2Fsignin%2Fcallback&state=st4te"
         "&code_challenge=ch4llenge&code_challenge_method=S256&allow_signup=false"
     )
+
+
+def test_the_addresses_to_change_are_the_manifests() -> None:
+    made = manifest("footfall.example", organisation=True)
+    assert app_addresses("footfall.example") == [
+        ("Homepage URL", made["url"]),
+        ("Callback URL", made["callback_urls"][0]),
+        ("Setup URL", made["setup_url"]),
+        ("Webhook URL", made["hook_attributes"]["url"]),
+    ]

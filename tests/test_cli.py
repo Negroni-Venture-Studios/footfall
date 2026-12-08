@@ -1,8 +1,10 @@
 """The command line: the commands that ask the orchestrator for runs, `footfall test`,
 `footfall orchestrator`, `footfall runner` and `footfall proxy`, and their settings."""
 
+import argparse
 import asyncio
 import contextlib
+import dataclasses
 import hashlib
 import importlib
 import io
@@ -1665,6 +1667,7 @@ def test_setup_code_gives_no_code_once_the_app_exists(
     # and the orchestrator's thread has the run database.
     web_file = tmp_path / "web-4417.sqlite3"
     monkeypatch.setenv("FOOTFALL_WEB_DATABASE", str(web_file))
+    monkeypatch.setenv("FOOTFALL_DOMAIN", "footfall.example")
     with github_fake() as fake:
         fake.apps["c0de"] = new_app("c0de", organisation=True)
         fake.installations[77] = {
@@ -1683,15 +1686,21 @@ def test_setup_code_gives_no_code_once_the_app_exists(
         "The GitHub App exists, so there is no setup code. If the domain has changed, change "
         "the App's addresses on GitHub at "
         "https://github.com/organizations/Negroni-Venture-Studios/settings/apps/footfall-test\n"
+        "The App's addresses on footfall.example are:\n"
+        "  Homepage URL: https://footfall.example\n"
+        "  Callback URL: https://footfall.example/signin/callback\n"
+        "  Setup URL: https://footfall.example/setup/installed\n"
+        "  Webhook URL: https://footfall.example/github/webhook\n"
     )
     assert captured.err == ""
     assert not web_file.exists()
 
 
-def test_setup_code_prints_the_apps_address_as_one_clean_line(
+def test_setup_code_prints_the_apps_addresses_as_clean_lines(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setenv("FOOTFALL_WEB_DATABASE", str(tmp_path / "web-4419.sqlite3"))
+    monkeypatch.delenv("FOOTFALL_DOMAIN", raising=False)
     _with_github(
         monkeypatch,
         created=True,
@@ -1705,6 +1714,46 @@ def test_setup_code_prints_the_apps_address_as_one_clean_line(
         "the App's addresses on GitHub at https://github.com/settings/apps/[31mfootfall "
         "forged line\n"
     )
+    monkeypatch.setenv("FOOTFALL_DOMAIN", "footfall.example")
+    assert main(["setup-code"]) == 3
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 6
+    assert lines[0].endswith("footfall forged line")
+    assert lines[1] == "The App's addresses on footfall.example are:"
+    assert lines[2].startswith("  Homepage URL: ")
+
+
+def test_setup_code_prints_a_forged_domain_as_one_clean_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("FOOTFALL_WEB_DATABASE", str(tmp_path / "web-4421.sqlite3"))
+    _with_github(
+        monkeypatch, created=True, settings_url="https://github.com/settings/apps/footfall-test"
+    )
+    # The setting is validated as a host name, so a forged one is handed over directly.
+    forged = dataclasses.replace(
+        Settings.from_env({}), domain="footfall.example\nForged line\x1b[2J"
+    )
+    assert commands._setup_code(argparse.Namespace(), forged) == 3
+    out = capsys.readouterr().out
+    assert "\x1b" not in out
+    assert not [line for line in out.splitlines() if line.startswith("Forged line")]
+    assert len(out.splitlines()) == 6
+
+
+def test_setup_code_names_the_webhook_only_with_a_domain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("FOOTFALL_WEB_DATABASE", str(tmp_path / "web-4420.sqlite3"))
+    _with_github(
+        monkeypatch, created=True, settings_url="https://github.com/settings/apps/footfall-test"
+    )
+    monkeypatch.delenv("FOOTFALL_DOMAIN", raising=False)
+    assert main(["setup-code"]) == 3
+    assert "Webhook URL" not in capsys.readouterr().out
+    monkeypatch.setenv("FOOTFALL_DOMAIN", "footfall.example")
+    assert main(["setup-code"]) == 3
+    assert "  Webhook URL: https://footfall.example/github/webhook\n" in capsys.readouterr().out
 
 
 def test_setup_code_waits_for_the_orchestrator(

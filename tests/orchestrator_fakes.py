@@ -30,6 +30,7 @@ from django.db import connections
 from django.utils import timezone
 
 from footfall.accounts import Accounts
+from footfall.orchestrator.checks import Deliveries
 from footfall.orchestrator.client import OrchestratorClient
 from footfall.orchestrator.doctor import Check
 from footfall.orchestrator.run import CANCELLED
@@ -157,6 +158,7 @@ async def serving(
     has_key: Callable[[], bool] = lambda: True,
     doctor: Callable[[], Awaitable[list[Check]]] | None = None,
     accounts: Accounts | None = None,
+    deliveries: Deliveries | None = None,
 ) -> AsyncIterator[Live]:
     """An orchestrator on a socket of its own, at `socket` or in a temporary folder, its queue
     served unless `serve_queue` is false, so that every run it takes stays queued. `callers` is
@@ -164,6 +166,7 @@ async def serving(
     orchestrator has an API key; the default has one."""
     options: dict[str, Any] = {} if doctor is None else {"doctor": doctor}
     options["accounts"] = accounts
+    options["deliveries"] = deliveries
     orchestrator = Orchestrator(
         limits, workspaces=workspaces, execute=execute, has_key=has_key, **options
     )

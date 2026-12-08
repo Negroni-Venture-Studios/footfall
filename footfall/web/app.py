@@ -21,9 +21,19 @@ def suggested_name(domain: str) -> str:
     return domain[:MOST_NAME].rstrip(".-")
 
 
+WEBHOOK_PATH: Final = "/github/webhook"
+ORGANISATION_EVENTS: Final = ("member", "membership", "organization", "repository", "team")
+PERSONAL_EVENTS: Final = ("repository",)
+
+
+def webhook_url(domain: str) -> str:
+    """Where GitHub sends the App's events."""
+    return f"https://{domain}{WEBHOOK_PATH}"
+
+
 def manifest(domain: str, *, organisation: bool) -> dict[str, Any]:
     """The App as GitHub's manifest flow takes it. Only an organisation's App asks to read
-    its members, which is how Footfall tells who belongs."""
+    its members, which is how Footfall tells who belongs, and to hear of changes to them."""
     permissions = {"contents": "read", "metadata": "read"}
     if organisation:
         permissions["members"] = "read"
@@ -35,7 +45,8 @@ def manifest(domain: str, *, organisation: bool) -> dict[str, Any]:
         "setup_url": f"https://{domain}/setup/installed",
         "public": False,
         "default_permissions": permissions,
-        "hook_attributes": {"url": f"https://{domain}/", "active": False},
+        "hook_attributes": {"url": webhook_url(domain), "active": True},
+        "default_events": list(ORGANISATION_EVENTS if organisation else PERSONAL_EVENTS),
         "request_oauth_on_install": False,
         "setup_on_update": False,
     }
@@ -67,6 +78,17 @@ def is_code(text: str) -> bool:
 def callback_url(domain: str) -> str:
     """Where GitHub sends the person back to after they sign in."""
     return f"https://{domain}/signin/callback"
+
+
+def app_addresses(domain: str) -> list[tuple[str, str]]:
+    """The App's four addresses on `domain`, each under the label GitHub gives it on the App's
+    page, for an operator who changes the domain and has them to change."""
+    return [
+        ("Homepage URL", f"https://{domain}"),
+        ("Callback URL", callback_url(domain)),
+        ("Setup URL", f"https://{domain}/setup/installed"),
+        ("Webhook URL", webhook_url(domain)),
+    ]
 
 
 def challenge(verifier: str) -> str:
