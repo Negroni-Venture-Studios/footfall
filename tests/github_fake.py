@@ -85,7 +85,8 @@ class FakeGitHub:
     a ref, as given, to a commit's SHA. `reachable` holds the `(repository, base, head)` that
     compare as `behind` (`identical` for one commit); `compared` gives another status to a
     triple, and any other triple is `diverged`. A `str` in `files` is the `type` of something
-    that is not a file, such as `"dir"`. A tarball is sent on a 302 to the fake's own
+    that is not a file, such as `"dir"`; `"large"` is a file over 1 MiB, which GitHub answers
+    with `encoding: "none"` and no content. A tarball is sent on a 302 to the fake's own
     `/codeload/` path, which needs no token. `fail` maps a path, as sent,
     to a status and headers that the fake answers instead, with a body that is not JSON, as a
     proxy's error page is. `delay` holds every answer back, and
@@ -216,6 +217,8 @@ class FakeGitHub:
                 held = self.files.get((f"{owner}/{name}", ref, path))
                 if held is None:
                     return _not_found()
+                if held == "large":
+                    return 200, {}, {"type": "file", "encoding": "none", "content": ""}
                 if isinstance(held, str):
                     return 200, {}, {"type": held}
                 wrapped = textwrap.fill(base64.b64encode(held).decode(), 60)

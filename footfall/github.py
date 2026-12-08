@@ -352,9 +352,7 @@ class GitHub:
 
     def permission(self, token: str, repository: str, login: str) -> str:
         route = "/repos/{owner}/{name}/collaborators/{login}/permission"
-        owner, slash, name = repository.partition("/")
-        if not slash or "/" in name:
-            raise GitHubRefused(400, f"not an owner and a name in {route}")
+        owner, name = _owner_and_name(repository, route)
 
         def parse(data: Any) -> str:
             return "none" if data is None else _text(data["permission"])
@@ -458,6 +456,9 @@ class GitHub:
         def parse(data: Any) -> bytes | None:
             if not isinstance(data, dict) or _text(data["type"]) != "file":
                 return None
+            if _text(data["encoding"]) == "none":
+                # GitHub leaves the content out of a file over 1 MiB.
+                raise AnswerTooLarge(f"The file in GET {route} is too large for GitHub to send")
             if _text(data["encoding"]) != "base64":
                 raise ValueError("not base64")
             return base64.b64decode(_text(data["content"]), validate=False)
@@ -501,7 +502,10 @@ class GitHub:
             },
             method="GET",
         )
-        response = self._download(self._redirect(first, named), f"{named} on codeload")
+        location = self._redirect(first, named)
+        if time.monotonic() > deadline:
+            raise GitHubUnavailable(f"GitHub was too slow to answer {named}")
+        response = self._download(location, f"{named} on codeload")
         try:
             yield cast(BinaryIO, _Deadlined(response, deadline, named))
         finally:
@@ -541,7 +545,8 @@ class GitHub:
             status, headers = answer.code, answer.headers
             answer.close()
             failure = _failure(status, headers, named)
-        except (OSError, http.client.HTTPException):
+        except (OSError, ValueError, http.client.HTTPException):
+            # A ValueError is an address that http.client cannot encode.
             failure = GitHubUnavailable(f"GitHub did not answer {named}")
         else:
             if response.status == 200:
@@ -649,8 +654,13 @@ def _failure(status: int, headers: Any, named: str) -> GitHubError:
 class _Deadlined:
     """A tarball's answer, whose every read checks the download's deadline.
 
-    A read that fails, or that finishes after the deadline, raises `GitHubUnavailable`. The
-    error is raised outside the `except` that saw the cause, so it carries no address.
+    It supports `read`, `read1`, `readable`, and `close`, which is all that `tarfile`'s
+    stream mode and `gzip` use. A read with a size gives what one read of the socket gives,
+    which may be fewer bytes than asked: a read that waited for every byte could outlast the
+    deadline on a slow server. A read with no size, or a negative one, reads to the end, with
+    the deadline checked between its reads. A read that fails, or that finishes after the
+    deadline, raises `GitHubUnavailable`. The error is raised outside the `except` that saw
+    the cause, so it carries no address.
     """
 
     def __init__(self, response: http.client.HTTPResponse, deadline: float, named: str) -> None:
@@ -661,11 +671,11 @@ class _Deadlined:
     def readable(self) -> bool:
         return True
 
-    def read(self, size: int = -1) -> bytes:
-        if size >= 0:
-            return self._once(self._response.read, size)
+    def read(self, size: int | None = -1) -> bytes:
+        if size is not None and size >= 0:
+            return self.read1(size)
         body = b""
-        while chunk := self._once(self._response.read, 65536):
+        while chunk := self.read1(65536):
             body += chunk
         return body
 

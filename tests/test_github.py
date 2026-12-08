@@ -4,7 +4,7 @@ import logging
 import socket
 import time
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 from urllib.parse import parse_qs
 
 import pytest
@@ -12,11 +12,13 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 from footfall.github import (
+    AnswerTooLarge,
     GitHub,
     GitHubRefused,
     GitHubUnavailable,
     Installation,
     Membership,
+    _Deadlined,
     app_token,
 )
 from tests.github_fake import FakeGitHub, client_for, github_fake, new_app, test_key
@@ -768,3 +770,100 @@ def test_a_tarball_read_after_the_deadline_raises(monkeypatch: pytest.MonkeyPatc
             while stream.read(4):
                 pass
         assert time.monotonic() - started < 2.0
+
+
+def test_a_file_over_a_mebibyte_is_too_large_and_not_an_outage() -> None:
+    with github_fake() as fake:
+        token = _installation_token(fake)
+        fake.files[(APP, SHA_A, "footfall.toml")] = "large"
+        with pytest.raises(AnswerTooLarge):
+            client_for(fake).file(token, APP, "footfall.toml", SHA_A)
+
+
+def test_a_large_read_still_stops_at_the_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("footfall.github.TARBALL_DEADLINE", 0.2)
+    with github_fake() as fake:
+        token = _installation_token(fake)
+        fake.tarballs[(APP, SHA_A)] = b"x" * 400
+        fake.drip = 0.02
+        started = time.monotonic()
+        with (
+            pytest.raises(GitHubUnavailable),
+            client_for(fake, timeout=5.0).open_tarball(token, APP, SHA_A) as stream,
+        ):
+            while stream.read(65536):
+                pass
+        assert time.monotonic() - started < 2.0
+
+
+def test_a_deadline_gone_after_the_redirect_stops_before_codeload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("footfall.github.TARBALL_DEADLINE", -1.0)
+    with github_fake() as fake:
+        token = _installation_token(fake)
+        fake.tarballs[(APP, SHA_A)] = TARBALL
+        with (
+            pytest.raises(GitHubUnavailable),
+            client_for(fake).open_tarball(token, APP, SHA_A),
+        ):
+            pytest.fail("the tarball must not open")
+        asked = [r.path for r in fake.requests]
+    assert asked == [f"/repos/{APP}/tarball/{SHA_A}"]
+
+
+def test_a_redirect_to_an_address_that_cannot_be_encoded_leaves_no_trace() -> None:
+    with github_fake() as fake:
+        token = _installation_token(fake)
+        away = f"{fake.url}/codeload/{APP}/legacy.tar.gz/\u00e9clair"
+        fake.fail[f"/repos/{APP}/tarball/{SHA_A}"] = (302, {"Location": away})
+        with (
+            pytest.raises(GitHubUnavailable) as unavailable,
+            client_for(fake).open_tarball(token, APP, SHA_A),
+        ):
+            pytest.fail("the tarball must not open")
+    error = unavailable.value
+    assert "clair" not in str(error) and "127.0.0.1" not in str(error)
+    assert error.__context__ is None and error.__cause__ is None
+
+
+class _Response:
+    """A stand-in for a tarball's answer: it gives its chunks, then raises `failure`."""
+
+    def __init__(self, chunks: list[bytes], failure: Exception) -> None:
+        self.chunks = chunks
+        self.failure = failure
+
+    def read1(self, size: int) -> bytes:
+        if self.chunks:
+            return self.chunks.pop(0)
+        raise self.failure
+
+    def close(self) -> None:
+        pass
+
+
+@pytest.mark.parametrize("sized", [True, False])
+def test_a_body_that_fails_part_way_is_unavailable_without_its_cause(sized: bool) -> None:
+    response = _Response([b"abc"], OSError("secret address"))
+    stream = _Deadlined(cast(Any, response), time.monotonic() + 60, "GET /route")
+    if sized:
+        assert stream.read(10) == b"abc"
+        with pytest.raises(GitHubUnavailable) as unavailable:
+            stream.read(10)
+    else:
+        with pytest.raises(GitHubUnavailable) as unavailable:
+            stream.read()
+    assert "secret" not in str(unavailable.value)
+    assert unavailable.value.__context__ is None
+
+
+def test_a_read_with_no_size_reads_to_the_end_through_the_deadline() -> None:
+    class Ends(_Response):
+        def read1(self, size: int) -> bytes:
+            return self.chunks.pop(0) if self.chunks else b""
+
+    for size in (None, -1):
+        response = Ends([b"ab", b"cd"], OSError())
+        stream = _Deadlined(cast(Any, response), time.monotonic() + 60, "GET /route")
+        assert stream.read(size) == b"abcd"
