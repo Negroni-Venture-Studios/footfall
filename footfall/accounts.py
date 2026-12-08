@@ -261,8 +261,7 @@ class Accounts:
                         "Ask an admin to look at the App's permissions on GitHub."
                     ) from None
         except InstallationGone as gone:
-            if gone.deleted:
-                await sync_to_async(_end_access)(gone, self._clock(), everyone=False)
+            await sync_to_async(_end_access)(gone, self._clock(), instance.installation_id)
             raise AccountsError(gone.reason) from None
         except GitHubUnavailable:
             raise AccountsError(_UNAVAILABLE) from None
@@ -293,13 +292,16 @@ class Accounts:
             token = await self.installation_token()
             people = await sync_to_async(_open_sessions)(now)
             for person_id, login in people:
+                started = self._clock()
                 verdict = await check(self._github, token, instance, person_id, login)
-                await sync_to_async(_save_check)(person_id, login, verdict, now)
+                await sync_to_async(_save_check)(person_id, login, verdict, started)
         except InstallationGone as gone:
-            ended = await sync_to_async(_end_access)(gone, now, everyone=True)
+            ended = await sync_to_async(_end_access)(gone, now, instance.installation_id)
             _log.warning("the GitHub App is gone (%s); %d people lost access", gone.reason, ended)
         except (GitHubUnavailable, GitHubRefused, AccountsError) as error:
             status = getattr(error, "status", None)
+            if status == 401:
+                self._token = None  # perhaps the App is gone; the next hour asks for a new one
             _log.warning(
                 "the hourly access check stopped (%s%s); the rows are as they were",
                 type(error).__name__,
@@ -383,15 +385,16 @@ def _open_sessions(now: datetime) -> list[tuple[int, str]]:
 
 
 @transaction.atomic
-def _save_check(person_id: int, login: str, verdict: Verdict, now: datetime) -> None:
-    """Keep one person's new verdict, their readable repositories, and what it changed."""
+def _save_check(person_id: int, login: str, verdict: Verdict, started: datetime) -> None:
+    """Keep one person's new verdict, their readable repositories, and what it changed, unless
+    they signed in again after the check began: that sign-in is newer."""
     person = Person.objects.filter(github_id=person_id).first()
-    if person is None:
+    if person is None or person.checked_at > started:
         return
     lost = person.allowed and not verdict.allowed
-    changed = person.admin != verdict.admin
+    changed = person.admin != verdict.admin and verdict.allowed
     person.allowed, person.admin = verdict.allowed, verdict.admin
-    person.reason, person.checked_at = verdict.reason, now
+    person.reason, person.checked_at = verdict.reason, started
     if not verdict.allowed:
         person.session_until = None
     person.save()
@@ -402,7 +405,7 @@ def _save_check(person_id: int, login: str, verdict: Verdict, now: datetime) -> 
     if lost:
         audit.record(
             AuditEvent.Action.ACCESS_LOST,
-            at=now,
+            at=started,
             person_id=person_id,
             login=login,
             detail=verdict.reason,
@@ -410,7 +413,7 @@ def _save_check(person_id: int, login: str, verdict: Verdict, now: datetime) -> 
     if changed:
         audit.record(
             AuditEvent.Action.ROLE_CHANGED,
-            at=now,
+            at=started,
             person_id=person_id,
             login=login,
             detail="now an admin" if verdict.admin else "no longer an admin",
@@ -418,25 +421,28 @@ def _save_check(person_id: int, login: str, verdict: Verdict, now: datetime) -> 
 
 
 @transaction.atomic
-def _end_access(gone: InstallationGone, now: datetime, *, everyone: bool) -> int:
-    """End the access of everyone with an open session, when `everyone`, and forget an
-    installation that is deleted. Returns how many people lost access."""
+def _end_access(gone: InstallationGone, now: datetime, installation_id: int | None) -> int:
+    """End the access of everyone with an open session, and forget installation
+    `installation_id` when it is deleted, unless it was forgotten or replaced already. Returns
+    how many people lost access."""
     count = 0
-    if everyone:
-        for person in Person.objects.filter(session_until__gt=now):
-            person.allowed, person.session_until = False, None
-            person.reason, person.checked_at = gone.reason, now
-            person.save()
-            Readable.objects.filter(person=person).delete()
-            audit.record(
-                AuditEvent.Action.ACCESS_LOST,
-                at=now,
-                person_id=person.github_id,
-                login=person.login,
-                detail=gone.reason,
-            )
-            count += 1
-    if gone.deleted:
-        Instance.objects.update(installation_id=None, installed_at=None)
-        audit.record(AuditEvent.Action.APP_UNINSTALLED, at=now, detail=gone.reason)
+    for person in Person.objects.filter(session_until__gt=now):
+        person.allowed, person.session_until = False, None
+        person.reason, person.checked_at = gone.reason, now
+        person.save()
+        Readable.objects.filter(person=person).delete()
+        audit.record(
+            AuditEvent.Action.ACCESS_LOST,
+            at=now,
+            person_id=person.github_id,
+            login=person.login,
+            detail=gone.reason,
+        )
+        count += 1
+    if gone.deleted and installation_id is not None:
+        forgotten = Instance.objects.filter(installation_id=installation_id).update(
+            installation_id=None, installed_at=None
+        )
+        if forgotten:
+            audit.record(AuditEvent.Action.APP_UNINSTALLED, at=now, detail=gone.reason)
     return count

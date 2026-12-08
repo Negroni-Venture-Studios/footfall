@@ -4,11 +4,16 @@ import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
+from asgiref.sync import sync_to_async
 
+from footfall import accounts as accounts_module
 from footfall import audit
-from footfall.accounts import APP_KEY, CLIENT_SECRET, Accounts, AccountsError
+from footfall.access import InstallationGone, Verdict
+from footfall.access import check as real_check
+from footfall.accounts import APP_KEY, CLIENT_SECRET, Accounts, AccountsError, _end_access
 from footfall.keyfiles import read_key, write_key
 from footfall.runs.models import AuditEvent, Instance, Person, Readable
 from tests.github_fake import FakeGitHub, client_for, github_fake, new_app, test_key
@@ -744,7 +749,7 @@ async def test_a_check_that_fails_part_way_keeps_what_it_saved_and_stops(
         await subject.check_open_sessions()
         hubot = await Person.objects.aget(github_id=2002)
         mona = await Person.objects.aget(github_id=1001)
-    # The people are checked in the order they signed in: mona is saved, hubot is not reached.
+    # The longest-unchecked person comes first, then by id: mona is saved, hubot is not reached.
     assert (mona.allowed, hubot.allowed, hubot.checked_at) == (False, True, NOW)
 
 
@@ -776,31 +781,44 @@ async def test_an_installation_that_is_gone_ends_everyones_access(
     assert uninstalled == (1 if deleted else 0)
 
 
-async def test_signing_in_after_the_app_is_uninstalled_says_so(tmp_path: Path) -> None:
+async def test_signing_in_after_the_app_is_uninstalled_ends_everyones_access(
+    tmp_path: Path,
+) -> None:
     with github_fake() as fake:
-        subject, clock = await members_signed_in(fake, tmp_path, (1001, "mona", "member"))
-        before = await Person.objects.values().aget()
+        subject, clock = await members_signed_in(
+            fake, tmp_path, (1001, "mona", "member"), (2002, "hubot", "member")
+        )
         fake.fail[TOKENS] = (404, {})
         clock[0] = NOW + timedelta(minutes=6)
         fake.users["again"] = (1001, "mona")
         with pytest.raises(AccountsError) as caught:
             await subject.sign_in("again", VERIFIER, CALLBACK)
     assert str(caught.value) == GONE
-    assert await Person.objects.values().aget() == before
+    async for person in Person.objects.all():
+        assert (person.allowed, person.session_until, person.reason) == (False, None, GONE)
+    assert await Readable.objects.acount() == 0
+    assert await AuditEvent.objects.filter(action="access_lost").acount() == 2
     assert (await Instance.objects.aget()).installation_id is None
     assert await AuditEvent.objects.filter(action="app_uninstalled").acount() == 1
 
 
-async def test_signing_in_to_a_suspended_app_says_so_and_keeps_it_recorded(
+async def test_signing_in_to_a_suspended_app_ends_everyones_access_and_stays_recorded(
     tmp_path: Path,
 ) -> None:
     with github_fake() as fake:
-        subject, _ = await members_signed_in(fake, tmp_path)
+        subject, clock = await members_signed_in(
+            fake, tmp_path, (1001, "mona", "member"), (2002, "hubot", "member")
+        )
         fake.fail[TOKENS] = (403, {})
-        fake.users["one"] = (1001, "mona")
+        clock[0] = NOW + timedelta(minutes=6)
+        fake.users["again"] = (1001, "mona")
         with pytest.raises(AccountsError) as caught:
-            await subject.sign_in("one", VERIFIER, CALLBACK)
+            await subject.sign_in("again", VERIFIER, CALLBACK)
     assert str(caught.value) == SUSPENDED
+    async for person in Person.objects.all():
+        assert (person.allowed, person.session_until, person.reason) == (False, None, SUSPENDED)
+    assert await Readable.objects.acount() == 0
+    assert await AuditEvent.objects.filter(action="access_lost").acount() == 2
     assert (await Instance.objects.aget()).installation_id == 77
     assert not await AuditEvent.objects.filter(action="app_uninstalled").aexists()
 
@@ -855,3 +873,93 @@ async def test_a_repository_removed_from_the_installation_disappears_from_the_li
         fake.repositories = [REPOS[1]]
         await subject.check_open_sessions()
         assert (await subject.person(1001))["repositories"] == [REPOS[1]]
+
+
+async def test_a_check_overtaken_by_a_newer_sign_in_writes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with github_fake() as fake:
+        subject, clock = await members_signed_in(fake, tmp_path, (1001, "mona", "member"))
+        fake.permissions[(REPOS[1], "mona")] = "read"
+        real = real_check
+        calls: list[int] = []
+
+        async def overtaken(*args: Any) -> Any:
+            calls.append(1)
+            if len(calls) > 1:
+                return await real(*args)
+            clock[0] = NOW + timedelta(hours=2)
+            fake.users["again"] = (1001, "mona")
+            await subject.sign_in("again", VERIFIER, CALLBACK)  # a newer sign-in lands first
+            return Verdict(False, False, "stale refusal", ())
+
+        monkeypatch.setattr(accounts_module, "check", overtaken)
+        clock[0] = NOW + timedelta(hours=1)
+        await subject.check_open_sessions()
+    person = await Person.objects.aget()
+    assert (person.allowed, person.reason) == (True, "")
+    assert person.checked_at == NOW + timedelta(hours=2)
+    assert person.session_until == NOW + timedelta(hours=14)
+    assert sorted([r.repository async for r in Readable.objects.all()]) == sorted(REPOS)
+    assert not await AuditEvent.objects.filter(action="access_lost").aexists()
+
+
+async def test_a_token_github_refuses_during_a_check_is_not_kept(tmp_path: Path) -> None:
+    with github_fake() as fake:
+        subject, clock = await members_signed_in(fake, tmp_path, (1001, "mona", "member"))
+        clock[0] = NOW + timedelta(minutes=1)  # the cached token is still good
+        fake.fail[f"/orgs/{OWNER}/memberships/mona"] = (401, {})
+        await subject.check_open_sessions()
+        assert (await Person.objects.aget()).allowed is True
+        del fake.fail[f"/orgs/{OWNER}/memberships/mona"]
+        fake.fail[TOKENS] = (404, {})
+        await subject.check_open_sessions()  # asks for a new token and finds it gone
+    assert (await Person.objects.aget()).reason == GONE
+    assert (await Instance.objects.aget()).installation_id is None
+
+
+async def test_two_ends_for_one_installation_record_one_uninstall() -> None:
+    await Instance.objects.acreate(
+        app_id=1,
+        slug="s",
+        client_id="c",
+        owner_id=9001,
+        owner_login=OWNER,
+        organisation=True,
+        created_at=NOW,
+        installation_id=77,
+        installed_at=NOW,
+    )
+    gone = InstallationGone(GONE, deleted=True)
+    await sync_to_async(_end_access)(gone, NOW, 77)
+    await sync_to_async(_end_access)(gone, NOW, 77)
+    assert await AuditEvent.objects.filter(action="app_uninstalled").acount() == 1
+
+
+async def test_a_newer_installation_is_not_forgotten_by_an_end_for_an_older_one() -> None:
+    await Instance.objects.acreate(
+        app_id=1,
+        slug="s",
+        client_id="c",
+        owner_id=9001,
+        owner_login=OWNER,
+        organisation=True,
+        created_at=NOW,
+        installation_id=78,
+        installed_at=NOW,
+    )
+    await sync_to_async(_end_access)(InstallationGone(GONE, deleted=True), NOW, 77)
+    assert (await Instance.objects.aget()).installation_id == 78
+    assert not await AuditEvent.objects.filter(action="app_uninstalled").aexists()
+
+
+async def test_an_admin_who_loses_access_gets_an_access_lost_entry_alone(
+    tmp_path: Path,
+) -> None:
+    with github_fake() as fake:
+        subject, clock = await members_signed_in(fake, tmp_path, (1001, "mona", "admin"))
+        del fake.members[(OWNER, "mona")]
+        clock[0] = NOW + timedelta(hours=1)
+        await subject.check_open_sessions()
+    assert await AuditEvent.objects.filter(action="access_lost").acount() == 1
+    assert not await AuditEvent.objects.filter(action="role_changed").aexists()
