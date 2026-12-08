@@ -10,7 +10,7 @@ import pytest
 from footfall import audit
 from footfall.accounts import APP_KEY, CLIENT_SECRET, Accounts, AccountsError
 from footfall.keyfiles import read_key, write_key
-from footfall.runs.models import AuditEvent, Instance
+from footfall.runs.models import AuditEvent, Instance, Person, Readable
 from tests.github_fake import FakeGitHub, client_for, github_fake, new_app, test_key
 
 pytestmark = pytest.mark.usefixtures("async_database")
@@ -318,3 +318,242 @@ async def test_a_token_github_refuses_is_a_message_for_the_person(tmp_path: Path
         fake.fail["/app/installations/77/access_tokens"] = (403, {})
         with pytest.raises(AccountsError, match="refused the App's token"):
             await subject.installation_token()
+
+
+# ---------------------------------------------------------------- signing in
+
+VERIFIER = "v" * 43
+CALLBACK = "https://footfall.example.com/auth/callback"
+REPOS = (f"{OWNER}/api", f"{OWNER}/web")
+
+
+async def installed(
+    fake: FakeGitHub, tmp_path: Path, *, organisation: bool = True, team: str = ""
+) -> Accounts:
+    """An Accounts whose App is made and installed, on an organisation or on `octocat`."""
+    fake.apps["c0de"] = new_app("c0de", organisation=organisation)
+    fake.installations[77] = {
+        "id": 77,
+        "app_id": 4242,
+        "account": {"id": 9001, "login": OWNER}
+        if organisation
+        else {"id": 583231, "login": "octocat"},
+    }
+    subject = accounts(fake, tmp_path)
+    await subject.create_app("c0de")
+    await subject.install(77)
+    if team:
+        await Instance.objects.aupdate(team=team)
+    fake.repositories = list(REPOS)
+    return subject
+
+
+def paths(fake: FakeGitHub) -> list[str]:
+    return [f"{request.method} {request.path}" for request in fake.requests]
+
+
+async def events() -> list[str]:
+    return [e.action async for e in AuditEvent.objects.order_by("id")]
+
+
+async def test_signing_in_records_the_person_and_their_repositories(tmp_path: Path) -> None:
+    with github_fake() as fake:
+        subject = await installed(fake, tmp_path, organisation=False)
+        fake.users["sign1"] = (583231, "octocat")
+        for name in REPOS:
+            fake.permissions[(name, "octocat")] = "write"
+        before = len(fake.requests)
+        result = await subject.sign_in("sign1", VERIFIER, CALLBACK)
+        seen = paths(fake)[before:]
+    assert result == {
+        "id": 583231,
+        "login": "octocat",
+        "allowed": True,
+        "admin": True,
+        "reason": "",
+    }
+    person = await Person.objects.aget()
+    assert (person.github_id, person.login, person.allowed, person.admin, person.reason) == (
+        583231,
+        "octocat",
+        True,
+        True,
+        "",
+    )
+    assert (person.checked_at, person.session_until) == (NOW, NOW + timedelta(hours=12))
+    assert {r.repository async for r in Readable.objects.filter(person=person)} == set(REPOS)
+    assert await events() == ["app_created", "app_installed", "signed_in"]
+    assert seen.count("POST /login/oauth/access_token") == 1
+    assert seen.count("GET /user") == 1
+
+
+async def test_a_refused_sign_in_records_the_reason_and_no_session(tmp_path: Path) -> None:
+    with github_fake() as fake:
+        subject = await installed(fake, tmp_path)
+        fake.users["sign1"] = (1001, "mona")
+        result = await subject.sign_in("sign1", VERIFIER, CALLBACK)
+    reason = f"mona is not a member of {OWNER}."
+    assert result == {
+        "id": 1001,
+        "login": "mona",
+        "allowed": False,
+        "admin": False,
+        "reason": reason,
+    }
+    person = await Person.objects.aget()
+    assert (person.allowed, person.reason, person.session_until) == (False, reason, None)
+    assert await Readable.objects.acount() == 0
+    refusal = await AuditEvent.objects.aget(action="sign_in_refused")
+    assert (refusal.person_id, refusal.login, refusal.detail) == (1001, "mona", reason)
+
+
+async def test_a_refusal_drops_the_repositories_an_earlier_sign_in_found(tmp_path: Path) -> None:
+    with github_fake() as fake:
+        subject = await installed(fake, tmp_path)
+        fake.users["sign1"] = (1001, "mona")
+        fake.members[(OWNER, "mona")] = {"state": "active", "role": "member"}
+        fake.permissions[(REPOS[0], "mona")] = "read"
+        assert (await subject.sign_in("sign1", VERIFIER, CALLBACK))["allowed"] is True
+        assert await Readable.objects.acount() == 1
+        del fake.members[(OWNER, "mona")]
+        assert (await subject.sign_in("sign1", VERIFIER, CALLBACK))["allowed"] is False
+    assert await Readable.objects.acount() == 0
+    assert (await Person.objects.aget()).session_until is None
+
+
+async def test_a_renamed_login_updates_the_same_person(tmp_path: Path) -> None:
+    with github_fake() as fake:
+        subject = await installed(fake, tmp_path, organisation=False)
+        fake.users["one"] = (583231, "octocat")
+        fake.users["two"] = (583231, "octocat-renamed")
+        await subject.sign_in("one", VERIFIER, CALLBACK)
+        await subject.sign_in("two", VERIFIER, CALLBACK)
+    assert await Person.objects.acount() == 1
+    assert (await Person.objects.aget()).login == "octocat-renamed"
+
+
+async def test_a_new_role_found_at_sign_in_is_recorded(tmp_path: Path) -> None:
+    with github_fake() as fake:
+        subject = await installed(fake, tmp_path)
+        fake.users["one"] = (1001, "mona")
+        fake.members[(OWNER, "mona")] = {"state": "active", "role": "member"}
+        await subject.sign_in("one", VERIFIER, CALLBACK)
+        assert not await AuditEvent.objects.filter(action="role_changed").aexists()
+        await subject.sign_in("one", VERIFIER, CALLBACK)
+        assert not await AuditEvent.objects.filter(action="role_changed").aexists()
+        fake.members[(OWNER, "mona")] = {"state": "active", "role": "admin"}
+        await subject.sign_in("one", VERIFIER, CALLBACK)
+    change = await AuditEvent.objects.aget(action="role_changed")
+    assert (change.person_id, change.login) == (1001, "mona")
+    assert (await Person.objects.aget()).admin is True
+
+
+async def test_signing_in_before_the_app_is_installed_is_refused(tmp_path: Path) -> None:
+    with github_fake() as fake:
+        fake.apps["c0de"] = new_app("c0de", organisation=True)
+        subject = accounts(fake, tmp_path)
+        with pytest.raises(AccountsError, match=r"^Footfall's GitHub App is not installed yet\.$"):
+            await subject.sign_in("sign1", VERIFIER, CALLBACK)
+        await subject.create_app("c0de")
+        with pytest.raises(AccountsError, match=r"^Footfall's GitHub App is not installed yet\.$"):
+            await subject.sign_in("sign1", VERIFIER, CALLBACK)
+        assert not any("login/oauth" in request.path for request in fake.requests)
+
+
+async def test_a_code_github_does_not_accept_is_refused(tmp_path: Path) -> None:
+    with github_fake() as fake:
+        subject = await installed(fake, tmp_path)
+        with pytest.raises(
+            AccountsError, match=r"^GitHub did not accept the sign-in\. Try again\.$"
+        ):
+            await subject.sign_in("unknown", VERIFIER, CALLBACK)
+    assert await Person.objects.acount() == 0
+
+
+async def test_a_sign_in_github_does_not_answer_is_refused_and_changes_nothing(
+    tmp_path: Path,
+) -> None:
+    with github_fake() as fake:
+        subject = await installed(fake, tmp_path)
+        fake.users["one"] = (1001, "mona")
+        fake.fail["/login/oauth/access_token"] = (503, {})
+        with pytest.raises(
+            AccountsError, match=r"^GitHub did not answer\. Try again in a minute\.$"
+        ):
+            await subject.sign_in("one", VERIFIER, CALLBACK)
+    assert await Person.objects.acount() == 0
+    assert await events() == ["app_created", "app_installed"]
+
+
+async def test_a_permission_check_github_does_not_answer_changes_nothing(tmp_path: Path) -> None:
+    with github_fake() as fake:
+        subject = await installed(fake, tmp_path)
+        fake.users["one"] = (1001, "mona")
+        fake.members[(OWNER, "mona")] = {"state": "active", "role": "member"}
+        fake.fail[f"/repos/{REPOS[1]}/collaborators/mona/permission"] = (503, {})
+        with pytest.raises(AccountsError, match="did not answer"):
+            await subject.sign_in("one", VERIFIER, CALLBACK)
+    assert await Person.objects.acount() == 0
+
+
+async def test_a_sign_in_that_takes_too_long_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with github_fake() as fake:
+        subject = await installed(fake, tmp_path, organisation=False)
+        fake.users["one"] = (583231, "octocat")
+        monkeypatch.setattr("footfall.accounts.SIGN_IN_DEADLINE", 0.2)
+        fake.delay = 0.5
+        with pytest.raises(
+            AccountsError, match=r"^GitHub took too long to answer\. Try again in a minute\.$"
+        ):
+            await subject.sign_in("one", VERIFIER, CALLBACK)
+    assert await Person.objects.acount() == 0
+
+
+async def test_a_sign_in_logs_no_secret(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+    with github_fake() as fake:
+        subject = await installed(fake, tmp_path)
+        fake.users["secret-code-1"] = (1001, "mona")
+        fake.members[(OWNER, "mona")] = {"state": "active", "role": "member"}
+        fake.permissions[(REPOS[0], "mona")] = "read"
+        await subject.sign_in("secret-code-1", VERIFIER, CALLBACK)
+        with pytest.raises(AccountsError):
+            await subject.sign_in("unknown-code", VERIFIER, CALLBACK)
+    text = caplog.text + "".join(f"{r.exc_text} {r.exc_info}" for r in caplog.records)
+    for secret in (
+        "secret-code-1",
+        "unknown-code",
+        VERIFIER,
+        "ghu_fake_",
+        "ghs_fake_",
+        "s3cret-client",
+        "PRIVATE KEY",
+    ):
+        assert secret not in text
+
+
+async def test_a_persons_access_is_read_from_the_last_check(tmp_path: Path) -> None:
+    with github_fake() as fake:
+        subject = await installed(fake, tmp_path)
+        fake.users["one"] = (1001, "mona")
+        fake.members[(OWNER, "mona")] = {"state": "active", "role": "member"}
+        fake.permissions[(REPOS[1], "mona")] = "read"
+        await subject.sign_in("one", VERIFIER, CALLBACK)
+        before = len(fake.requests)
+        answer = await subject.person(1001)
+        assert len(fake.requests) == before
+    assert answer == {
+        "id": 1001,
+        "login": "mona",
+        "allowed": True,
+        "admin": False,
+        "checked_at": NOW.isoformat(),
+        "repositories": [REPOS[1]],
+    }
+
+
+async def test_an_unknown_person_is_refused(tmp_path: Path) -> None:
+    with github_fake() as fake, pytest.raises(AccountsError, match=r"^There is no person 5\.$"):
+        await accounts(fake, tmp_path).person(5)

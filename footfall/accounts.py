@@ -15,18 +15,28 @@ from pathlib import Path
 from typing import Any, Final
 
 from asgiref.sync import sync_to_async
+from django.conf import settings
 from django.db import transaction
 
 from footfall import audit
+from footfall.access import Verdict, check
 from footfall.github import GitHub, GitHubRefused, GitHubUnavailable, app_token
 from footfall.keyfiles import KeyFileError, read_key, write_key
-from footfall.runs.models import AuditEvent, Instance
+from footfall.runs.models import AuditEvent, Instance, Person, Readable
 
-__all__ = ["APP_KEY", "CLIENT_SECRET", "TOKEN_MARGIN", "Accounts", "AccountsError"]
+__all__ = [
+    "APP_KEY",
+    "CLIENT_SECRET",
+    "SIGN_IN_DEADLINE",
+    "TOKEN_MARGIN",
+    "Accounts",
+    "AccountsError",
+]
 
 APP_KEY: Final = "github-app.pem"
 CLIENT_SECRET: Final = "github-client-secret"  # noqa: S105  # a file name, not a secret
 TOKEN_MARGIN: Final = timedelta(minutes=5)
+SIGN_IN_DEADLINE: Final = 60.0  # seconds; read when used
 _log = logging.getLogger(__name__)
 _UNAVAILABLE: Final = "GitHub did not answer. Try again in a minute."
 _KEYS: Final = "The orchestrator cannot use the GitHub App's key files. See its log."
@@ -73,7 +83,7 @@ def _instance() -> Instance | None:
 
 
 class Accounts:
-    """Creating and installing the App, and the installation's token."""
+    """Creating and installing the App, the installation's token, and who signs in."""
 
     def __init__(self, github: GitHub, keys: Path, *, clock: Callable[[], datetime] = _now) -> None:
         self._github = github
@@ -207,3 +217,114 @@ class Accounts:
             except GitHubRefused:
                 raise AccountsError("GitHub refused the App's token. Check the App.") from None
             return self._token[0]
+
+    async def sign_in(self, code: str, verifier: str, redirect_uri: str) -> dict[str, Any]:
+        """Sign in the person GitHub gave `code` to: who they are, whether this instance lets
+        them in, and which repositories they can read. The user token lives in this call's
+        variables only and is dropped when it ends. A person who is refused is recorded and
+        answered, not raised."""
+        instance = await sync_to_async(_instance)()
+        if instance is None or instance.installation_id is None:
+            raise AccountsError("Footfall's GitHub App is not installed yet.")
+        try:
+            async with asyncio.timeout(SIGN_IN_DEADLINE):
+                secret = await self._client_secret()
+                token = await asyncio.to_thread(
+                    self._github.user_token,
+                    instance.client_id,
+                    secret,
+                    code,
+                    verifier,
+                    redirect_uri,
+                )
+                person_id, login = await asyncio.to_thread(self._github.user, token)
+                verdict = await check(
+                    self._github,
+                    await self.installation_token(),
+                    instance,
+                    person_id,
+                    login,
+                )
+        except GitHubRefused:
+            raise AccountsError("GitHub did not accept the sign-in. Try again.") from None
+        except GitHubUnavailable:
+            raise AccountsError(_UNAVAILABLE) from None
+        except TimeoutError:
+            raise AccountsError("GitHub took too long to answer. Try again in a minute.") from None
+        now = self._clock()
+        await sync_to_async(_save_sign_in)(person_id, login, verdict, now)
+        _log.info("%s signed in: %s", login, "allowed" if verdict.allowed else "refused")
+        return {
+            "id": person_id,
+            "login": login,
+            "allowed": verdict.allowed,
+            "admin": verdict.admin,
+            "reason": verdict.reason,
+        }
+
+    async def _client_secret(self) -> str:
+        try:
+            return await asyncio.to_thread(read_key, self._keys, CLIENT_SECRET)
+        except KeyFileError as error:
+            _log.error("the App's client secret could not be read (%s)", type(error).__name__)
+            raise AccountsError(_KEYS) from None
+
+    async def person(self, person_id: int) -> dict[str, Any]:
+        """What the last check found for `person_id`. Reads the database alone."""
+
+        def read() -> dict[str, Any]:
+            try:
+                found = Person.objects.get(github_id=person_id)
+            except Person.DoesNotExist:
+                raise AccountsError(f"There is no person {person_id}.") from None
+            return {
+                "id": found.github_id,
+                "login": found.login,
+                "allowed": found.allowed,
+                "admin": found.admin,
+                "checked_at": found.checked_at.isoformat(),
+                "repositories": sorted(found.readable.values_list("repository", flat=True)),
+            }
+
+        return await sync_to_async(read)()
+
+
+@transaction.atomic
+def _save_sign_in(person_id: int, login: str, verdict: Verdict, now: datetime) -> None:
+    """Keep the person, the repositories they can read, and the audit entries, together."""
+    earlier = Person.objects.filter(github_id=person_id).values_list("admin", flat=True).first()
+    session = now + timedelta(seconds=settings.SESSION_COOKIE_AGE) if verdict.allowed else None
+    person, _ = Person.objects.update_or_create(
+        github_id=person_id,
+        defaults={
+            "login": login,
+            "allowed": verdict.allowed,
+            "admin": verdict.admin,
+            "reason": verdict.reason,
+            "checked_at": now,
+            "session_until": session,
+        },
+    )
+    Readable.objects.filter(person=person).delete()
+    Readable.objects.bulk_create(
+        Readable(person=person, repository=name) for name in verdict.repositories
+    )
+    if verdict.allowed:
+        audit.record(AuditEvent.Action.SIGNED_IN, at=now, person_id=person_id, login=login)
+    else:
+        audit.record(
+            AuditEvent.Action.SIGN_IN_REFUSED,
+            at=now,
+            person_id=person_id,
+            login=login,
+            detail=verdict.reason,
+        )
+    if earlier is not None and earlier != verdict.admin:
+        now_admin = "an admin" if verdict.admin else "not an admin"
+        audit.record(
+            AuditEvent.Action.ROLE_CHANGED,
+            at=now,
+            person_id=person_id,
+            login=login,
+            detail=f"{login} is {now_admin}",
+        )

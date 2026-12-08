@@ -73,6 +73,8 @@ CSRF_COOKIE_SECURE: Final = True
 CSRF_COOKIE_HTTPONLY: Final = True
 CSRF_FAILURE_VIEW: Final = "footfall.web.views.csrf_failure"
 SESSION_COOKIE_SECURE: Final = True
+# A session lasts twelve hours from sign-in.
+SESSION_COOKIE_AGE: Final = 12 * 60 * 60
 SECURE_CSP: Final = {
     "default-src": [CSP.NONE],
     "style-src": [CSP.SELF],

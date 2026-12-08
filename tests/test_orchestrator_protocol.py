@@ -32,6 +32,7 @@ from footfall.orchestrator.client import (
     OrchestratorError,
     OrchestratorRefused,
     OrchestratorUnreachable,
+    SignIn,
     submit_folder,
     wait_for,
 )
@@ -763,6 +764,8 @@ def test_the_default_callers_are_the_orchestrators_own_user_and_the_web_process(
         "github",
         "create_app",
         "install",
+        "sign_in",
+        "person",
     } == OPERATIONS
     assert {
         "status",
@@ -772,6 +775,8 @@ def test_the_default_callers_are_the_orchestrators_own_user_and_the_web_process(
         "github",
         "create_app",
         "install",
+        "sign_in",
+        "person",
     } == WEB_OPERATIONS
 
 
@@ -802,6 +807,8 @@ async def test_the_github_operations_need_accounts(live: Live) -> None:
         ("github", {}),
         ("create_app", {"code": "c0de"}),
         ("install", {"installation_id": 7}),
+        ("sign_in", {"code": "c0de", "verifier": "v" * 43, "redirect_uri": "https://a.test/cb"}),
+        ("person", {"id": 7}),
     ):
         reply = await request(live.socket, op, **fields)
         assert reply == {"ok": False, "error": "this orchestrator has no GitHub settings"}
@@ -839,6 +846,79 @@ async def test_an_accounts_error_reaches_the_caller_as_its_message(
         async with serving(workspaces, FakeExecute(), serve_queue=False, accounts=accounts) as live:
             reply = await request(live.socket, "install", installation_id=5)
     assert reply == {"ok": False, "error": "There is no GitHub App yet."}
+
+
+@pytest.mark.parametrize("verifier", ["v" * 42, "v" * 129, "v" * 42 + "/", "v" * 42 + " ", 7])
+async def test_a_verifier_too_short_for_pkce_is_refused(live: Live, verifier: object) -> None:
+    reply = await request(
+        live.socket, "sign_in", code="c0de", verifier=verifier, redirect_uri="https://a.test/cb"
+    )
+    assert reply == {
+        "ok": False,
+        "error": "verifier must be 43 to 128 letters, digits, - . _ and ~",
+    }
+
+
+@pytest.mark.parametrize(
+    "callback",
+    [
+        "http://a.test/cb",
+        "https://a.test/c b",
+        "https://a.test/\n",
+        "ftp://a",
+        "https://" + "a" * 2000,
+        5,
+    ],
+)
+async def test_a_callback_that_is_not_https_is_refused(live: Live, callback: object) -> None:
+    reply = await request(
+        live.socket, "sign_in", code="c0de", verifier="v" * 43, redirect_uri=callback
+    )
+    assert reply == {
+        "ok": False,
+        "error": "redirect_uri must be an https address of under 2,000 characters, without spaces",
+    }
+
+
+async def test_a_person_id_that_is_not_a_whole_id_is_refused(live: Live) -> None:
+    reply = await request(live.socket, "person", id=0)
+    assert reply == {
+        "ok": False,
+        "error": "id must be a whole number from 1 to 9223372036854775807",
+    }
+
+
+async def test_sign_in_and_person_go_through_the_client(workspaces: Path, tmp_path: Path) -> None:
+    with github_fake() as fake:
+        fake.apps["c0de"] = new_app("c0de", organisation=False)
+        fake.installations[77] = {
+            "id": 77,
+            "app_id": 4242,
+            "account": {"id": 583231, "login": "octocat"},
+        }
+        fake.users["sign1"] = (583231, "octocat")
+        fake.repositories = ["octocat/hello"]
+        fake.permissions[("octocat/hello", "octocat")] = "admin"
+        accounts = Accounts(client_for(fake), tmp_path / "keys")
+        callers = {os.getuid(): WEB_OPERATIONS}
+        async with serving(
+            workspaces, FakeExecute(), serve_queue=False, callers=callers, accounts=accounts
+        ) as live:
+            await live.client.create_app("c0de")
+            await live.client.install(77)
+            signed = await live.client.sign_in("sign1", "v" * 43, "https://a.test/cb")
+            assert signed == SignIn(583231, "octocat", True, True, "")
+            access = await live.client.person(583231)
+            assert (access.id, access.login, access.allowed, access.admin) == (
+                583231,
+                "octocat",
+                True,
+                True,
+            )
+            assert access.repositories == ["octocat/hello"]
+            assert datetime.fromisoformat(access.checked_at).tzinfo is not None
+            with pytest.raises(OrchestratorRefused, match="There is no person 9"):
+                await live.client.person(9)
 
 
 # ---------------------------------------------------------------- the socket

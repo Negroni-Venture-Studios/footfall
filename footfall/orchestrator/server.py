@@ -20,6 +20,8 @@ and lets each ask only for its own ops.
     {"op": "github"}
     {"op": "create_app", "code": "..."}
     {"op": "install", "installation_id": 12345}
+    {"op": "sign_in", "code": "...", "verifier": "...", "redirect_uri": "https://..."}
+    {"op": "person", "id": 583231}
 
     {"ok": true, "result": ...}
     {"ok": false, "error": "..."}
@@ -106,6 +108,8 @@ _READ_TIMEOUT: Final = 30.0
 _DISCARD_LIMIT: Final = 1024 * 1024
 _MAX_ERROR: Final = 4000
 _CODE_PATTERN: Final = re.compile(r"[A-Za-z0-9_-]{1,100}")
+_VERIFIER_PATTERN: Final = re.compile(r"[A-Za-z0-9._~-]{43,128}")  # RFC 7636
+_CALLBACK_MOST: Final = 2000
 _SOCKET_MODE: Final = 0o600
 _FOLDER_MODE: Final = 0o700
 _SHARED_SOCKET_MODE: Final = 0o660
@@ -144,6 +148,19 @@ def _is_installation_id(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 2**63 - 1
 
 
+def _is_verifier(value: object) -> bool:
+    return isinstance(value, str) and _VERIFIER_PATTERN.fullmatch(value) is not None
+
+
+def _is_callback(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) < _CALLBACK_MOST
+        and value.startswith("https://")
+        and re.search(r"\s", value) is None
+    )
+
+
 _RUN = (_is_run_id, "must be a run id, r_ and 26 of the letters a to z and digits 2 to 7")
 _TEXT = (_is_text, "must be a string")
 _ABSOLUTE = (_is_absolute_path, "must be the tested folder's absolute path")
@@ -152,6 +169,11 @@ _MODE = (_is_mode, "must be full or quick")
 _PERSONA_IDS = (_is_persona_ids, "must be a list of persona ids, at least one")
 _CODE = (_is_code, "must be letters, digits, - and _, up to 100 of them")
 _ID = (_is_installation_id, "must be a whole number from 1 to 9223372036854775807")
+_VERIFIER = (_is_verifier, "must be 43 to 128 letters, digits, - . _ and ~")
+_CALLBACK = (
+    _is_callback,
+    "must be an https address of under 2,000 characters, without spaces",
+)
 _CEILING = (
     is_cost_ceiling,
     f"must be a number of dollars from 0.01 to {MOST_DOLLARS}, with at most two decimal places",
@@ -176,17 +198,20 @@ _OPS: Final[Mapping[str, Mapping[str, tuple[Callable[[object], bool], str]]]] = 
     "github": {},
     "create_app": {"code": _CODE},
     "install": {"installation_id": _ID},
+    "sign_in": {"code": _CODE, "verifier": _VERIFIER, "redirect_uri": _CALLBACK},
+    "person": {"id": _ID},
 }
 
 OPERATIONS: Final = frozenset(_OPS)
 WEB_OPERATIONS: Final = frozenset(
-    {"status", "results", "cancel", "runs", "github", "create_app", "install"}
+    {"status", "results", "cancel", "runs", "github", "create_app", "install", "sign_in", "person"}
 )
 
 
 def default_callers() -> dict[int, frozenset[str]]:
     """Who may ask for what: the orchestrator's own user for every operation, and the web
-    process's user for the seven that read and cancel runs and set up the GitHub App."""
+    process's user for the nine that read and cancel runs, set up the GitHub App, and sign
+    people in."""
     # The orchestrator's own user comes last, so that it keeps every operation even if it
     # shares the web user's id.
     return {WEB_UID: WEB_OPERATIONS, os.geteuid(): OPERATIONS}
@@ -308,6 +333,12 @@ class Orchestrator:
                 return await self._github().create_app(fields["code"])
             case "install":
                 return await self._github().install(fields["installation_id"])
+            case "sign_in":
+                return await self._github().sign_in(
+                    fields["code"], fields["verifier"], fields["redirect_uri"]
+                )
+            case "person":
+                return await self._github().person(fields["id"])
             case _:
                 raise AssertionError(op)
 
