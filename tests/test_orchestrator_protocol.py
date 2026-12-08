@@ -3586,6 +3586,53 @@ async def test_a_run_cancelled_during_the_download_leaves_no_workspace_to_reappe
     assert (await Run.objects.aget(id=run)).state == "failed"
 
 
+async def test_a_second_cancel_waits_for_the_unpacking_thread_too(
+    workspaces: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entered, release = threading.Event(), threading.Event()
+    real_read = server._Stoppable.read
+
+    def held(self: server._Stoppable, size: int = -1) -> bytes:
+        entered.set()
+        assert release.wait(10), "the test never let the thread go"
+        return real_read(self, size)
+
+    monkeypatch.setattr(server._Stoppable, "read", held)
+    runner = RecordingRunner()
+    with github_fake() as fake:
+        fake.tarballs[(SHOP, SHOP_HEAD)] = shop_tarball(SHOP_FILES)
+        async with downloading(workspaces, tmp_path, fake, runner) as live:
+            run = await start_quick(live)
+            workspace = workspaces / run
+            running = asyncio.create_task(
+                execute(
+                    run,
+                    runner=runner,
+                    day=DaySpend(100.0, 0.0),
+                    cancelled=asyncio.Event(),
+                    results=tmp_path / "results",
+                    workspaces=workspaces,
+                    fetch=live.orchestrator._fetch,
+                )
+            )
+
+            async def thread_is_held() -> bool:
+                return entered.is_set()
+
+            await eventually(thread_is_held)
+            running.cancel()
+            await asyncio.sleep(0.05)
+            running.cancel()  # the thread is still inside its read
+            await asyncio.sleep(0.2)
+            assert not running.done()
+            assert workspace.exists()
+            release.set()
+            (outcome,) = await asyncio.gather(running, return_exceptions=True)
+            assert isinstance(outcome, asyncio.CancelledError)
+            assert not workspace.exists()
+    assert runner.called("prepare") == []
+
+
 async def test_members_that_clash_on_disk_fail_the_run_as_unreadable(
     workspaces: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
