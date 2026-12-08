@@ -230,7 +230,7 @@ Every setup address answers 404 once the App is installed. `footfall setup` and 
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/diagrams/sign-in-dark.svg">
-  <img alt="A person signs in from their browser. Caddy passes every request to the web process. The web process keeps a state and a verifier in the person's session. It sends the browser to GitHub with the state and the verifier's challenge. The person signs in on GitHub and allows the App. GitHub sends the browser back to the web process with a code. The web process passes the code and the verifier to the orchestrator over its socket. The orchestrator sends them to GitHub with the client secret and gets a user token. It asks GitHub once who the person is and then drops the token. It checks the person's access with an installation token. It answers the web process with who the person is and whether they may sign in. No token comes back. The web process starts a session of 12 hours or shows the reason for a refusal. The web process holds Django's secret key and no GitHub secret. The orchestrator holds the App's private key and client secret." src="images/diagrams/sign-in-light.svg">
+  <img alt="A person signs in from their browser. Caddy passes every request to the web process. The web process keeps a state and a verifier in the person's session. It sends the browser to GitHub with the state and the verifier's challenge. The person signs in on GitHub and allows the App. GitHub sends the browser back to the web process with a code. The web process passes the code and the verifier to the orchestrator over its socket. The orchestrator sends them to GitHub with the client secret and gets a user token. It asks GitHub once who the person is and then drops the token. It checks the person's access with an installation token. It answers the web process with who the person is and whether they may sign in. No token comes back." src="images/diagrams/sign-in-light.svg">
 </picture>
 
 *The steps of a sign-in with GitHub.*
@@ -249,7 +249,7 @@ Footfall knows a person by GitHub's numeric id because a login can change. Each 
 
 The orchestrator checks each person with an open session again every hour, one at a time. A check that GitHub does not answer keeps the last result. A check that refuses someone ends their access at once. The web process asks the orchestrator about the signed-in person on every page. It ends every session of a person whom the last check refused. When the App is uninstalled or suspended on GitHub, the next check ends everyone's access.
 
-Each secret that a sign-in uses lives in one place.
+The orchestrator holds every GitHub secret and token. The web process holds Django's secret key and keeps the state and the verifier in the person's session.
 
 | Secret | Where it lives |
 |---|---|
@@ -259,16 +259,9 @@ Each secret that a sign-in uses lives in one place.
 | The state and the verifier | The person's session, until GitHub sends the browser back |
 | Django's secret key | The web process's environment, from `footfall.env` |
 
-The key folder has mode 0700 and each file mode 0600. Both belong to the orchestrator's user. The orchestrator writes a file through a temporary file and a rename. It refuses a link, or a file or folder that belongs to another user or has another mode. It signs the App's own token with the private key whenever it needs a new installation token. Footfall never logs a code, a token, or a secret.
+The key folder has mode 0700 and each file mode 0600. Both belong to the orchestrator's user. The orchestrator writes a file through a temporary file and a rename. It refuses a link, or a file or folder that belongs to another user or has another mode. It signs the App's own token with the private key whenever it needs a new installation token. The orchestrator logs the App's slug, its owner's login, each person's login at sign-in, and the installation's id. It logs no code, token, or secret.
 
-The audit log is a table in the run database. It records:
-
-- each use of the setup code and each wrong try;
-- the App's creation, its installation, and its removal;
-- each sign-in and each refusal;
-- each loss of access and each change of role.
-
-Triggers in the database refuse to change an entry or to delete one less than a year old. The orchestrator deletes the entries older than 366 days when it starts and every hour. The web process can add only the setup code's two events.
+The audit log in the run database records each use of the setup code and each wrong try. It records the App's creation, installation, and removal. It records each sign-in, each refusal, each loss of access, and each change of role. Triggers in the database refuse to change an entry or to delete one less than a year old. The orchestrator deletes the entries older than 366 days when it starts and every hour. The web process can add only the setup code's two events.
 
 ## Settings
 

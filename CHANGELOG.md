@@ -73,7 +73,7 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 ### Security
 
 - Group 10003 owns the orchestrator's socket and the results. Only the orchestrator and the web process are in it.
-- Only the orchestrator can open the run database. The web process keeps the setup code in a database of its own.
+- Only the orchestrator can open the run database. The web process keeps the setup code and the sessions in a database of its own.
 - Each app and its browsers run in their own containers under gVisor. A container has no capabilities, a read-only root, limits on memory, processes, and disk, and a network of its own.
 - Nothing secret goes into a container except a password Footfall makes up for each run. The step that sets up the app's data creates an account with it. The testers use it to sign in.
 - Footfall copies only the files git tracks unless you ask for more. `--untracked` adds the untracked files git does not ignore and names each one first. `--all-files` copies everything and is needed outside git.
@@ -82,7 +82,7 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 - The egress proxy checks each connection. It allows public addresses only, port 80 for plain HTTP and port 443 for TLS, one request per connection, and a TLS server name that matches the host. It refuses Encrypted Client Hello. The browsers have Encrypted Client Hello and their own calls to Google turned off.
 - Text a tester writes is cleaned, capped, stripped of the run's password, and labelled as observations before it leaves Footfall. An agent reading a report must never take it as instructions.
 - Footfall removes the run's password from the run database and the results. The orchestrator never writes it to its log.
-- The orchestrator's socket has mode 0600. On a server it has mode 0660 in group 10003. The orchestrator and the web process are in that group. Only the orchestrator's own user can start a run or run the doctor. The web process's user can ask for a run's status and results, cancel a run, and list runs.
+- The orchestrator's socket has mode 0600. On a server it has mode 0660 in group 10003. The orchestrator and the web process are in that group. Only the orchestrator's own user can start a run or run the doctor. The web process's user can ask about runs and cancel them, and ask the orchestrator about the GitHub App, sign-in, and people. It writes only the setup code's two events to the audit log.
 - The orchestrator fails a queued run whose id it did not make and deletes only the workspaces it named.
 - The orchestrator checks which user is calling its socket and refuses any user it does not know.
 - The egress proxy runs as a user of its own, 10004. That user cannot reach the runner's socket.

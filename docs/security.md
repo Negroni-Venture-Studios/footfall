@@ -58,14 +58,7 @@ The orchestrator deletes a run's copy of the tested folder when the run ends. Af
 
 The run database also holds each person who has signed in. Footfall keeps their GitHub id and login, their role, the repositories they can read, the time of the last check, and the reason for a refusal. Their role says whether they are an admin. Footfall knows a person by their id. The login is a label that each sign-in updates.
 
-The audit log is in the run database too. It records:
-
-- each use of the setup code and each wrong try;
-- the App's creation, its installation, and its removal;
-- each sign-in and each refusal;
-- each loss of access and each change of role.
-
-Triggers in the database refuse to change an entry or to delete one less than a year old. The orchestrator deletes each entry after a year.
+The audit log in the run database records each use of the setup code and each wrong try. It records the App's creation, installation, and removal. It records each sign-in, each refusal, each loss of access, and each change of role. Triggers in the database refuse to change an entry or to delete one less than a year old. The orchestrator deletes each entry after a year.
 
 ## What `footfall doctor` proves
 
@@ -77,7 +70,7 @@ On the host, the doctor also checks that the disk for runs is a mount of its own
 
 ## The orchestrator's socket
 
-The commands reach the orchestrator over a Unix socket. The socket has mode 0660 in a folder of mode 0750. Both belong to the orchestrator's user and to group 10003, `footfall-shared`. Only the orchestrator's user and the web process's user, 10002, are in that group. `docker compose exec orchestrator` runs the commands as the orchestrator's user. The orchestrator also asks the kernel which user is calling. It answers its own user for every operation. It answers user 10002, the user the web process runs as, for ten: `status`, `results`, `cancel`, `runs`, `github`, `create_app`, `install`, `sign_in`, `person`, and `audit`. `audit` adds only the setup code's two events, a use and a wrong try. No operation answers with a token, a key, or the client secret. Only the orchestrator's own user can start a run or run the doctor. It refuses any other user before it reads a word. The orchestrator refuses a request over 64 KiB or one with a field it does not expect before anything runs.
+The commands reach the orchestrator over a Unix socket. The socket has mode 0660 in a folder of mode 0750. Both belong to the orchestrator's user and to group 10003, `footfall-shared`. Only the orchestrator's user and the web process's user, 10002, are in that group. `docker compose exec orchestrator` runs the commands as the orchestrator's user. The orchestrator also asks the kernel which user is calling. It answers its own user for every operation. It answers user 10002, the user the web process runs as, for ten: `status`, `results`, `cancel`, `runs`, `github`, `create_app`, `install`, `sign_in`, `person`, and `audit`. `audit` adds only two events: a use of the setup code and a wrong try. No operation answers with a token, a key, or the client secret. Only the orchestrator's own user can start a run or run the doctor. It refuses any other user before it reads a word. The orchestrator refuses a request over 64 KiB or one with a field it does not expect before anything runs.
 
 Only the orchestrator opens the run database. The file has mode 0600 and belongs to the orchestrator's user. On a server it is in a folder of mode 0700 that only the orchestrator's container mounts. The orchestrator refuses to open a link, a file of another user, or anything but a regular file at the database's path. The orchestrator checks each queued run's id before it uses the id as a folder name. It fails a row whose id Footfall did not make. The runner also checks the id of every run it is asked to stop. It accepts only an id that Footfall made.
 
