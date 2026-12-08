@@ -26,6 +26,8 @@ dependencies = [
     "asgiref>=3.13,<4",
     # Serves the web process. Without its `standard` extra, so no uvloop or httptools.
     "uvicorn>=0.55,<1",
+    # Signs the GitHub App's tokens with RS256.
+    "cryptography>=51.0.1,<52",
 ]
 
 [project.scripts]

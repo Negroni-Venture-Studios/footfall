@@ -6,7 +6,7 @@ The full licence texts ship with every package in its `*.dist-info/licenses` fol
 
 ## Python packages Footfall runs on
 
-These packages use the Apache-2.0, BSD-3-Clause, MIT, and PSF-2.0 licences. All four are permissive and compatible with distributing Footfall under MIT. For each pull request CI runs `scripts/check_licences.py` over every installed package including the development tools. It fails on any licence it does not know to be compatible.
+These packages use the Apache-2.0, BSD-3-Clause, MIT, MIT-0, and PSF-2.0 licences. All five are permissive and compatible with distributing Footfall under MIT. For each pull request CI runs `scripts/check_licences.py` over every installed package including the development tools. It fails on any licence it does not know to be compatible.
 
 | Package | Licence | Used for |
 |---|---|---|
@@ -33,6 +33,9 @@ These packages use the Apache-2.0, BSD-3-Clause, MIT, and PSF-2.0 licences. All 
 | sqlparse | BSD-3-Clause | Django's reading of SQL |
 | uvicorn | BSD-3-Clause | Serving the web process |
 | click | BSD-3-Clause | Uvicorn's command line, which Footfall's own does not use |
+| cryptography | Apache-2.0 or BSD-3-Clause | Signing the GitHub App's tokens |
+| cffi | MIT-0 | cryptography's link to its compiled code |
+| pycparser | BSD-3-Clause | cffi's reading of C declarations |
 
 ## Fonts
 
