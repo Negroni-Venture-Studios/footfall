@@ -207,6 +207,39 @@ def test_an_installation_is_read_with_the_apps_token() -> None:
     assert refused.value.status == 404
 
 
+def test_a_suspended_installation_says_so() -> None:
+    with github_fake() as fake:
+        fake.installations[77] = {
+            "id": 77,
+            "app_id": 4242,
+            "account": {"id": 9001, "login": ORG},
+            "suspended_at": None,
+        }
+        jwt = app_token("Iv23liClient", test_key(), time.time())
+        client = client_for(fake)
+        assert client.installation(jwt, 77).suspended is False
+        fake.installations[77]["suspended_at"] = "2026-12-07T12:00:00Z"
+        assert client.installation(jwt, 77).suspended is True
+        fake.installations[77]["suspended_at"] = 7
+        with pytest.raises(GitHubUnavailable):
+            client.installation(jwt, 77)
+
+
+def test_a_persons_login_is_read_by_their_id() -> None:
+    with github_fake() as fake:
+        token = _installation_token(fake)
+        fake.logins[583231] = "octocat-renamed"
+        client = client_for(fake)
+        assert client.user_by_id(token, 583231) == "octocat-renamed"
+        request = fake.requests[-1]
+        assert (request.method, request.path) == ("GET", "/user/583231")
+        assert _header(request.headers, "Authorization") == f"Bearer {token}"
+        with pytest.raises(GitHubRefused) as refused:
+            client.user_by_id(token, 9)
+    assert refused.value.status == 404
+    assert str(refused.value) == "GitHub answered 404 to GET /user/{id}"
+
+
 def test_a_token_that_is_not_the_apps_is_refused() -> None:
     with github_fake() as fake:
         fake.installations[77] = {"id": 77, "app_id": 4242, "account": {"id": 9001, "login": ORG}}

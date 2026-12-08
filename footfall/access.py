@@ -5,6 +5,8 @@ nothing: the caller saves the verdict.
 """
 
 import asyncio
+import functools
+from concurrent.futures import Executor
 from dataclasses import dataclass
 from typing import Final
 
@@ -13,7 +15,7 @@ from footfall.runs.models import Instance
 
 __all__ = ["AT_ONCE", "InstallationGone", "Verdict", "check"]
 
-AT_ONCE: Final = 8  # permission checks in flight at once
+AT_ONCE: Final = 8  # permission checks in flight at once, the size of the caller's pool
 
 
 class InstallationGone(Exception):
@@ -62,10 +64,19 @@ async def _standing(github: GitHub, token: str, instance: Instance, login: str) 
 
 
 async def check(
-    github: GitHub, token: str, instance: Instance, person_id: int, login: str
+    github: GitHub,
+    token: str,
+    instance: Instance,
+    person_id: int,
+    login: str,
+    *,
+    pool: Executor,
 ) -> Verdict:
     """Whether `login`, GitHub's person `person_id`, may sign in to `instance`, and what they
-    can read. Raises `GitHubUnavailable` if GitHub does not answer; no partial list is made."""
+    can read. Raises `GitHubUnavailable` if GitHub does not answer; no partial list is made.
+
+    The permission calls run on `pool`, which the caller keeps for them with `AT_ONCE`
+    threads, so that no machine runs more than that many at once, and none fewer."""
     if instance.organisation:
         admin, reason = await _standing(github, token, instance, login)
         if reason:
@@ -75,11 +86,15 @@ async def check(
     else:
         return _refused(f"Only {instance.owner_login} may sign in to this instance.")
     names = await asyncio.to_thread(github.repositories, token)
+    loop = asyncio.get_running_loop()
+    # Each check takes at most `AT_ONCE` places in the pool's queue, so that a sign-in waits
+    # behind no more of an hourly check's calls than that.
     slots = asyncio.Semaphore(AT_ONCE)
 
     async def permission(name: str) -> str:
         async with slots:
-            return await asyncio.to_thread(github.permission, token, name, login)
+            call = functools.partial(github.permission, token, name, login)
+            return await loop.run_in_executor(pool, call)
 
     # A failed call cancels the ones still waiting. The first error is raised as itself, so
     # that a caller catches `GitHubUnavailable` as it would from any other call.

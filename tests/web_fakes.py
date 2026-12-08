@@ -65,5 +65,5 @@ class FakeOrchestrator:
         self._call("person", id=person_id)
         return self.people[person_id]
 
-    async def audit(self, action: str, detail: str = "") -> None:
-        self._call("audit", action=action, detail=detail)
+    async def audit(self, action: str) -> None:
+        self._call("audit", action=action)

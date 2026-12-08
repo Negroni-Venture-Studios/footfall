@@ -4,6 +4,9 @@ The comparison in the delete trigger is on text. Django keeps an SQLite datetime
 `YYYY-MM-DD HH:MM:SS[.ffffff]` in UTC, which sorts as the time does.
 
 A later migration that rebuilds `runs_auditevent` drops these triggers; `tests/test_audit.py` fails then.
+
+The delete trigger does not fire when `INSERT OR REPLACE` deletes a row, while SQLite's recursive
+triggers are off, as they are by default. Footfall never issues one.
 """
 
 from django.db import migrations

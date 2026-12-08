@@ -77,8 +77,10 @@ def _not_found() -> Answer:
 class FakeGitHub:
     """What a test fills in, and what the fake recorded.
 
-    `fail` maps a path, as sent, to a status and headers that the fake answers instead, with
-    a body that is not JSON, as a proxy's error page is. `delay` holds every answer back, and
+    `logins` maps each account's id to its login now: a sign-in sets it, and a test changes
+    it to rename the account or deletes it to delete the account. `fail` maps a path, as sent,
+    to a status and headers that the fake answers instead, with a body that is not JSON, as a
+    proxy's error page is. `delay` holds every answer back, and
     `drip` sends each answer a byte at a time, that many seconds apart. `expires_at`, when
     set, is what every installation token says it expires at.
     """
@@ -86,6 +88,7 @@ class FakeGitHub:
     url: str
     apps: dict[str, dict[str, Any]] = field(default_factory=dict)
     users: dict[str, tuple[int, str]] = field(default_factory=dict)
+    logins: dict[int, str] = field(default_factory=dict)
     installations: dict[int, dict[str, Any]] = field(default_factory=dict)
     members: dict[tuple[str, str], dict[str, str]] = field(default_factory=dict)
     teams: dict[tuple[str, str, str], str] = field(default_factory=dict)
@@ -100,12 +103,19 @@ class FakeGitHub:
     in_flight: int = field(default=0, repr=False)
     lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _installation_tokens: set[str] = field(default_factory=set, repr=False)
+    _issued: int = field(default=0, repr=False)
     _user_tokens: dict[str, tuple[int, str]] = field(default_factory=dict, repr=False)
 
     def accept_installation_token(self, token: str) -> None:
         """Make `token` one that the fake takes as an installation token."""
         with self.lock:
             self._installation_tokens.add(token)
+
+    def revoke_installation_tokens(self) -> None:
+        """Refuse every installation token handed out so far, as GitHub does once the App is
+        uninstalled. A token handed out later is new, and taken."""
+        with self.lock:
+            self._installation_tokens.clear()
 
     def answer(self, request: Request) -> Answer:
         with self.lock:
@@ -142,7 +152,8 @@ class FakeGitHub:
                     return _unauthorised()
                 if _number(number) not in self.installations:
                     return _not_found()
-                token = f"ghs_fake_{len(self._installation_tokens) + 1}"
+                self._issued += 1
+                token = f"ghs_fake_{self._issued}"
                 self._installation_tokens.add(token)
                 hour = datetime.now(UTC) + timedelta(hours=1)
                 expires = self.expires_at or hour.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -150,6 +161,9 @@ class FakeGitHub:
         if self._bearer(request) not in self._installation_tokens:
             return _unauthorised()
         match request.method, parts:
+            case "GET", ["user", number]:
+                login = self.logins.get(_number(number))
+                return (200, {}, {"id": _number(number), "login": login}) if login else _not_found()
             case "GET", ["orgs", org, "memberships", login]:
                 member = self.members.get((org, login))
                 return (200, {}, member) if member is not None else _not_found()
@@ -172,6 +186,7 @@ class FakeGitHub:
             return 200, {}, {"error": "bad_verification_code"}
         token = f"ghu_fake_{code}"
         self._user_tokens[token] = user
+        self.logins[user[0]] = user[1]
         return 200, {}, {"access_token": token, "token_type": "bearer"}
 
     def _page(self, query: str) -> dict[str, Any]:

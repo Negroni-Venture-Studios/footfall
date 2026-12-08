@@ -8,8 +8,11 @@ an error's class.
 """
 
 import asyncio
+import contextlib
+import functools
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Final
@@ -19,8 +22,8 @@ from django.conf import settings
 from django.db import transaction
 
 from footfall import audit
-from footfall.access import InstallationGone, Verdict, check
-from footfall.github import GitHub, GitHubRefused, GitHubUnavailable, app_token
+from footfall.access import AT_ONCE, InstallationGone, Verdict, check
+from footfall.github import GitHub, GitHubRefused, GitHubUnavailable, Installation, app_token
 from footfall.keyfiles import KeyFileError, read_key, write_key
 from footfall.runs.models import AuditEvent, Instance, Person, Readable
 
@@ -42,6 +45,7 @@ _UNAVAILABLE: Final = "GitHub did not answer. Try again in a minute."
 _GONE: Final = "Footfall's GitHub App is no longer installed."
 _SUSPENDED: Final = "Footfall's GitHub App is suspended on GitHub."
 _KEYS: Final = "The orchestrator cannot use the GitHub App's key files. See its log."
+_REFUSED: Final = "GitHub refused the App's token. Check the App on GitHub."
 
 
 class AccountsError(Exception):
@@ -51,6 +55,13 @@ class AccountsError(Exception):
 
 def _now() -> datetime:
     return datetime.now(UTC)
+
+
+def _settings_url(owner: str, slug: str, *, organisation: bool) -> str:
+    """Where the App's owner changes or deletes it on GitHub."""
+    if organisation:
+        return f"https://github.com/organizations/{owner}/settings/apps/{slug}"
+    return f"https://github.com/settings/apps/{slug}"
 
 
 def _state(instance: Instance | None) -> dict[str, Any]:
@@ -64,19 +75,16 @@ def _state(instance: Instance | None) -> dict[str, Any]:
             "organisation": False,
             "settings_url": None,
         }
-    owner, slug = instance.owner_login, instance.slug
-    if instance.organisation:
-        settings_url = f"https://github.com/organizations/{owner}/settings/apps/{slug}"
-    else:
-        settings_url = f"https://github.com/settings/apps/{slug}"
     return {
         "created": True,
         "installed": instance.installation_id is not None,
-        "slug": slug,
+        "slug": instance.slug,
         "client_id": instance.client_id,
-        "owner": owner,
+        "owner": instance.owner_login,
         "organisation": instance.organisation,
-        "settings_url": settings_url,
+        "settings_url": _settings_url(
+            instance.owner_login, instance.slug, organisation=instance.organisation
+        ),
     }
 
 
@@ -96,6 +104,14 @@ class Accounts:
         self._setup = asyncio.Lock()
         self._token_lock = asyncio.Lock()
         self._token: tuple[str, datetime] | None = None
+        # The access check's permission calls run here, so that they number `AT_ONCE` at most
+        # on any machine, whatever else the default threads are doing.
+        self._pool = ThreadPoolExecutor(max_workers=AT_ONCE, thread_name_prefix="access")
+
+    def close(self) -> None:
+        """Stop the access check's threads, as the orchestrator stops. Calls still queued are
+        dropped."""
+        self._pool.shutdown(wait=False, cancel_futures=True)
 
     async def state(self) -> dict[str, Any]:
         """Whether the App exists and is installed, and what the page needs to show of it."""
@@ -122,7 +138,14 @@ class Accounts:
                 await asyncio.to_thread(write_key, self._keys, CLIENT_SECRET, app.client_secret)
             except KeyFileError as error:
                 _log.error("the App's key files could not be written (%s)", error)
-                raise AccountsError(_KEYS) from None
+                # GitHub has made the App, and Footfall cannot use it: the deployer deletes it
+                # before starting again, or the account keeps an App that nothing uses.
+                address = _settings_url(app.owner_login, app.slug, organisation=app.organisation)
+                raise AccountsError(
+                    "GitHub created the App, but the orchestrator could not save its keys. "
+                    "See the orchestrator's log. "
+                    f"Delete the App on GitHub, at {address}, before you start again."
+                ) from None
             now = self._clock()
 
             @transaction.atomic
@@ -177,7 +200,7 @@ class Accounts:
             except GitHubRefused:
                 raise AccountsError("GitHub did not find that installation.") from None
             if found.app_id != instance.app_id:
-                raise AccountsError("That installation is of another GitHub App.")
+                raise AccountsError("That installation belongs to another GitHub App.")
             if found.account_id != instance.owner_id:
                 raise AccountsError(
                     f"That installation is not on {instance.owner_login}'s account."
@@ -202,10 +225,18 @@ class Accounts:
         """A token for the installation, new when the last has under `TOKEN_MARGIN` left. The
         client id comes from the database and the key from its file each time a new one is
         made; only the token and its expiry are kept."""
+        token, _ = await self._installation_token()
+        return token
+
+    async def _installation_token(self) -> tuple[str, bool]:
+        """The installation's token, and whether it is new rather than kept from before.
+        Raises `InstallationGone` when the installation is gone or suspended, and
+        `AccountsError` for any other refusal."""
         async with self._token_lock:
             now = self._clock()
             if self._token is not None and self._token[1] - TOKEN_MARGIN > now:
-                return self._token[0]
+                return self._token[0], False
+            self._token = None
             instance = await sync_to_async(_instance)()
             if instance is None or instance.installation_id is None:
                 raise AccountsError("The GitHub App is not installed yet.")
@@ -217,12 +248,62 @@ class Accounts:
             except GitHubUnavailable:
                 raise AccountsError(_UNAVAILABLE) from None
             except GitHubRefused as refused:
-                if refused.status in (403, 404):
-                    self._token = None
-                    gone = refused.status == 404
-                    raise InstallationGone(_GONE if gone else _SUSPENDED, deleted=gone) from None
-                raise AccountsError("GitHub refused the App's token. Check the App.") from None
-            return self._token[0]
+                status = refused.status
+            else:
+                return self._token[0], True
+            if status == 404:
+                raise InstallationGone(_GONE, deleted=True)
+            if status == 403:
+                # A 403 does not say why. The installation's own record says whether GitHub
+                # has suspended it; when it does not say so, or cannot be read, the refusal
+                # stands like any other.
+                with contextlib.suppress(GitHubUnavailable, GitHubRefused):
+                    await self._installation(instance.installation_id, jwt)
+            raise AccountsError(_REFUSED)
+
+    async def _drop_token(self, token: str | None = None) -> None:
+        """Forget the kept installation token: only `token`, when given, so that a newer one
+        fetched meanwhile is kept."""
+        async with self._token_lock:
+            if self._token is not None and token in (None, self._token[0]):
+                self._token = None
+
+    async def _installation(self, installation_id: int, jwt: str) -> Installation:
+        """The installation as GitHub has it now. Raises `InstallationGone` when GitHub no
+        longer has it, or has suspended it."""
+        try:
+            found = await asyncio.to_thread(self._github.installation, jwt, installation_id)
+        except GitHubRefused as refused:
+            if refused.status == 404:
+                raise InstallationGone(_GONE, deleted=True) from None
+            raise
+        if found.suspended:
+            raise InstallationGone(_SUSPENDED, deleted=False)
+        return found
+
+    async def _asked[T](self, ask: Callable[[str], Awaitable[T]], token: str) -> T:
+        """`ask(token)`, forgetting the token if GitHub refuses it as unknown (401)."""
+        try:
+            return await ask(token)
+        except GitHubRefused as refused:
+            if refused.status == 401:
+                await self._drop_token(token)
+            raise
+
+    async def _with_token[T](self, ask: Callable[[str], Awaitable[T]]) -> T:
+        """`ask` with the installation's token. A kept token that GitHub refuses as unknown
+        (401) may be from before the App was uninstalled: `ask` runs once more with a new
+        token, whose fetch raises `InstallationGone` if the App is gone."""
+        token, new = await self._installation_token()
+        if new:
+            return await self._asked(ask, token)
+        try:
+            return await self._asked(ask, token)
+        except GitHubRefused as refused:
+            if refused.status != 401:
+                raise
+        token, _ = await self._installation_token()
+        return await self._asked(ask, token)
 
     async def sign_in(self, code: str, verifier: str, redirect_uri: str) -> dict[str, Any]:
         """Sign in the person GitHub gave `code` to: who they are, whether this instance lets
@@ -248,12 +329,10 @@ class Accounts:
                 except GitHubRefused:
                     raise AccountsError("GitHub did not accept the sign-in. Try again.") from None
                 try:
-                    verdict = await check(
-                        self._github,
-                        await self.installation_token(),
-                        instance,
-                        person_id,
-                        login,
+                    verdict = await self._with_token(
+                        lambda token: check(
+                            self._github, token, instance, person_id, login, pool=self._pool
+                        )
                     )
                 except GitHubRefused:
                     raise AccountsError(
@@ -261,6 +340,7 @@ class Accounts:
                         "Ask an admin to look at the App's permissions on GitHub."
                     ) from None
         except InstallationGone as gone:
+            await self._drop_token()
             await sync_to_async(_end_access)(gone, self._clock(), instance.installation_id)
             raise AccountsError(gone.reason) from None
         except GitHubUnavailable:
@@ -279,34 +359,64 @@ class Accounts:
         }
 
     async def check_open_sessions(self) -> None:
-        """Ask GitHub again about each person whose session is open, one at a time, and save
-        what it says. When GitHub does not answer, or refuses the App for a reason that is not
-        about the person, the rows stay as they were and the next hour tries again; people
-        already checked keep their new verdicts. When the installation is gone, everyone's
-        access ends."""
+        """Ask GitHub about the installation, then again about each person whose session is
+        open, one at a time, under their login now, and save what it says. When GitHub does
+        not answer, or refuses the App for a reason that is not about the person, the rows
+        stay as they were and the next hour tries again; people already checked keep their new
+        verdicts. When the installation is gone or suspended, everyone's access ends."""
         instance = await sync_to_async(_instance)()
         if instance is None or instance.installation_id is None:
             return
         now = self._clock()
         try:
-            token = await self.installation_token()
+            instance = await self._refresh(instance, instance.installation_id)
             people = await sync_to_async(_open_sessions)(now)
             for person_id, login in people:
                 started = self._clock()
-                verdict = await check(self._github, token, instance, person_id, login)
-                await sync_to_async(_save_check)(person_id, login, verdict, started)
+                current, verdict = await self._with_token(
+                    functools.partial(self._ask_again, instance, person_id, login)
+                )
+                await sync_to_async(_save_check)(person_id, current, verdict, started)
         except InstallationGone as gone:
+            await self._drop_token()
             ended = await sync_to_async(_end_access)(gone, now, instance.installation_id)
             _log.warning("the GitHub App is gone (%s); %d people lost access", gone.reason, ended)
         except (GitHubUnavailable, GitHubRefused, AccountsError) as error:
             status = getattr(error, "status", None)
-            if status == 401:
-                self._token = None  # perhaps the App is gone; the next hour asks for a new one
             _log.warning(
                 "the hourly access check stopped (%s%s); the rows are as they were",
                 type(error).__name__,
                 "" if status is None else f", status {status}",
             )
+
+    async def _refresh(self, instance: Instance, installation_id: int) -> Instance:
+        """Read the installation from GitHub with the App's own token. Raises
+        `InstallationGone` when it is gone or suspended. An owner renamed on GitHub is saved
+        under the new login, which the check of each person then uses."""
+        found = await self._installation(installation_id, await self._app_jwt(instance))
+        if found.account_login != instance.owner_login:
+            old = instance.owner_login
+            await sync_to_async(_rename_owner)(instance.pk, found.account_login)
+            instance.owner_login = found.account_login
+            _log.info(
+                "the GitHub App's owner %s is called %s on GitHub now", old, found.account_login
+            )
+        return instance
+
+    async def _ask_again(
+        self, instance: Instance, person_id: int, login: str, token: str
+    ) -> tuple[str, Verdict]:
+        """The person's login now, which GitHub gives by their id, and the verdict under it.
+        A login is only a label, and another account may have taken the old one. An account
+        that GitHub no longer has is refused under the login last seen."""
+        try:
+            current = await asyncio.to_thread(self._github.user_by_id, token, person_id)
+        except GitHubRefused as refused:
+            if refused.status != 404:
+                raise
+            return login, Verdict(False, False, f"{login}'s GitHub account no longer exists.", ())
+        verdict = await check(self._github, token, instance, person_id, current, pool=self._pool)
+        return current, verdict
 
     async def _client_secret(self) -> str:
         try:
@@ -315,14 +425,14 @@ class Accounts:
             _log.error("the App's client secret could not be read (%s)", type(error).__name__)
             raise AccountsError(_KEYS) from None
 
-    async def audit(self, action: str, detail: str) -> None:
-        """Record an event of the web process's, which has no person: the server has checked
-        that `action` is one it may add."""
+    async def audit(self, action: str) -> None:
+        """Record an event of the web process's, which has no person and no detail: the
+        server has checked that `action` is one it may add."""
         at = self._clock()
 
         def write() -> None:
             with transaction.atomic():
-                audit.record(AuditEvent.Action(action), at=at, detail=detail)
+                audit.record(AuditEvent.Action(action), at=at)
 
         await sync_to_async(write)()
 
@@ -377,14 +487,18 @@ def _save_sign_in(person_id: int, login: str, verdict: Verdict, now: datetime) -
             detail=verdict.reason,
         )
     if earlier is not None and earlier != verdict.admin:
-        now_admin = "an admin" if verdict.admin else "not an admin"
         audit.record(
             AuditEvent.Action.ROLE_CHANGED,
             at=now,
             person_id=person_id,
             login=login,
-            detail=f"{login} is {now_admin}",
+            detail=_role_change(verdict.admin),
         )
+
+
+def _role_change(admin: bool) -> str:
+    """The detail of a role change, at a sign-in or a check alike."""
+    return "now an admin" if admin else "no longer an admin"
 
 
 def _open_sessions(now: datetime) -> list[tuple[int, str]]:
@@ -395,15 +509,20 @@ def _open_sessions(now: datetime) -> list[tuple[int, str]]:
     )
 
 
+def _rename_owner(pk: int, login: str) -> None:
+    Instance.objects.filter(pk=pk).update(owner_login=login)
+
+
 @transaction.atomic
 def _save_check(person_id: int, login: str, verdict: Verdict, started: datetime) -> None:
-    """Keep one person's new verdict, their readable repositories, and what it changed, unless
-    they signed in again after the check began: that sign-in is newer."""
+    """Keep one person's login now, their new verdict, their readable repositories, and what
+    it changed, unless they signed in again after the check began: that sign-in is newer."""
     person = Person.objects.filter(github_id=person_id).first()
     if person is None or person.checked_at > started:
         return
     lost = person.allowed and not verdict.allowed
     changed = person.admin != verdict.admin and verdict.allowed
+    person.login = login
     person.allowed, person.admin = verdict.allowed, verdict.admin
     person.reason, person.checked_at = verdict.reason, started
     if not verdict.allowed:
@@ -427,7 +546,7 @@ def _save_check(person_id: int, login: str, verdict: Verdict, started: datetime)
             at=started,
             person_id=person_id,
             login=login,
-            detail="now an admin" if verdict.admin else "no longer an admin",
+            detail=_role_change(verdict.admin),
         )
 
 

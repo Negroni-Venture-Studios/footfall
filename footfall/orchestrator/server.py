@@ -22,7 +22,7 @@ and lets each ask only for its own ops.
     {"op": "install", "installation_id": 12345}
     {"op": "sign_in", "code": "...", "verifier": "...", "redirect_uri": "https://..."}
     {"op": "person", "id": 583231}
-    {"op": "audit", "action": "setup_code_used", "detail": ""}
+    {"op": "audit", "action": "setup_code_used"}
 
     {"ok": true, "result": ...}
     {"ok": false, "error": "..."}
@@ -59,7 +59,7 @@ from django.utils import timezone
 # Importing footfall.db configures Django, which the models need before they are imported.
 from footfall import db
 from footfall.accounts import Accounts, AccountsError
-from footfall.audit import DETAIL_MOST, prune
+from footfall.audit import prune
 from footfall.github import GitHub
 from footfall.manifest import ManifestError, load_brief, load_manifest
 from footfall.orchestrator.doctor import Check, sandbox_checks
@@ -100,6 +100,7 @@ MAX_REQUEST: Final = 64 * 1024
 MAX_CONNECTIONS: Final = 64
 RUNS_LISTED: Final = 50
 SWEEP_EVERY = 3600.0  # seconds between sweeps; read when used, so that a test can shorten it
+FIRST_CHECK = 60.0  # seconds from the start to the first access check; read when used
 CHECK_EVERY = 3600.0  # seconds between access checks; read when used, for the same reason
 NO_KEY: Final = (
     "the orchestrator has no Anthropic API key; set ANTHROPIC_API_KEY for it, "
@@ -165,10 +166,6 @@ def _is_callback(value: object) -> bool:
     )
 
 
-def _is_detail(value: object) -> bool:
-    return isinstance(value, str) and len(value) <= DETAIL_MOST
-
-
 def _is_web_action(value: object) -> bool:
     return isinstance(value, str) and value in WEB_ACTIONS
 
@@ -187,7 +184,6 @@ _CALLBACK = (
     "must be an https address of under 2,000 characters, without spaces",
 )
 _WEB_ACTION = (_is_web_action, f"must be one of {', '.join(sorted(WEB_ACTIONS))}")
-_DETAIL = (_is_detail, f"must be a string of at most {DETAIL_MOST} characters")
 _CEILING = (
     is_cost_ceiling,
     f"must be a number of dollars from 0.01 to {MOST_DOLLARS}, with at most two decimal places",
@@ -214,7 +210,7 @@ _OPS: Final[Mapping[str, Mapping[str, tuple[Callable[[object], bool], str]]]] = 
     "install": {"installation_id": _ID},
     "sign_in": {"code": _CODE, "verifier": _VERIFIER, "redirect_uri": _CALLBACK},
     "person": {"id": _ID},
-    "audit": {"action": _WEB_ACTION, "detail": _DETAIL},
+    "audit": {"action": _WEB_ACTION},
 }
 
 OPERATIONS: Final = frozenset(_OPS)
@@ -366,7 +362,7 @@ class Orchestrator:
             case "person":
                 return await self._github().person(fields["id"])
             case "audit":
-                await self._github().audit(fields["action"], fields["detail"])
+                await self._github().audit(fields["action"])
                 return None
             case _:
                 raise AssertionError(op)
@@ -843,11 +839,12 @@ async def _sweep_hourly(limits: Limits, results: Path) -> None:
 
 
 async def _check_hourly(accounts: Accounts) -> None:
-    """Check the people with an open session once an hour, for as long as the service runs.
-    A check that fails for any reason is logged by its class and frames, never its message,
-    and tried again next hour."""
+    """Check the people with an open session a minute after the start, so that a restart does
+    not put the check off by an hour, then once an hour for as long as the service runs. A
+    check that fails for any reason is logged by its class and frames, never its message, and
+    tried again next hour."""
+    await asyncio.sleep(FIRST_CHECK)
     while True:
-        await asyncio.sleep(CHECK_EVERY)
         try:
             await accounts.check_open_sessions()
         except Exception as error:  # noqa: BLE001  # any kind, logged by class and frames
@@ -856,6 +853,7 @@ async def _check_hourly(accounts: Accounts) -> None:
                 type(error).__name__,
                 "".join(traceback.format_tb(error.__traceback__)),
             )
+        await asyncio.sleep(CHECK_EVERY)
 
 
 async def run_service(
@@ -880,11 +878,11 @@ async def run_service(
     In order: open the run database, read the limits, start the day's spend from today's
     charges, fail the runs a restart left in progress, queue the queued ones again and delete
     every other workspace, sweep the old runs, then answer on `socket_path`, start runs as
-    the queue allows, and sweep once an hour. A `socket_group` shares
-    the socket with that group. Raises DatabaseOpenError when the database cannot be opened,
-    and LimitsError for a limit it cannot use. Cancelled, it stops
-    accepting, fails the runs under way, each of which stops its containers as it ends, and
-    removes its socket.
+    the queue allows, sweep once an hour, and check who may sign in a minute after the start
+    and once an hour from then. A `socket_group` shares the socket with that group. Raises
+    DatabaseOpenError when the database cannot be opened, and LimitsError for a limit it
+    cannot use. Cancelled, it stops accepting, fails the runs under way, each of which stops
+    its containers as it ends, stops the access check's threads, and removes its socket.
     """
     try:
         await sync_to_async(db.setup)(database, "runs")
@@ -932,3 +930,4 @@ async def run_service(
             for task in background:
                 task.cancel()
             await asyncio.gather(*background, return_exceptions=True)
+            accounts.close()

@@ -119,10 +119,13 @@ class NewApp:
 
 @dataclass(frozen=True)
 class Installation:
+    """An installation as GitHub has it now: `suspended` is whether it has a `suspended_at`."""
+
     id: int
     app_id: int
     account_id: int
     account_login: str
+    suspended: bool = False
 
 
 @dataclass(frozen=True)
@@ -208,13 +211,26 @@ class GitHub:
 
         return self._call("GET", "/user", [], parse, token=token)
 
+    def user_by_id(self, token: str, person_id: int) -> str:
+        """The login that GitHub's account `person_id` has now. A 404, an account GitHub no
+        longer has, is refused."""
+
+        def parse(data: Any) -> str:
+            return _text(data["login"])
+
+        return self._call("GET", "/user/{id}", [str(person_id)], parse, token=token)
+
     def installation(self, app_jwt: str, installation_id: int) -> Installation:
         def parse(data: Any) -> Installation:
+            # GitHub gives `suspended_at` as a time, or null when the installation is not
+            # suspended.
+            suspended_at = data.get("suspended_at")
             return Installation(
                 id=_number(data["id"]),
                 app_id=_number(data["app_id"]),
                 account_id=_number(data["account"]["id"]),
                 account_login=_text(data["account"]["login"]),
+                suspended=suspended_at is not None and _text(suspended_at) != "",
             )
 
         return self._call(

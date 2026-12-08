@@ -942,7 +942,7 @@ async def test_sign_in_and_person_go_through_the_client(workspaces: Path, tmp_pa
 
 
 async def test_the_web_may_add_only_its_own_events(live: Live) -> None:
-    reply = await request(live.socket, "audit", action="signed_in", detail="")
+    reply = await request(live.socket, "audit", action="signed_in")
     assert reply == {
         "ok": False,
         "error": "action must be one of setup_code_used, setup_code_wrong",
@@ -950,9 +950,9 @@ async def test_the_web_may_add_only_its_own_events(live: Live) -> None:
     assert not await AuditEvent.objects.aexists()
 
 
-async def test_an_event_with_a_long_detail_is_refused(live: Live) -> None:
-    reply = await request(live.socket, "audit", action="setup_code_used", detail="d" * 201)
-    assert reply == {"ok": False, "error": "detail must be a string of at most 200 characters"}
+async def test_an_event_from_the_web_carries_no_detail(live: Live) -> None:
+    reply = await request(live.socket, "audit", action="setup_code_used", detail="free text")
+    assert reply == {"ok": False, "error": "unexpected field: detail"}
     assert not await AuditEvent.objects.aexists()
 
 
@@ -965,13 +965,13 @@ async def test_an_event_from_the_web_is_recorded_through_the_client(
         async with serving(
             workspaces, FakeExecute(), serve_queue=False, callers=callers, accounts=accounts
         ) as live:
-            await live.client.audit("setup_code_wrong", "from the first-run page")
+            await live.client.audit("setup_code_wrong")
     event = await AuditEvent.objects.aget()
     assert (event.action, event.person_id, event.login, event.detail) == (
         "setup_code_wrong",
         None,
         "",
-        "from the first-run page",
+        "",
     )
 
 
@@ -1344,11 +1344,15 @@ class CountingAccounts:
     def __init__(self, *, fail_on: int = 0) -> None:
         self.calls = 0
         self.fail_on = fail_on
+        self.closed = False
 
     async def check_open_sessions(self) -> None:
         self.calls += 1
         if self.calls == self.fail_on:
             raise PermissionError(13, "denied at /var/lib/secret-" + "path-marker")
+
+    def close(self) -> None:
+        self.closed = True
 
 
 async def test_the_access_check_runs_every_hour(
@@ -1357,6 +1361,7 @@ async def test_the_access_check_runs_every_hour(
     address = short / "o.sock"
     accounts = CountingAccounts()
     monkeypatch.setattr(server, "Accounts", lambda *args, **kwargs: accounts)
+    monkeypatch.setattr(server, "FIRST_CHECK", 0.05)
     monkeypatch.setattr(server, "CHECK_EVERY", 0.05)
     async with service(tmp_path, address, database=async_database):
 
@@ -1364,6 +1369,35 @@ async def test_the_access_check_runs_every_hour(
             return accounts.calls >= 3
 
         await eventually(thrice)
+
+
+async def test_the_first_access_check_comes_soon_after_the_start(
+    tmp_path: Path, async_database: Path, short: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    address = short / "o.sock"
+    accounts = CountingAccounts()
+    monkeypatch.setattr(server, "Accounts", lambda *args, **kwargs: accounts)
+    monkeypatch.setattr(server, "FIRST_CHECK", 0.05)
+    monkeypatch.setattr(server, "CHECK_EVERY", 3600.0)
+    async with service(tmp_path, address, database=async_database):
+
+        async def once() -> bool:
+            return accounts.calls == 1
+
+        await eventually(once)
+        await asyncio.sleep(0.2)
+        assert accounts.calls == 1  # and the next waits its hour
+
+
+async def test_the_access_checks_threads_stop_with_the_service(
+    tmp_path: Path, async_database: Path, short: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    address = short / "o.sock"
+    accounts = CountingAccounts()
+    monkeypatch.setattr(server, "Accounts", lambda *args, **kwargs: accounts)
+    async with service(tmp_path, address, database=async_database):
+        assert accounts.closed is False
+    assert accounts.closed is True
 
 
 async def test_a_failing_access_check_is_logged_and_tried_again(
@@ -1376,6 +1410,7 @@ async def test_a_failing_access_check_is_logged_and_tried_again(
     address = short / "o.sock"
     accounts = CountingAccounts(fail_on=1)
     monkeypatch.setattr(server, "Accounts", lambda *args, **kwargs: accounts)
+    monkeypatch.setattr(server, "FIRST_CHECK", 0.05)
     monkeypatch.setattr(server, "CHECK_EVERY", 0.05)
     with caplog.at_level(logging.WARNING):
         async with service(tmp_path, address, database=async_database):

@@ -588,13 +588,13 @@ def audits(orchestrator: FakeOrchestrator) -> list[tuple[str, dict[str, object]]
 
 def test_a_used_setup_code_is_recorded(client: Client, orchestrator: FakeOrchestrator) -> None:
     client.post("/setup", {"code": issue(timezone.now())})
-    assert audits(orchestrator) == [("audit", {"action": "setup_code_used", "detail": ""})]
+    assert audits(orchestrator) == [("audit", {"action": "setup_code_used"})]
 
 
 def test_a_wrong_setup_code_is_recorded(client: Client, orchestrator: FakeOrchestrator) -> None:
     issue(timezone.now())
     client.post("/setup", {"code": WRONG_CODE})
-    assert audits(orchestrator) == [("audit", {"action": "setup_code_wrong", "detail": ""})]
+    assert audits(orchestrator) == [("audit", {"action": "setup_code_wrong"})]
 
 
 def test_a_blank_setup_code_is_not_recorded(client: Client, orchestrator: FakeOrchestrator) -> None:
@@ -615,7 +615,7 @@ def test_an_accepted_code_leads_to_the_owner_form(
     client: Client, orchestrator: FakeOrchestrator
 ) -> None:
     accept(client)
-    assert ("audit", {"action": "setup_code_used", "detail": ""}) in orchestrator.calls
+    assert ("audit", {"action": "setup_code_used"}) in orchestrator.calls
     response = client.get("/setup")
     assert response.status_code == 200
     body = response.content.decode()

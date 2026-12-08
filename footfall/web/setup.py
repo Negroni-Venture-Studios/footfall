@@ -96,14 +96,14 @@ def setup(request: HttpRequest) -> HttpResponse:
         return page(request, "footfall/setup.html", {"error": "Type the setup code."}, status=400)
     match check(typed, timezone.now()):
         case Outcome.ACCEPTED:
-            async_to_sync(api.audit)("setup_code_used", "")
+            async_to_sync(api.audit)("setup_code_used")
             request.session.cycle_key()
             request.session[SETUP] = timezone.now().isoformat()
             response = HttpResponseRedirect("/setup", status=303)
             response["Cache-Control"] = "no-store"
             return response
         case Outcome.WRONG:
-            async_to_sync(api.audit)("setup_code_wrong", "")
+            async_to_sync(api.audit)("setup_code_wrong")
             return page(
                 request, "footfall/setup.html", {"error": "That code is wrong."}, status=400
             )
