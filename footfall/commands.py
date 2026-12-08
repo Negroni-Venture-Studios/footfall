@@ -76,9 +76,6 @@ class RunSettings(Protocol):
     def results(self) -> Path: ...
 
     @property
-    def run_cost_ceiling(self) -> float: ...
-
-    @property
     def web_database(self) -> Path: ...
 
     @property
@@ -209,9 +206,7 @@ def _submit(
                 brief_name=args.brief,
                 focus=args.focus,
                 model_spec=args.model,
-                cost_ceiling_usd=(
-                    settings.run_cost_ceiling if args.cost_ceiling is None else args.cost_ceiling
-                ),
+                cost_ceiling_usd=args.cost_ceiling,
                 workspaces=settings.workspaces,
                 results=settings.results,
                 quick=getattr(args, "quick", False),

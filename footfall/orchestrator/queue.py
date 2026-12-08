@@ -55,10 +55,10 @@ class Queue:
     """Runs in the order they were submitted, started by `serve` as their slots come free."""
 
     def __init__(self, limits: Limits, start: Callable[[str], Awaitable[None]]) -> None:
-        self._limits = limits
+        self.limits = limits  # read at each submit and start, so a change applies to the next
         self._start = start
         self._waiting: deque[tuple[str, int]] = deque()
-        self._free = limits.personas_at_once
+        self._used = 0  # slots the running runs hold
         self._changed = asyncio.Event()
         self._holds = 0
 
@@ -68,17 +68,17 @@ class Queue:
         may have, or above the personas that may run at once, which would never start."""
         if slots < 1:
             raise ValueError(f"a run needs at least 1 slot, not {slots}")
-        if slots > self._limits.personas_per_run:
+        if slots > self.limits.personas_per_run:
             raise ValueError(
-                f"a run may have at most {self._limits.personas_per_run} personas, not {slots}"
+                f"a run may have at most {self.limits.personas_per_run} personas, not {slots}"
             )
-        if slots > self._limits.personas_at_once:
+        if slots > self.limits.personas_at_once:
             raise ValueError(
-                f"at most {self._limits.personas_at_once} personas may run at once, "
+                f"at most {self.limits.personas_at_once} personas may run at once, "
                 f"so a run of {slots} could never start"
             )
-        if len(self._waiting) >= self._limits.queued_runs:
-            raise QueueFull(f"the queue already holds {self._limits.queued_runs} runs")
+        if len(self._waiting) >= self.limits.queued_runs:
+            raise QueueFull(f"the queue already holds {self.limits.queued_runs} runs")
         self._waiting.append((run_id, slots))
         self._changed.set()
         return len(self._waiting)
@@ -98,7 +98,7 @@ class Queue:
 
     def active(self) -> bool:
         """Whether a run the queue has started has not yet ended."""
-        return self._free < self._limits.personas_at_once
+        return self._used > 0
 
     def place(self, run_id: str) -> int | None:
         """The run's place in the queue, from 1, or None when it is not waiting."""
@@ -125,9 +125,13 @@ class Queue:
         try:
             while True:
                 self._changed.clear()
-                while not self._holds and self._waiting and self._waiting[0][1] <= self._free:
+                while (
+                    not self._holds
+                    and self._waiting
+                    and self._waiting[0][1] <= self.limits.personas_at_once - self._used
+                ):
                     run_id, slots = self._waiting.popleft()
-                    self._free -= slots
+                    self._used += slots
                     task = asyncio.create_task(self._run(run_id, slots))
                     running.add(task)
                     task.add_done_callback(running.discard)
@@ -145,7 +149,7 @@ class Queue:
             # its message, which may quote anything, stays out of the log.
             LOG.error("a run's start raised %s", type(error).__name__)
         finally:
-            self._free += slots
+            self._used -= slots
             self._changed.set()
 
 

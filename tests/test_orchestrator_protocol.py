@@ -53,7 +53,9 @@ from footfall.orchestrator.server import (
 )
 from footfall.orchestrator.settings import Limits, LimitsError, load_limits
 from footfall.peers import shared_group
-from footfall.runs.models import AuditEvent, Charge, Run, RunPersona
+from footfall.personas import load_devices, load_personas
+from footfall.runs.models import AuditEvent, Charge, InstanceSettings, Run, RunPersona
+from footfall.spend import DaySpend
 from footfall.tester.model import DEFAULT_MODEL
 from footfall.tester.report import OBSERVATIONS
 from tests.folders import two_pages
@@ -210,6 +212,100 @@ async def test_start_makes_the_run_and_its_personas_and_queues_it(
     assert live.orchestrator.queue.place(second) == 2
 
 
+async def test_a_run_takes_the_instance_values_it_was_not_given(
+    live: Live, workspaces: Path, tmp_path: Path
+) -> None:
+    await InstanceSettings.objects.acreate(
+        model="claude-opus-5-5",
+        run_ceiling_usd=Decimal("3"),
+        default_personas=["one-handed", "skims"],
+        max_actions=5,
+    )
+    run = run_id(20)
+    workspace_for(workspaces, run, tmp_path)
+    fields = start_fields(run, model=None, cost_ceiling_usd=None, personas=[])
+    await live.client.start(**fields)
+    made = await row(run)
+    assert made.model == "claude-opus-5-5"
+    assert made.cost_ceiling_usd == Decimal("3.00")
+    assert made.persona_ids == ["one-handed", "skims"]
+    assert made.max_actions == 5
+    assert list(await personas_of(run)) == ["one-handed", "skims"]
+
+
+async def test_a_run_that_names_its_values_keeps_them_over_the_instances(
+    live: Live, workspaces: Path, tmp_path: Path
+) -> None:
+    await InstanceSettings.objects.acreate(
+        model="claude-opus-5-5", run_ceiling_usd=Decimal("3"), default_personas=["skims"]
+    )
+    run = run_id(21)
+    workspace_for(workspaces, run, tmp_path)
+    await live.client.start(**start_fields(run))
+    made = await row(run)
+    assert (made.model, made.cost_ceiling_usd) == (FINISHES, Decimal("7.5"))
+    assert made.persona_ids == ["low-vision", "skims"]
+
+
+async def test_without_default_personas_a_run_naming_none_gets_the_first_few(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    limits = Limits(12, 12, 20, 50.0, 14)
+    async with serving(workspaces, FakeExecute(), limits=limits, serve_queue=False) as live:
+        await InstanceSettings.objects.acreate(personas_per_run=6)
+        run = run_id(22)
+        workspace_for(workspaces, run, tmp_path)
+        await live.client.start(**start_fields(run, personas=[]))
+        every = list(load_personas(load_devices()))
+        assert (await row(run)).persona_ids == every[:6]
+
+
+async def test_a_value_changed_in_settings_applies_to_the_next_run(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    limits = Limits(12, 12, 1, 50.0, 14)
+    day = DaySpend(50.0, 0.0)
+    async with serving(
+        workspaces, FakeExecute(), limits=limits, serve_queue=False, day=day
+    ) as live:
+        first, second, third = run_id(23), run_id(24), run_id(25)
+        for one in (first, second, third):
+            workspace_for(workspaces, one, tmp_path)
+        await live.client.start(**start_fields(first))
+        with pytest.raises(OrchestratorRefused, match="queue already holds 1 runs"):
+            await live.client.start(**start_fields(second))
+        await InstanceSettings.objects.acreate(queued_runs=2, day_ceiling_usd=Decimal("5"))
+        assert (await live.client.start(**start_fields(second))).place == 2
+        assert day.ceiling_usd == 5.0
+        await InstanceSettings.objects.filter(pk=1).aupdate(day_ceiling_usd=Decimal("9.5"))
+        with pytest.raises(OrchestratorRefused, match="queue already holds 2 runs"):
+            await live.client.start(**start_fields(third))
+        assert day.ceiling_usd == 9.5
+
+
+async def test_the_sweep_keeps_runs_for_the_days_in_settings(
+    async_database: Path, tmp_path: Path
+) -> None:
+    results = tmp_path / "results"
+    now = timezone.now()
+    run = await Run.objects.acreate(
+        mode="full",
+        app_name="x",
+        source="/x",
+        brief="default",
+        model=FINISHES,
+        persona_ids=["skims"],
+        cost_ceiling_usd=Decimal("1"),
+        state="finished",
+        finished_at=now - timedelta(days=2),
+    )
+    await server._sweep_once(LIMITS, results)
+    assert await Run.objects.filter(id=run.id).aexists()  # 14 days by default
+    await InstanceSettings.objects.acreate(retention_days=1)
+    await server._sweep_once(LIMITS, results)
+    assert not await Run.objects.filter(id=run.id).aexists()
+
+
 async def test_a_full_run_takes_a_slot_for_each_persona_and_a_quick_run_one(
     live: Live, workspaces: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -237,7 +333,6 @@ async def test_a_full_run_takes_a_slot_for_each_persona_and_a_quick_run_one(
     ("changes", "error"),
     [
         ({"mode": "slow"}, "mode must be full or quick"),
-        ({"personas": []}, "personas must be a list of persona ids, at least one"),
         ({"personas": "low-vision"}, "personas must be a list of persona ids"),
         ({"personas": ["low-vision", 3]}, "personas must be a list of persona ids"),
         ({"personas": ["low-vision", "no-such-persona-7"]}, "'no-such-persona-7'"),
@@ -421,8 +516,8 @@ async def test_a_cancel_while_a_refused_run_is_made_leaves_nothing_behind(
     go_on = threading.Event()
     real = server._make
 
-    def slow_make(fields: Any, checked: Any) -> None:
-        real(fields, checked)
+    def slow_make(fields: Any, checked: Any, max_actions: int) -> None:
+        real(fields, checked, max_actions)
         made.set()
         go_on.wait(timeout=10)
 

@@ -925,6 +925,32 @@ async def test_every_persona_of_a_run_shares_its_cost_ceiling(
     assert spends[0].ceiling_usd == 4.25
 
 
+async def test_testers_get_the_action_ceiling_the_run_was_made_with(
+    tmp_path: Path, app_server: AppServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    serve_two_pages(app_server)
+    budgets: list[Budget] = []
+
+    async def records(**options: Any) -> Any:
+        budgets.append(options["budget"])
+        raise CaptureError("no page here")
+
+    connect_browser = without_a_browser(monkeypatch)
+    monkeypatch.setattr(run, "run_persona", records)
+    row = await make_run(two_pages(tmp_path), tmp_path, personas=CHROMIUM_PERSONAS)
+    await Run.objects.filter(id=row.id).aupdate(max_actions=5)
+    await execute(
+        row.id,
+        runner=FakeRunner(lambda copy: f"127.0.0.1:{app_server.port}"),
+        day=DaySpend(100.0, 0.0),
+        cancelled=asyncio.Event(),
+        connect=connect_browser,
+        results=tmp_path / "results",
+        workspaces=tmp_path / "workspaces",
+    )
+    assert budgets == [Budget(max_actions=5)] * len(CHROMIUM_PERSONAS)
+
+
 async def test_footfall_test_gives_the_run_its_cost_ceiling(
     tmp_path: Path, app_server: AppServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1737,6 +1763,22 @@ def exported_checks(tmp_path: Path, files: bool) -> Path:
     finally:
         results.close()
     return out
+
+
+def test_personas_the_instance_chose_get_their_folders_once_they_are_known(
+    tmp_path: Path,
+) -> None:
+    out = tmp_path / "chosen-out"
+    (out / "skims").mkdir(parents=True)
+    results = export.prepare_results(out, [], two_pages(tmp_path))
+    try:
+        with pytest.raises(OutputError, match="skims already exists"):
+            results.add_personas(["one-handed", "skims"])
+        results.add_personas(["one-handed", "one-handed"])
+        assert sorted(results.personas) == ["one-handed"]
+    finally:
+        results.close()
+    assert sorted(p.name for p in out.iterdir()) == ["one-handed", "skims"]
 
 
 def test_a_failed_run_leaves_no_empty_checks_folder_to_block_the_next(tmp_path: Path) -> None:

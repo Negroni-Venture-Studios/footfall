@@ -37,6 +37,7 @@ from footfall.orchestrator.run import CANCELLED
 from footfall.orchestrator.server import Orchestrator, serve
 from footfall.orchestrator.settings import Limits
 from footfall.runs.models import Run
+from footfall.spend import DaySpend
 from tests.folders import two_pages
 
 LIMITS = Limits(
@@ -159,6 +160,7 @@ async def serving(
     doctor: Callable[[], Awaitable[list[Check]]] | None = None,
     accounts: Accounts | None = None,
     deliveries: Deliveries | None = None,
+    day: DaySpend | None = None,
 ) -> AsyncIterator[Live]:
     """An orchestrator on a socket of its own, at `socket` or in a temporary folder, its queue
     served unless `serve_queue` is false, so that every run it takes stays queued. `callers` is
@@ -167,6 +169,7 @@ async def serving(
     options: dict[str, Any] = {} if doctor is None else {"doctor": doctor}
     options["accounts"] = accounts
     options["deliveries"] = deliveries
+    options["day"] = day
     orchestrator = Orchestrator(
         limits, workspaces=workspaces, execute=execute, has_key=has_key, **options
     )

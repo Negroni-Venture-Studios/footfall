@@ -52,7 +52,6 @@ Settings come from the environment:
 | `FOOTFALL_ORCHESTRATOR_CONTAINER` | `footfall-orchestrator` |
 | `FOOTFALL_DISK_BUDGET_MIB` | `8192` |
 | `FOOTFALL_RUN_LIFETIME_MINUTES` | `90` |
-| `FOOTFALL_RUN_COST_CEILING_USD` | `12` |
 | `FOOTFALL_KEYS` | `/var/lib/footfall/data/keys` |
 | `FOOTFALL_DATABASE` | `/var/lib/footfall/footfall.sqlite3` |
 | `FOOTFALL_RESULTS` | `/var/lib/footfall/results` |
@@ -76,10 +75,11 @@ in group 10003, which the web process is in too, shares the socket with it as mo
 lacks it, and every command then prints a warning. `FOOTFALL_DISK_BUDGET_MIB` is the most
 disk, in MiB, that the runner lets one run use, counting every copy of its app.
 `FOOTFALL_RUN_LIFETIME_MINUTES` is the longest a run may last before the runner stops it,
-whether or not its caller is still there. `FOOTFALL_RUN_COST_CEILING_USD`, which
-`--cost-ceiling` overrides, is the most a run may spend on model calls, in dollars from 0.01
-to 1000: once its personas together reach it, none starts another turn. The tested
-repository cannot raise it. `FOOTFALL_DATABASE` is the run database, which only the
+whether or not its caller is still there. A run's cost ceiling, the most it may spend on
+model calls, is `--cost-ceiling`, else the one in Settings, else the orchestrator's
+`FOOTFALL_RUN_COST_CEILING_USD` (dollars from 0.01 to 1000, 12 by default): once its personas
+together reach it, none starts another turn. The tested repository cannot raise it.
+`FOOTFALL_DATABASE` is the run database, which only the
 orchestrator opens and migrates, `FOOTFALL_KEYS` the folder of the GitHub App's private key,
 client secret and webhook secret, which only the orchestrator reads, and `FOOTFALL_RESULTS` the
 folder each run's screenshots and exports are written to, which `--out` copies from.
@@ -149,7 +149,6 @@ from footfall.runner.service import RunnerService, RunnerSetupError
 from footfall.runs.models import RUN_ID_PATTERN
 from footfall.settings import WEB_DATABASE_DEFAULT
 from footfall.spend import MOST_DOLLARS, is_cost_ceiling
-from footfall.tester.model import DEFAULT_MODEL
 from footfall.tester.report import strip_invisible
 
 __all__ = [
@@ -199,8 +198,6 @@ _DEFAULTS: Final = {
     # A persona stops by its own limits within about an hour of the run's start, install and
     # seed included (docs/design.md, Limits and spend), so this is margin, not a limit on work.
     "FOOTFALL_RUN_LIFETIME_MINUTES": "90",
-    # The design's worst case for a run of the default personas: twelve at $1 each.
-    "FOOTFALL_RUN_COST_CEILING_USD": "12",
     "FOOTFALL_PROXY_CONNECTIONS_PER_RUN": "256",
     "FOOTFALL_DATABASE": "/var/lib/footfall/footfall.sqlite3",
     "FOOTFALL_RESULTS": "/var/lib/footfall/results",
@@ -241,7 +238,6 @@ class Settings:
     orchestrator_container: str
     disk_budget: int  # bytes
     run_lifetime: int  # seconds
-    run_cost_ceiling: float  # dollars, for every model call of a footfall test run
     proxy_connections_per_run: int  # open at once, through the egress proxy
     database: Path
     results: Path
@@ -330,13 +326,6 @@ class Settings:
             orchestrator_container=container("FOOTFALL_ORCHESTRATOR_CONTAINER"),
             disk_budget=whole("FOOTFALL_DISK_BUDGET_MIB", "MiB", _MOST_MIB) * _MIB,
             run_lifetime=whole("FOOTFALL_RUN_LIFETIME_MINUTES", "minutes", _MOST_MINUTES) * 60,
-            # Set but empty is an error too, as for the limits above.
-            run_cost_ceiling=dollars(
-                env.get(
-                    "FOOTFALL_RUN_COST_CEILING_USD", _DEFAULTS["FOOTFALL_RUN_COST_CEILING_USD"]
-                ),
-                "FOOTFALL_RUN_COST_CEILING_USD",
-            ),
             proxy_connections_per_run=whole(
                 "FOOTFALL_PROXY_CONNECTIONS_PER_RUN", "connections", _MOST_CONNECTIONS
             ),
@@ -545,14 +534,14 @@ def _run_flags(command: argparse.ArgumentParser) -> None:
         "--personas",
         type=ids,
         default=[],
-        help="persona ids, separated by commas (default: the manifest's)",
+        help="persona ids, separated by commas (default: the manifest's, else the instance's)",
     )
     command.add_argument("--brief", default="default", help="the brief to use (default: default)")
     command.add_argument("--focus", default=None, help="what the testers should pay attention to")
     command.add_argument(
         "--model",
-        default=DEFAULT_MODEL,
-        help=f"the model, or fake:<script> for a scripted one (default: {DEFAULT_MODEL})",
+        default=None,
+        help="the model, or fake:<script> for a scripted one (default: the instance's)",
     )
     command.add_argument(
         "--cost-ceiling",
@@ -561,7 +550,7 @@ def _run_flags(command: argparse.ArgumentParser) -> None:
         metavar="DOLLARS",
         help=(
             "the most the run may spend on model calls, in dollars; once its personas reach "
-            "it, none starts another turn (default: FOOTFALL_RUN_COST_CEILING_USD, or 12)"
+            "it, none starts another turn (default: the instance's)"
         ),
     )
     # --all-files already copies every untracked file, so the two together are refused.

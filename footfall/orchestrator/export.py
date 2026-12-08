@@ -165,6 +165,21 @@ class Results:
     checks: Folder | None = None
     checked: dict[str, Folder] = field(default_factory=dict)
 
+    def add_personas(self, names: Sequence[str]) -> None:
+        """Make a folder for each persona not already here, as `prepare_results` does, for a
+        run whose personas were not known until the orchestrator chose them. Raises
+        OutputError for a name that is a link or already there."""
+        for name in names:
+            if name in self.personas:
+                continue
+            kind = self.out.kind(name)
+            if kind is not None:
+                raise OutputError(
+                    f"{self.out.path / name} already exists; choose another results folder "
+                    "with --out, or move the old results away"
+                )
+            self.personas[name] = self.out.make(name)
+
     def tidy(self) -> None:
         """Remove the persona folders, and the checks' folders, that a failed run left empty,
         so that they block no later run. A folder holding files stays."""

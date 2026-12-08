@@ -284,10 +284,11 @@ class OrchestratorClient:
         personas: Sequence[str],
         brief: str,
         focus: str | None,
-        model: str,
-        cost_ceiling_usd: float,
+        model: str | None,
+        cost_ceiling_usd: float | None,
     ) -> Started:
-        """Ask for the run whose folder is already in its workspace, and return its place."""
+        """Ask for the run whose folder is already in its workspace, and return its place. A
+        model and a cost ceiling of None, and no personas, are left to the instance."""
         result = _object(
             await self._call(
                 "start",
@@ -420,7 +421,7 @@ class _Prepared:
     folder: Path
     personas: list[Persona]
     brief: str
-    model: str
+    model: str | None
     listing: Listing | None
 
 
@@ -429,7 +430,7 @@ async def _prepare(
     *,
     persona_ids: Sequence[str],
     brief_name: str,
-    model_spec: str,
+    model_spec: str | None,
     all_files: bool,
     untracked: bool,
 ) -> _Prepared:
@@ -439,14 +440,16 @@ async def _prepare(
     refuse_a_link_into(folder)
     manifest = load_manifest(folder)
     brief = load_brief(folder, manifest, brief_name)
-    personas = select(
-        load_personas(load_devices()), list(persona_ids) or list(manifest.test.personas)
-    )
+    # Personas named by the command or the manifest are checked here; none named is left to
+    # the instance's default personas, which the orchestrator chooses.
+    named = list(persona_ids) or list(manifest.test.personas)
+    personas = select(load_personas(load_devices()), named) if named else []
     # A fake script's path is made absolute here, once, so that the orchestrator, which runs
-    # in another folder, opens the file this command checked.
-    if model_spec.startswith("fake:") and model_spec != "fake:":
-        model_spec = "fake:" + str(Path(model_spec.removeprefix("fake:")).absolute())
-    model_from_spec(model_spec)  # a spec that names nothing runnable stops the run here
+    # in another folder, opens the file this command checked. No model is the instance's.
+    if model_spec is not None:
+        if model_spec.startswith("fake:") and model_spec != "fake:":
+            model_spec = "fake:" + str(Path(model_spec.removeprefix("fake:")).absolute())
+        model_from_spec(model_spec)  # a spec that names nothing runnable stops the run here
     listing = None
     if not all_files:
         listing = await asyncio.to_thread(
@@ -518,7 +521,7 @@ async def _start(
     *,
     mode: str,
     focus: str | None,
-    cost_ceiling_usd: float,
+    cost_ceiling_usd: float | None,
     workspaces: Path,
     out: Path | None,
 ) -> Started:
@@ -667,8 +670,8 @@ async def submit_folder(
     persona_ids: Sequence[str],
     brief_name: str,
     focus: str | None,
-    model_spec: str,
-    cost_ceiling_usd: float,
+    model_spec: str | None,
+    cost_ceiling_usd: float | None,
     workspaces: Path,
     results: Path,
     quick: bool = False,
@@ -699,7 +702,7 @@ async def submit_folder(
     """
     if all_files and untracked:
         raise ValueError("untracked and all_files cannot both be asked for")
-    if not is_amount(cost_ceiling_usd):
+    if cost_ceiling_usd is not None and not is_amount(cost_ceiling_usd):
         raise ValueError("a run's cost ceiling must be a finite, positive number of dollars")
     if out is not None and not wait:
         raise ValueError("results can be written to a folder only once the run is waited for")
@@ -737,6 +740,9 @@ async def submit_folder(
         await wait_for(client, started.run_id, said=said)
         found = await client.results(started.run_id)
         if exported is not None:
+            if not prepared.personas:  # the instance chose them
+                names = [_text(p, "persona") for p in map(_object, _list(found.get("personas")))]
+                exported.add_personas(names)
             export_run(results / started.run_id, exported)
         run = _run_of(found)
         if run.get("state") != "finished":

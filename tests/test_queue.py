@@ -194,6 +194,44 @@ def test_a_run_with_more_personas_than_a_run_may_have_is_refused() -> None:
     assert queue.submit(_id(0), 5) == 1
 
 
+def test_the_queue_reads_its_limits_at_each_submit() -> None:
+    queue = Queue(Limits(12, 12, 1, 50.0, 14), Gates().start)
+    queue.submit(_id(0), 1)
+    with pytest.raises(QueueFull):
+        queue.submit(_id(1), 1)
+    queue.limits = Limits(12, 12, 2, 50.0, 14)
+    assert queue.submit(_id(1), 1) == 2
+    queue.limits = Limits(3, 4, 2, 50.0, 14)
+    with pytest.raises(ValueError, match="at most 3 personas"):
+        queue.submit(_id(2), 4)
+
+
+async def test_lowering_personas_at_once_stops_no_running_run() -> None:
+    gates = Gates()
+    queue = Queue(Limits(4, 4, 20, 50.0, 14), gates.start)
+    a, b, c = _id(0), _id(1), _id(2)
+    queue.submit(a, 4)
+    serving = await _serving(queue)
+    assert gates.started == [a]
+    queue.limits = Limits(2, 2, 20, 50.0, 14)
+    queue.submit(b, 2)
+    queue.submit(c, 2)
+    await _settle()
+    # The run of 4 carries on; the queue starts nothing until it ends.
+    assert gates.started == [a]
+    assert gates.ended == []
+    assert queue.active()
+    gates.release(a)
+    await _settle()
+    assert gates.ended == [a]
+    # Two personas may run at once now, so the second queued run waits for the first.
+    assert gates.started == [a, b]
+    gates.release(b)
+    await _settle()
+    assert gates.started == [a, b, c]
+    await _stop(serving)
+
+
 def test_a_run_of_no_personas_is_refused() -> None:
     queue = Queue(LIMITS, Gates().start)
     with pytest.raises(ValueError, match="at least 1"):

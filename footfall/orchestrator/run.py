@@ -953,11 +953,12 @@ async def execute(
     `connect` takes an engine and the run's Playwright endpoint and returns a browser; by
     default it connects to the run's browser container. The merge uses `merger`, or a client
     for the run's own model. Screenshots, each persona's report and trace, and the summary go
-    in `results / run_id`. `budget` is each persona's, and `proxy_container` is the egress
-    proxy's name on the run's network. Raises when it is cancelled itself, as the orchestrator
-    does when it is stopped, once the run is stopped and recorded as failed, or as cancelled
-    when `cancelled` was set. Raises when a KeyboardInterrupt or SystemExit stops it, once it
-    is stopped and recorded as failed, and when the run's row cannot be read or saved.
+    in `results / run_id`. `budget` is each persona's, by default with the run's own action
+    ceiling, and `proxy_container` is the egress proxy's name on the run's network. Raises
+    when it is cancelled itself, as the orchestrator does when it is stopped, once the run is
+    stopped and recorded as failed, or as cancelled when `cancelled` was set. Raises when a
+    KeyboardInterrupt or SystemExit stops it, once it is stopped and recorded as failed, and
+    when the run's row cannot be read or saved.
     """
     row = await Run.objects.aget(id=run_id)
     workspace = workspaces / run_id
@@ -985,7 +986,7 @@ async def execute(
                 merger=merger,
                 results=results,
                 workspace=workspace,
-                budget=budget or Budget(),
+                budget=budget or Budget(max_actions=row.max_actions),
                 proxy_url=f"http://{proxy_container}:{PROXY_PORT}",
             )
             state, reason = await run.go(cancelled)
