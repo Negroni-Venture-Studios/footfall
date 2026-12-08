@@ -109,9 +109,9 @@ The orchestrator deletes a run and its files 14 days after the run ends. It look
 
 A person can ask the orchestrator for a run of a repository on GitHub with the `start_from_github` operation. The web process may call it. The request names the repository, the person, and a branch, a tag, or a commit. It names none to run the default branch. Footfall refuses a `refs/pull/` ref outright. A commit given by its SHA runs only when one of the repository's own branches or tags reaches it. GitHub's API also serves the commits of forks.
 
-Before the run is queued the orchestrator checks that the person can read the repository and resolves the ref to a commit. It reads `footfall.toml` and the brief at that commit through GitHub's contents API. It applies the day's and the person's ceilings to a full run as it does for any other. It then queues the run with its repository, its ref, its commit, and the person, and with no workspace.
+Before the run is queued the orchestrator checks that the person can read the repository and resolves the ref to a commit. It reads `footfall.toml` and the brief at that commit through GitHub's contents API. The day's and the person's ceilings apply to a full run when it leaves the queue, as for any other. The orchestrator queues the run with its repository, its ref, its commit, and the person, and with no workspace.
 
-The download waits until the run leaves the queue. The orchestrator then mints a fresh installation token. A run can wait for longer than a token lives. It streams the commit's tarball from GitHub into the run's workspace, within the disk budget, before the run prepares. A failure at any point fails the run with a reason and removes the workspace.
+The download waits until the run leaves the queue. The orchestrator then uses an installation token that is good at that moment. A run can wait for longer than a token lives. It streams the commit's tarball from GitHub into the run's workspace, within the disk budget, before the run prepares. A failure at any point fails the run with a reason and removes the workspace.
 
 ## The runner
 
