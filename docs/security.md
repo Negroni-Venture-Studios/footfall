@@ -78,7 +78,7 @@ The web process runs as user 10002 in group 10003. It reaches the orchestrator's
 
 ## GitHub's webhook
 
-Anyone on the internet can post to `/github/webhook`. The web process holds no secret. It passes the orchestrator at most 40 KiB. The orchestrator checks the signature in constant time and takes only a signed delivery. A delivery can end one person's sessions or start a check. It cannot give anyone access because a check asks GitHub. Someone who learned the webhook secret could do the same, and nothing more.
+Anyone on the internet can post to `/github/webhook`. The web process holds no secret. It passes the orchestrator at most 40 KiB. The orchestrator checks the signature in constant time and takes only a signed delivery. A delivery can end one person's sessions or start a check. It cannot give anyone access because a check asks GitHub. Someone who learned the webhook secret could do the same.
 
 ## Your API key and your spend
 
