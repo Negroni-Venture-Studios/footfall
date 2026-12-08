@@ -207,7 +207,8 @@ def test_caddy_has_no_admin_endpoint_and_proxies_to_the_web_process() -> None:
 
 def test_caddys_log_drops_the_code_and_the_state_from_each_address() -> None:
     """Caddy logs a request that fails, a 502 while the web process restarts for one, with
-    its address. GitHub sends the sign-in's code and state, and the setup's, in the query."""
+    its address and its headers. GitHub sends the sign-in's code and state, and the setup's,
+    in the query, and a Referer can carry that query on to the next request."""
     options = CADDYFILE.split("\n}\n", 1)[0]
     assert (
         "\tlog default {\n"
@@ -217,6 +218,7 @@ def test_caddys_log_drops_the_code_and_the_state_from_each_address() -> None:
         "\t\t\t\t\tdelete code\n"
         "\t\t\t\t\tdelete state\n"
         "\t\t\t\t}\n"
+        "\t\t\t\trequest>headers>Referer replace REDACTED\n"
         "\t\t\t}\n"
         "\t\t}\n"
         "\t}"

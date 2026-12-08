@@ -17,6 +17,7 @@ from footfall.web import orchestrator
 from footfall.web.app import authorize_url, callback_url, challenge, is_code
 from footfall.web.pages import page, redirect
 from footfall.web.sessions import PERSON, end_expired_sessions, end_sessions_of
+from footfall.web.setup import SETUP
 
 SIGN_IN_STATE: Final = "sign_in_state"
 SIGN_IN_VERIFIER: Final = "sign_in_verifier"
@@ -55,9 +56,9 @@ def signin(request: HttpRequest) -> HttpResponse:
 @require_http_methods(["GET"])
 def signin_github(request: HttpRequest) -> HttpResponse:
     """Keep a state and a verifier in the session, and send the person to GitHub with the
-    state and the verifier's challenge. The session lasts as long as GitHub's code, so that
-    one left by a sign-in that is never finished ends with it. Every session past its end is
-    deleted first."""
+    state and the verifier's challenge. A new session lasts as long as GitHub's code, so that
+    one left by a sign-in that is never finished ends with it. A session that holds a person
+    or a setup keeps its own end. Every session past its end is deleted first."""
     app = async_to_sync(orchestrator.connect().github)()
     if not app.installed or app.client_id is None:
         return redirect("/setup")
@@ -66,7 +67,8 @@ def signin_github(request: HttpRequest) -> HttpResponse:
     verifier = secrets.token_urlsafe(48)
     request.session[SIGN_IN_STATE] = state
     request.session[SIGN_IN_VERIFIER] = verifier
-    request.session.set_expiry(timezone.now() + SIGN_IN_LENGTH)
+    if PERSON not in request.session and SETUP not in request.session:
+        request.session.set_expiry(timezone.now() + SIGN_IN_LENGTH)
     return redirect(authorize_url(app.client_id, settings.DOMAIN, state, challenge(verifier)))
 
 

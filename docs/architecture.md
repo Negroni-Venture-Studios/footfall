@@ -256,7 +256,7 @@ The orchestrator holds every GitHub secret and token. The web process holds Djan
 | The App's private key and client secret | Two files in the folder `FOOTFALL_KEYS` names, in the orchestrator's container |
 | An installation token | The orchestrator's memory, until five minutes before it expires |
 | A person's user token | The orchestrator's memory, for one sign-in |
-| The state and the verifier | The person's session, for ten minutes at most |
+| The state and the verifier | The person's session, until GitHub sends the browser back. A new session that holds only them ends after ten minutes |
 | Django's secret key | The web process's environment, from `footfall.env` |
 
 The key folder has mode 0700 and each file mode 0600. Both belong to the orchestrator's user. The orchestrator writes a file through a temporary file and a rename. It refuses a link, or a file or folder that belongs to another user or has another mode. It signs the App's own token with the private key whenever it needs a new installation token.

@@ -1079,6 +1079,28 @@ def test_a_sign_in_that_is_never_finished_leaves_a_session_of_ten_minutes(
     assert timedelta(minutes=9, seconds=59) < left <= timedelta(minutes=10)
 
 
+def test_a_signed_in_person_who_starts_another_sign_in_keeps_the_end_of_their_session(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    sign_in(client, orchestrator)
+    key = client.session.session_key
+    before = PersonSession.objects.get(session_key=key).expire_date
+    start_sign_in(client)
+    assert PersonSession.objects.get(session_key=key).expire_date == before
+
+
+def test_a_deployer_mid_setup_who_starts_a_sign_in_keeps_the_end_of_their_session(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    """The setup's session has Django's own length, which each save counts again."""
+    accept(client)
+    orchestrator.app = INSTALLED
+    start_sign_in(client)
+    row = PersonSession.objects.get(session_key=client.session.session_key)
+    left = row.expire_date - timezone.now()
+    assert timedelta(hours=11, minutes=59) < left <= timedelta(hours=12)
+
+
 def test_starting_a_sign_in_deletes_every_session_past_its_end(
     client: Client, orchestrator: FakeOrchestrator
 ) -> None:

@@ -94,5 +94,5 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 - Footfall puts each finding on one line of the merge's prompt and labels the prompt as observations.
 - `docs/security.md` says what Footfall protects against and what it cannot, for anyone who runs it.
 - Footfall ends everyone's access when GitHub says the App's installation is suspended. A refused token alone keeps the last check's result.
-- A sign-in that is never finished leaves a session of ten minutes. The web process deletes every session past its end as it starts and at each new sign-in.
+- A sign-in that starts a new session and is never finished leaves that session for ten minutes. The web process deletes every session past its end as it starts and at each new sign-in.
 - The web process logs each request's address without its query. Caddy logs a failed request's address without the code and the state that GitHub sends in it.
