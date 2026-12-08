@@ -19,6 +19,7 @@ DOMAIN = "footfall.example"
 
 
 def expected(domain: str, members: bool) -> dict[str, object]:
+    events = ["member", "membership", "organization", "repository", "team"]
     permissions = {"contents": "read", "metadata": "read"}
     if members:
         permissions["members"] = "read"
@@ -30,7 +31,8 @@ def expected(domain: str, members: bool) -> dict[str, object]:
         "setup_url": f"https://{domain}/setup/installed",
         "public": False,
         "default_permissions": permissions,
-        "hook_attributes": {"url": f"https://{domain}/", "active": False},
+        "hook_attributes": {"url": f"https://{domain}/github/webhook", "active": True},
+        "default_events": events if members else ["repository"],
         "request_oauth_on_install": False,
         "setup_on_update": False,
     }

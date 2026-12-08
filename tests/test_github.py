@@ -125,8 +125,27 @@ def test_a_manifest_code_becomes_the_apps_credentials() -> None:
     )
     assert app.pem == test_key() and app.client_secret == "s3cret-client"
     assert "s3cret" not in repr(app) and "PRIVATE KEY" not in repr(app)
+    assert app.webhook_secret == "hook-c0de" and "hook-c0de" not in repr(app)
     assert (request.method, request.path) == ("POST", "/app-manifests/c0de/conversions")
     assert "authorization" not in {name.lower() for name in request.headers}
+
+
+@pytest.mark.parametrize("value", [None, "", "absent"])
+def test_an_app_without_a_webhook_has_no_secret(value: str | None) -> None:
+    with github_fake() as fake:
+        converted = {**new_app("c0de", organisation=True), "webhook_secret": value}
+        if value == "absent":
+            del converted["webhook_secret"]
+        fake.apps["c0de"] = converted
+        app = client_for(fake).convert_manifest("c0de")
+    assert app.webhook_secret is None
+
+
+def test_a_webhook_secret_that_is_not_text_is_unavailable() -> None:
+    with github_fake() as fake:
+        fake.apps["c0de"] = {**new_app("c0de", organisation=True), "webhook_secret": 123}
+        with pytest.raises(GitHubUnavailable):
+            client_for(fake).convert_manifest("c0de")
 
 
 def test_a_personal_apps_owner_is_not_an_organisation() -> None:

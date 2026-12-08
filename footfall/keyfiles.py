@@ -1,4 +1,5 @@
-"""Key files: the GitHub App's private key and client secret, which only the orchestrator reads.
+"""Key files: the GitHub App's private key, client secret and webhook secret, which only the
+orchestrator reads.
 
 Each is a file of its own in one folder. The folder is mode 0700 and each file 0600, both the
 orchestrator's user's. A file is written through a temporary file in the same folder and
@@ -14,7 +15,7 @@ import stat
 from pathlib import Path
 from typing import Final
 
-__all__ = ["KeyFileError", "read_key", "write_key"]
+__all__ = ["KeyFileError", "KeyFileMissing", "read_key", "write_key"]
 
 _FOLDER_MODE: Final = 0o700
 _FILE_MODE: Final = 0o600
@@ -23,6 +24,10 @@ _NO_ACCESS: Final = 0o077
 
 class KeyFileError(Exception):
     """A key file or its folder cannot be used. The message names it and says why."""
+
+
+class KeyFileMissing(KeyFileError):
+    """A key file is not there. A caller may treat that as no key, unlike the other errors."""
 
 
 def _check_folder(folder: Path) -> None:
@@ -72,14 +77,15 @@ def write_key(folder: Path, name: str, text: str) -> None:
 
 
 def read_key(folder: Path, name: str) -> str:
-    """The text of the file `name` in `folder`. Raises KeyFileError when it is missing, is a
-    link or anything but a regular file, or is another user's or readable by anyone else."""
+    """The text of the file `name` in `folder`. Raises KeyFileMissing, a KeyFileError, when it
+    is missing. Raises KeyFileError when it is a link or anything but a regular file, or is
+    another user's or readable by anyone else."""
     _check_folder(folder)
     path = folder / name
     try:
         descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
-        raise KeyFileError(f"the key file {path} is missing") from None
+        raise KeyFileMissing(f"the key file {path} is missing") from None
     except OSError as error:
         raise KeyFileError(f"the key file {path} cannot be opened ({error.strerror})") from None
     with os.fdopen(descriptor, "r", encoding="utf-8") as handle:

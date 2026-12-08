@@ -1,4 +1,4 @@
-"""The orchestrator's key files: the App's private key and client secret."""
+"""The orchestrator's key files: the App's private key, client secret and webhook secret."""
 
 import os
 import stat
@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from footfall.keyfiles import KeyFileError, read_key, write_key
+from footfall.keyfiles import KeyFileError, KeyFileMissing, read_key, write_key
 
 
 def test_a_key_file_is_written_with_mode_0600_in_a_folder_with_mode_0700(tmp_path: Path) -> None:
@@ -66,3 +66,11 @@ def test_a_pipe_in_place_of_a_key_file_is_refused_without_blocking(tmp_path: Pat
     os.mkfifo(tmp_path / "keys" / "k", 0o600)
     with pytest.raises(KeyFileError, match="regular"):
         read_key(tmp_path / "keys", "k")
+
+
+def test_a_missing_key_file_is_missing(tmp_path: Path) -> None:
+    write_key(tmp_path / "keys", "one", "text")
+    with pytest.raises(KeyFileMissing) as caught:
+        read_key(tmp_path / "keys", "another")
+    assert isinstance(caught.value, KeyFileError)
+    assert "another" in str(caught.value) and "is missing" in str(caught.value)

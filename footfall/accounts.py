@@ -1,10 +1,10 @@
 """The GitHub App and who may use this instance, kept by the orchestrator.
 
-The orchestrator makes every call to GitHub and holds the App's private key and client secret
-in key files of its own (`footfall.keyfiles`). The database holds the rest: the App's id, slug,
-client id and owner, and the installation. Nothing here logs a code, a secret, a key, a token
-or a signed token; a log line names an App's slug, an owner's login, an installation's id, or
-an error's class.
+The orchestrator makes every call to GitHub and holds the App's private key, client secret and
+webhook secret in key files of its own (`footfall.keyfiles`). The database holds the rest: the
+App's id, slug, client id and owner, and the installation. Nothing here logs a code, a secret,
+a key, a token or a signed token; a log line names an App's slug, an owner's login, an
+installation's id, or an error's class.
 """
 
 import asyncio
@@ -24,7 +24,7 @@ from django.db import transaction
 from footfall import audit
 from footfall.access import AT_ONCE, InstallationGone, Verdict, check
 from footfall.github import GitHub, GitHubRefused, GitHubUnavailable, Installation, app_token
-from footfall.keyfiles import KeyFileError, read_key, write_key
+from footfall.keyfiles import KeyFileError, KeyFileMissing, read_key, write_key
 from footfall.runs.models import AuditEvent, Instance, Person, Readable
 
 __all__ = [
@@ -32,12 +32,14 @@ __all__ = [
     "CLIENT_SECRET",
     "SIGN_IN_DEADLINE",
     "TOKEN_MARGIN",
+    "WEBHOOK_SECRET",
     "Accounts",
     "AccountsError",
 ]
 
 APP_KEY: Final = "github-app.pem"
 CLIENT_SECRET: Final = "github-client-secret"  # noqa: S105  # a file name, not a secret
+WEBHOOK_SECRET: Final = "github-webhook-secret"  # noqa: S105  # a file name, not a secret
 TOKEN_MARGIN: Final = timedelta(minutes=5)
 SIGN_IN_DEADLINE: Final = 60.0  # seconds; read when used
 _log = logging.getLogger(__name__)
@@ -118,10 +120,10 @@ class Accounts:
         return _state(await sync_to_async(_instance)())
 
     async def create_app(self, code: str) -> dict[str, Any]:
-        """Turn the manifest's one-use `code` into the App. The key and the client secret go
-        to their files before the row that says the App exists is made, so that a failed write
-        leaves no row. A row that fails after the files are written leaves them, for the next
-        attempt to overwrite."""
+        """Turn the manifest's one-use `code` into the App. The key, the client secret and the
+        webhook secret, when GitHub gave one, go to their files before the row that says the App
+        exists is made, so that a failed write leaves no row. A row that fails after the files are
+        written leaves them, for the next attempt to overwrite."""
         async with self._setup:
             if await sync_to_async(_instance)() is not None:
                 raise AccountsError("The GitHub App exists already.")
@@ -136,6 +138,10 @@ class Accounts:
             try:
                 await asyncio.to_thread(write_key, self._keys, APP_KEY, app.pem)
                 await asyncio.to_thread(write_key, self._keys, CLIENT_SECRET, app.client_secret)
+                if app.webhook_secret is not None:
+                    await asyncio.to_thread(
+                        write_key, self._keys, WEBHOOK_SECRET, app.webhook_secret
+                    )
             except KeyFileError as error:
                 _log.error("the App's key files could not be written (%s)", error)
                 # GitHub has made the App, and Footfall cannot use it: the deployer deletes it
@@ -430,6 +436,18 @@ class Accounts:
             return login, Verdict(False, False, f"GitHub has no account for {login}.", ())
         verdict = await check(self._github, token, instance, person_id, current, pool=self._pool)
         return current, verdict
+
+    async def webhook_secret(self) -> str | None:
+        """The secret that signs GitHub's deliveries, or `None` when there is none to check
+        against. A missing file is no secret and no log line. A file that cannot be used is no
+        secret too, with an ERROR line that names the file and why, never what it holds."""
+        try:
+            return await asyncio.to_thread(read_key, self._keys, WEBHOOK_SECRET)
+        except KeyFileMissing:
+            return None
+        except KeyFileError as error:
+            _log.error("the App's webhook secret could not be read (%s)", error)
+            return None
 
     async def _client_secret(self) -> str:
         try:

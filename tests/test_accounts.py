@@ -14,7 +14,14 @@ from footfall import accounts as accounts_module
 from footfall import audit
 from footfall.access import InstallationGone, Verdict
 from footfall.access import check as real_check
-from footfall.accounts import APP_KEY, CLIENT_SECRET, Accounts, AccountsError, _end_access
+from footfall.accounts import (
+    APP_KEY,
+    CLIENT_SECRET,
+    WEBHOOK_SECRET,
+    Accounts,
+    AccountsError,
+    _end_access,
+)
 from footfall.keyfiles import read_key, write_key
 from footfall.runs.models import AuditEvent, Instance, Person, Readable
 from tests.github_fake import FakeGitHub, client_for, github_fake, new_app, test_key
@@ -56,10 +63,50 @@ async def test_creating_the_app_keeps_its_secrets_in_key_files_and_the_rest_in_t
     }
     assert read_key(tmp_path / "keys", APP_KEY) == test_key()
     assert read_key(tmp_path / "keys", CLIENT_SECRET) == "s3cret-client"
+    assert read_key(tmp_path / "keys", WEBHOOK_SECRET) == "hook-c0de"
     row = await Instance.objects.aget()
     assert (row.app_id, row.owner_id, row.created_at) == (4242, 9001, NOW)
     event = await AuditEvent.objects.aget()
     assert (event.action, event.detail) == ("app_created", f"footfall-test, owned by {OWNER}")
+
+
+async def test_the_webhook_secret_is_read_from_its_file(tmp_path: Path) -> None:
+    with github_fake() as fake:
+        fake.apps["c0de"] = new_app("c0de", organisation=True)
+        subject = accounts(fake, tmp_path)
+        await subject.create_app("c0de")
+        assert await subject.webhook_secret() == "hook-c0de"
+
+
+async def test_an_app_without_a_webhook_secret_writes_no_file(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    with github_fake() as fake:
+        fake.apps["c0de"] = {**new_app("c0de", organisation=True), "webhook_secret": None}
+        subject = accounts(fake, tmp_path)
+        await subject.create_app("c0de")
+        assert await subject.webhook_secret() is None
+    assert not (tmp_path / "keys" / WEBHOOK_SECRET).exists()
+    assert read_key(tmp_path / "keys", APP_KEY) == test_key()
+    assert read_key(tmp_path / "keys", CLIENT_SECRET) == "s3cret-client"
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+async def test_an_unusable_webhook_secret_is_no_secret_and_is_logged(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    with github_fake() as fake:
+        fake.apps["c0de"] = new_app("c0de", organisation=True)
+        subject = accounts(fake, tmp_path)
+        await subject.create_app("c0de")
+        (tmp_path / "keys" / WEBHOOK_SECRET).chmod(0o644)
+        assert await subject.webhook_secret() is None
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1
+    assert WEBHOOK_SECRET in errors[0] and "mode 0600" in errors[0]
+    assert "hook-c0de" not in caplog.text
 
 
 async def test_a_personal_app_links_to_the_personal_settings(tmp_path: Path) -> None:
@@ -142,7 +189,7 @@ async def test_creating_the_app_logs_no_secret(
         f"{record.getMessage()} {record.exc_text or ''} {record.exc_info or ''}"
         for record in caplog.records
     )
-    for secret in ("c0de", "s3cret-client", "PRIVATE KEY"):
+    for secret in ("c0de", "s3cret-client", "hook-c0de", "PRIVATE KEY"):
         assert secret not in text
 
 
