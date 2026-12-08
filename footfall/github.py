@@ -7,6 +7,7 @@ No error carries a token, a code, or a secret: each names its route's template o
 """
 
 import base64
+import contextlib
 import http.client
 import json
 import logging
@@ -15,10 +16,10 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Final
+from typing import Any, BinaryIO, Final, cast
 
 from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes, serialization
@@ -27,9 +28,13 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 __all__ = [
     "API",
     "API_VERSION",
+    "CODELOAD",
     "MOST_PAGES",
+    "TARBALL_DEADLINE",
+    "TARBALL_READ_TIMEOUT",
     "TIMEOUT",
     "WEB",
+    "AnswerTooLarge",
     "GitHub",
     "GitHubError",
     "GitHubRefused",
@@ -42,8 +47,13 @@ __all__ = [
 
 API: Final = "https://api.github.com"
 WEB: Final = "https://github.com"
+CODELOAD: Final = "https://codeload.github.com"
 API_VERSION: Final = "2026-03-10"
 TIMEOUT: Final = 10.0
+# A tarball is large, so each of its reads waits longer than an API call does, and the whole
+# download has a longer deadline. Module variables, so that a test can lower them.
+TARBALL_READ_TIMEOUT = 30.0  # seconds that one read of the tarball waits
+TARBALL_DEADLINE = 300.0  # seconds from the first request to the last read
 MOST_PAGES: Final = 100
 _PAGE_SIZE: Final = 100
 _log = logging.getLogger(__name__)
@@ -102,6 +112,10 @@ class GitHubRefused(GitHubError):
         self.status = status
 
 
+class AnswerTooLarge(GitHubUnavailable):
+    """GitHub's answer was longer than Footfall reads."""
+
+
 @dataclass(frozen=True)
 class NewApp:
     """What GitHub gives when it turns a manifest's code into an App."""
@@ -148,6 +162,20 @@ def _optional_text(value: Any) -> str | None:
     return _text(value)
 
 
+def _sha(value: Any) -> str:
+    """A full commit SHA: 40 lower-case hex digits."""
+    if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{40}", value) is None:
+        raise TypeError("not a commit SHA")
+    return value
+
+
+def _owner_and_name(repository: str, route: str) -> tuple[str, str]:
+    owner, slash, name = repository.partition("/")
+    if not slash or "/" in name:
+        raise GitHubRefused(400, f"not an owner and a name in {route}")
+    return owner, name
+
+
 def _number(value: Any) -> int:
     if not isinstance(value, int) or isinstance(value, bool):
         raise TypeError("not a number")
@@ -164,13 +192,21 @@ class _NoRedirects(urllib.request.HTTPRedirectHandler):
 class GitHub:
     """A synchronous client for the calls the orchestrator makes.
 
-    `api` and `web` are GitHub's two addresses, which a test points at its fake. Every
-    token goes in an `Authorization: Bearer` header and nowhere else.
+    `api`, `web`, and `codeload` are GitHub's three addresses, which a test points at its
+    fake. Every token goes in an `Authorization: Bearer` header and nowhere else.
     """
 
-    def __init__(self, api: str = API, web: str = WEB, *, timeout: float = TIMEOUT) -> None:
+    def __init__(
+        self,
+        api: str = API,
+        web: str = WEB,
+        *,
+        codeload: str = CODELOAD,
+        timeout: float = TIMEOUT,
+    ) -> None:
         self._api = api.rstrip("/")
         self._web = web.rstrip("/")
+        self._codeload = codeload.rstrip("/")
         self._timeout = timeout
         # No proxy from the environment: it could reroute a call that carries a token.
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirects())
@@ -325,6 +361,197 @@ class GitHub:
 
         return self._call("GET", route, [owner, name, login], parse, token=token, absent_ok=True)
 
+    def default_branch(self, token: str, repository: str) -> str | None:
+        """The repository's default branch, or `None` where the App cannot see it."""
+        route = "/repos/{owner}/{name}"
+        owner, name = _owner_and_name(repository, route)
+
+        def parse(data: Any) -> str | None:
+            return None if data is None else _text(data["default_branch"])
+
+        return self._call("GET", route, [owner, name], parse, token=token, absent_ok=True)
+
+    def commit(self, token: str, repository: str, ref: str) -> str | None:
+        """The 40-hex SHA that `ref` names, or `None` where GitHub has no such commit.
+
+        `ref` is a branch, a tag, a full ref such as `refs/heads/x`, or a SHA. GitHub answers
+        404 or 422 for a name it does not know, and 409 for an empty repository.
+        """
+        route = "/repos/{owner}/{name}/commits/{ref}"
+        owner, name = _owner_and_name(repository, route)
+
+        def parse(data: Any) -> str | None:
+            return None if data is None else _sha(data["sha"])
+
+        try:
+            return self._call("GET", route, [owner, name, ref], parse, token=token, absent_ok=True)
+        except GitHubRefused as refused:
+            if refused.status not in (409, 422):
+                raise
+        return None
+
+    def branches(self, token: str, repository: str) -> list[tuple[str, str]]:
+        """Each branch's name and its head commit's SHA."""
+        return self._named(token, repository, "/repos/{owner}/{name}/branches")
+
+    def tags(self, token: str, repository: str) -> list[tuple[str, str]]:
+        """Each tag's name and its commit's SHA."""
+        return self._named(token, repository, "/repos/{owner}/{name}/tags")
+
+    def _named(self, token: str, repository: str, route: str) -> list[tuple[str, str]]:
+        owner, name = _owner_and_name(repository, route)
+
+        def parse(data: Any) -> list[tuple[str, str]]:
+            return [(_text(entry["name"]), _sha(entry["commit"]["sha"])) for entry in data]
+
+        found: list[tuple[str, str]] = []
+        for page in range(1, MOST_PAGES + 1):
+            entries = self._call(
+                "GET",
+                route,
+                [owner, name],
+                parse,
+                token=token,
+                query=f"per_page={_PAGE_SIZE}&page={page}",
+            )
+            found.extend(entries)
+            if len(entries) < _PAGE_SIZE:
+                break
+        else:
+            _log.warning(
+                "The repository may have more of %s than Footfall reads; "
+                "it read %d, the most it reads.",
+                route.rsplit("/", 1)[1],
+                len(found),
+            )
+        return found
+
+    def reaches(self, token: str, repository: str, base: str, head: str) -> bool:
+        """Whether `head` is on `base`'s history: `head` is behind `base`, or the same commit.
+
+        An answer too large to read has commits that `base` lacks, so it is not.
+        """
+        route = "/repos/{owner}/{name}/compare/{base}...{head}"
+        owner, name = _owner_and_name(repository, route)
+
+        def parse(data: Any) -> bool:
+            return data is not None and _text(data["status"]) in ("behind", "identical")
+
+        try:
+            return self._call(
+                "GET",
+                route,
+                [owner, name, base, head],
+                parse,
+                token=token,
+                query="per_page=1",
+                absent_ok=True,
+            )
+        except AnswerTooLarge:
+            return False
+
+    def file(self, token: str, repository: str, path: str, ref: str) -> bytes | None:
+        """The file at `path` as it is at `ref`, or `None` for a 404 and for what is not a file."""
+        route = "/repos/{owner}/{name}/contents/{path}"
+        owner, name = _owner_and_name(repository, route)
+
+        def parse(data: Any) -> bytes | None:
+            if not isinstance(data, dict) or _text(data["type"]) != "file":
+                return None
+            if _text(data["encoding"]) != "base64":
+                raise ValueError("not base64")
+            return base64.b64decode(_text(data["content"]), validate=False)
+
+        return self._call(
+            "GET",
+            route,
+            [owner, name, path],
+            parse,
+            token=token,
+            query=urllib.parse.urlencode({"ref": ref}),
+            absent_ok=True,
+        )
+
+    @contextlib.contextmanager
+    def open_tarball(self, token: str, repository: str, commit: str) -> Iterator[BinaryIO]:
+        """The commit's files as a gzipped tarball, streamed.
+
+        GitHub answers with a redirect to its codeload host. The redirect is followed once, to
+        that host only, and without the token. A read waits at most `TARBALL_READ_TIMEOUT`
+        seconds, and a read after `TARBALL_DEADLINE` seconds from the first request raises
+        `GitHubUnavailable`. The address that the redirect names may carry a token of its own
+        for a private repository, so no error, log line, or exception's cause ever holds it.
+        """
+        route = "/repos/{owner}/{name}/tarball/{commit}"
+        owner, name = _owner_and_name(repository, route)
+        deadline = time.monotonic() + TARBALL_DEADLINE
+        named = f"GET {route}"
+        escaped = [urllib.parse.quote(part, safe="") for part in (owner, name, commit)]
+        if any(part in ("", ".", "..") for part in escaped):
+            raise GitHubRefused(400, f"not a usable name in {route}")
+        if not (token.isascii() and token.isprintable()):
+            raise GitHubRefused(400, f"GitHub was not given a usable token for {named}")
+        first = urllib.request.Request(  # noqa: S310
+            self._api + "/repos/{}/{}/tarball/{}".format(*escaped),
+            headers={
+                "User-Agent": "Footfall",
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": API_VERSION,
+                "Authorization": f"Bearer {token}",
+            },
+            method="GET",
+        )
+        response = self._download(self._redirect(first, named), f"{named} on codeload")
+        try:
+            yield cast(BinaryIO, _Deadlined(response, deadline, named))
+        finally:
+            response.close()
+
+    def _redirect(self, request: urllib.request.Request, named: str) -> str:
+        """Where GitHub redirects `request`, if it is to the codeload host."""
+        failure: GitHubError
+        try:
+            with self._opener.open(request, timeout=self._timeout):
+                failure = GitHubUnavailable(f"GitHub's answer to {named} was not a redirect")
+        except urllib.error.HTTPError as answer:
+            status, headers = answer.code, answer.headers
+            location = headers.get("Location") or ""
+            answer.close()
+            if status == 302 and location.startswith(self._codeload + "/"):
+                return location
+            if status == 302:
+                failure = GitHubRefused(
+                    302, f"GitHub redirected {named} to an address not followed"
+                )
+            else:
+                failure = _failure(status, headers, named)
+        except (OSError, http.client.HTTPException):
+            failure = GitHubUnavailable(f"GitHub did not answer {named}")
+        raise failure
+
+    def _download(self, location: str, named: str) -> http.client.HTTPResponse:
+        """The 200 answer at `location`, which is asked for with no token."""
+        request = urllib.request.Request(  # noqa: S310
+            location, headers={"User-Agent": "Footfall"}, method="GET"
+        )
+        failure: GitHubError
+        try:
+            response = self._opener.open(request, timeout=TARBALL_READ_TIMEOUT)
+        except urllib.error.HTTPError as answer:
+            status, headers = answer.code, answer.headers
+            answer.close()
+            failure = _failure(status, headers, named)
+        except (OSError, http.client.HTTPException):
+            failure = GitHubUnavailable(f"GitHub did not answer {named}")
+        else:
+            if response.status == 200:
+                return cast(http.client.HTTPResponse, response)
+            response.close()
+            failure = GitHubRefused(
+                response.status, f"GitHub answered {response.status} to {named}"
+            )
+        raise failure
+
     def _call[T](
         self,
         method: str,
@@ -391,7 +618,7 @@ class GitHub:
                 while chunk := response.read1(65536):
                     body += chunk
                     if len(body) > _MAX_ANSWER:
-                        failure = GitHubUnavailable(f"GitHub's answer to {named} was too large")
+                        failure = AnswerTooLarge(f"GitHub's answer to {named} was too large")
                         break
                     if time.monotonic() > deadline:
                         failure = GitHubUnavailable(f"GitHub was too slow to answer {named}")
@@ -403,13 +630,62 @@ class GitHub:
             answer.close()
             if status == 404 and absent_ok:
                 return None
-            limited = status == 403 and (
-                headers.get("x-ratelimit-remaining") == "0" or "retry-after" in headers
-            )
-            if status >= 500 or status == 429 or limited:
-                failure = GitHubUnavailable(f"GitHub answered {status} to {named}")
-            else:
-                failure = GitHubRefused(status, f"GitHub answered {status} to {named}")
+            failure = _failure(status, headers, named)
         except (OSError, http.client.HTTPException):
             failure = GitHubUnavailable(f"GitHub did not answer {named}")
+        raise failure
+
+
+def _failure(status: int, headers: Any, named: str) -> GitHubError:
+    """The error for an HTTP error `status`: a 5xx, a 429 or a rate limit may pass by itself."""
+    limited = status == 403 and (
+        headers.get("x-ratelimit-remaining") == "0" or "retry-after" in headers
+    )
+    if status >= 500 or status == 429 or limited:
+        return GitHubUnavailable(f"GitHub answered {status} to {named}")
+    return GitHubRefused(status, f"GitHub answered {status} to {named}")
+
+
+class _Deadlined:
+    """A tarball's answer, whose every read checks the download's deadline.
+
+    A read that fails, or that finishes after the deadline, raises `GitHubUnavailable`. The
+    error is raised outside the `except` that saw the cause, so it carries no address.
+    """
+
+    def __init__(self, response: http.client.HTTPResponse, deadline: float, named: str) -> None:
+        self._response = response
+        self._deadline = deadline
+        self._named = named
+
+    def readable(self) -> bool:
+        return True
+
+    def read(self, size: int = -1) -> bytes:
+        if size >= 0:
+            return self._once(self._response.read, size)
+        body = b""
+        while chunk := self._once(self._response.read, 65536):
+            body += chunk
+        return body
+
+    def read1(self, size: int = -1) -> bytes:
+        return self._once(self._response.read1, 65536 if size < 0 else size)
+
+    def close(self) -> None:
+        self._response.close()
+
+    def _once(self, read: Callable[[int], bytes], size: int) -> bytes:
+        failure: GitHubError
+        if time.monotonic() > self._deadline:
+            failure = GitHubUnavailable(f"GitHub was too slow to send {self._named}")
+        else:
+            try:
+                data = read(size)
+            except (OSError, http.client.HTTPException):
+                failure = GitHubUnavailable(f"GitHub did not finish sending {self._named}")
+            else:
+                if time.monotonic() <= self._deadline:
+                    return data
+                failure = GitHubUnavailable(f"GitHub was too slow to send {self._named}")
         raise failure

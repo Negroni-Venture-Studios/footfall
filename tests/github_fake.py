@@ -9,6 +9,7 @@ import base64
 import hashlib
 import hmac
 import json
+import textwrap
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -80,7 +81,12 @@ class FakeGitHub:
     """What a test fills in, and what the fake recorded.
 
     `logins` maps each account's id to its login now: a sign-in sets it, and a test changes
-    it to rename the account or deletes it to delete the account. `fail` maps a path, as sent,
+    it to rename the account or deletes it to delete the account. `refs` maps a repository and
+    a ref, as given, to a commit's SHA. `reachable` holds the `(repository, base, head)` that
+    compare as `behind` (`identical` for one commit); `compared` gives another status to a
+    triple, and any other triple is `diverged`. A `str` in `files` is the `type` of something
+    that is not a file, such as `"dir"`. A tarball is sent on a 302 to the fake's own
+    `/codeload/` path, which needs no token. `fail` maps a path, as sent,
     to a status and headers that the fake answers instead, with a body that is not JSON, as a
     proxy's error page is. `delay` holds every answer back, and
     `drip` sends each answer a byte at a time, that many seconds apart. `expires_at`, when
@@ -96,6 +102,14 @@ class FakeGitHub:
     teams: dict[tuple[str, str, str], str] = field(default_factory=dict)
     repositories: list[str] = field(default_factory=list)
     permissions: dict[tuple[str, str], str] = field(default_factory=dict)
+    default_branches: dict[str, str] = field(default_factory=dict)
+    refs: dict[tuple[str, str], str] = field(default_factory=dict)
+    branch_list: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
+    tag_list: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
+    reachable: set[tuple[str, str, str]] = field(default_factory=set)
+    compared: dict[tuple[str, str, str], str] = field(default_factory=dict)
+    files: dict[tuple[str, str, str], bytes | str] = field(default_factory=dict)
+    tarballs: dict[tuple[str, str], bytes] = field(default_factory=dict)
     fail: dict[str, tuple[int, dict[str, str]]] = field(default_factory=dict)
     delay: float = 0.0
     drip: float = 0.0
@@ -160,6 +174,12 @@ class FakeGitHub:
                 hour = datetime.now(UTC) + timedelta(hours=1)
                 expires = self.expires_at or hour.strftime("%Y-%m-%dT%H:%M:%SZ")
                 return 201, {}, {"token": token, "expires_at": expires}
+        if request.method == "GET" and parts[:1] == ["codeload"]:
+            match parts:
+                case ["codeload", owner, name, "legacy.tar.gz", commit]:
+                    data = self.tarballs.get((f"{owner}/{name}", commit))
+                    return (200, {}, data) if data is not None else _not_found()
+            return _not_found()
         if self._bearer(request) not in self._installation_tokens:
             return _unauthorised()
         match request.method, parts:
@@ -179,7 +199,50 @@ class FakeGitHub:
                 if permission is None:
                     return _not_found()
                 return 200, {}, {"permission": permission}
+            case "GET", ["repos", owner, name]:
+                branch = self.default_branches.get(f"{owner}/{name}")
+                return (200, {}, {"default_branch": branch}) if branch else _not_found()
+            case "GET", ["repos", owner, name, "commits", ref]:
+                sha = self.refs.get((f"{owner}/{name}", ref))
+                return (200, {}, {"sha": sha}) if sha else _not_found()
+            case "GET", ["repos", owner, name, ("branches" | "tags") as kind]:
+                listed = self.branch_list if kind == "branches" else self.tag_list
+                return 200, {}, self._named(listed.get(f"{owner}/{name}", []), request.query)
+            case "GET", ["repos", owner, name, "compare", span]:
+                base, _, head = span.partition("...")
+                return 200, {}, {"status": self._compare(f"{owner}/{name}", base, head)}
+            case "GET", ["repos", owner, name, "contents", path]:
+                ref = parse_qs(request.query).get("ref", [""])[0]
+                held = self.files.get((f"{owner}/{name}", ref, path))
+                if held is None:
+                    return _not_found()
+                if isinstance(held, str):
+                    return 200, {}, {"type": held}
+                wrapped = textwrap.fill(base64.b64encode(held).decode(), 60)
+                return 200, {}, {"type": "file", "encoding": "base64", "content": wrapped + "\n"}
+            case "GET", ["repos", owner, name, "tarball", commit]:
+                if (f"{owner}/{name}", commit) not in self.tarballs:
+                    return _not_found()
+                address = f"{self.url}/codeload/{owner}/{name}/legacy.tar.gz/{commit}"
+                return 302, {"Location": address}, ""
         return _not_found()
+
+    def _compare(self, repository: str, base: str, head: str) -> str:
+        triple = (repository, base, head)
+        if triple in self.compared:
+            return self.compared[triple]
+        if triple in self.reachable:
+            return "identical" if base == head else "behind"
+        return "diverged"
+
+    def _named(self, pairs: list[tuple[str, str]], query: str) -> list[dict[str, Any]]:
+        asked = parse_qs(query)
+        size = int(asked.get("per_page", ["30"])[0])
+        page = int(asked.get("page", ["1"])[0])
+        return [
+            {"name": name, "commit": {"sha": sha}}
+            for name, sha in pairs[(page - 1) * size :][:size]
+        ]
 
     def _sign_in(self, request: Request) -> Answer:
         code = parse_qs(request.body).get("code", [""])[0]
@@ -248,7 +311,9 @@ class _Handler(BaseHTTPRequestHandler):
         if fake.delay:
             self.server.closing.wait(fake.delay)
         status, headers, payload = fake.answer(request)
-        if isinstance(payload, str):
+        if isinstance(payload, bytes):
+            data, kind = payload, "application/x-gzip"
+        elif isinstance(payload, str):
             data, kind = payload.encode(), "text/html"
         else:
             data, kind = json.dumps(payload).encode(), "application/json; charset=utf-8"
@@ -300,8 +365,8 @@ def github_fake() -> Iterator[FakeGitHub]:
 
 
 def client_for(fake: FakeGitHub, timeout: float = 2.0) -> GitHub:
-    """A client whose API and web addresses are both the fake."""
-    return GitHub(fake.url, fake.url, timeout=timeout)
+    """A client whose API, web, and codeload addresses are all the fake."""
+    return GitHub(fake.url, fake.url, codeload=f"{fake.url}/codeload", timeout=timeout)
 
 
 def new_app(code: str, *, organisation: bool) -> dict[str, Any]:
