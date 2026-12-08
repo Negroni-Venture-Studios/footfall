@@ -293,17 +293,27 @@ class Accounts:
     async def _with_token[T](self, ask: Callable[[str], Awaitable[T]]) -> T:
         """`ask` with the installation's token. A kept token that GitHub refuses as unknown
         (401) may be from before the App was uninstalled: `ask` runs once more with a new
-        token, whose fetch raises `InstallationGone` if the App is gone."""
+        token, whose fetch raises `InstallationGone` if the App is gone. Any other refusal
+        may be a suspension, which GitHub answers with a 403 that does not say so: the
+        installation's own record decides whether `InstallationGone` is raised in its place."""
         token, new = await self._installation_token()
-        if new:
-            return await self._asked(ask, token)
         try:
             return await self._asked(ask, token)
         except GitHubRefused as refused:
-            if refused.status != 401:
+            if new or refused.status != 401:
+                await self._raise_if_gone()
                 raise
         token, _ = await self._installation_token()
         return await self._asked(ask, token)
+
+    async def _raise_if_gone(self) -> None:
+        """Raise `InstallationGone` when GitHub no longer has the installation or has
+        suspended it. When the record cannot be read, the caller's own error stands."""
+        instance = await sync_to_async(_instance)()
+        if instance is None or instance.installation_id is None:
+            return
+        with contextlib.suppress(GitHubUnavailable, GitHubRefused):
+            await self._installation(instance.installation_id, await self._app_jwt(instance))
 
     async def sign_in(self, code: str, verifier: str, redirect_uri: str) -> dict[str, Any]:
         """Sign in the person GitHub gave `code` to: who they are, whether this instance lets
@@ -334,7 +344,10 @@ class Accounts:
                             self._github, token, instance, person_id, login, pool=self._pool
                         )
                     )
-                except GitHubRefused:
+                except GitHubRefused as refused:
+                    _log.warning(
+                        "GitHub refused the access check at sign-in (status %s)", refused.status
+                    )
                     raise AccountsError(
                         "GitHub refused the App's access check. "
                         "Ask an admin to look at the App's permissions on GitHub."

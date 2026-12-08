@@ -1215,6 +1215,39 @@ async def test_signing_in_with_a_kept_token_after_an_uninstall_ends_everyones_ac
     assert (await Instance.objects.aget()).installation_id is None
 
 
+async def test_signing_in_with_a_kept_token_after_a_suspension_ends_everyones_access(
+    tmp_path: Path,
+) -> None:
+    # GitHub refuses a suspended installation's token with a 403, which says nothing of why.
+    with github_fake() as fake:
+        subject, clock = await members_signed_in(
+            fake, tmp_path, (1001, "mona", "member"), (2002, "hubot", "member")
+        )
+        fake.installations[77]["suspended_at"] = "2026-12-08T10:48:00Z"
+        fake.fail[f"/orgs/{OWNER}/memberships/mona"] = (403, {})
+        clock[0] = NOW + timedelta(minutes=1)  # the kept token is still in date
+        with pytest.raises(AccountsError) as caught:
+            await subject.sign_in("mona", VERIFIER, CALLBACK)
+    assert str(caught.value) == SUSPENDED
+    async for person in Person.objects.all():
+        assert (person.allowed, person.session_until, person.reason) == (False, None, SUSPENDED)
+    assert await AuditEvent.objects.filter(action="access_lost").acount() == 2
+    assert (await Instance.objects.aget()).installation_id == 77
+
+
+async def test_a_refused_access_check_at_sign_in_is_logged_with_its_status(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    with github_fake() as fake:
+        subject = await installed(fake, tmp_path)
+        fake.users["one"] = (1001, "mona")
+        fake.members[(OWNER, "mona")] = {"state": "active", "role": "member"}
+        fake.fail["/installation/repositories"] = (403, {})
+        with caplog.at_level(logging.WARNING), pytest.raises(AccountsError):
+            await subject.sign_in("one", VERIFIER, CALLBACK)
+    assert "GitHub refused the access check at sign-in (status 403)" in caplog.text
+
+
 async def test_signing_in_with_a_kept_token_github_refuses_asks_for_a_new_one(
     tmp_path: Path,
 ) -> None:
