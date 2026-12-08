@@ -7,10 +7,14 @@ import base64
 import json
 from typing import Any
 
+from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 __all__ = ["app_token"]
+
+
+_BAD_KEY = "the GitHub App's private key must be an unencrypted RSA private key in PEM"
 
 
 def _encode(data: bytes) -> str:
@@ -25,14 +29,15 @@ def app_token(client_id: str, private_key: str, now: float) -> str:
     """The App's RS256 token: it starts a minute ago, for clock drift, and lasts ten minutes.
 
     `private_key` is the PEM text GitHub gave. `now` is seconds since the epoch. A key that
-    cannot be read raises `ValueError`, and the message never quotes the key.
+    is not an unencrypted RSA private key in PEM raises `ValueError`. The message never
+    quotes the key.
     """
     try:
         key = serialization.load_pem_private_key(private_key.encode(), password=None)
-    except (ValueError, TypeError):
-        raise ValueError("the GitHub App's private key is not a PEM private key") from None
+    except (ValueError, TypeError, UnsupportedAlgorithm):
+        raise ValueError(_BAD_KEY) from None
     if not isinstance(key, rsa.RSAPrivateKey):
-        raise ValueError("the GitHub App's private key is not an RSA key")
+        raise ValueError(_BAD_KEY)
     header = _part({"alg": "RS256", "typ": "JWT"})
     claims = _part({"iat": int(now) - 60, "exp": int(now) + 540, "iss": client_id})
     signed = f"{header}.{claims}"

@@ -44,6 +44,24 @@ def test_the_apps_token_has_no_padding_and_no_spaces() -> None:
     assert "=" not in token and " " not in token
 
 
+@pytest.mark.parametrize(
+    "key",
+    [
+        "not a key",
+        # PKCS#8 with an algorithm that cryptography does not know (OID 1.2.3.4).
+        "-----BEGIN PRIVATE KEY-----\nMBACAQAwBwYDKgMEBQAEAgQA\n-----END PRIVATE KEY-----\n",
+        # Encrypted: Footfall passes no password.
+        "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMBACAQAwBwYDKgMEBQAEAgQA\n"
+        "-----END ENCRYPTED PRIVATE KEY-----\n",
+    ],
+)
+def test_a_key_it_cannot_use_is_refused_with_one_message(key: str) -> None:
+    with pytest.raises(ValueError, match="unencrypted RSA private key in PEM") as caught:
+        app_token("Iv23liClient", key, NOW)
+    assert caught.value.__cause__ is None
+    assert caught.value.__suppress_context__
+
+
 def test_a_key_that_is_not_an_rsa_private_key_is_refused_without_quoting_it() -> None:
     secret = "-----BEGIN PRIVATE KEY-----\nnot-a-real-key-zzz\n-----END PRIVATE KEY-----\n"
     with pytest.raises(ValueError) as caught:
