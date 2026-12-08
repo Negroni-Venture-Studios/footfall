@@ -23,7 +23,7 @@ def expected(domain: str, members: bool) -> dict[str, object]:
     if members:
         permissions["members"] = "read"
     return {
-        "name": f"Footfall {domain}",
+        "name": domain,
         "url": f"https://{domain}",
         "redirect_url": f"https://{domain}/setup/app",
         "callback_urls": [f"https://{domain}/signin/callback"],
@@ -46,23 +46,29 @@ def test_the_manifest_for_a_personal_account_asks_for_no_members() -> None:
     )
 
 
-def test_the_suggested_name_is_footfall_and_the_domain() -> None:
-    assert suggested_name(DOMAIN) == "Footfall footfall.example"
+def test_the_suggested_name_is_the_domain() -> None:
+    assert suggested_name("stats.example.org") == "stats.example.org"
 
 
-def test_a_long_suggested_name_is_cut_to_34_characters() -> None:
+def test_a_domain_of_34_characters_is_the_whole_name() -> None:
     name = suggested_name("footfall.negroniventurestudios.com")
-    assert name == "Footfall footfall.negroniventurest"
+    assert name == "footfall.negroniventurestudios.com"
     assert len(name) == MOST_NAME == 34
 
 
-def test_a_name_cut_at_a_dot_or_a_hyphen_is_stripped() -> None:
-    # "Footfall " is 9 characters, so the cut falls after 25 of the domain's.
-    assert (
-        suggested_name("abcdefghijklmnopqrstuvwx.yz.example") == "Footfall abcdefghijklmnopqrstuvwx"
+def test_a_long_domain_is_cut_to_34_characters() -> None:
+    assert suggested_name("abcdefghijklmnopqrstuvwxyzabcdefghij.example") == (
+        "abcdefghijklmnopqrstuvwxyzabcdefgh"
     )
-    assert (
-        suggested_name("abcdefghijklmnopqrstuvwx-yz.example") == "Footfall abcdefghijklmnopqrstuvwx"
+
+
+def test_a_name_cut_at_a_dot_or_a_hyphen_is_stripped() -> None:
+    # The cut falls after the domain's 34th character, which here is the dot or the hyphen.
+    assert suggested_name("abcdefghijklmnopqrstuvwxyzabcdefg.example") == (
+        "abcdefghijklmnopqrstuvwxyzabcdefg"
+    )
+    assert suggested_name("abcdefghijklmnopqrstuvwxyzabcdefg-yz.example") == (
+        "abcdefghijklmnopqrstuvwxyzabcdefg"
     )
 
 

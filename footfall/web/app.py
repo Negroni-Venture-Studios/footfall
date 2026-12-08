@@ -16,8 +16,9 @@ _CODE: Final = re.compile(r"[A-Za-z0-9_-]{1,100}")
 
 
 def suggested_name(domain: str) -> str:
-    """The App's name: Footfall and the domain, cut to what GitHub allows."""
-    return f"Footfall {domain}"[:MOST_NAME].rstrip(".-")
+    """The App's name: the domain, cut to what GitHub allows. GitHub keeps "Footfall" for an
+    account of that name, and no two instances share a domain."""
+    return domain[:MOST_NAME].rstrip(".-")
 
 
 def manifest(domain: str, *, organisation: bool) -> dict[str, Any]:
