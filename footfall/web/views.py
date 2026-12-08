@@ -4,11 +4,14 @@ from functools import cache
 from pathlib import Path
 from typing import Any
 
+from asgiref.sync import async_to_sync
 from django.db import DatabaseError, connection
 from django.http import HttpRequest, HttpResponse, HttpResponseRedirect
 from django.shortcuts import render
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
+
+from footfall.web import orchestrator
 
 TEXT = "text/plain; charset=utf-8"
 
@@ -42,10 +45,6 @@ def stylesheet(request: HttpRequest) -> HttpResponse:
     return response
 
 
-def root(request: HttpRequest) -> HttpResponseRedirect:
-    return HttpResponseRedirect("/setup")
-
-
 def page(
     request: HttpRequest,
     template: str,
@@ -56,6 +55,19 @@ def page(
     response = render(request, template, context, status=status)
     response["Cache-Control"] = "no-store"
     return response
+
+
+def root(request: HttpRequest) -> HttpResponse:
+    """The home page for a signed-in person. Before the App is installed the way on is the
+    setup page, and for anyone else it is signing in."""
+    from footfall.web.signin import current_person  # signin imports `page` from here
+
+    if not async_to_sync(orchestrator.connect().github)().installed:
+        return HttpResponseRedirect("/setup")
+    person = current_person(request)
+    if person is None:
+        return HttpResponseRedirect("/signin")
+    return page(request, "footfall/home.html", {"person": person})
 
 
 def csrf_failure(request: HttpRequest, reason: str = "") -> HttpResponse:

@@ -1,8 +1,11 @@
 """What the first-run page tells GitHub about the App: the manifest GitHub builds it from,
 the addresses it is created and installed at, and the names it accepts."""
 
+import base64
+import hashlib
 import re
 from typing import Any, Final
+from urllib.parse import urlencode
 
 GITHUB: Final = "https://github.com"
 MOST_NAME: Final = 34  # GitHub's longest name for an App
@@ -50,3 +53,29 @@ def is_organisation_name(text: str) -> bool:
     """GitHub's rule for an organisation's login: 1 to 39 letters, digits, and single hyphens,
     neither first nor last."""
     return _ORGANISATION.fullmatch(text) is not None
+
+
+def callback_url(domain: str) -> str:
+    """Where GitHub sends the person back to after they sign in."""
+    return f"https://{domain}/signin/callback"
+
+
+def challenge(verifier: str) -> str:
+    """The PKCE challenge for a verifier: its SHA-256, base64url without padding (RFC 7636)."""
+    digest = hashlib.sha256(verifier.encode("ascii")).digest()
+    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+
+
+def authorize_url(client_id: str, domain: str, state: str, challenge: str) -> str:
+    """The GitHub page that asks the person to let the App know who they are."""
+    query = urlencode(
+        {
+            "client_id": client_id,
+            "redirect_uri": callback_url(domain),
+            "state": state,
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "allow_signup": "false",
+        }
+    )
+    return f"{GITHUB}/login/oauth/authorize?{query}"

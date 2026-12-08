@@ -1,0 +1,19 @@
+{% extends "footfall/base.html" %}
+{% block title %}Footfall{% endblock %}
+{% block content %}
+<h1>Home</h1>
+<p>Signed in as {{ person.login }}</p>
+{% if person.admin %}<p>You're an admin.</p>{% endif %}
+{% if person.repositories %}
+<p>You can read these repositories:</p>
+<ul>
+{% for name in person.repositories %}<li>{{ name }}</li>
+{% endfor %}</ul>
+{% else %}
+<p>You can't read any of the repositories Footfall's App is installed on.</p>
+{% endif %}
+<form method="post" action="/signout">
+{% csrf_token %}
+<button type="submit">Sign out</button>
+</form>
+{% endblock %}

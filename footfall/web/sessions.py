@@ -20,6 +20,12 @@ class SessionStore(DatabaseSessionStore):
         instance.person = data.get(PERSON)
         return instance
 
+    async def acreate_model_instance(self, data: dict[str, Any]) -> PersonSession:
+        """The same for a session saved asynchronously, as the sign-in callback's is."""
+        instance = cast(PersonSession, await super().acreate_model_instance(data))
+        instance.person = data.get(PERSON)
+        return instance
+
 
 def end_sessions_of(person_id: int) -> int:
     """Delete every session of `person_id`, and return how many there were."""

@@ -5,6 +5,9 @@ import pytest
 from footfall.web.app import (
     GITHUB,
     MOST_NAME,
+    authorize_url,
+    callback_url,
+    challenge,
     install_url,
     is_organisation_name,
     manifest,
@@ -82,3 +85,22 @@ def test_an_organisation_name_github_allows(name: str) -> None:
 @pytest.mark.parametrize("name", ["", "-a", "a-", "a--b", "a" * 40, "a/b", "a.b", "a b", "a\n"])
 def test_an_organisation_name_github_refuses(name: str) -> None:
     assert not is_organisation_name(name)
+
+
+def test_the_callback_address() -> None:
+    assert callback_url(DOMAIN) == "https://footfall.example/signin/callback"
+
+
+def test_the_pkce_challenge_is_rfc_7636s_example() -> None:
+    assert (
+        challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+        == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    )
+
+
+def test_the_authorize_address() -> None:
+    assert authorize_url("Iv23liClient", "footfall.example", "st4te", "ch4llenge") == (
+        "https://github.com/login/oauth/authorize?client_id=Iv23liClient"
+        "&redirect_uri=https%3A%2F%2Ffootfall.example%2Fsignin%2Fcallback&state=st4te"
+        "&code_challenge=ch4llenge&code_challenge_method=S256&allow_signup=false"
+    )

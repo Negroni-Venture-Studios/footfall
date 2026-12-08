@@ -10,27 +10,30 @@ import socket
 import subprocess
 import sys
 from collections.abc import AsyncIterator, Iterator
+from dataclasses import replace
 from datetime import timedelta
 from html import unescape
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 import uvicorn
 from asgiref.sync import sync_to_async
 from django.conf import settings
 from django.db import connections
-from django.test import Client, override_settings
+from django.test import AsyncClient, Client, override_settings
 from django.utils import timezone
 
 from footfall import db
-from footfall.orchestrator.client import App
+from footfall.orchestrator.client import App, PersonAccess, SignIn
 from footfall.setup_code import issue
 from footfall.web import orchestrator as web_orchestrator
-from footfall.web.app import manifest
+from footfall.web.app import challenge, manifest
 from footfall.web.models import PersonSession, SetupCode
 from footfall.web.server import WEB_PORT, web_config
 from footfall.web.sessions import PERSON, SessionStore, end_sessions_of
 from footfall.web.setup import MANIFEST_STATE, SETUP
+from footfall.web.signin import SIGN_IN_STATE, SIGN_IN_VERIFIER
 from tests.conftest import UNUSED_DATABASE, UNUSED_WEB_DATABASE
 from tests.web_fakes import FakeOrchestrator
 
@@ -226,6 +229,31 @@ def start_creating(client: Client, owner: str = "personal", organisation: str = 
     return state
 
 
+OCTOCAT = 583231
+READABLE = "Negroni-Venture-Studios/snug"
+
+
+def start_sign_in(client: Client) -> str:
+    """Ask to sign in, and return the state that went to GitHub."""
+    response = client.get("/signin/github")
+    assert response.status_code == 302
+    state = parse_qs(urlparse(response["Location"]).query)["state"][0]
+    assert client.session[SIGN_IN_STATE] == state
+    return state
+
+
+def sign_in(client: Client, orchestrator: FakeOrchestrator, code: str = "abc123") -> None:
+    """Sign `octocat`, an admin who can read one repository, in through the callback."""
+    orchestrator.app = INSTALLED
+    orchestrator.sign_ins[code] = SignIn(OCTOCAT, "octocat", True, True, "")
+    orchestrator.people[OCTOCAT] = PersonAccess(
+        OCTOCAT, "octocat", True, True, "2026-12-07T10:00:00+00:00", [READABLE]
+    )
+    state = start_sign_in(client)
+    response = client.get("/signin/callback", {"code": code, "state": state})
+    assert (response.status_code, response["Location"]) == (302, "/")
+
+
 def every_page(client: Client, orchestrator: FakeOrchestrator) -> list[str]:
     """The form, the owner form, the create page, the install page, the failed page, the
     closed page, and the CSRF page, each reached as a deployer would reach it."""
@@ -242,13 +270,30 @@ def every_page(client: Client, orchestrator: FakeOrchestrator) -> list[str]:
     pages.append(client.get("/setup/app", {"state": "wrong", "code": "c0de"}).content.decode())
     orchestrator.app = CREATED
     pages.append(client.get("/setup").content.decode())  # the install page
+    orchestrator.app = INSTALLED
+    pages.append(client.get("/signin").content.decode())
+    pages.append(client.get("/signin/callback", {"state": "wrong"}).content.decode())
+    orchestrator.sign_ins["no"] = SignIn(7, "mallory", False, False, "You are not a member.")
+    state = start_sign_in(client)
+    pages.append(client.get("/signin/callback", {"code": "no", "state": state}).content.decode())
+    sign_in(client, orchestrator)
+    pages.append(client.get("/").content.decode())  # home
     return pages
 
 
-def test_the_root_redirects_to_setup(client: Client) -> None:
+def test_the_root_goes_to_setup_then_sign_in_then_home(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
     response = client.get("/")
-    assert response.status_code == 302
-    assert response["Location"] == "/setup"
+    assert (response.status_code, response["Location"]) == (302, "/setup")
+    orchestrator.app = INSTALLED
+    response = client.get("/")
+    assert (response.status_code, response["Location"]) == (302, "/signin")
+    sign_in(client, orchestrator)
+    response = client.get("/")
+    assert response.status_code == 200
+    assert "Signed in as octocat" in response.content.decode()
+    assert response["Cache-Control"] == "no-store"
 
 
 def test_the_form_asks_for_the_setup_code(client: Client) -> None:
@@ -344,7 +389,7 @@ def test_no_page_has_a_script_or_an_inline_style(
     client: Client, orchestrator: FakeOrchestrator
 ) -> None:
     pages = every_page(client, orchestrator)
-    assert len(pages) == 9
+    assert len(pages) == 13
     for body in pages:
         assert "<script" not in body
         assert " style=" not in body
@@ -901,3 +946,263 @@ def test_an_app_without_a_slug_is_not_sent_to_install(
     assert client.get("/setup/app", {"state": state, "code": "c0de"}).status_code == 400
     orchestrator.app = App(**{**CREATED.__dict__, "slug": None})
     assert client.get("/setup").status_code == 404
+
+
+# ---------------------------------------------------------------- signing in
+
+
+def test_signing_in_sends_the_browser_to_github_with_a_state_and_a_challenge(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    orchestrator.app = INSTALLED
+    page = client.get("/signin")
+    assert page.status_code == 200
+    assert 'href="/signin/github"' in page.content.decode()
+    response = client.get("/signin/github")
+    assert response.status_code == 302
+    target = urlparse(response["Location"])
+    assert (target.scheme, target.netloc, target.path) == (
+        "https",
+        "github.com",
+        "/login/oauth/authorize",
+    )
+    query = parse_qs(target.query)
+    assert query["client_id"] == ["Iv1.abc"]
+    assert query["redirect_uri"] == [f"https://{DOMAIN}/signin/callback"]
+    assert query["code_challenge_method"] == ["S256"]
+    assert query["allow_signup"] == ["false"]
+    session = client.session
+    assert query["state"] == [session[SIGN_IN_STATE]]
+    assert query["code_challenge"] == [challenge(session[SIGN_IN_VERIFIER])]
+    assert len(session[SIGN_IN_STATE]) == 43 and len(session[SIGN_IN_VERIFIER]) == 64
+
+
+def test_a_signed_in_person_sees_their_login_role_and_repositories(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    sign_in(client, orchestrator)
+    body = client.get("/").content.decode()
+    assert "Signed in as octocat" in body
+    assert "You&#x27;re an admin." in body or "You're an admin." in body
+    assert READABLE in body
+    assert 'action="/signout"' in body
+    row = PersonSession.objects.get(session_key=client.session.session_key)
+    assert row.person == OCTOCAT
+    left = row.expire_date - timezone.now()
+    assert timedelta(hours=11, minutes=59) < left <= timedelta(hours=12)
+
+
+def test_a_signed_in_person_who_is_no_admin_and_reads_nothing_is_told_so(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    sign_in(client, orchestrator)
+    orchestrator.people[OCTOCAT] = replace(
+        orchestrator.people[OCTOCAT], admin=False, repositories=[]
+    )
+    body = client.get("/").content.decode()
+    assert "admin" not in body.lower()
+    assert "any of the repositories" in body
+
+
+def test_the_session_does_not_slide(client: Client, orchestrator: FakeOrchestrator) -> None:
+    sign_in(client, orchestrator)
+    key = client.session.session_key
+    before = PersonSession.objects.get(session_key=key).expire_date
+    client.get("/")
+    assert PersonSession.objects.get(session_key=key).expire_date == before
+
+
+def test_signing_in_gives_a_new_session_key(client: Client, orchestrator: FakeOrchestrator) -> None:
+    orchestrator.app = INSTALLED
+    state = start_sign_in(client)
+    before = client.session.session_key
+    orchestrator.sign_ins["abc123"] = SignIn(OCTOCAT, "octocat", True, False, "")
+    client.get("/signin/callback", {"code": "abc123", "state": state})
+    assert client.session.session_key != before
+    assert not PersonSession.objects.filter(session_key=before).exists()
+
+
+def test_the_sign_in_callback_sends_the_code_and_the_verifier(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    orchestrator.app = INSTALLED
+    state = start_sign_in(client)
+    verifier = client.session[SIGN_IN_VERIFIER]
+    orchestrator.sign_ins["abc123"] = SignIn(OCTOCAT, "octocat", True, False, "")
+    client.get("/signin/callback", {"code": "abc123", "state": state})
+    assert [call for call in orchestrator.calls if call[0] == "sign_in"] == [
+        (
+            "sign_in",
+            {
+                "code": "abc123",
+                "verifier": verifier,
+                "redirect_uri": f"https://{DOMAIN}/signin/callback",
+            },
+        )
+    ]
+
+
+@pytest.mark.parametrize("given", [None, "another"])
+def test_the_sign_in_callback_with_another_state_is_refused(
+    client: Client, orchestrator: FakeOrchestrator, given: str | None
+) -> None:
+    orchestrator.app = INSTALLED
+    start_sign_in(client)
+    query = {"code": "abc123"} if given is None else {"code": "abc123", "state": given}
+    response = client.get("/signin/callback", query)
+    assert response.status_code == 400
+    assert "Sign in again." in response.content.decode()
+    assert not [call for call in orchestrator.calls if call[0] == "sign_in"]
+    assert SIGN_IN_STATE not in client.session
+
+
+def test_a_callback_with_no_sign_in_begun_is_refused(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    orchestrator.app = INSTALLED
+    response = client.get("/signin/callback", {"code": "abc123", "state": ""})
+    assert response.status_code == 400
+    assert not [call for call in orchestrator.calls if call[0] == "sign_in"]
+
+
+def test_the_sign_in_callback_works_once(client: Client, orchestrator: FakeOrchestrator) -> None:
+    orchestrator.app = INSTALLED
+    state = start_sign_in(client)
+    orchestrator.sign_ins["abc123"] = SignIn(OCTOCAT, "octocat", True, False, "")
+    assert client.get("/signin/callback", {"code": "abc123", "state": state}).status_code == 302
+    again = client.get("/signin/callback", {"code": "abc123", "state": state})
+    assert again.status_code == 400
+    assert len([call for call in orchestrator.calls if call[0] == "sign_in"]) == 1
+
+
+def test_a_refused_person_sees_why_and_loses_every_session(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    sign_in(client, orchestrator)  # the person signs in, and is then refused elsewhere
+    other = Client(HTTP_HOST=DOMAIN, HTTP_X_FORWARDED_PROTO="https")
+    orchestrator.app = INSTALLED
+    orchestrator.sign_ins["no"] = SignIn(OCTOCAT, "octocat", False, False, "Not a member here.")
+    state = start_sign_in(other)
+    response = other.get("/signin/callback", {"code": "no", "state": state})
+    assert response.status_code == 403
+    assert "Not a member here." in response.content.decode()
+    assert not PersonSession.objects.filter(person=OCTOCAT).exists()
+
+
+def test_github_saying_no_is_shown_plainly(client: Client, orchestrator: FakeOrchestrator) -> None:
+    orchestrator.app = INSTALLED
+    state = start_sign_in(client)
+    response = client.get("/signin/callback", {"error": "access_denied", "state": state})
+    assert response.status_code == 400
+    assert "GitHub did not sign you in." in response.content.decode()
+    assert not [call for call in orchestrator.calls if call[0] == "sign_in"]
+
+
+def test_a_refusal_from_the_orchestrator_is_shown(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    orchestrator.app = INSTALLED
+    orchestrator.refusals["sign_in"] = "GitHub would not take that code."
+    state = start_sign_in(client)
+    response = client.get("/signin/callback", {"code": "abc123", "state": state})
+    assert response.status_code == 400
+    assert "GitHub would not take that code." in response.content.decode()
+
+
+def test_someone_refused_by_a_later_check_is_signed_out_everywhere(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    sign_in(client, orchestrator)
+    other = Client(HTTP_HOST=DOMAIN, HTTP_X_FORWARDED_PROTO="https")
+    sign_in(other, orchestrator, code="def456")
+    assert PersonSession.objects.filter(person=OCTOCAT).count() == 2
+    orchestrator.people[OCTOCAT] = replace(orchestrator.people[OCTOCAT], allowed=False)
+    response = client.get("/")
+    assert (response.status_code, response["Location"]) == (302, "/signin")
+    assert not PersonSession.objects.filter(person=OCTOCAT).exists()
+    assert other.get("/")["Location"] == "/signin"
+
+
+def test_a_person_the_orchestrator_does_not_know_is_signed_out(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    sign_in(client, orchestrator)
+    orchestrator.refusals["person"] = "Nobody has that id."
+    response = client.get("/")
+    assert (response.status_code, response["Location"]) == (302, "/signin")
+    assert not PersonSession.objects.filter(person=OCTOCAT).exists()
+
+
+def test_signing_out_ends_the_session(client: Client, orchestrator: FakeOrchestrator) -> None:
+    sign_in(client, orchestrator)
+    key = client.session.session_key
+    response = client.post("/signout")
+    assert (response.status_code, response["Location"]) == (302, "/")
+    assert not PersonSession.objects.filter(session_key=key).exists()
+    assert client.get("/")["Location"] == "/signin"
+
+
+def test_signing_out_needs_a_post(client: Client, orchestrator: FakeOrchestrator) -> None:
+    sign_in(client, orchestrator)
+    assert client.get("/signout").status_code == 405
+    assert client.get("/")["Content-Type"].startswith("text/html")
+
+
+def test_sign_in_waits_for_the_app_to_be_installed(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    orchestrator.app = CREATED
+    for address in ("/signin", "/signin/github"):
+        response = client.get(address)
+        assert (response.status_code, response["Location"]) == (302, "/setup")
+
+
+def test_signing_in_logs_neither_the_code_nor_the_state_nor_the_verifier(
+    client: Client, orchestrator: FakeOrchestrator, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(0)
+    orchestrator.app = INSTALLED
+    orchestrator.sign_ins["s3cretc0de"] = SignIn(OCTOCAT, "octocat", True, False, "")
+    state = start_sign_in(client)
+    verifier = client.session[SIGN_IN_VERIFIER]
+    client.get("/signin/callback", {"code": "s3cretc0de", "state": state})
+    client.get("/signin/callback", {"code": "s3cretc0de", "state": state})
+    for secret in ("s3cretc0de", state, verifier):
+        assert secret not in caplog.text
+
+
+# ---------------------------------------------------------------- the middleware chain
+
+
+def test_every_middleware_can_run_asynchronously() -> None:
+    for name in settings.MIDDLEWARE:
+        module, _, attribute = name.rpartition(".")
+        assert getattr(importlib.import_module(module), attribute).async_capable, name
+
+
+async def test_the_callback_answers_503_when_the_orchestrator_is_down(
+    web_database: Path, orchestrator: FakeOrchestrator
+) -> None:
+    orchestrator.app = INSTALLED
+    orchestrator.down = True
+    store = SessionStore()
+    await store.aset(SIGN_IN_STATE, "st4te")
+    await store.aset(SIGN_IN_VERIFIER, "v3rifier")
+    await store.asave()
+    assert store.session_key is not None
+    client = AsyncClient()  # which sends the host `testserver`, whatever it is told
+    client.cookies[settings.SESSION_COOKIE_NAME] = store.session_key
+    with override_settings(ALLOWED_HOSTS=["testserver"]):
+        response = await client.get(
+            "/signin/callback", {"code": "abc123", "state": "st4te"}, secure=True
+        )
+    assert response.status_code == 503
+    assert "starting or stopping" in response.content.decode()
+
+
+async def test_a_session_saved_asynchronously_records_whose_it_is(web_database: Path) -> None:
+    store = SessionStore()
+    await store.aset(PERSON, OCTOCAT)
+    await store.asave()
+    row = await PersonSession.objects.aget(session_key=store.session_key)
+    assert row.person == OCTOCAT

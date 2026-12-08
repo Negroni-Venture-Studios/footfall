@@ -1,23 +1,17 @@
 """The web process's middleware."""
 
-from collections.abc import Callable
-
 from django.http import HttpRequest, HttpResponse
 from django.shortcuts import render
+from django.utils.deprecation import MiddlewareMixin
 
 from footfall.orchestrator.client import OrchestratorUnreachable
 
 
-class OrchestratorDown:
+class OrchestratorDown(MiddlewareMixin):
     """Answers a page that needed the orchestrator when nothing answers there. The page says
-    nothing about the error."""
-
-    def __init__(self, get_response: Callable[[HttpRequest], HttpResponse]) -> None:
-        self.get_response = get_response
-
-    def __call__(self, request: HttpRequest) -> HttpResponse:
-        response: HttpResponse = self.get_response(request)
-        return response
+    nothing about the error. It runs in either mode: one middleware that could only run
+    synchronously would make Django send every asynchronous view through the one thread the
+    synchronous ones share."""
 
     def process_exception(self, request: HttpRequest, exception: Exception) -> HttpResponse | None:
         if not isinstance(exception, OrchestratorUnreachable):
