@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from footfall import accounts as accounts_module
+from footfall import audit
 from footfall.accounts import APP_KEY, CLIENT_SECRET, Accounts, AccountsError
 from footfall.keyfiles import read_key, write_key
 from footfall.runs.models import AuditEvent, Instance
@@ -245,7 +245,7 @@ def refuse_the_audit(monkeypatch: pytest.MonkeyPatch) -> None:
     def refuse(*args: object, **kwargs: object) -> None:
         raise RuntimeError("the audit log is unwritable")
 
-    monkeypatch.setattr(accounts_module.audit, "record", refuse)
+    monkeypatch.setattr(audit, "record", refuse)
 
 
 async def test_a_failing_audit_write_leaves_no_app_row(
