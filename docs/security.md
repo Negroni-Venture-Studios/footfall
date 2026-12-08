@@ -94,7 +94,7 @@ Footfall starts no new turn once a run has spent $12. A run can go over by one t
 
 All the runs on the server share a second ceiling of $50 a day. The day starts at midnight UTC. Once the day's ceiling is reached, no persona starts another turn. A full run then fails before it starts. The day can go over in the same way as a run. You can change it in Settings or with `FOOTFALL_DAILY_SPEND_USD`.
 
-Each person has a daily ceiling of their own for the runs they start. It is $25 unless an admin sets another in Settings.
+A run that records who started it counts against that person's daily ceiling as well. It is $25 unless an admin sets another in Settings. A full run fails at once when that ceiling has been reached. A run from the command line has no person.
 
 ## What each container holds
 
