@@ -18,10 +18,10 @@
 {% csrf_token %}
 <h2>Runs</h2>
 {% for field in runs %}{% include "footfall/settings_field.html" %}{% endfor %}
-<fieldset>
+<fieldset aria-describedby="default_personas-source">
 <legend>Default personas</legend>
 {% for name, ticked in personas %}<label class="check"><input type="checkbox" name="default_personas" value="{{ name }}"{% if ticked %} checked{% endif %}> {{ name }}</label>
-{% endfor %}<p class="source">None ticked means every persona. {{ personas_source }}</p>
+{% endfor %}<p class="source" id="default_personas-source">None ticked means every persona. {{ personas_source }}</p>
 </fieldset>
 <h2>Spending</h2>
 {% for field in spending %}{% include "footfall/settings_field.html" %}{% endfor %}

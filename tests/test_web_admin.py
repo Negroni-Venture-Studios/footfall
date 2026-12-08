@@ -13,7 +13,7 @@ from footfall.orchestrator.client import (
     SettingsView,
     SettingValue,
 )
-from footfall.orchestrator.instance_settings import ENVIRONMENT, NAMES
+from footfall.orchestrator.instance_settings import ENVIRONMENT, NAMES, PERSON_DAY_CEILING_USD
 from tests.test_web import DOMAIN, INSTALLED, OCTOCAT, orchestrator, sign_in, the_domain
 from tests.web_fakes import FakeOrchestrator
 
@@ -153,7 +153,7 @@ def test_saving_sends_every_value_and_redirects_with_saved(
     }
     response = client.post("/settings", form)
     assert (response.status_code, response["Location"]) == (
-        303 if False else 302,
+        302,
         "/settings?saved=1",
     )
     assert response["Cache-Control"] == "no-store"
@@ -274,3 +274,68 @@ def test_the_settings_addresses_take_only_their_methods(
     assert client.get("/settings/key").status_code == 405
     assert client.get("/settings/people/42").status_code == 405
     assert client.put("/settings").status_code == 405
+
+
+def test_no_persona_ticked_sends_a_blank_list(client: Client, admin: FakeOrchestrator) -> None:
+    client.post("/settings", {"model": "m"})
+    values = calls(admin, "change_settings")[0]["values"]
+    assert values["default_personas"] == ""  # type: ignore[index]
+
+
+def test_a_refused_change_posted_to_the_saved_address_does_not_say_saved(
+    client: Client, admin: FakeOrchestrator
+) -> None:
+    admin.refusals["change_settings"] = "Days to keep a run must be a whole number."
+    response = client.post("/settings?saved=1", {"retention_days": "x"})
+    body = response.content.decode()
+    assert response.status_code == 400
+    assert "Days to keep a run must be a whole number." in body
+    assert "Saved." not in body
+
+
+def test_each_persons_ceiling_form_belongs_to_that_person(
+    client: Client, admin: FakeOrchestrator
+) -> None:
+    base = view()
+    admin.settings_view = SettingsView(
+        values=base.values,
+        key=base.key,
+        people=[
+            PersonSpend(7, "ada", "25.00", "", "0.00", "0.00"),
+            PersonSpend(42, "octocat", "40.00", "40.00", "1.25", "9.75"),
+        ],
+        personas=base.personas,
+        organisation=True,
+    )
+    body = client.get("/settings").content.decode()
+    first = body.index('action="/settings/people/7"')
+    second = body.index('action="/settings/people/42"')
+    assert 'value="40.00" aria-label' not in body[first:second]
+    assert 'placeholder="25.00"' in body[first:second]
+    assert 'value="40.00" placeholder="40.00"' in body[second:]
+    client.post("/settings/people/42", {"ceiling": "30"})
+    assert calls(admin, "set_person_ceiling") == [{"by": OCTOCAT, "person": 42, "usd": "30"}]
+
+
+def test_each_note_is_tied_to_its_input(client: Client, admin: FakeOrchestrator) -> None:
+    body = client.get("/settings").content.decode()
+    assert 'id="model" ' in body and 'aria-describedby="model-source"' in body
+    assert '<p class="source" id="model-source">Set here.</p>' in body
+    assert 'aria-describedby="team-source"' in body
+    assert 'id="team-source">The default. Leave it empty to let every member sign in.' in body
+
+
+def test_the_home_links_are_a_list_in_a_labelled_nav(
+    client: Client, admin: FakeOrchestrator
+) -> None:
+    body = client.get("/").content.decode()
+    assert '<nav aria-label="Admin"><ul>' in body
+    assert '<li><a href="/settings">Settings</a></li>' in body
+    assert '<li><a href="/audit">Audit log</a></li>' in body
+
+
+def test_the_pages_default_ceiling_text_matches_the_orchestrators(
+    client: Client, admin: FakeOrchestrator
+) -> None:
+    body = client.get("/settings").content.decode()
+    assert f"A blank ceiling means the default of ${PERSON_DAY_CEILING_USD:.0f}." in body
