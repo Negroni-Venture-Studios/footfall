@@ -3,7 +3,7 @@
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -13,7 +13,15 @@ from asgiref.sync import sync_to_async
 from footfall.orchestrator.queue import Queue, QueueFull, recover, remove_workspace, sweep
 from footfall.orchestrator.run import FAILED_FIRST
 from footfall.orchestrator.settings import Limits, LimitsError, load_limits
-from footfall.runs.models import Charge, Finding, FindingGroup, Run, RunPersona, Step
+from footfall.runs.models import (
+    Charge,
+    Finding,
+    FindingGroup,
+    MonthSpend,
+    Run,
+    RunPersona,
+    Step,
+)
 
 LIMITS = Limits(
     personas_per_run=12,
@@ -870,6 +878,111 @@ async def test_a_results_folder_that_cannot_be_deleted_keeps_its_run_for_the_nex
     assert not await Run.objects.filter(id=_id(1)).aexists()
     assert "PermissionError" in caplog.text
     assert "/secret/place" not in caplog.text
+
+
+def _charge(run: Run, usd: str, at: datetime) -> None:
+    Charge.objects.create(
+        run=run,
+        spender="s",
+        model="m",
+        usd=Decimal(usd),
+        input_tokens=1,
+        output_tokens=1,
+        cache_read_tokens=0,
+        cache_write_tokens=0,
+        at=at,
+    )
+
+
+def _totals() -> dict[tuple[int, date], Decimal]:
+    return {(t.person, t.month): t.usd for t in MonthSpend.objects.all()}
+
+
+async def test_the_sweep_adds_a_deleted_runs_charges_to_its_persons_total_for_each_month(
+    async_database: Path, tmp_path: Path
+) -> None:
+    october, november = date(2026, 10, 1), date(2026, 11, 1)
+    await MonthSpend.objects.acreate(person=7, month=november, usd=Decimal("4"))
+    old = await sync_to_async(_row)(
+        0, "finished", finished_at=NOW - timedelta(days=15), started_by=7
+    )
+    await sync_to_async(_charge)(old, "1.25", datetime(2026, 10, 31, 23, 59, 59, tzinfo=UTC))
+    await sync_to_async(_charge)(old, "0.5", datetime(2026, 11, 1, 0, 0, tzinfo=UTC))
+    await sync_to_async(_charge)(old, "2", datetime(2026, 11, 14, 8, 0, tzinfo=UTC))
+    kept = await sync_to_async(_row)(
+        1, "finished", finished_at=NOW - timedelta(days=13), started_by=8
+    )
+    await sync_to_async(_charge)(kept, "9", datetime(2026, 11, 16, 8, 0, tzinfo=UTC))
+    nobody = await sync_to_async(_row)(2, "finished", finished_at=NOW - timedelta(days=15))
+    await sync_to_async(_charge)(nobody, "11", datetime(2026, 11, 14, 8, 0, tzinfo=UTC))
+    assert await sweep(14, tmp_path / "results", NOW) == 2
+    # Each charge in its own month, added to what the month already held. The kept run's
+    # charges stay on it, and a run from the command line has nobody to keep them for.
+    assert await sync_to_async(_totals)() == {
+        (7, october): Decimal("1.25"),
+        (7, november): Decimal("6.5"),
+    }
+    assert await Charge.objects.acount() == 1
+
+
+async def test_a_run_the_sweep_cannot_delete_adds_nothing_to_the_totals(
+    async_database: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from django.db.models.query import QuerySet
+
+    old = await sync_to_async(_row)(
+        0, "finished", finished_at=NOW - timedelta(days=20), started_by=7
+    )
+    await sync_to_async(_charge)(old, "1.25", datetime(2026, 11, 2, 8, 0, tzinfo=UTC))
+
+    def refuse(self: QuerySet[Run], *args: object, **kwargs: object) -> None:
+        raise OSError("the disk is full")
+
+    monkeypatch.setattr(QuerySet, "delete", refuse)
+    with pytest.raises(OSError, match="the disk is full"):
+        await sweep(14, tmp_path / "results", NOW)
+    assert await sync_to_async(_totals)() == {}
+    assert await Run.objects.filter(id=_id(0)).aexists()
+
+
+async def test_a_run_whose_results_cannot_be_deleted_adds_nothing_to_the_totals(
+    async_database: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+
+    results = tmp_path / "results"
+    _results(results, 0)
+    old = await sync_to_async(_row)(
+        0, "finished", finished_at=NOW - timedelta(days=20), started_by=7
+    )
+    await sync_to_async(_charge)(old, "1.25", datetime(2026, 11, 2, 8, 0, tzinfo=UTC))
+
+    def refuse(path: object, *args: object, **kwargs: object) -> None:
+        raise PermissionError("no")
+
+    monkeypatch.setattr(shutil, "rmtree", refuse)
+    assert await sweep(14, results, NOW) == 0
+    assert await sync_to_async(_totals)() == {}
+
+
+async def test_this_months_spend_is_the_same_after_the_sweep_deletes_its_runs(
+    async_database: Path, tmp_path: Path
+) -> None:
+    from footfall.orchestrator.server import spent_this_month
+
+    now = datetime(2026, 11, 20, 9, 0, tzinfo=UTC)
+    early = await sync_to_async(_row)(
+        0, "finished", finished_at=now - timedelta(days=3), started_by=7
+    )
+    await sync_to_async(_charge)(early, "3.5", datetime(2026, 11, 17, 8, 0, tzinfo=UTC))
+    late = await sync_to_async(_row)(
+        1, "finished", finished_at=now - timedelta(hours=2), started_by=7
+    )
+    await sync_to_async(_charge)(late, "0.75", datetime(2026, 11, 20, 6, 0, tzinfo=UTC))
+    before = await sync_to_async(spent_this_month)(7, now)
+    assert before == Decimal("4.25")
+    assert await sweep(1, tmp_path / "results", now) == 1
+    assert await sync_to_async(spent_this_month)(7, now) == before
 
 
 def test_a_persona_limit_the_browsers_cannot_size_is_refused_and_the_most_they_can_is_not() -> None:

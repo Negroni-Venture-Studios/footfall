@@ -14,7 +14,7 @@ import tempfile
 import threading
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -61,6 +61,7 @@ from footfall.orchestrator.server import (
     default_callers,
     run_service,
     spent_by,
+    spent_this_month,
 )
 from footfall.orchestrator.settings import Limits, LimitsError, load_limits
 from footfall.peers import shared_group
@@ -70,6 +71,7 @@ from footfall.runs.models import (
     Charge,
     Instance,
     InstanceSettings,
+    MonthSpend,
     Person,
     Run,
     RunPersona,
@@ -1450,6 +1452,18 @@ async def test_spent_by_counts_only_that_persons_runs_since_the_time_given() -> 
     assert await sync_to_async(spent_by)(99, midnight) == Decimal(0)
 
 
+async def test_spent_this_month_adds_the_months_swept_total_to_the_runs_still_kept() -> None:
+    await charged("1.25", datetime(2026, 12, 1, 0, 0, tzinfo=UTC), by=7)  # the month's start
+    await charged("0.5", NOW, by=7)
+    await charged("3", datetime(2026, 11, 30, 23, 59, 59, tzinfo=UTC), by=7)  # last month
+    await MonthSpend.objects.acreate(person=7, month=date(2026, 12, 1), usd=Decimal("30"))
+    await MonthSpend.objects.acreate(person=7, month=date(2026, 11, 1), usd=Decimal("100"))
+    await MonthSpend.objects.acreate(person=8, month=date(2026, 12, 1), usd=Decimal("50"))
+    assert await sync_to_async(spent_this_month)(7, NOW) == Decimal("31.75")
+    assert await sync_to_async(spent_this_month)(8, NOW) == Decimal(50)
+    assert await sync_to_async(spent_this_month)(99, NOW) == Decimal(0)
+
+
 async def test_a_person_stops_at_their_own_ceiling_from_what_they_spent_today() -> None:
     await a_person(7, "2.00")
     await charged("1.50", datetime(2026, 12, 2, 8, 0, tzinfo=UTC), by=7)
@@ -2663,6 +2677,10 @@ async def test_each_persons_spend_today_and_this_month(admin_live: Live) -> None
     await charged("3", datetime(2026, 11, 30, 23, 59, 59, tzinfo=UTC), by=2)  # last month
     await charged("9", NOW, by=1)
     await charged("11", NOW, by=3)
+    # What the sweep kept of runs it deleted: this month's counts, last month's does not.
+    await MonthSpend.objects.acreate(person=2, month=date(2026, 12, 1), usd=Decimal("100"))
+    await MonthSpend.objects.acreate(person=2, month=date(2026, 11, 1), usd=Decimal("7"))
+    await MonthSpend.objects.acreate(person=5, month=date(2026, 12, 1), usd=Decimal("0.25"))
     reply = await request(admin_live.socket, "settings", by=1)
     assert reply["result"]["people"] == [
         {
@@ -2671,7 +2689,7 @@ async def test_each_persons_spend_today_and_this_month(admin_live: Live) -> None
             "ceiling_usd": "25.00",
             "ceiling_set": "",
             "today_usd": "0.00",
-            "month_usd": "0.00",
+            "month_usd": "0.25",
         },
         {
             "id": 2,
@@ -2679,7 +2697,7 @@ async def test_each_persons_spend_today_and_this_month(admin_live: Live) -> None
             "ceiling_usd": "2.00",
             "ceiling_set": "2.00",
             "today_usd": "1.50",
-            "month_usd": "41.50",
+            "month_usd": "141.50",
         },
         {
             "id": 1,
