@@ -99,7 +99,7 @@ A run is a request to test one commit of one app. Footfall keeps the parts that 
 |---|---|---|---|
 | Caddy | HTTPS and its certificates | Certificates | The internet, and the web process |
 | Web | Pages, sign-in, settings, the MCP endpoint, live updates | Django's secret key | Its own database, the screenshots read-only, the orchestrator's local socket, and OAuth clients' metadata documents through the public-address check |
-| Orchestrator | The queue, cloning, scripted checks, the tester loops, the merge, every call to GitHub | The Anthropic key, and the GitHub App's private key and client secret | The run database and the screenshots, the runner's local socket, each run's network (where it listens on nothing), the Anthropic API, GitHub |
+| Orchestrator | The queue, cloning, scripted checks, the tester loops, the merge, every call to GitHub | The Anthropic key, and the GitHub App's private key, client secret, and webhook secret | The run database and the screenshots, the runner's local socket, each run's network (where it listens on nothing), the Anthropic API, GitHub |
 | Runner | Starts and stops containers with fixed settings | The Docker socket | Docker |
 | App containers, one per persona | Each runs its own copy of the app under test | Nothing | The egress proxy only |
 | Browser container, one per run | Runs Chromium and WebKit, with a separate browser context for each persona | Nothing | That run's app containers, and the egress proxy |
@@ -281,7 +281,7 @@ People sign in through the App's user authorisation, with PKCE. The web process 
 - On an organisation's instance any member of the organisation may sign in. If an admin names a team in Settings, only its members and the organisation's owners may sign in. The organisation's owners are Footfall's admins and can change settings.
 - Each person sees and can start runs only for the installed repositories they can read on GitHub. The runs list, reports, screenshots, MCP tools, and agent tokens are all limited in the same way.
 - On a personal instance only the account that owns it may sign in. It is the admin.
-- Membership and the repositories each person can read are checked at each sign-in. They are checked again every hour for open sessions and for tokens in use. A check that GitHub does not answer keeps the last result. A check that refuses someone ends their sessions at once. Someone who leaves the organisation or loses access to a repository loses it in Footfall too without anyone editing Footfall.
+- Membership and the repositories each person can read are checked at each sign-in. They are checked again every hour, and after each change on GitHub that the App's webhook reports, for open sessions and for tokens in use. A check that GitHub does not answer keeps the last result. A check that refuses someone ends their sessions at once. Someone who leaves the organisation or loses access to a repository loses it in Footfall too without anyone editing Footfall.
 
 The repositories Footfall can test are exactly those on which the App is installed. An agent cannot point it at anything else.
 
@@ -301,7 +301,7 @@ The `footfall setup` command on the server sets three values once. They are the 
 - the default allowance for a run and the cap on it;
 - the OAuth clients allowed to connect, if not every client.
 
-Keys typed into Settings are write-only. The web process passes them to the orchestrator over its local socket. The orchestrator keeps them in a file on a volume that only it mounts. The page shows only the last four characters. The GitHub App's credentials go to the orchestrator during setup. The web process passes it GitHub's one-use code. The orchestrator exchanges the code and keeps the private key and the client secret in files of its own. Every change to Settings goes in the audit log.
+Keys typed into Settings are write-only. The web process passes them to the orchestrator over its local socket. The orchestrator keeps them in a file on a volume that only it mounts. The page shows only the last four characters. The GitHub App's credentials go to the orchestrator during setup. The web process passes it GitHub's one-use code. The orchestrator exchanges the code and keeps the private key, the client secret, and the webhook secret in files of its own. Every change to Settings goes in the audit log.
 
 ### Limits and spend
 

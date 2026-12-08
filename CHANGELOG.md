@@ -6,6 +6,9 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 
 ### Added
 
+- The GitHub App has a webhook. A change on GitHub, such as a repository leaving the installation, reaches Footfall within about 10 seconds. The hourly check stays and catches any delivery that fails.
+- `footfall doctor` says whether the orchestrator has the webhook secret.
+- `footfall setup` lists the App's addresses on your domain, the webhook's among them, once the App exists.
 - `footfall doctor` checks the disk and memory limits, the certificate, and the sandbox, through a test run that starts like any other. Each line names its check and gives what it found, such as the disk limit's size and the space left.
 - The `footfall` command on the host runs `setup`, `update --build`, and `version`. It passes `setup-code` to the web process and every other command to the orchestrator.
 - `deploy/cloud-init.yaml` prepares an Ubuntu 24.04 droplet, with a 32 GiB disk limit for runs.
@@ -66,6 +69,7 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 ### Changed
 
 - `footfall setup` gives no setup code once the GitHub App exists.
+- Caddy refuses a request body over 1 MB.
 
 ### Fixed
 

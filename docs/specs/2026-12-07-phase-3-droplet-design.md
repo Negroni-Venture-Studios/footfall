@@ -182,18 +182,20 @@ Caddy passes a delivery to the web process like any other request. The web proce
 
 The orchestrator checks the signature against the secret in constant time and refuses a delivery whose signature is wrong. It remembers the last 1,000 delivery ids and skips one it has seen. It answers at once and acts afterwards:
 
-- `github_app_authorization` with `revoked` refuses the person who revoked it, as a check that refuses them does. Their sessions end and their list of repositories empties. The audit log records that they lost access. They can sign in again. A delivery about someone Footfall has never seen does nothing.
+- `github_app_authorization` with `revoked` refuses the person who revoked it, as a check that refuses them does. Their sessions end and their list of repositories empties. The audit log records that they lost access. They can sign in again. A delivery about someone Footfall has never seen does nothing. When ending the person's access fails, the orchestrator forgets the delivery's id. Sending the same delivery again from the App's page then acts on it.
 - `ping` does nothing.
 - Every other event asks for a check of everyone with an open session.
 
-One loop in the orchestrator runs every check, the hourly one included. A delivery raises a flag. The loop runs one check for the flag, however many deliveries raised it. It waits 10 seconds after a delivery because GitHub's API can lag behind its own events. It starts a check no sooner than 5 minutes after the last one began. The first change after a quiet spell therefore reaches Footfall in about 10 seconds. A stream of changes costs at most 12 checks an hour on top of the hourly one. A check that a delivery asked for first drops the kept installation token. Its new token then covers the repositories the installation has now.
+One loop in the orchestrator runs every check, the hourly one included. A delivery raises a flag. The loop runs one check for the flag, however many deliveries raised it. It waits 10 seconds after a delivery because GitHub's API can lag behind its own events. A stream of deliveries waits at most 5 minutes for its check, counted from the first delivery still unanswered. It starts a check no sooner than 5 minutes after the last one began. The first change after a quiet spell therefore reaches Footfall in about 10 seconds. A stream of changes costs at most 12 checks an hour on top of the hourly one. A check that a delivery asked for first drops the kept installation token. Its new token then covers the repositories the installation has now. When that check fails, the loop tries it again 5 minutes after it began. A failed hourly check waits for the next hour.
 
 A check asks GitHub how things stand when it runs. The order of the deliveries therefore does not matter. It costs what the hourly check costs: one call for each person on each repository.
 
-The web process answers with one of four statuses:
+The web process answers with one of six statuses:
 
 - 202 once the orchestrator has taken the delivery.
+- 400 for a delivery without the event and delivery headers, or one the orchestrator refuses.
 - 401 when the signature is wrong.
+- 405 for any method but POST.
 - 413 when the body is too large.
 - 503 when the orchestrator does not answer.
 
