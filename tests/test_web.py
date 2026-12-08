@@ -3,6 +3,7 @@ answers on."""
 
 import asyncio
 import importlib
+import json
 import os
 import re
 import socket
@@ -10,6 +11,7 @@ import subprocess
 import sys
 from collections.abc import AsyncIterator, Iterator
 from datetime import timedelta
+from html import unescape
 from pathlib import Path
 
 import pytest
@@ -21,11 +23,14 @@ from django.test import Client, override_settings
 from django.utils import timezone
 
 from footfall import db
+from footfall.orchestrator.client import App
 from footfall.setup_code import issue
 from footfall.web import orchestrator as web_orchestrator
+from footfall.web.app import manifest
 from footfall.web.models import PersonSession, SetupCode
 from footfall.web.server import WEB_PORT, web_config
 from footfall.web.sessions import PERSON, SessionStore, end_sessions_of
+from footfall.web.views import MANIFEST_STATE, SETUP
 from tests.conftest import UNUSED_DATABASE, UNUSED_WEB_DATABASE
 from tests.web_fakes import FakeOrchestrator
 
@@ -40,7 +45,9 @@ def use_database(name: str) -> None:
 
 @pytest.fixture(autouse=True)
 def the_domain() -> Iterator[None]:
-    with override_settings(ALLOWED_HOSTS=[DOMAIN], CSRF_TRUSTED_ORIGINS=[f"https://{DOMAIN}"]):
+    with override_settings(
+        DOMAIN=DOMAIN, ALLOWED_HOSTS=[DOMAIN], CSRF_TRUSTED_ORIGINS=[f"https://{DOMAIN}"]
+    ):
         yield
 
 
@@ -192,17 +199,49 @@ async def test_the_web_process_answers_on_its_socket(serving: int) -> None:
 WRONG_CODE = "2222-2222-2222"
 
 
-def every_page(client: Client) -> list[str]:
-    """The form, the accepted page, the closed page, and the CSRF page, each reached as a
-    deployer would reach it."""
+CREATED = App(
+    created=True,
+    installed=False,
+    slug="footfall-test",
+    client_id="Iv1.abc",
+    owner="negroni",
+    organisation=True,
+    settings_url="https://github.com/organizations/negroni/settings/apps/footfall-test",
+)
+INSTALLED = App(**{**CREATED.__dict__, "installed": True})
+
+
+def accept(client: Client) -> None:
+    """Take the setup code, so that the session holds an accepted one."""
+    assert client.post("/setup", {"code": issue(timezone.now())}).status_code == 303
+
+
+def start_creating(client: Client, owner: str = "personal", organisation: str = "") -> str:
+    """Accept the code, ask for the create page, and return the state it put in the session."""
+    accept(client)
+    response = client.post("/setup/owner", {"owner": owner, "organisation": organisation})
+    assert response.status_code == 200
+    state = client.session[MANIFEST_STATE]
+    assert isinstance(state, str)
+    return state
+
+
+def every_page(client: Client, orchestrator: FakeOrchestrator) -> list[str]:
+    """The form, the owner form, the create page, the install page, the failed page, the
+    closed page, and the CSRF page, each reached as a deployer would reach it."""
     pages = [client.get("/setup").content.decode()]
     pages.append(client.post("/setup", {"code": WRONG_CODE}).content.decode())  # closed: no code
     code = issue(timezone.now())
     pages.append(client.post("/setup", {"code": "  "}).content.decode())
     pages.append(client.post("/setup", {"code": WRONG_CODE}).content.decode())
-    pages.append(client.post("/setup", {"code": code}).content.decode())
     checking = Client(enforce_csrf_checks=True, HTTP_HOST=DOMAIN, HTTP_X_FORWARDED_PROTO="https")
     pages.append(checking.post("/setup", {"code": code}).content.decode())
+    assert client.post("/setup", {"code": code}).status_code == 303
+    pages.append(client.get("/setup").content.decode())  # the owner form
+    pages.append(client.post("/setup/owner", {"owner": "personal"}).content.decode())
+    pages.append(client.get("/setup/app", {"state": "wrong", "code": "c0de"}).content.decode())
+    orchestrator.app = CREATED
+    pages.append(client.get("/setup").content.decode())  # the install page
     return pages
 
 
@@ -235,8 +274,8 @@ def test_the_form_asks_for_the_setup_code(client: Client) -> None:
 def test_the_right_code_is_accepted(client: Client) -> None:
     code = issue(timezone.now())
     response = client.post("/setup", {"code": code})
-    assert response.status_code == 200
-    assert "Setup code accepted" in response.content.decode()
+    assert response.status_code == 303
+    assert response["Location"] == "/setup"
     assert SetupCode.objects.get().used_at is not None
 
 
@@ -301,9 +340,11 @@ def test_the_pages_carry_the_security_headers(client: Client) -> None:
     assert cookie["secure"] and cookie["httponly"] and cookie["samesite"] == "Lax"
 
 
-def test_no_page_has_a_script_or_an_inline_style(client: Client) -> None:
-    pages = every_page(client)
-    assert len(pages) == 6
+def test_no_page_has_a_script_or_an_inline_style(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    pages = every_page(client, orchestrator)
+    assert len(pages) == 9
     for body in pages:
         assert "<script" not in body
         assert " style=" not in body
@@ -493,26 +534,354 @@ def test_a_page_when_the_orchestrator_is_down_is_503_and_says_so(
     assert " style=" not in body
 
 
+def audits(orchestrator: FakeOrchestrator) -> list[tuple[str, dict[str, object]]]:
+    """What was recorded: every setup address also asks for the App's state first."""
+    return [call for call in orchestrator.calls if call[0] == "audit"]
+
+
 def test_a_used_setup_code_is_recorded(client: Client, orchestrator: FakeOrchestrator) -> None:
     client.post("/setup", {"code": issue(timezone.now())})
-    assert orchestrator.calls == [("audit", {"action": "setup_code_used", "detail": ""})]
+    assert audits(orchestrator) == [("audit", {"action": "setup_code_used", "detail": ""})]
 
 
 def test_a_wrong_setup_code_is_recorded(client: Client, orchestrator: FakeOrchestrator) -> None:
     issue(timezone.now())
     client.post("/setup", {"code": WRONG_CODE})
-    assert orchestrator.calls == [("audit", {"action": "setup_code_wrong", "detail": ""})]
+    assert audits(orchestrator) == [("audit", {"action": "setup_code_wrong", "detail": ""})]
 
 
 def test_a_blank_setup_code_is_not_recorded(client: Client, orchestrator: FakeOrchestrator) -> None:
     issue(timezone.now())
     client.post("/setup", {"code": "  "})
     client.post("/setup", {})
-    assert orchestrator.calls == []
+    assert audits(orchestrator) == []
 
 
 def test_a_closed_setup_code_is_not_recorded(
     client: Client, orchestrator: FakeOrchestrator
 ) -> None:
     client.post("/setup", {"code": WRONG_CODE})
-    assert orchestrator.calls == []
+    assert audits(orchestrator) == []
+
+
+def test_an_accepted_code_leads_to_the_owner_form(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    accept(client)
+    assert ("audit", {"action": "setup_code_used", "detail": ""}) in orchestrator.calls
+    response = client.get("/setup")
+    assert response.status_code == 200
+    body = response.content.decode()
+    assert 'action="/setup/owner"' in body
+    assert 'name="owner"' in body and 'name="organisation"' in body
+    assert "csrfmiddlewaretoken" in body
+    assert "Setup code accepted" in body
+
+
+def test_the_session_cookie_is_secure_http_only_lax_and_host_only(client: Client) -> None:
+    response = client.post("/setup", {"code": issue(timezone.now())})
+    cookie = response.cookies["__Host-footfall-session"]
+    assert cookie["secure"] and cookie["httponly"]
+    assert cookie["samesite"] == "Lax"
+    assert cookie["path"] == "/"
+    assert cookie["domain"] == ""
+
+
+def test_the_session_key_changes_when_the_code_is_accepted(client: Client) -> None:
+    client.get("/setup")
+    session = client.session
+    session["before"] = "x"
+    session.save()
+    key = session.session_key
+    accept(client)
+    assert client.session.session_key != key
+
+
+def test_the_owner_form_needs_an_accepted_code(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    response = client.post("/setup/owner", {"owner": "personal"})
+    assert response.status_code == 403
+    assert "This setup code no longer works" in response.content.decode()
+    assert MANIFEST_STATE not in client.session
+
+
+def test_an_orchestrator_that_is_down_answers_before_the_code_is_spent(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    code = issue(timezone.now())
+    orchestrator.down = True
+    assert client.post("/setup", {"code": code}).status_code == 503
+    assert SetupCode.objects.get().used_at is None
+    orchestrator.down = False
+    assert client.post("/setup", {"code": code}).status_code == 303
+
+
+def test_an_orchestrator_that_is_down_answers_every_setup_address(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    orchestrator.down = True
+    assert client.get("/setup").status_code == 503
+    assert client.post("/setup/owner", {"owner": "personal"}).status_code == 503
+    assert client.get("/setup/app", {"state": "s", "code": "c"}).status_code == 503
+    assert client.get("/setup/installed", {"installation_id": "7"}).status_code == 503
+
+
+def create_page(body: str) -> tuple[str, dict[str, object]]:
+    """The create page's form action and the manifest in its hidden field."""
+    action = unescape(body.split('<form method="post" action="', 1)[1].split('"', 1)[0])
+    raw = unescape(body.split('name="manifest" value="', 1)[1].split('"', 1)[0])
+    parsed: dict[str, object] = json.loads(raw)
+    return action, parsed
+
+
+def test_an_organisations_app_is_created_on_the_organisations_page(client: Client) -> None:
+    accept(client)
+    response = client.post(
+        "/setup/owner", {"owner": "organisation", "organisation": "Negroni-Venture-Studios"}
+    )
+    assert response.status_code == 200
+    state = client.session[MANIFEST_STATE]
+    action, parsed = create_page(response.content.decode())
+    assert action == (
+        f"https://github.com/organizations/Negroni-Venture-Studios/settings/apps/new?state={state}"
+    )
+    assert parsed == manifest(DOMAIN, organisation=True)
+    assert "Create the App on GitHub" in response.content.decode()
+    assert "form-action 'self' https://github.com" in response["Content-Security-Policy"]
+    assert response["Cache-Control"] == "no-store"
+
+
+def test_a_personal_app_is_created_on_the_accounts_page(client: Client) -> None:
+    state = start_creating(client, "personal")
+    response = client.post("/setup/owner", {"owner": "personal"})
+    action, parsed = create_page(response.content.decode())
+    assert action.startswith("https://github.com/settings/apps/new?state=")
+    assert action != f"https://github.com/settings/apps/new?state={state}"  # a new state each time
+    assert parsed == manifest(DOMAIN, organisation=False)
+    assert "members" not in parsed["default_permissions"]  # type: ignore[operator]
+
+
+def test_every_other_page_keeps_the_strict_policy(client: Client) -> None:
+    accept(client)
+    policy = client.get("/setup")["Content-Security-Policy"]
+    assert "github.com" not in policy
+    assert "form-action 'self';" in policy
+
+
+@pytest.mark.parametrize("name", ["a/b", "", "a b", "-a", "../x", "a" * 40, "x?y=1"])
+def test_an_organisation_name_with_a_slash_is_refused(client: Client, name: str) -> None:
+    accept(client)
+    response = client.post("/setup/owner", {"owner": "organisation", "organisation": name})
+    assert response.status_code == 400
+    assert "Type the organisation&#x27;s name as it is on GitHub." in response.content.decode()
+    assert MANIFEST_STATE not in client.session
+
+
+def test_an_unknown_kind_of_owner_is_refused(client: Client) -> None:
+    accept(client)
+    for fields in ({}, {"owner": "somebody"}):
+        response = client.post("/setup/owner", fields)
+        assert response.status_code == 400
+        assert MANIFEST_STATE not in client.session
+
+
+def test_the_manifest_callback_without_an_accepted_code_is_refused(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    response = client.get("/setup/app", {"state": "s", "code": "c0de"})
+    assert response.status_code == 400
+    assert "Start again from the setup page." in response.content.decode()
+    assert not [call for call in orchestrator.calls if call[0] == "create_app"]
+
+
+def test_the_manifest_callback_with_another_state_is_refused(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    start_creating(client)
+    response = client.get("/setup/app", {"state": "another", "code": "c0de"})
+    assert response.status_code == 400
+    assert "Start again from the setup page." in response.content.decode()
+    assert not [call for call in orchestrator.calls if call[0] == "create_app"]
+
+
+def test_the_manifest_callback_without_a_state_is_refused(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    start_creating(client)
+    assert client.get("/setup/app", {"code": "c0de"}).status_code == 400
+    assert not [call for call in orchestrator.calls if call[0] == "create_app"]
+
+
+@pytest.mark.parametrize("code", ["", "a b", "a/b", "x" * 101, "c0de\n"])
+def test_a_manifest_code_of_the_wrong_shape_is_refused(
+    client: Client, orchestrator: FakeOrchestrator, code: str
+) -> None:
+    state = start_creating(client)
+    response = client.get("/setup/app", {"state": state, "code": code})
+    assert response.status_code == 400
+    assert not [call for call in orchestrator.calls if call[0] == "create_app"]
+
+
+def test_the_manifest_callback_works_once(client: Client, orchestrator: FakeOrchestrator) -> None:
+    state = start_creating(client)
+    orchestrator.creates = CREATED
+    response = client.get("/setup/app", {"state": state, "code": "c0de"})
+    assert response.status_code == 302
+    assert response["Location"] == "https://github.com/apps/footfall-test/installations/new"
+    assert ("create_app", {"code": "c0de"}) in orchestrator.calls
+    reload = client.get("/setup/app", {"state": state, "code": "c0de"})
+    assert reload.status_code == 400
+    assert "Start again from the setup page." in reload.content.decode()
+    assert [call for call in orchestrator.calls if call[0] == "create_app"] == [
+        ("create_app", {"code": "c0de"})
+    ]
+
+
+def test_the_manifest_state_is_dropped_even_when_the_call_fails(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    state = start_creating(client)
+    orchestrator.refusals["create_app"] = "GitHub did not accept that code."
+    assert client.get("/setup/app", {"state": state, "code": "c0de"}).status_code == 400
+    del orchestrator.refusals["create_app"]
+    reload = client.get("/setup/app", {"state": state, "code": "c0de"})
+    assert reload.status_code == 400
+    assert "Start again from the setup page." in reload.content.decode()
+    assert len([call for call in orchestrator.calls if call[0] == "create_app"]) == 1
+
+
+def test_a_code_github_refused_says_why(client: Client, orchestrator: FakeOrchestrator) -> None:
+    state = start_creating(client)
+    orchestrator.refusals["create_app"] = "GitHub did not accept that code <b>twice</b>."
+    response = client.get("/setup/app", {"state": state, "code": "c0de"})
+    assert response.status_code == 400
+    body = response.content.decode()
+    assert "GitHub did not accept that code &lt;b&gt;twice&lt;/b&gt;." in body
+
+
+def test_the_install_page_is_shown_to_anyone_once_the_app_exists(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    orchestrator.app = CREATED
+    response = client.get("/setup")  # no session, no code
+    assert response.status_code == 200
+    body = response.content.decode()
+    assert 'href="https://github.com/apps/footfall-test/installations/new"' in body
+    assert "Install the App" in body
+    assert response["Cache-Control"] == "no-store"
+
+
+def test_a_post_to_setup_is_not_found_once_the_app_exists(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    orchestrator.app = CREATED
+    code = issue(timezone.now())
+    assert client.post("/setup", {"code": code}).status_code == 404
+    assert SetupCode.objects.get().used_at is None
+    assert client.post("/setup/owner", {"owner": "personal"}).status_code == 404
+    assert client.get("/setup/app", {"state": "s", "code": "c"}).status_code == 404
+
+
+def test_the_installation_callback_records_the_installation(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    orchestrator.app = CREATED
+    response = client.get("/setup/installed", {"installation_id": "77", "setup_action": "install"})
+    assert response.status_code == 302
+    assert response["Location"] == "/"
+    assert ("install", {"installation_id": 77}) in orchestrator.calls
+
+
+@pytest.mark.parametrize(
+    "value", ["", "x", "-1", "+5", "0", "1e3", " 7", "7 ", "٣", "99999999999999999999"]
+)
+def test_an_installation_id_that_is_not_a_number_is_refused(
+    client: Client, orchestrator: FakeOrchestrator, value: str
+) -> None:
+    orchestrator.app = CREATED
+    response = client.get("/setup/installed", {"installation_id": value})
+    assert response.status_code == 400
+    assert not [call for call in orchestrator.calls if call[0] == "install"]
+
+
+def test_a_missing_installation_id_is_refused(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    orchestrator.app = CREATED
+    assert client.get("/setup/installed").status_code == 400
+
+
+def test_the_largest_installation_id_is_accepted(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    orchestrator.app = CREATED
+    assert client.get("/setup/installed", {"installation_id": str(2**63 - 1)}).status_code == 302
+
+
+def test_an_installation_github_refused_says_why(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    orchestrator.app = CREATED
+    orchestrator.refusals["install"] = "That installation is not on the owner's account."
+    response = client.get("/setup/installed", {"installation_id": "77"})
+    assert response.status_code == 400
+    assert "That installation is not on the owner&#x27;s account." in response.content.decode()
+
+
+def test_the_installation_callback_is_not_found_before_the_app_exists(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    assert client.get("/setup/installed", {"installation_id": "77"}).status_code == 404
+    assert not [call for call in orchestrator.calls if call[0] == "install"]
+
+
+def test_every_setup_address_is_not_found_once_the_app_is_installed(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    orchestrator.app = INSTALLED
+    assert client.get("/setup").status_code == 404
+    assert client.post("/setup", {"code": WRONG_CODE}).status_code == 404
+    assert client.post("/setup/owner", {"owner": "personal"}).status_code == 404
+    assert client.get("/setup/app", {"state": "s", "code": "c"}).status_code == 404
+    assert client.get("/setup/installed", {"installation_id": "77"}).status_code == 404
+
+
+def test_the_setup_session_lasts_an_hour(client: Client) -> None:
+    accept(client)
+    session = client.session
+    session[SETUP] = (timezone.now() - timedelta(hours=1, seconds=1)).isoformat()
+    session.save()
+    assert 'name="code"' in client.get("/setup").content.decode()
+    assert client.post("/setup/owner", {"owner": "personal"}).status_code == 403
+
+
+def test_a_setup_session_just_under_an_hour_old_still_works(client: Client) -> None:
+    accept(client)
+    session = client.session
+    session[SETUP] = (timezone.now() - timedelta(minutes=59)).isoformat()
+    session.save()
+    assert 'name="owner"' in client.get("/setup").content.decode()
+
+
+@pytest.mark.parametrize(
+    "value", ["", "yesterday", 5, None, "2999-01-01T00:00:00+00:00", "2020-01-01T00:00:00"]
+)
+def test_a_setup_mark_that_is_not_a_past_time_is_not_an_accepted_code(
+    client: Client, value: object
+) -> None:
+    accept(client)
+    session = client.session
+    session[SETUP] = value
+    session.save()
+    assert 'name="code"' in client.get("/setup").content.decode()
+
+
+def test_an_app_without_a_slug_is_not_sent_to_install(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    state = start_creating(client)
+    orchestrator.creates = App(**{**CREATED.__dict__, "slug": None})
+    assert client.get("/setup/app", {"state": state, "code": "c0de"}).status_code == 400
+    orchestrator.app = App(**{**CREATED.__dict__, "slug": None})
+    assert client.get("/setup").status_code == 404

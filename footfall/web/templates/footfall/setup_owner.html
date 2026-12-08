@@ -1,0 +1,20 @@
+{% extends "footfall/base.html" %}
+{% block title %}Setup code accepted{% endblock %}
+{% block content %}
+<h1>Setup code accepted</h1>
+<p>Footfall signs people in with a GitHub App that it creates on your behalf. Say whose it is.</p>
+{% if error %}<p class="error" id="owner-error" role="alert">{{ error }}</p>{% endif %}
+<form method="post" action="/setup/owner">
+{% csrf_token %}
+<input type="hidden" name="owner" value="organisation">
+<label for="organisation">The App belongs to this GitHub organisation</label>
+<input id="organisation" name="organisation" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="39" required{% if error %} aria-describedby="owner-error" aria-invalid="true"{% endif %}>
+<button type="submit">Use this organisation</button>
+</form>
+<form method="post" action="/setup/owner">
+{% csrf_token %}
+<input type="hidden" name="owner" value="personal">
+<p>Or let it belong to your own GitHub account.</p>
+<button type="submit">Use my own account</button>
+</form>
+{% endblock %}

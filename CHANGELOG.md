@@ -10,7 +10,7 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 - The `footfall` command on the host runs `setup`, `update --build`, and `version`. It passes `setup-code` to the web process and every other command to the orchestrator.
 - `deploy/cloud-init.yaml` prepares an Ubuntu 24.04 droplet, with a 32 GiB disk limit for runs.
 - `deploy/compose.yaml` runs Caddy, the web process, the orchestrator, the runner, and the egress proxy, each with a memory limit.
-- The first-run page at `/setup` accepts the setup code.
+- The first-run page at `/setup` accepts the setup code, then creates the GitHub App from a manifest and sends the deployer to install it.
 - `footfall web` serves the web process under Uvicorn, with a health check at `/health`.
 - `footfall setup-code` prints a one-time setup code for the first-run page. Footfall keeps only its hash.
 - `footfall test <folder>` queues a run of the AI testers against an app in a local folder and prints a table of their results.

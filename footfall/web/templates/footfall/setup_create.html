@@ -1,0 +1,10 @@
+{% extends "footfall/base.html" %}
+{% block title %}Create the App on GitHub{% endblock %}
+{% block content %}
+<h1>Create the App on GitHub</h1>
+<p>GitHub will show you the App and ask you to confirm it. Then it sends you back here.</p>
+<form method="post" action="{{ action }}">
+<input type="hidden" name="manifest" value="{{ manifest }}">
+<button type="submit">Create the App on GitHub</button>
+</form>
+{% endblock %}

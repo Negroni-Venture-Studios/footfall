@@ -1,0 +1,84 @@
+"""The App's manifest and the names it is built from."""
+
+import pytest
+
+from footfall.web.app import (
+    GITHUB,
+    MOST_NAME,
+    install_url,
+    is_organisation_name,
+    manifest,
+    manifest_action,
+    suggested_name,
+)
+
+DOMAIN = "footfall.example"
+
+
+def expected(domain: str, members: bool) -> dict[str, object]:
+    permissions = {"contents": "read", "metadata": "read"}
+    if members:
+        permissions["members"] = "read"
+    return {
+        "name": f"Footfall {domain}",
+        "url": f"https://{domain}",
+        "redirect_url": f"https://{domain}/setup/app",
+        "callback_urls": [f"https://{domain}/signin/callback"],
+        "setup_url": f"https://{domain}/setup/installed",
+        "public": False,
+        "default_permissions": permissions,
+        "hook_attributes": {"url": f"https://{domain}/", "active": False},
+        "request_oauth_on_install": False,
+        "setup_on_update": False,
+    }
+
+
+def test_the_manifest_for_an_organisation() -> None:
+    assert manifest(DOMAIN, organisation=True) == expected(DOMAIN, members=True)
+
+
+def test_the_manifest_for_a_personal_account_asks_for_no_members() -> None:
+    assert manifest("stats.example.org", organisation=False) == expected(
+        "stats.example.org", members=False
+    )
+
+
+def test_the_suggested_name_is_footfall_and_the_domain() -> None:
+    assert suggested_name(DOMAIN) == "Footfall footfall.example"
+
+
+def test_a_long_suggested_name_is_cut_to_34_characters() -> None:
+    name = suggested_name("footfall.negroniventurestudios.com")
+    assert name == "Footfall footfall.negroniventurest"
+    assert len(name) == MOST_NAME == 34
+
+
+def test_a_name_cut_at_a_dot_or_a_hyphen_is_stripped() -> None:
+    # "Footfall " is 9 characters, so the cut falls after 25 of the domain's.
+    assert (
+        suggested_name("abcdefghijklmnopqrstuvwx.yz.example") == "Footfall abcdefghijklmnopqrstuvwx"
+    )
+    assert (
+        suggested_name("abcdefghijklmnopqrstuvwx-yz.example") == "Footfall abcdefghijklmnopqrstuvwx"
+    )
+
+
+def test_the_manifest_action_for_an_organisation_and_for_an_account() -> None:
+    assert manifest_action("Negroni-Venture-Studios", "s1") == (
+        f"{GITHUB}/organizations/Negroni-Venture-Studios/settings/apps/new?state=s1"
+    )
+    assert manifest_action(None, "s1") == f"{GITHUB}/settings/apps/new?state=s1"
+
+
+def test_the_install_url() -> None:
+    assert install_url("footfall-test") == "https://github.com/apps/footfall-test/installations/new"
+
+
+@pytest.mark.parametrize("name", ["a", "Negroni-Venture-Studios", "a" * 39, "a-b-c", "9"])
+def test_an_organisation_name_github_allows(name: str) -> None:
+    assert is_organisation_name(name)
+
+
+@pytest.mark.parametrize("name", ["", "-a", "a-", "a--b", "a" * 40, "a/b", "a.b", "a b", "a\n"])
+def test_an_organisation_name_github_refuses(name: str) -> None:
+    assert not is_organisation_name(name)
