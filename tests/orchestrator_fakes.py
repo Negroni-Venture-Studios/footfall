@@ -193,11 +193,13 @@ class ServedInThread:
         *,
         limits: Limits = LIMITS,
         has_key: Callable[[], bool] = lambda: True,
+        accounts: Accounts | None = None,
     ) -> None:
         self.workspaces = workspaces
         self.execute = execute
         self.limits = limits
         self.has_key = has_key
+        self.accounts = accounts
         self.directory = Path(tempfile.mkdtemp(prefix="ff"))
         self.socket = self.directory / "o.sock"
         self.orchestrator: Orchestrator | None = None
@@ -220,6 +222,7 @@ class ServedInThread:
                 limits=self.limits,
                 socket=self.socket,
                 has_key=self.has_key,
+                accounts=self.accounts,
             ) as live:
                 self.orchestrator = live.orchestrator
                 self._ready.set()
@@ -258,8 +261,11 @@ def served_in_thread(
     *,
     limits: Limits = LIMITS,
     has_key: Callable[[], bool] = lambda: True,
+    accounts: Accounts | None = None,
 ) -> Iterator[ServedInThread]:
-    with ServedInThread(workspaces, execute, limits=limits, has_key=has_key) as served:
+    with ServedInThread(
+        workspaces, execute, limits=limits, has_key=has_key, accounts=accounts
+    ) as served:
         yield served
 
 

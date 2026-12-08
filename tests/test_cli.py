@@ -31,10 +31,11 @@ import footfall.__main__ as cli
 import footfall.commands as commands
 import footfall.settings
 from footfall.__main__ import ALL_FILES_WARNING, RUNC_WARNING, Settings, SettingsError, main
+from footfall.accounts import Accounts
 from footfall.hosts import parse_addresses
 from footfall.manifest import ManifestError
 from footfall.orchestrator import client as orchestrator_client
-from footfall.orchestrator.client import OrchestratorClient, OrchestratorRefused, RunStatus
+from footfall.orchestrator.client import App, OrchestratorClient, OrchestratorRefused, RunStatus
 from footfall.orchestrator.doctor import Check
 from footfall.orchestrator.run import DatabaseOpenError
 from footfall.orchestrator.server import NO_KEY
@@ -55,6 +56,7 @@ from footfall.web.models import SetupCode
 from footfall.workspace import LocalRunError
 from tests.conftest import forget_the_database
 from tests.folders import two_pages
+from tests.github_fake import client_for, github_fake, new_app
 from tests.orchestrator_fakes import (
     FINISHES,
     LIMITS,
@@ -1140,6 +1142,7 @@ def orchestrator_for(
     *,
     limits: Limits = LIMITS,
     has_key: Callable[[], bool] = lambda: True,
+    accounts: Accounts | None = None,
 ) -> Iterator[ServedInThread]:
     """An orchestrator in a thread of its own, and the settings that lead the command line to
     it, with a run waited for looked at every hundredth of a second."""
@@ -1148,7 +1151,9 @@ def orchestrator_for(
     monkeypatch.setenv("FOOTFALL_WORKSPACES", str(workspaces))
     monkeypatch.setenv("FOOTFALL_RESULTS", str(tmp_path / "results"))
     monkeypatch.setattr(orchestrator_client, "POLL_SECONDS", 0.01)
-    with served_in_thread(workspaces, execute, limits=limits, has_key=has_key) as served:
+    with served_in_thread(
+        workspaces, execute, limits=limits, has_key=has_key, accounts=accounts
+    ) as served:
         monkeypatch.setenv("FOOTFALL_ORCHESTRATOR_SOCKET", str(served.socket))
         yield served
 
@@ -1622,12 +1627,20 @@ def test_status_cancel_and_runs_say_how_runs_stand(
         ]
 
 
+def _with_github(monkeypatch: pytest.MonkeyPatch, *, created: bool) -> None:
+    """An orchestrator that says whether the GitHub App exists, with nothing else behind it."""
+
+    async def github(self: OrchestratorClient) -> App:
+        return App(created, False, None, None, None, False, None)
+
+    monkeypatch.setattr(OrchestratorClient, "github", github)
+
+
 def test_setup_code_writes_a_hash_into_the_web_database_and_prints_the_code(
     web_database: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setenv("FOOTFALL_WEB_DATABASE", str(web_database))
-    # It never asks the orchestrator, which is not there.
-    monkeypatch.setenv("FOOTFALL_ORCHESTRATOR_SOCKET", "/nonexistent-7713/o.sock")
+    _with_github(monkeypatch, created=False)
     assert main(["setup-code"]) == 0
     printed = capsys.readouterr()
     assert re.fullmatch(r"[2-9A-Z]{4}-[2-9A-Z]{4}-[2-9A-Z]{4}\n", printed.out)
@@ -1636,6 +1649,67 @@ def test_setup_code_writes_a_hash_into_the_web_database_and_prints_the_code(
     typed = printed.out.strip().replace("-", "")
     assert row.code_hash == hashlib.sha256(typed.encode()).hexdigest()
     assert check(printed.out, datetime.now(UTC)) is Outcome.ACCEPTED
+
+
+@pytest.mark.parametrize("installed", [True, False])
+def test_setup_code_gives_no_code_once_the_app_exists(
+    installed: bool,
+    database: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # The web database is a file that is never made: a test has one database open at a time,
+    # and the orchestrator's thread has the run database.
+    web_file = tmp_path / "web-4417.sqlite3"
+    monkeypatch.setenv("FOOTFALL_WEB_DATABASE", str(web_file))
+    with github_fake() as fake:
+        fake.apps["c0de"] = new_app("c0de", organisation=True)
+        fake.installations[77] = {
+            "id": 77,
+            "app_id": 4242,
+            "account": {"id": 9001, "login": "Negroni-Venture-Studios"},
+        }
+        accounts = Accounts(client_for(fake), tmp_path / "keys")
+        with orchestrator_for(tmp_path, monkeypatch, FakeExecute(), accounts=accounts) as served:
+            served.call(lambda: accounts.create_app("c0de"))
+            if installed:
+                served.call(lambda: accounts.install(77))
+            assert main(["setup-code"]) == 3
+    captured = capsys.readouterr()
+    assert captured.out == (
+        "The GitHub App exists, so there is no setup code. If the domain has changed, change "
+        "the App's addresses on GitHub at "
+        "https://github.com/organizations/Negroni-Venture-Studios/settings/apps/footfall-test\n"
+    )
+    assert captured.err == ""
+    assert not web_file.exists()
+
+
+def test_setup_code_waits_for_the_orchestrator(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    web_file = tmp_path / "web-4418.sqlite3"
+    monkeypatch.setenv("FOOTFALL_WEB_DATABASE", str(web_file))
+    monkeypatch.setenv("FOOTFALL_ORCHESTRATOR_SOCKET", "/nonexistent-7714/o.sock")
+    assert main(["setup-code"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith("footfall setup-code: ")
+    assert not web_file.exists()
+
+
+def test_setup_code_says_when_the_orchestrator_refuses(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    async def github(self: OrchestratorClient) -> App:
+        raise OrchestratorRefused("this orchestrator has no GitHub settings")
+
+    monkeypatch.setattr(OrchestratorClient, "github", github)
+    assert main(["setup-code"]) == 1
+    assert capsys.readouterr().err == (
+        "footfall setup-code: this orchestrator has no GitHub settings\n"
+    )
 
 
 @pytest.mark.parametrize("found", ["nothing", "an empty file"])
@@ -1648,6 +1722,7 @@ def test_setup_code_fails_cleanly_until_the_web_process_has_made_its_database(
     if found == "an empty file":
         file.touch()
     monkeypatch.setenv("FOOTFALL_WEB_DATABASE", str(file))
+    _with_github(monkeypatch, created=False)
     try:
         assert main(["setup-code"]) == 1
     finally:
