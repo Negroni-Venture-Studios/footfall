@@ -78,7 +78,9 @@ The web process runs as user 10002 in group 10003. It reaches the orchestrator's
 
 ## GitHub's webhook
 
-Anyone on the internet can post to `/github/webhook`. The web process holds no secret. It passes the orchestrator at most 40 KiB. The orchestrator checks the signature in constant time and takes only a signed delivery. A delivery can end one person's sessions or start a check. It cannot give anyone access because a check asks GitHub. Someone who learned the webhook secret could do the same.
+Anyone on the internet can post to `/github/webhook`. The web process holds no secret. It passes the orchestrator at most 40 KiB. The orchestrator checks the signature in constant time and takes only a signed delivery. A delivery can end one person's sessions or start a check. It cannot give anyone access because a check asks GitHub. Someone who has the secret can sign deliveries that end anyone's sessions, admins' included, as often as they like. They gain no access by it. An App made before Footfall had a webhook has no secret. Footfall refuses every delivery to it. Delete that App on GitHub and set Footfall up again from empty volumes.
+
+The orchestrator logs a refused delivery as one line per reason a minute, with a count of those held back. It does the same for a secret it cannot use.
 
 ## Your API key and your spend
 

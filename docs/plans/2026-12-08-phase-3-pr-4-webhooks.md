@@ -15,14 +15,14 @@
 - The socket operation is `deliver`. The web route is `POST /github/webhook`, an `async def` view, so a slow orchestrator holds up no other page.
 - The web process waits 5 seconds for the orchestrator (`ORCHESTRATOR_WAIT`), then answers 503. GitHub waits 10.
 - A missing or malformed `X-GitHub-Event` or `X-GitHub-Delivery` gets 400. A missing or malformed `X-Hub-Signature-256` gets 401. Neither asks the orchestrator. Any method but POST gets 405.
-- The orchestrator answers `{"taken": true}` or `{"taken": false}`. The web process answers 202 or 401 from it. A refusal from the orchestrator (a field it will not take) gets 400.
+- The orchestrator answers `{"taken": true}` or `{"taken": false}`. The web process answers 202 or 401 from it. A refusal from the orchestrator gets 503, since the web process has checked every header's shape already.
 - A delivery id is remembered only once its signature matches. GitHub sends a `ping` as it creates the App, which can arrive before the orchestrator has the secret. That ping gets 401. Redelivered from the App's page it keeps its id, and is then taken.
 - An empty secret matches no signature.
-- The loop's rule, one formula for every check: the next check is due at `max(min(hourly_due, latest_delivery + 10 s), last_check_began + 300 s)`. A check is fresh (it drops the kept installation token) when the flag is up as it begins. It lowers the flag only when 10 seconds have passed since the latest delivery. A stream of deliveries then costs a check every 5 minutes, the hourly check still runs on time, and a delivery that came just before a check gets a check of its own after it. A check that begins once `hourly_due` has come counts as the hourly one, and the next hourly check is due an hour after it ends, as now.
+- The loop's rule, one formula for every check: the next check is due at `max(min(hourly_due, latest_delivery + 10 s, first_delivery + 300 s), last_check_began + 300 s)`. A check is fresh (it drops the kept installation token) when the flag is up as it begins. It lowers the flag only when 10 seconds have passed since the latest delivery. A stream waits at most 5 minutes from its first unanswered delivery and costs a check every 5 minutes. A fresh check that fails, by raising or by returning False, runs again 300 s after it began. The hourly check still runs on time, and a delivery that came just before a check gets a check of its own after it. A check that begins once `hourly_due` has come counts as the hourly one, and the next hourly check is due an hour after it ends, as now.
 - A revocation refuses only a person who is allowed. Their reason is `"{login} revoked the GitHub App's authorisation."` It records `access_lost`, as a check does. There is no new audit event and no migration.
 - A `github_app_authorization` delivery whose body has no usable `action` or `sender.id` asks for a check, as any other event does.
 - Caddy logs a request that fails with its headers. Its log filter deletes `X-Hub-Signature-256` too.
-- Django's ASGI handler reads a whole body before any view runs. It keeps up to `FILE_UPLOAD_MAX_MEMORY_SIZE` (2.5 MiB) in memory and the rest in a temporary file. The view checks `Content-Length` first and then reads 40 KiB and one byte through `request.read`, never `request.body`. The web container's `/tmp` is a tmpfs inside its 512 MiB, so a large body to any address could exhaust it. Caddy's `request_body` therefore caps every request's body at 1 MiB, far above anything Footfall's pages or GitHub's deliveries need now.
+- Django's ASGI handler reads a whole body before any view runs. It keeps up to `FILE_UPLOAD_MAX_MEMORY_SIZE` (2.5 MiB) in memory and the rest in a temporary file. The view checks `Content-Length` first and then reads 40 KiB and one byte through `request.read`, never `request.body`. The web container's `/tmp` is a tmpfs inside its 512 MiB, so a large body to any address could exhaust it. Caddy's `request_body` therefore caps every request's body at 1 MB, far above anything Footfall's pages or GitHub's deliveries need now.
 - `footfall setup-code` gets the domain from `FOOTFALL_DOMAIN`, which the web container has. It prints the settings address on its first line, as now, then the App's four addresses on this domain, the webhook's among them.
 
 ### Not in this pull request
@@ -309,7 +309,7 @@ git commit -m "End a person's access when they revoke the GitHub App"
 2. `due = max(min(hourly_due, asked_due), last_began + GAP)`. While the flag is up, `asked_due` is `min(latest + SETTLE, first + GAP)`, where `latest` is the latest delivery and `first` the first one still unanswered. It is infinity otherwise. `last_began` starts at minus infinity. The cap on `asked_due` stops a stream of deliveries from putting off its check for more than 5 minutes.
 3. If `due > now`, `await wait(woken, due - now)` and start again.
 4. Otherwise begin a check: `fresh` is whether the flag is up. Lower the flag if `now >= latest + SETTLE`. Otherwise it stays up, and `first` becomes `now`. Set `last_began = now`. Note whether `now >= hourly_due`.
-5. `await check(fresh)`. Log any `Exception` as `_check_hourly` does now: `"the access check failed (%s); the next one tries again\n%s"`, its class and its frames, never its message.
+5. `await check(fresh)`. Log any `Exception` as `_check_hourly` does now: `"the access check failed (%s); the next one tries again\n%s"`, its class and its frames, never its message. A fresh check that raises, or returns False, raises the flag again with `first` set to `now`, so that it runs again `GAP` seconds after it began. An hourly check that returns False changes nothing.
 6. If the check began once `hourly_due` had come, `hourly_due` becomes the clock's time after the check plus `CHECK_EVERY`.
 
 - [ ] **Step 1: Write the failing tests** (in `tests/test_orchestrator_checks.py`, with a script that owns the clock and plays deliveries):
@@ -589,7 +589,7 @@ def test_caddy_caps_every_request_body_at_one_mib() -> None:
 ```
 
 - [ ] **Step 2: Run them.** `uv run pytest tests/test_web.py tests/test_deploy_compose.py -v`. Expected: FAIL, with 404 for `/github/webhook` and the Caddy block missing its line.
-- [ ] **Step 3: Implement** the view, its route, the protocol's method, the fake's method, and the Caddyfile's two changes: the log line and the `request_body` cap. The header comment says the log also drops the webhook's signature, and that Caddy refuses a body over 1 MiB with 413.
+- [ ] **Step 3: Implement** the view, its route, the protocol's method, the fake's method, and the Caddyfile's two changes: the log line and the `request_body` cap. The header comment says the log also drops the webhook's signature, and that Caddy refuses a body over 1 MB with 413.
 - [ ] **Step 4: Run them.** Expected: PASS.
 - [ ] **Step 5: Commit**
 
@@ -685,7 +685,7 @@ Write with the writing-voice skill, in the docs register, and run its checker on
   - Line 250: the orchestrator checks each person with an open session a minute after it starts, every hour from then, and after a change on GitHub. It points to the new section.
   - Add a section "Changes on GitHub" after "Signing in". It covers the webhook's address and events; the path from Caddy through the web process to `deliver`; the 40 KiB body and the four statuses; the signature and the 1,000 ids; what each event does; the loop's 10 seconds and 5 minutes, and that a delivery's check drops the kept token; that GitHub does not retry a failed delivery and the hourly check catches up; that GitHub's first ping can arrive before the orchestrator has the secret, gets 401, and can be sent again from the App's page; and `footfall doctor`'s line.
   - Line 256, the secrets table: "The App's private key, client secret, and webhook secret" live in three files.
-  - The paragraph on Caddy (line 9 or the web process's section): Caddy refuses a request body over 1 MiB with 413.
+  - The paragraph on Caddy (line 9 or the web process's section): Caddy refuses a request body over 1 MB with 413.
   - Line 262, the paragraph on logs: the orchestrator logs each delivery's event and id, and never its body or its signature. Caddy's log drops the signature.
   - Line 287, `FOOTFALL_KEYS`' row names the webhook secret.
 - [ ] **Step 2: `docs/security.md`.** It has no threat table, so the webhook gets a section of its own.
@@ -700,7 +700,7 @@ Write with the writing-voice skill, in the docs register, and run its checker on
   - "The GitHub App has a webhook. A change on GitHub, such as a repository leaving the installation, reaches Footfall within about 10 seconds. The hourly check stays and catches any delivery that fails."
   - "`footfall doctor` says whether the orchestrator has the webhook secret."
   - "`footfall setup` lists the App's addresses on your domain, the webhook's among them, once the App exists."
-  - Under `### Changed` (add the heading if there is none): "Caddy refuses a request body over 1 MiB."
+  - Under `### Changed` (add the heading if there is none): "Caddy refuses a request body over 1 MB."
 - [ ] **Step 5: The places checked and left as they are.** `README.md` says nothing of the hourly check or a webhook. The overview diagram's "Agents and people reach Footfall through Caddy" stays true. The code comments that named two key files or the hourly check alone changed in Tasks 2 to 5: `footfall/accounts.py`, `footfall/keyfiles.py`, `footfall/__main__.py`, `footfall/access.py`, `footfall/orchestrator/server.py`, `tests/test_keyfiles.py`, and `tests/web_fakes.py`. Run `grep -rn -i -E "hourly|client secret|webhook" footfall docs README.md CHANGELOG.md` and fix any line still saying the App has no webhook or that changes are seen only hourly.
 - [ ] **Step 6: Run** `uv run pytest tests/test_doc_links.py -v`. Then, once announced to the other sessions, `uv run pytest --cov` and `uv run pre-commit run --all-files`. Expected: PASS, at 90% coverage or more.
 - [ ] **Step 7: Commit**

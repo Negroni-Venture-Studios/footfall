@@ -274,21 +274,21 @@ The App's webhook tells Footfall about a change on GitHub within about 10 second
 Caddy passes a delivery to the web process like any other request. It refuses a body over 1 MB with 413. The web process holds no GitHub secret. It answers a delivery 202, 400, 401, 405, 413, or 503.
 
 - 202 once the orchestrator has taken the delivery.
-- 400 for a delivery without the event and delivery headers, or one the orchestrator refuses.
+- 400 for a delivery without the event and delivery headers.
 - 401 when the signature is wrong.
 - 405 for any method but POST.
 - 413 when the body is over 40 KiB.
-- 503 when the orchestrator does not answer.
+- 503 when the orchestrator does not answer or refuses the delivery. The web process has checked every header's shape by then. A refusal means it failed.
 
 For a body of 40 KiB or less the web process passes the orchestrator the body and the event, delivery, and signature headers through the `deliver` operation. The orchestrator checks the signature in constant time. It takes only a delivery whose signature is right. It remembers the last 1,000 delivery ids and skips one it has seen. It answers the web process at once and then acts on the event.
 
-- `github_app_authorization` with `revoked` refuses the person who revoked it, as a check that refuses them does. Their sessions end and their list of repositories empties. The audit log records that they lost access. A delivery about someone Footfall has never seen does nothing. When ending the person's access fails, the orchestrator forgets the delivery's id. Sending the same delivery again from the App's page then acts on it.
+- `github_app_authorization` with `revoked` refuses the person who revoked it, as a check that refuses them does. Their sessions end and their list of repositories empties. The audit log records that they lost access. A delivery about someone Footfall has never seen does nothing. When ending the person's access fails, the orchestrator forgets the delivery's id. Sending the same delivery again from the App's page then acts on it. A revocation that fails writes an ERROR line in the orchestrator's log. GitHub has seen 202 by then. Sending the delivery again from the App's page acts on it.
 - `ping` does nothing.
 - Every other event asks for a check of everyone with an open session.
 
-One loop in the orchestrator runs every check, the hourly one included. It runs a delivery's check 10 seconds after the latest delivery because GitHub's API can lag behind its own events. A stream of deliveries waits at most 5 minutes for its check, counted from the first delivery still unanswered. No check starts sooner than 5 minutes after the last one began. A stream therefore costs a check every 5 minutes. A check that a delivery asked for first drops the kept installation token. The new token then covers the repositories the installation has now. When that check fails, the loop tries it again 5 minutes after it began. A failed hourly check waits for the next hour.
+One loop in the orchestrator runs every check, the hourly one included. It runs a delivery's check 10 seconds after the latest delivery because GitHub's API can lag behind its own events. A stream of deliveries waits at most 5 minutes for its check, counted from the first delivery still unanswered. No check starts sooner than 5 minutes after the last one began. A stream therefore costs a check every 5 minutes. A check that a delivery asked for first drops the kept installation token. The new token then covers the repositories the installation has now. When that check fails, whether it raises or GitHub does not answer it, the loop tries it again 5 minutes after it began. A failed hourly check waits for the next hour.
 
-GitHub sends a failed delivery again only when someone asks it to on the App's page. The hourly check catches up with it. GitHub's first `ping` can arrive before the orchestrator has the webhook secret. Footfall answers it 401. The App's page on GitHub lists each delivery with Footfall's answer, and the deployer can send the `ping` again from there.
+GitHub sends a failed delivery again only when someone asks it to on the App's page. The hourly check catches up with it. GitHub's first `ping` can arrive before the orchestrator has the webhook secret. Footfall answers it 401. The orchestrator logs refused deliveries as one line per reason a minute, with a count of those held back. It does the same for a webhook secret it cannot use. The App's page on GitHub lists each delivery with Footfall's answer, and the deployer can send the `ping` again from there.
 
 `footfall doctor` says whether the orchestrator has the webhook secret.
 
