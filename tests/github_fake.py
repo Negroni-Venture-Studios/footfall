@@ -90,8 +90,9 @@ class FakeGitHub:
     `/codeload/` path, which needs no token. `fail` maps a path, as sent,
     to a status and headers that the fake answers instead, with a body that is not JSON, as a
     proxy's error page is. `delay` holds every answer back, and
-    `drip` sends each answer a byte at a time, that many seconds apart. `expires_at`, when
-    set, is what every installation token says it expires at.
+    `drip` sends each answer `drip_size` bytes at a time, that many seconds apart. `cut_short`
+    makes a tarball's answer promise its whole length, send half of it, and close.
+    `expires_at`, when set, is what every installation token says it expires at.
     """
 
     url: str
@@ -114,6 +115,8 @@ class FakeGitHub:
     fail: dict[str, tuple[int, dict[str, str]]] = field(default_factory=dict)
     delay: float = 0.0
     drip: float = 0.0
+    drip_size: int = 1
+    cut_short: bool = False
     expires_at: str | None = None
     requests: list[Request] = field(default_factory=list)
     most_at_once: int = 0
@@ -328,16 +331,19 @@ class _Handler(BaseHTTPRequestHandler):
             data, kind = payload.encode(), "text/html"
         else:
             data, kind = json.dumps(payload).encode(), "application/json; charset=utf-8"
+        declared = len(data)
+        if fake.cut_short and isinstance(payload, bytes):
+            data = data[: declared // 2]
         try:
             self.send_response(status)
             for name, value in headers.items():
                 self.send_header(name, value)
             self.send_header("Content-Type", kind)
-            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Content-Length", str(declared))
             self.end_headers()
             if fake.drip:
-                for index in range(len(data)):
-                    self.wfile.write(data[index : index + 1])
+                for index in range(0, len(data), fake.drip_size):
+                    self.wfile.write(data[index : index + fake.drip_size])
                     self.wfile.flush()
                     if self.server.closing.wait(fake.drip):
                         break

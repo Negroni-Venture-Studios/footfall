@@ -53,6 +53,7 @@ import os
 import re
 import socket
 import stat
+import threading
 import traceback
 from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
@@ -60,7 +61,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, BinaryIO, Final, cast
 
 from asgiref.sync import sync_to_async
 from django.db import Error as DatabaseError
@@ -459,6 +460,25 @@ def _key_in_environment() -> bool:
     Orchestrator made without the service, which knows no key folder; the service gives its
     own, which reads the key file first."""
     return bool(os.environ.get("ANTHROPIC_API_KEY"))
+
+
+class _Stopped(Exception):
+    """The download was stopped because its run was cancelled."""
+
+
+class _Stoppable:
+    """A stream that refuses to be read once `stop` is set, so that a thread unpacking it
+    ends at its next read."""
+
+    def __init__(self, stream: Any, stop: threading.Event) -> None:
+        self._stream = stream
+        self._stop = stop
+
+    def read(self, size: int = -1) -> bytes:
+        if self._stop.is_set():
+            raise _Stopped
+        data: bytes = self._stream.read(size)
+        return data
 
 
 class Orchestrator:
@@ -860,12 +880,31 @@ class Orchestrator:
         sha7 = commit[:7]
         accounts = self._github()
 
+        stop = threading.Event()
+
         def unpack(token: str) -> None:
             with accounts.github.open_tarball(token, repository, commit) as stream:
-                extract(stream, workspace, commit=commit, budget=self._disk_budget)
+                extract(
+                    cast(BinaryIO, _Stoppable(stream, stop)),
+                    workspace,
+                    commit=commit,
+                    budget=self._disk_budget,
+                )
 
         async def ask(token: str) -> None:
-            await asyncio.to_thread(unpack, token)
+            work = asyncio.ensure_future(asyncio.to_thread(unpack, token))
+            try:
+                await asyncio.shield(work)
+            except asyncio.CancelledError:
+                # The run is cancelled. Its workspace is removed next, and the thread must
+                # have ended by then: tarfile makes a folder again as it writes a file.
+                stop.set()
+                while not work.done():
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await asyncio.wait([work])
+                if not work.cancelled():
+                    work.exception()  # seen, so that asyncio does not report it
+                raise
 
         try:
             await accounts.with_installation_token(ask)

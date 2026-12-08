@@ -31,7 +31,6 @@ from footfall import audit as audit_module
 from footfall import workspace as workspace_module
 from footfall.accounts import WEBHOOK_SECRET, Accounts
 from footfall.audit import record
-from footfall.github import GitHubUnavailable, _Deadlined
 from footfall.keyfiles import write_key
 from footfall.orchestrator import client as orchestrator_client
 from footfall.orchestrator import server
@@ -3534,30 +3533,55 @@ async def test_files_over_the_disk_budget_fail_the_run(workspaces: Path, tmp_pat
     assert list(workspaces.iterdir()) == []
 
 
-async def test_github_failing_mid_download_fails_the_run(
-    workspaces: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    reads = []
-    real_read = _Deadlined.read1
-
-    def fails_after_the_first_read(self: _Deadlined, size: int = -1) -> bytes:
-        reads.append(size)
-        if len(reads) > 1:
-            raise GitHubUnavailable("GitHub did not send the rest")
-        return real_read(self, size)
-
-    monkeypatch.setattr(_Deadlined, "read1", fails_after_the_first_read)
+async def test_github_failing_mid_download_fails_the_run(workspaces: Path, tmp_path: Path) -> None:
     runner = RecordingRunner()
     slow = noise(43, 4096)
     with github_fake() as fake:
         fake.tarballs[(SHOP, SHOP_HEAD)] = shop_tarball({**SHOP_FILES, "assets/slow.bin": slow})
         async with downloading(workspaces, tmp_path, fake, runner) as live:
-            ended = await run_queued_run(live, await start_quick(live))
-    assert len(reads) > 1
+            run = await start_quick(live)
+            fake.cut_short = True  # GitHub promises the whole file, sends half, and closes
+            ended = await run_queued_run(live, run)
     assert ended.state == "failed"
     assert ended.reason == "GitHub did not send the files at 7c2e91d."
     assert runner.called("prepare") == []
     assert list(workspaces.iterdir()) == []
+
+
+async def test_a_run_cancelled_during_the_download_leaves_no_workspace_to_reappear(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    runner = RecordingRunner()
+    with github_fake() as fake:
+        fake.tarballs[(SHOP, SHOP_HEAD)] = shop_tarball(SHOP_FILES)
+        async with downloading(workspaces, tmp_path, fake, runner) as live:
+            run = await start_quick(live)
+            workspace = workspaces / run
+            fake.drip, fake.drip_size = 0.01, 16  # the files come a little at a time
+            running = asyncio.create_task(
+                execute(
+                    run,
+                    runner=runner,
+                    day=DaySpend(100.0, 0.0),
+                    cancelled=asyncio.Event(),
+                    results=tmp_path / "results",
+                    workspaces=workspaces,
+                    fetch=live.orchestrator._fetch,
+                )
+            )
+
+            async def first_file_is_down() -> bool:
+                return (workspace / "footfall.toml").exists()
+
+            await eventually(first_file_is_down)
+            running.cancel()
+            await asyncio.gather(running, return_exceptions=True)
+            # The thread has ended: nothing it writes later can bring the folder back.
+            for _ in range(200):
+                assert not workspace.exists()
+                await asyncio.sleep(0.01)
+    assert runner.called("prepare") == []
+    assert (await Run.objects.aget(id=run)).state == "failed"
 
 
 async def test_members_that_clash_on_disk_fail_the_run_as_unreadable(

@@ -1,4 +1,5 @@
 import base64
+import http.client
 import json
 import logging
 import socket
@@ -856,6 +857,29 @@ def test_a_body_that_fails_part_way_is_unavailable_without_its_cause(sized: bool
             stream.read()
     assert "secret" not in str(unavailable.value)
     assert unavailable.value.__context__ is None
+
+
+def test_a_body_cut_short_is_unavailable_and_not_a_clean_end() -> None:
+    with github_fake() as fake:
+        token = _installation_token(fake)
+        fake.tarballs[(APP, SHA_A)] = TARBALL
+        fake.cut_short = True
+        with (
+            pytest.raises(GitHubUnavailable) as unavailable,
+            client_for(fake).open_tarball(token, APP, SHA_A) as stream,
+        ):
+            while stream.read(65536):
+                pass
+    assert "codeload" not in str(unavailable.value)
+    assert unavailable.value.__context__ is None
+
+
+def test_a_chunked_body_cut_short_is_unavailable() -> None:
+    response = _Response([b"ab"], http.client.IncompleteRead(b"ab"))
+    stream = _Deadlined(cast(Any, response), time.monotonic() + 60, "GET /route")
+    assert stream.read(10) == b"ab"
+    with pytest.raises(GitHubUnavailable):
+        stream.read(10)
 
 
 def test_a_read_with_no_size_reads_to_the_end_through_the_deadline() -> None:

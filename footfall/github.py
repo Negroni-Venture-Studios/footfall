@@ -695,7 +695,12 @@ class _Deadlined:
             except (OSError, http.client.HTTPException):
                 failure = GitHubUnavailable(f"GitHub did not finish sending {self._named}")
             else:
-                if time.monotonic() <= self._deadline:
+                if time.monotonic() > self._deadline:
+                    failure = GitHubUnavailable(f"GitHub was too slow to send {self._named}")
+                # http.client gives b"" for a body that ends before its Content-Length, with
+                # no IncompleteRead, so a download cut short would read as a clean end.
+                elif not data and size > 0 and (getattr(self._response, "length", None) or 0) > 0:
+                    failure = GitHubUnavailable(f"GitHub did not finish sending {self._named}")
+                else:
                     return data
-                failure = GitHubUnavailable(f"GitHub was too slow to send {self._named}")
         raise failure
