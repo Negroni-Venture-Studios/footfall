@@ -78,6 +78,7 @@ from footfall.orchestrator.checks import CheckLoop, Deliveries
 from footfall.orchestrator.doctor import Check, sandbox_checks
 from footfall.orchestrator.instance_settings import (
     NAMES,
+    NOT_AN_ADMIN,
     PERSON_DAY_CEILING_USD,
     Effective,
     SettingsRefused,
@@ -153,7 +154,6 @@ _VERIFIER_PATTERN: Final = re.compile(r"[A-Za-z0-9._~-]{43,128}")  # RFC 7636
 _CALLBACK_MOST: Final = 2000
 # The events the web process may add to the audit log: the two the first-run page records.
 WEB_ACTIONS: Final = frozenset({"setup_code_used", "setup_code_wrong"})
-NOT_AN_ADMIN: Final = "Only an admin can do that."
 _VALUE_MOST: Final = 2000
 _KEY_MOST: Final = 300
 _AUDIT_PAGE: Final = 50

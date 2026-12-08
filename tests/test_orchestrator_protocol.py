@@ -2857,7 +2857,7 @@ async def test_a_key_saved_whose_audit_entry_fails_is_logged_and_still_a_failure
     assert reply == {"ok": False, "error": "the run database failed (OperationalError)"}
     assert (
         "the Anthropic key ending in wxyz was saved but its audit entry could not be written"
-        in (caplog.text)
+        in caplog.text
     )
     assert "(OperationalError)" in caplog.text
     assert "SECRETMIDDLE" not in caplog.text

@@ -1,5 +1,6 @@
 """The Settings page: who may see it, what it shows, and what it sends the orchestrator."""
 
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -10,12 +11,18 @@ from footfall.orchestrator.client import (
     AuditEntry,
     AuditPage,
     KeyView,
+    OrchestratorRefused,
     PersonAccess,
     PersonSpend,
     SettingsView,
     SettingValue,
 )
-from footfall.orchestrator.instance_settings import ENVIRONMENT, NAMES, PERSON_DAY_CEILING_USD
+from footfall.orchestrator.instance_settings import (
+    ENVIRONMENT,
+    NAMES,
+    NOT_AN_ADMIN,
+    PERSON_DAY_CEILING_USD,
+)
 from tests.test_web import DOMAIN, INSTALLED, OCTOCAT, orchestrator, sign_in, the_domain
 from tests.web_fakes import FakeOrchestrator
 
@@ -439,3 +446,61 @@ def test_the_audit_log_shows_the_time_in_utc(client: Client, admin: FakeOrchestr
     body = client.get("/audit").content.decode()
     assert "<td>2026-12-08 14:03</td>" in body
     assert "15:03" not in body
+
+
+# A refusal from `settings` or `audit_log`: an admin who lost the role since signing in is turned
+# away as anyone else is, and any other refusal shows the page the other views show.
+
+READS = [
+    ("GET", "/settings", "settings"),
+    ("POST", "/settings", "settings"),
+    ("GET", "/audit", "audit_log"),
+]
+
+
+@pytest.mark.parametrize(("method", "address", "operation"), READS)
+def test_an_admin_who_is_no_longer_one_gets_the_admins_only_page(
+    client: Client, admin: FakeOrchestrator, method: str, address: str, operation: str
+) -> None:
+    admin.refusals[operation] = NOT_AN_ADMIN
+    response = client.generic(method, address)
+    assert response.status_code == 403
+    assert response["Cache-Control"] == "no-store"
+    assert "Only an admin can see this page." in response.content.decode()
+    assert not calls(admin, "change_settings")
+
+
+@pytest.mark.parametrize(("method", "address", "operation"), READS)
+def test_any_other_refusal_gets_the_unavailable_page(
+    client: Client, admin: FakeOrchestrator, method: str, address: str, operation: str
+) -> None:
+    admin.refusals[operation] = "this orchestrator has no database"
+    response = client.generic(method, address)
+    assert response.status_code == 503
+    assert response["Cache-Control"] == "no-store"
+    body = response.content.decode()
+    assert "Footfall is starting or stopping" in body
+    assert "no database" not in body
+    assert not calls(admin, "change_settings")
+
+
+@pytest.mark.parametrize("operation", ["set_key", "set_person_ceiling"])
+def test_a_page_that_cannot_be_read_after_a_refused_post_gets_the_refusal_page(
+    client: Client, admin: FakeOrchestrator, operation: str
+) -> None:
+    async def refused(*args: object, **kwargs: object) -> None:
+        admin.refusals["settings"] = NOT_AN_ADMIN
+        raise OrchestratorRefused("That did not work.")
+
+    setattr(admin, operation, refused)
+    address = "/settings/key" if operation == "set_key" else "/settings/people/42"
+    response = client.post(address, {"key": SECRET, "ceiling": "3"})
+    assert response.status_code == 403
+    assert "Only an admin can see this page." in response.content.decode()
+
+
+def test_the_page_takes_the_persons_default_ceiling_from_settings(
+    client: Client, admin: FakeOrchestrator, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("footfall.web.admin.PERSON_DAY_CEILING_USD", Decimal("31"))
+    assert "A blank ceiling means the default of $31." in client.get("/settings").content.decode()

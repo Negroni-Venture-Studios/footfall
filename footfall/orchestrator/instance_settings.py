@@ -45,6 +45,8 @@ ENVIRONMENT: Final[Mapping[str, str]] = {
     "retention_days": "FOOTFALL_RETENTION_DAYS",
 }
 PERSON_DAY_CEILING_USD: Final = Decimal("25")
+# What the orchestrator says to anyone but an admin who asks for a Settings operation.
+NOT_AN_ADMIN: Final = "Only an admin can do that."
 DEFAULT_ACTIONS: Final = 30
 MOST_ACTIONS: Final = 200
 

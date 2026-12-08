@@ -8,10 +8,22 @@ from typing import Final
 
 from asgiref.sync import async_to_sync
 from django.http import HttpRequest, HttpResponse
+from django.shortcuts import render
 from django.views.decorators.http import require_http_methods
 
-from footfall.orchestrator.client import AuditEntry, OrchestratorRefused, PersonAccess, SettingsView
-from footfall.orchestrator.instance_settings import ENVIRONMENT, LABELS
+from footfall.orchestrator.client import (
+    AuditEntry,
+    AuditPage,
+    OrchestratorRefused,
+    PersonAccess,
+    SettingsView,
+)
+from footfall.orchestrator.instance_settings import (
+    ENVIRONMENT,
+    LABELS,
+    NOT_AN_ADMIN,
+    PERSON_DAY_CEILING_USD,
+)
 from footfall.web import orchestrator
 from footfall.web.pages import page, plain, redirect
 from footfall.web.signin import current_person
@@ -77,6 +89,24 @@ def admin_or_refusal(request: HttpRequest) -> PersonAccess | HttpResponse:
     return person
 
 
+def _turned_away(request: HttpRequest, refusal: OrchestratorRefused) -> HttpResponse:
+    """The page for a read the orchestrator refused. It says an admin may not see the page when
+    the person is no longer one, which the orchestrator checks again. Any other refusal is not
+    the person's to read, so it gets the page of an orchestrator that cannot answer."""
+    if str(refusal) == NOT_AN_ADMIN:
+        return page(request, "footfall/admins_only.html", {"message": _ADMINS_ONLY}, status=403)
+    response = render(request, "footfall/unavailable.html", status=503)
+    response["Cache-Control"] = "no-store"
+    return response
+
+
+def _read_settings(request: HttpRequest, person: PersonAccess) -> SettingsView | HttpResponse:
+    try:
+        return async_to_sync(orchestrator.connect().settings)(person.id)
+    except OrchestratorRefused as refusal:
+        return _turned_away(request, refusal)
+
+
 def _fields(
     view: SettingsView, rows: tuple[tuple[str, str], ...], typed: dict[str, str] | None
 ) -> list[_Field]:
@@ -113,7 +143,9 @@ def _render(
 ) -> HttpResponse:
     """The page as the orchestrator holds it now. After a refusal `typed` and `personas` are
     what the admin sent, so that nothing is lost. The key's field is never filled."""
-    view = async_to_sync(orchestrator.connect().settings)(person.id)
+    view = _read_settings(request, person)
+    if isinstance(view, HttpResponse):
+        return view
     chosen = view.values["default_personas"]
     if personas is None:
         ticked = {one.strip() for one in chosen.set.split(",") if one.strip()}
@@ -126,6 +158,7 @@ def _render(
         "personas": [(one, one in ticked) for one in view.personas],
         "personas_source": _source("default_personas", chosen.source),
         "key": view.key,
+        "person_default": f"${PERSON_DAY_CEILING_USD:.0f}",
         "people": [(one, (ceilings or {}).get(one.id, one.ceiling_set)) for one in view.people],
         "message": message,
         "saved": request.GET.get("saved") == "1" and not message,
@@ -141,7 +174,9 @@ def settings_page(request: HttpRequest) -> HttpResponse:
         return person
     if request.method == "GET":
         return _render(request, person)
-    view = async_to_sync(orchestrator.connect().settings)(person.id)
+    view = _read_settings(request, person)
+    if isinstance(view, HttpResponse):
+        return view
     names = [name for name, _ in (*_RUNS, *_SPENDING, *_ACCESS)]
     if not view.organisation:
         names.remove("team")
@@ -206,7 +241,10 @@ def audit_page(request: HttpRequest) -> HttpResponse:
         if not _BEFORE.fullmatch(asked):
             return plain(400, _BAD_BEFORE)
         before = int(asked)
-    log = async_to_sync(orchestrator.connect().audit_log)(person.id, before)
+    try:
+        log: AuditPage = async_to_sync(orchestrator.connect().audit_log)(person.id, before)
+    except OrchestratorRefused as refusal:
+        return _turned_away(request, refusal)
     context = {
         "rows": [_row(one) for one in log.entries],
         "older": log.entries[-1].id if log.more and log.entries else None,
