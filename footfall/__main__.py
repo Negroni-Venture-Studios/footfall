@@ -437,8 +437,8 @@ MIN_SECRET_KEY_DISTINCT = 5
 
 
 def _web(settings: Settings) -> int:
-    """Make and migrate the web process's own database, then serve the web process. The
-    secret key is read here and checked, never printed."""
+    """Make and migrate the web process's own database, delete the sessions past their end,
+    then serve the web process. The secret key is read here and checked, never printed."""
     if settings.domain is None:
         print(
             "footfall web: FOOTFALL_DOMAIN must be set to the domain Caddy serves", file=sys.stderr
@@ -456,6 +456,9 @@ def _web(settings: Settings) -> int:
         return 2
     try:
         db.setup(settings.web_database, "web")
+        from footfall.web.sessions import end_expired_sessions  # needs Django set up
+
+        end_expired_sessions()
     except DatabaseError as error:
         # The class alone: the database's message can quote a path.
         print(

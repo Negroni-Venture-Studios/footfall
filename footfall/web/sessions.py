@@ -4,6 +4,7 @@ access can end every session they hold."""
 from typing import Any, Final, cast
 
 from django.contrib.sessions.backends.db import SessionStore as DatabaseSessionStore
+from django.utils import timezone
 
 from footfall.web.models import PersonSession
 
@@ -30,4 +31,11 @@ class SessionStore(DatabaseSessionStore):
 def end_sessions_of(person_id: int) -> int:
     """Delete every session of `person_id`, and return how many there were."""
     deleted, _ = PersonSession.objects.filter(person=person_id).delete()
+    return deleted
+
+
+def end_expired_sessions() -> int:
+    """Delete every session past its end, and return how many there were. Django deletes
+    none by itself, and a sign-in that is never finished leaves one."""
+    deleted, _ = PersonSession.objects.filter(expire_date__lt=timezone.now()).delete()
     return deleted

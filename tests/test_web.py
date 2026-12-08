@@ -615,6 +615,18 @@ def test_a_page_when_the_orchestrator_is_down_is_503_and_says_so(
     assert " style=" not in body
 
 
+def test_an_orchestrator_that_drops_the_connection_is_503_too(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    orchestrator.dropped = True
+    response = client.get("/setup")
+    assert response.status_code == 503
+    assert response["Cache-Control"] == "no-store"
+    body = response.content.decode()
+    assert "Footfall is starting or stopping. Try again in a minute." in body
+    assert "without a reply" not in body
+
+
 def audits(orchestrator: FakeOrchestrator) -> list[tuple[str, dict[str, object]]]:
     """What was recorded: every setup address also asks for the App's state first."""
     return [call for call in orchestrator.calls if call[0] == "audit"]
@@ -745,6 +757,28 @@ def test_a_personal_app_is_created_on_the_accounts_page(client: Client) -> None:
     assert "members" not in permissions
 
 
+def test_the_setup_pages_say_what_happens_next(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    accept(client)
+    owner = unescape(client.get("/setup").content.decode())
+    assert (
+        "Footfall signs people in through a GitHub App, which it creates for you now. "
+        "Choose whether an organisation or your own GitHub account owns it."
+    ) in owner
+    assert "Or create it under your own GitHub account." in owner
+    create = unescape(client.post("/setup/owner", {"owner": "personal"}).content.decode())
+    assert "GitHub shows you the App and asks you to confirm it. It then sends you back here." in (
+        create
+    )
+    orchestrator.app = CREATED
+    install = unescape(client.get("/setup").content.decode())
+    assert (
+        "Footfall has created the App. Install it on the account or organisation that owns it. "
+        "GitHub then sends you back here."
+    ) in install
+
+
 def test_every_other_page_keeps_the_strict_policy(client: Client) -> None:
     accept(client)
     policy = client.get("/setup")["Content-Security-Policy"]
@@ -812,6 +846,7 @@ def test_the_manifest_callback_works_once(client: Client, orchestrator: FakeOrch
     response = client.get("/setup/app", {"state": state, "code": "c0de"})
     assert response.status_code == 302
     assert response["Location"] == "https://github.com/apps/footfall-test/installations/new"
+    assert response["Cache-Control"] == "no-store"
     assert ("create_app", {"code": "c0de"}) in orchestrator.calls
     # The orchestrator now reports the App as created, so a reload says to start again.
     reload = client.get("/setup/app", {"state": state, "code": "c0de"})
@@ -833,6 +868,26 @@ def test_a_stale_manifest_state_is_dropped_when_the_setup_hour_has_run_out(
     session.save()
     assert client.get("/setup/app", {"state": "s", "code": "c0de"}).status_code == 400
     assert MANIFEST_STATE not in client.session
+
+
+def test_a_manifest_callback_after_the_setup_hour_says_to_delete_the_app(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    state = start_creating(client)
+    session = client.session
+    session[SETUP] = (timezone.now() - timedelta(hours=1, seconds=1)).isoformat()
+    session.save()
+    response = client.get("/setup/app", {"state": state, "code": "c0de"})
+    assert response.status_code == 400
+    assert (
+        unescape(response.content.decode()).count(
+            "The setup's hour ran out before GitHub sent you back, so Footfall cannot use the App "
+            "that GitHub created. Delete the App on GitHub, in the developer settings of the "
+            "account that owns it, then start again."
+        )
+        == 1
+    )
+    assert not [call for call in orchestrator.calls if call[0] == "create_app"]
 
 
 def test_the_manifest_state_is_dropped_even_when_the_call_fails(
@@ -887,6 +942,7 @@ def test_the_installation_callback_records_the_installation(
     response = client.get("/setup/installed", {"installation_id": "77", "setup_action": "install"})
     assert response.status_code == 302
     assert response["Location"] == "/"
+    assert response["Cache-Control"] == "no-store"
     assert ("install", {"installation_id": 77}) in orchestrator.calls
 
 
@@ -1013,6 +1069,29 @@ def test_signing_in_sends_the_browser_to_github_with_a_state_and_a_challenge(
     assert len(session[SIGN_IN_STATE]) == 43 and len(session[SIGN_IN_VERIFIER]) == 64
 
 
+def test_a_sign_in_that_is_never_finished_leaves_a_session_of_ten_minutes(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    orchestrator.app = INSTALLED
+    start_sign_in(client)
+    row = PersonSession.objects.get(session_key=client.session.session_key)
+    left = row.expire_date - timezone.now()
+    assert timedelta(minutes=9, seconds=59) < left <= timedelta(minutes=10)
+
+
+def test_starting_a_sign_in_deletes_every_session_past_its_end(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    orchestrator.app = INSTALLED
+    ended, live = make_session(1001), make_session(OCTOCAT)
+    PersonSession.objects.filter(session_key=ended).update(
+        expire_date=timezone.now() - timedelta(seconds=1)
+    )
+    start_sign_in(client)
+    assert not PersonSession.objects.filter(session_key=ended).exists()
+    assert PersonSession.objects.filter(session_key=live).exists()
+
+
 def test_a_signed_in_person_sees_their_login_role_and_repositories(
     client: Client, orchestrator: FakeOrchestrator
 ) -> None:
@@ -1044,7 +1123,10 @@ def test_the_session_does_not_slide(client: Client, orchestrator: FakeOrchestrat
     sign_in(client, orchestrator)
     key = client.session.session_key
     before = PersonSession.objects.get(session_key=key).expire_date
-    start_sign_in(client)  # a request that changes the session, so that it is saved
+    assert client.get("/").status_code == 200
+    session = client.session
+    session["seen"] = True  # a change, so that it is saved as a later request would save it
+    session.save()
     assert PersonSession.objects.get(session_key=key).expire_date == before
 
 
@@ -1071,13 +1153,39 @@ def test_a_callback_with_a_state_and_no_code_is_refused(
     assert not [call for call in orchestrator.calls if call[0] == "sign_in"]
 
 
+@pytest.mark.parametrize("code", ["a b", "a/b", "x" * 101, "c0de\n", "c0de?x=1"])
+def test_a_sign_in_code_of_the_wrong_shape_is_refused(
+    client: Client, orchestrator: FakeOrchestrator, code: str
+) -> None:
+    orchestrator.app = INSTALLED
+    state = start_sign_in(client)
+    response = client.get("/signin/callback", {"code": code, "state": state})
+    assert response.status_code == 400
+    assert "Sign in again." in response.content.decode()
+    assert not [call for call in orchestrator.calls if call[0] == "sign_in"]
+
+
 def test_signing_out_needs_the_csrf_token(client: Client, orchestrator: FakeOrchestrator) -> None:
+    """The request comes from the instance's own pages, so it passes the origin check and is
+    refused for want of the token alone."""
     sign_in(client, orchestrator)
+    assert client.get("/").status_code == 200  # the page with the form sets the CSRF cookie
     key = client.session.session_key
-    checking = Client(enforce_csrf_checks=True, HTTP_HOST=DOMAIN, HTTP_X_FORWARDED_PROTO="https")
+    checking = Client(
+        enforce_csrf_checks=True,
+        HTTP_HOST=DOMAIN,
+        HTTP_X_FORWARDED_PROTO="https",
+        HTTP_ORIGIN=f"https://{DOMAIN}",
+        HTTP_REFERER=f"https://{DOMAIN}/",
+    )
     checking.cookies = client.cookies
-    assert checking.post("/signout").status_code == 403
+    refused = checking.post("/signout")
+    assert refused.status_code == 403
     assert PersonSession.objects.filter(session_key=key, person=OCTOCAT).exists()
+    token = client.cookies[settings.CSRF_COOKIE_NAME].value
+    signed_out = checking.post("/signout", {"csrfmiddlewaretoken": token})
+    assert (signed_out.status_code, signed_out["Location"]) == (302, "/")
+    assert not PersonSession.objects.filter(session_key=key).exists()
 
 
 async def test_a_sign_in_succeeds_under_asgi(

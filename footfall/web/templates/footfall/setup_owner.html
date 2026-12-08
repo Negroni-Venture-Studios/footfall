@@ -2,7 +2,7 @@
 {% block title %}Setup code accepted{% endblock %}
 {% block content %}
 <h1>Setup code accepted</h1>
-<p>Footfall signs people in with a GitHub App that it creates on your behalf. Say whose it is.</p>
+<p>Footfall signs people in through a GitHub App, which it creates for you now. Choose whether an organisation or your own GitHub account owns it.</p>
 {% if error %}<p class="error" id="owner-error" role="alert">{{ error }}</p>{% endif %}
 <form method="post" action="/setup/owner">
 {% csrf_token %}
@@ -14,7 +14,7 @@
 <form method="post" action="/setup/owner">
 {% csrf_token %}
 <input type="hidden" name="owner" value="personal">
-<p>Or let it belong to your own GitHub account.</p>
+<p>Or create it under your own GitHub account.</p>
 <button type="submit">Use my own account</button>
 </form>
 {% endblock %}

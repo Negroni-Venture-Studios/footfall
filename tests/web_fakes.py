@@ -6,6 +6,7 @@ from typing import Any
 
 from footfall.orchestrator.client import (
     App,
+    OrchestratorError,
     OrchestratorRefused,
     OrchestratorUnreachable,
     PersonAccess,
@@ -25,8 +26,9 @@ NO_APP = App(
 
 @dataclass
 class FakeOrchestrator:
-    """`down` makes every call raise `OrchestratorUnreachable`; `refusals[operation]` makes
-    that operation raise `OrchestratorRefused` with the message."""
+    """`down` makes every call raise `OrchestratorUnreachable`, and `dropped` makes it raise
+    the error of an orchestrator that closes the connection mid-request; `refusals[operation]`
+    makes that operation raise `OrchestratorRefused` with the message."""
 
     app: App = NO_APP
     creates: App | None = None  # what `create_app` returns, and then what `github` reports
@@ -34,12 +36,15 @@ class FakeOrchestrator:
     sign_ins: dict[str, SignIn] = field(default_factory=dict)
     refusals: dict[str, str] = field(default_factory=dict)
     down: bool = False
+    dropped: bool = False
     calls: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
 
     def _call(self, operation: str, **fields: Any) -> None:
         self.calls.append((operation, fields))
         if self.down:
             raise OrchestratorUnreachable("the orchestrator is not running: nothing answers")
+        if self.dropped:
+            raise OrchestratorError("the orchestrator closed the connection without a reply")
         if operation in self.refusals:
             raise OrchestratorRefused(self.refusals[operation])
 

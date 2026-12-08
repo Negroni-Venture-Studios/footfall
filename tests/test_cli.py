@@ -1700,11 +1700,11 @@ def test_setup_code_prints_the_apps_address_as_one_clean_line(
     assert main(["setup-code"]) == 3
     out = capsys.readouterr().out
     assert out.endswith("\n")
-    (line,) = out.splitlines()
-    assert line.startswith("The GitHub App exists, so there is no setup code.")
-    assert "footfall" in line
-    assert "\x1b" not in out
-    assert out.count("\n") == 1
+    assert out == (
+        "The GitHub App exists, so there is no setup code. If the domain has changed, change "
+        "the App's addresses on GitHub at https://github.com/settings/apps/[31mfootfall "
+        "forged line\n"
+    )
 
 
 def test_setup_code_waits_for_the_orchestrator(
@@ -2212,6 +2212,32 @@ def test_the_web_process_makes_and_migrates_its_own_database_before_it_serves(
     assert stat.S_IMODE(web_settings.stat().st_mode) == 0o600
     assert main(["web"]) == 0  # a database that is there is opened and brought up to date
     assert found[1] == tables
+
+
+@pytest.mark.usefixtures("no_umask")
+def test_the_web_process_deletes_every_session_past_its_end_as_it_starts(
+    web_settings: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def serve(self: Any, *args: Any, **options: Any) -> None:
+        return None
+
+    monkeypatch.setattr("uvicorn.Server.serve", serve)
+    assert main(["web"]) == 0  # makes the database
+    with contextlib.closing(sqlite3.connect(web_settings)) as opened, opened:
+        opened.executemany(
+            "INSERT INTO web_personsession (session_key, session_data, expire_date, person) "
+            "VALUES (?, '', ?, NULL)",
+            [("ended", "2026-01-01 00:00:00"), ("live", "2999-01-01 00:00:00")],
+        )
+    found: list[list[str]] = []
+
+    async def look(self: Any, *args: Any, **options: Any) -> None:
+        with contextlib.closing(sqlite3.connect(f"{web_settings.as_uri()}?mode=ro", uri=True)) as f:
+            found.append([key for (key,) in f.execute("SELECT session_key FROM web_personsession")])
+
+    monkeypatch.setattr("uvicorn.Server.serve", look)
+    assert main(["web"]) == 0
+    assert found == [["live"]]
 
 
 def test_the_web_process_will_not_serve_without_its_database(

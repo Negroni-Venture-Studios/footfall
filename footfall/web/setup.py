@@ -2,7 +2,6 @@
 from, and the install. Every address asks the orchestrator for the App's state first."""
 
 import json
-import re
 import secrets
 from collections.abc import Sequence
 from datetime import datetime, timedelta
@@ -22,18 +21,23 @@ from footfall.web import orchestrator
 from footfall.web.app import (
     GITHUB,
     install_url,
+    is_code,
     is_organisation_name,
     manifest,
     manifest_action,
 )
-from footfall.web.pages import page
+from footfall.web.pages import page, redirect
 
 SETUP: Final = "setup"  # when the setup code was accepted, as ISO 8601
 MANIFEST_STATE: Final = "manifest_state"
 SETUP_LENGTH: Final = timedelta(hours=1)  # GitHub's hour for the manifest flow
-_MANIFEST_CODE: Final = re.compile(r"[A-Za-z0-9_-]{1,100}")  # the shape the orchestrator takes
 _MOST_ID: Final = 2**63 - 1
 _START_AGAIN: Final = "Start again from the setup page."
+_HOUR_RAN_OUT: Final = (
+    "The setup's hour ran out before GitHub sent you back, so Footfall cannot use the App "
+    "that GitHub created. Delete the App on GitHub, in the developer settings of the account "
+    "that owns it, then start again."
+)
 # Only the create page posts to GitHub. Every other page keeps the strict policy.
 _POSTS_TO_GITHUB: Final[dict[str, Sequence[str]]] = {
     **settings.SECURE_CSP,
@@ -112,7 +116,7 @@ def setup(request: HttpRequest) -> HttpResponse:
 
 
 @csp_override(_POSTS_TO_GITHUB)
-def _createpage(request: HttpRequest, organisation: str | None, domain: str) -> HttpResponse:
+def _create_page(request: HttpRequest, organisation: str | None, domain: str) -> HttpResponse:
     state = secrets.token_urlsafe(32)
     request.session[MANIFEST_STATE] = state
     return page(
@@ -136,7 +140,7 @@ def owner(request: HttpRequest) -> HttpResponse:
         return page(request, "footfall/closed.html", status=403)
     kind = request.POST.get("owner", "")
     if kind == "personal":
-        return _createpage(request, None, settings.DOMAIN)
+        return _create_page(request, None, settings.DOMAIN)
     if kind != "organisation":
         error = "Choose an organisation or your own account."
         return page(request, "footfall/setup_owner.html", {"error": error}, status=400)
@@ -144,7 +148,7 @@ def owner(request: HttpRequest) -> HttpResponse:
     if not is_organisation_name(name):
         error = "Type the organisation's name as it is on GitHub."
         return page(request, "footfall/setup_owner.html", {"error": error}, status=400)
-    return _createpage(request, name, settings.DOMAIN)
+    return _create_page(request, name, settings.DOMAIN)
 
 
 @require_http_methods(["GET"])
@@ -155,7 +159,7 @@ def created(request: HttpRequest) -> HttpResponse:
     expected = request.session.pop(MANIFEST_STATE, None)  # good once, and not kept past a refusal
     if app.installed:
         raise Http404
-    if app.created or not _code_accepted(request):
+    if app.created:
         return _failed(request, _START_AGAIN)
     given = request.GET.get("state", "")
     if not isinstance(expected, str) or not secrets.compare_digest(
@@ -163,15 +167,19 @@ def created(request: HttpRequest) -> HttpResponse:
     ):
         return _failed(request, _START_AGAIN)
     code = request.GET.get("code", "")
-    if not _MANIFEST_CODE.fullmatch(code):
+    if not is_code(code):
         return _failed(request, _START_AGAIN)
+    if not _code_accepted(request):
+        # The state is this session's, so GitHub has created the App that this session asked
+        # for. Its code is no longer one Footfall takes.
+        return _failed(request, _HOUR_RAN_OUT)
     try:
         made = async_to_sync(api.create_app)(code)
     except OrchestratorRefused as refusal:
         return _failed(request, str(refusal))
     if made.slug is None:
         return _failed(request, _START_AGAIN)
-    return HttpResponseRedirect(install_url(made.slug))
+    return redirect(install_url(made.slug))
 
 
 def _installation_id(text: str) -> int | None:
@@ -197,4 +205,4 @@ def installed(request: HttpRequest) -> HttpResponse:
         async_to_sync(api.install)(number)
     except OrchestratorRefused as refusal:
         return _failed(request, str(refusal))
-    return HttpResponseRedirect("/")
+    return redirect("/")

@@ -14,12 +14,13 @@ from django.views.decorators.http import require_http_methods
 
 from footfall.orchestrator.client import OrchestratorRefused, PersonAccess
 from footfall.web import orchestrator
-from footfall.web.app import authorize_url, callback_url, challenge
+from footfall.web.app import authorize_url, callback_url, challenge, is_code
 from footfall.web.pages import page, redirect
-from footfall.web.sessions import PERSON, end_sessions_of
+from footfall.web.sessions import PERSON, end_expired_sessions, end_sessions_of
 
 SIGN_IN_STATE: Final = "sign_in_state"
 SIGN_IN_VERIFIER: Final = "sign_in_verifier"
+SIGN_IN_LENGTH: Final = timedelta(minutes=10)  # GitHub's code lasts ten minutes
 _AGAIN: Final = "Sign in again."
 
 
@@ -54,14 +55,18 @@ def signin(request: HttpRequest) -> HttpResponse:
 @require_http_methods(["GET"])
 def signin_github(request: HttpRequest) -> HttpResponse:
     """Keep a state and a verifier in the session, and send the person to GitHub with the
-    state and the verifier's challenge."""
+    state and the verifier's challenge. The session lasts as long as GitHub's code, so that
+    one left by a sign-in that is never finished ends with it. Every session past its end is
+    deleted first."""
     app = async_to_sync(orchestrator.connect().github)()
     if not app.installed or app.client_id is None:
         return redirect("/setup")
+    end_expired_sessions()
     state = secrets.token_urlsafe(32)
     verifier = secrets.token_urlsafe(48)
     request.session[SIGN_IN_STATE] = state
     request.session[SIGN_IN_VERIFIER] = verifier
+    request.session.set_expiry(timezone.now() + SIGN_IN_LENGTH)
     return redirect(authorize_url(app.client_id, settings.DOMAIN, state, challenge(verifier)))
 
 
@@ -81,7 +86,7 @@ async def signin_callback(request: HttpRequest) -> HttpResponse:
     if "error" in request.GET:
         return _failed(request, "GitHub did not sign you in.")
     code = request.GET.get("code", "")
-    if not code:
+    if not is_code(code):
         return _failed(request, _AGAIN)
     try:
         signed_in = await orchestrator.connect().sign_in(

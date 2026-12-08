@@ -11,6 +11,8 @@ GITHUB: Final = "https://github.com"
 MOST_NAME: Final = 34  # GitHub's longest name for an App
 
 _ORGANISATION: Final = re.compile(r"(?!-)(?!.*--)[A-Za-z0-9-]{1,39}(?<!-)")
+# The shape of a code GitHub sends back, which the orchestrator's socket takes.
+_CODE: Final = re.compile(r"[A-Za-z0-9_-]{1,100}")
 
 
 def suggested_name(domain: str) -> str:
@@ -53,6 +55,12 @@ def is_organisation_name(text: str) -> bool:
     """GitHub's rule for an organisation's login: 1 to 39 letters, digits, and single hyphens,
     neither first nor last."""
     return _ORGANISATION.fullmatch(text) is not None
+
+
+def is_code(text: str) -> bool:
+    """Whether `text` has the shape of a code GitHub sends back: the manifest's, or a
+    sign-in's. The orchestrator refuses any other, so a page refuses it first."""
+    return _CODE.fullmatch(text) is not None
 
 
 def callback_url(domain: str) -> str:
