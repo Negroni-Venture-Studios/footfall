@@ -153,6 +153,7 @@ class Fake:
         self.asked = 0
         self.gate: asyncio.Event | None = None
         self.fails: Exception | None = None
+        self.ticks: dict[int, int] = {}  # event-loop turns a person's revocation takes
         self.deliveries = Deliveries(secret=self._secret, revoke=self._revoke, ask=self._ask)
 
     async def _secret(self) -> str | None:
@@ -161,6 +162,8 @@ class Fake:
     async def _revoke(self, person_id: int) -> bool:
         if self.gate is not None:
             await self.gate.wait()
+        for _ in range(self.ticks.get(person_id, 0)):
+            await asyncio.sleep(0)
         if self.fails is not None:
             raise self.fails
         self.revoked.append(person_id)
@@ -273,3 +276,34 @@ async def test_a_delivery_is_logged_by_its_event_and_id_and_never_its_body_or_si
     assert "refused delivery other-id (installation): its signature does not match" in caplog.text
     for secret in ("body-marker-7731", good[7:], bad[7:], SECRET):
         assert secret not in caplog.text
+
+
+async def test_a_delivery_whose_revocation_failed_can_be_delivered_again() -> None:
+    fake = Fake()
+    fake.fails = DatabaseError("secret-row-marker")
+    signature = signature_for(SECRET, REVOKED)
+    assert await fake.deliveries.take("github_app_authorization", ID, signature, REVOKED)
+    await fake.deliveries.finish()
+    assert fake.revoked == []
+    fake.fails = None
+    assert await fake.deliveries.take("github_app_authorization", ID, signature, REVOKED)
+    await fake.deliveries.finish()
+    assert fake.revoked == [583231]
+
+
+async def test_a_revocation_started_while_finish_waits_is_awaited_too() -> None:
+    fake = Fake()
+    fake.gate = asyncio.Event()
+    fake.ticks[7] = 20  # the late one takes longer than the first
+    later = b'{"action": "revoked", "sender": {"id": 7}}'
+    assert await fake.deliveries.take(
+        "github_app_authorization", ID, signature_for(SECRET, REVOKED), REVOKED
+    )
+    finishing = asyncio.create_task(fake.deliveries.finish())
+    await asyncio.sleep(0)
+    assert await fake.deliveries.take(
+        "github_app_authorization", "another-id", signature_for(SECRET, later), later
+    )
+    fake.gate.set()
+    await asyncio.wait_for(finishing, 5)
+    assert fake.revoked == [583231, 7]

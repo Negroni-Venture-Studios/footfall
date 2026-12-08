@@ -66,6 +66,10 @@ class RecentDeliveries:
             self._seen.popitem(last=False)
         return True
 
+    def forget(self, delivery: str) -> None:
+        """Forget an id, so that a redelivery of it is new again. A stranger is no error."""
+        self._seen.pop(delivery, None)
+
 
 @dataclass(frozen=True)
 class Revoke:

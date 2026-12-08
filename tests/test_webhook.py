@@ -66,6 +66,14 @@ def test_seeing_an_id_again_does_not_refresh_it() -> None:
     assert recent.first("a")
 
 
+def test_a_forgotten_id_is_new_again_and_forgetting_a_stranger_is_harmless() -> None:
+    recent = RecentDeliveries()
+    assert recent.first("72d3162e")
+    recent.forget("72d3162e")
+    recent.forget("never-seen")
+    assert recent.first("72d3162e")
+
+
 def test_a_ping_asks_for_nothing() -> None:
     assert action_of("ping", b'{"zen": "Keep it logically awesome."}') == "ping"
 

@@ -150,14 +150,14 @@ class Deliveries:
         LOG.info("took delivery %s (%s)", delivery, event)
         action = action_of(event, body)
         if isinstance(action, Revoke):
-            task = asyncio.create_task(self._revoking(action.person_id))
+            task = asyncio.create_task(self._revoking(delivery, action.person_id))
             self._revocations.add(task)
             task.add_done_callback(self._revocations.discard)
         elif action == CHECK:
             self._ask()
         return True
 
-    async def _revoking(self, person_id: int) -> None:
+    async def _revoking(self, delivery: str, person_id: int) -> None:
         try:
             await self._revoke(person_id)
         except Exception as error:  # noqa: BLE001  # any kind, logged by class and frames
@@ -166,7 +166,11 @@ class Deliveries:
                 type(error).__name__,
                 "".join(traceback.format_tb(error.__traceback__)),
             )
+            # GitHub redelivers on a failure to answer; the redelivery must be acted on.
+            self._recent.forget(delivery)
 
     async def finish(self) -> None:
-        """Wait for the revocations still under way."""
-        await asyncio.gather(*self._revocations)
+        """Wait until no revocation is under way, including one that starts meanwhile."""
+        while self._revocations:
+            await asyncio.gather(*self._revocations)
+            await asyncio.sleep(0)  # let each finished task leave the set

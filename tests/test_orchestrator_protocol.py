@@ -1448,6 +1448,8 @@ class CountingAccounts:
     def __init__(self) -> None:
         self.fresh: list[bool] = []
         self.closed = False
+        self.order: list[str] = []
+        self.revoking = asyncio.Event()
 
     async def check_open_sessions(self, *, fresh: bool = False) -> None:
         self.fresh.append(fresh)
@@ -1456,10 +1458,14 @@ class CountingAccounts:
         return SECRET
 
     async def revoke(self, person_id: int) -> bool:
-        return False
+        self.revoking.set()
+        await asyncio.sleep(0.2)  # long enough that the service is stopping meanwhile
+        self.order.append("revoked")
+        return True
 
     def close(self) -> None:
         self.closed = True
+        self.order.append("closed")
 
 
 class RecordingLoop:
@@ -1520,6 +1526,25 @@ async def test_a_delivery_to_the_service_asks_the_loop_for_a_check(
         )
         assert taken is True
         assert loops[0].asked == 1
+
+
+async def test_a_revocation_under_way_ends_before_the_accounts_close(
+    tmp_path: Path, async_database: Path, short: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    address = short / "o.sock"
+    accounts = CountingAccounts()
+    monkeypatch.setattr(server, "Accounts", lambda *args, **kwargs: accounts)
+    monkeypatch.setattr(server, "CheckLoop", RecordingLoop)
+    body = b'{"action": "revoked", "sender": {"id": 583231}}'
+    async with service(tmp_path, address, database=async_database) as task:
+        assert await OrchestratorClient(address).deliver(
+            "github_app_authorization", "d-1", signature_for(SECRET, body), body
+        )
+        async with asyncio.timeout(5):
+            await accounts.revoking.wait()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    assert accounts.order == ["revoked", "closed"]
 
 
 async def test_the_access_checks_threads_stop_with_the_service(
