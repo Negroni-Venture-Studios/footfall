@@ -60,15 +60,22 @@ def test_the_apps_token_has_no_padding_and_no_spaces() -> None:
     assert "=" not in token and " " not in token
 
 
+# The PEM markers are built in two pieces, so that the detect-private-key hook still guards
+# this file against a real key.
+BEGIN, END = "-----BEGIN ", "-----END "
+
+
 @pytest.mark.parametrize(
     "key",
     [
         "not a key",
         # PKCS#8 with an algorithm that cryptography does not know (OID 1.2.3.4).
-        "-----BEGIN PRIVATE KEY-----\nMBACAQAwBwYDKgMEBQAEAgQA\n-----END PRIVATE KEY-----\n",
+        BEGIN + "PRIVATE KEY-----\nMBACAQAwBwYDKgMEBQAEAgQA\n" + END + "PRIVATE KEY-----\n",
         # Encrypted: Footfall passes no password.
-        "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMBACAQAwBwYDKgMEBQAEAgQA\n"
-        "-----END ENCRYPTED PRIVATE KEY-----\n",
+        BEGIN
+        + "ENCRYPTED PRIVATE KEY-----\nMBACAQAwBwYDKgMEBQAEAgQA\n"
+        + END
+        + "ENCRYPTED PRIVATE KEY-----\n",
     ],
 )
 def test_a_key_it_cannot_use_is_refused_with_one_message(key: str) -> None:
@@ -79,7 +86,7 @@ def test_a_key_it_cannot_use_is_refused_with_one_message(key: str) -> None:
 
 
 def test_a_key_that_is_not_an_rsa_private_key_is_refused_without_quoting_it() -> None:
-    secret = "-----BEGIN PRIVATE KEY-----\nnot-a-real-key-zzz\n-----END PRIVATE KEY-----\n"
+    secret = BEGIN + "PRIVATE KEY-----\nnot-a-real-key-zzz\n" + END + "PRIVATE KEY-----\n"
     with pytest.raises(ValueError) as caught:
         app_token("Iv23liClient", secret, NOW)
     assert "zzz" not in str(caught.value)
