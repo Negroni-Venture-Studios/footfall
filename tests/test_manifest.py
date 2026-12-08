@@ -12,6 +12,7 @@ from footfall.manifest import (
     ManifestError,
     load_brief,
     load_manifest,
+    parse_brief,
     parse_manifest,
     require_listed,
 )
@@ -310,6 +311,13 @@ def test_brief_without_front_matter() -> None:
     assert brief.start == "signed-out"
     assert brief.max_actions is None
     assert brief.text.startswith("Look around the app")
+
+
+def test_parse_brief_reads_front_matter_as_load_brief_does(tmp_path: Path) -> None:
+    text = '+++\nstart = "signed-out"\nmax_actions = 17\n+++\n\nWander about.\n'
+    repo, manifest = make_repo(tmp_path, text, login=True)
+    assert parse_brief(text, manifest, "default") == load_brief(repo, manifest)
+    assert parse_brief(text, manifest, "default").max_actions == 17
 
 
 def test_brief_start_defaults_to_signed_in_with_a_login(tmp_path: Path) -> None:
