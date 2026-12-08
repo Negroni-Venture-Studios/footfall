@@ -56,7 +56,7 @@ Footfall deletes a run and its files 14 days after the run ends. You can change 
 
 The orchestrator deletes a run's copy of the tested folder when the run ends. After a restart it deletes the copies left by the runs that were under way.
 
-The run database also holds each person who has signed in. Footfall keeps their GitHub id and login, their role, the repositories they can read, the time of the last check, and the reason for a refusal. Their role says whether they are an admin. Footfall knows a person by their id. The login is a label that each sign-in updates.
+The run database also holds each person who has signed in. Footfall keeps their GitHub id and login, their role, the repositories they can read, the time of the last check, and the reason for a refusal. Their role says whether they are an admin. Footfall knows a person by their id. The login is a label that each sign-in and each hourly check updates. The hourly check also updates the login of the account that owns the App.
 
 The audit log in the run database records each use of the setup code and each wrong try. It records the App's creation, installation, and removal. It records each sign-in, each refusal, each loss of access, and each change of role. Triggers in the database refuse to change an entry or to delete one less than a year old. The orchestrator deletes each entry after a year.
 

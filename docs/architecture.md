@@ -241,13 +241,13 @@ A sign-in uses the App's user authorisation with PKCE.
 2. The person signs in on GitHub and allows the App. GitHub sends the browser back to `/signin/callback` with a code. The web process checks the state. A state works once.
 3. The web process passes the code and the verifier to the orchestrator.
 4. The orchestrator sends the code, the verifier, and the client secret to GitHub for a user token. It calls `GET /user` once with the token for the person's id and login. It then drops the token.
-5. The orchestrator checks the person with an installation token. On an organisation's instance it reads the person's membership and role. An owner of the organisation is an admin. When the instance has a team, only the team's members and the organisation's owners may sign in. On a personal instance only the App's owner may sign in. The orchestrator then lists the installation's repositories and asks for the person's permission on each, eight at once.
+5. The orchestrator checks the person with an installation token. On an organisation's instance it reads the person's membership and role. An owner of the organisation is an admin. When the instance has a team, only the team's members and the organisation's owners may sign in. On a personal instance only the App's owner may sign in. The orchestrator then lists the installation's repositories and asks for the person's permission on each, eight at once. A sign-in waits a minute at most. With more than about a thousand repositories in the installation, the checks can take longer than that.
 6. The orchestrator keeps the result in the run database and records the sign-in or the refusal in the audit log. It answers the web process with the person's id and login, whether they may sign in, whether they are an admin, and the reason for a refusal.
 7. The web process starts a session of 12 hours. A refused person sees the reason and loses every session they hold.
 
-Footfall knows a person by GitHub's numeric id because a login can change. Each sign-in updates the login. Django keeps the sessions in the web process's own database. A session lasts 12 hours from sign-in and is not extended. Its cookie is `Secure`, `HttpOnly`, and `SameSite=Lax`.
+Footfall knows a person by GitHub's numeric id because a login can change. Each sign-in and each hourly check updates the login. Django keeps the sessions in the web process's own database. A session lasts 12 hours from sign-in and is not extended. Its cookie is `Secure`, `HttpOnly`, and `SameSite=Lax`.
 
-The orchestrator checks each person with an open session again every hour, one at a time. A check that GitHub does not answer keeps the last result. A check that refuses someone ends their access at once. The web process asks the orchestrator about the signed-in person on every page. It ends every session of a person whom the last check refused. When the App is uninstalled or suspended on GitHub, the next check ends everyone's access.
+The orchestrator checks each person with an open session again a minute after it starts and every hour from then. It first reads the installation with the App's own token. When the account that owns the App has been renamed, the orchestrator saves the new login. It then checks one person at a time. It asks GitHub for the person's login by their id and checks them under that login. A check that GitHub does not answer keeps the last result. A check that refuses someone ends their access at once. The web process asks the orchestrator about the signed-in person on every page. It ends every session of a person whom the last check refused. When the App is uninstalled or suspended on GitHub, the next check ends everyone's access.
 
 The orchestrator holds every GitHub secret and token. The web process holds Django's secret key and keeps the state and the verifier in the person's session.
 
@@ -256,12 +256,12 @@ The orchestrator holds every GitHub secret and token. The web process holds Djan
 | The App's private key and client secret | Two files in the folder `FOOTFALL_KEYS` names, in the orchestrator's container |
 | An installation token | The orchestrator's memory, until five minutes before it expires |
 | A person's user token | The orchestrator's memory, for one sign-in |
-| The state and the verifier | The person's session, until GitHub sends the browser back |
+| The state and the verifier | The person's session, for ten minutes at most |
 | Django's secret key | The web process's environment, from `footfall.env` |
 
 The key folder has mode 0700 and each file mode 0600. Both belong to the orchestrator's user. The orchestrator writes a file through a temporary file and a rename. It refuses a link, or a file or folder that belongs to another user or has another mode. It signs the App's own token with the private key whenever it needs a new installation token.
 
-For the App and sign-in, the orchestrator logs the App's slug, its owner's login, each person's login at sign-in, and the installation's id. GitHub sends a code and a state back in an address's query. The web process's access log keeps each address without its query. When a request fails, Caddy logs its address without the code and the state. No process logs a code, a token, or a secret.
+For the App and sign-in the orchestrator logs the App's slug, its owner's login, each person's login at sign-in, and the installation's id. GitHub sends a code and a state back in an address's query. The web process logs each request's address without its query. When a request fails, Caddy logs its address without the code and the state. No process logs a code, a token, or a secret.
 
 The audit log in the run database records each use of the setup code and each wrong try. It records the App's creation, installation, and removal. It records each sign-in, each refusal, each loss of access, and each change of role. Triggers in the database refuse to change an entry or to delete one less than a year old. The orchestrator deletes the entries older than 366 days when it starts and every hour. The web process can add only the setup code's two events.
 

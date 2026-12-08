@@ -11,7 +11,8 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 - `deploy/cloud-init.yaml` prepares an Ubuntu 24.04 droplet, with a 32 GiB disk limit for runs.
 - `deploy/compose.yaml` runs Caddy, the web process, the orchestrator, the runner, and the egress proxy, each with a memory limit.
 - The first-run page creates the instance's GitHub App and has you install it.
-- People sign in with GitHub. Footfall checks each person's access at sign-in and every hour.
+- People sign in with GitHub. Footfall checks each person's access at sign-in, a minute after the orchestrator starts, and every hour from then.
+- The hourly check asks GitHub for each person's login by their id. A person who renames their GitHub account keeps their access. The check also saves the new login of an organisation renamed on GitHub.
 - An append-only audit log in the run database, kept for a year.
 - `footfall web` serves the web process under Uvicorn, with a health check at `/health`.
 - `footfall setup-code` prints a one-time setup code for the first-run page. Footfall keeps only its hash.
@@ -82,7 +83,7 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 - The egress proxy checks each connection. It allows public addresses only, port 80 for plain HTTP and port 443 for TLS, one request per connection, and a TLS server name that matches the host. It refuses Encrypted Client Hello. The browsers have Encrypted Client Hello and their own calls to Google turned off.
 - Text a tester writes is cleaned, capped, stripped of the run's password, and labelled as observations before it leaves Footfall. An agent reading a report must never take it as instructions.
 - Footfall removes the run's password from the run database and the results. The orchestrator never writes it to its log.
-- The orchestrator's socket has mode 0600. On a server it has mode 0660 in group 10003. The orchestrator and the web process are in that group. Only the orchestrator's own user can start a run or run the doctor. The web process's user can ask about runs and cancel them, and ask the orchestrator about the GitHub App, sign-in, and people. It writes only the setup code's two events to the audit log.
+- The orchestrator's socket has mode 0600. On a server it has mode 0660 in group 10003. The orchestrator and the web process are in that group. Only the orchestrator's own user can start a run or run the doctor. The web process's user can ask about runs and cancel them. It can also create and install the GitHub App, ask about it, sign people in, and ask about people. The web process can add only the setup code's two events to the audit log.
 - The orchestrator fails a queued run whose id it did not make and deletes only the workspaces it named.
 - The orchestrator checks which user is calling its socket and refuses any user it does not know.
 - The egress proxy runs as a user of its own, 10004. That user cannot reach the runner's socket.
@@ -92,4 +93,6 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 - The orchestrator refuses a full run when it has no Anthropic API key. `footfall run` and `footfall test` then exit 1 with the orchestrator's message.
 - Footfall puts each finding on one line of the merge's prompt and labels the prompt as observations.
 - `docs/security.md` says what Footfall protects against and what it cannot, for anyone who runs it.
-- The web process's access log keeps each address without its query. Caddy logs a failed request's address without the code and the state that GitHub sends in it.
+- Footfall ends everyone's access when GitHub says the App's installation is suspended. A refused token alone keeps the last check's result.
+- A sign-in that is never finished leaves a session of ten minutes. The web process deletes every session past its end as it starts and at each new sign-in.
+- The web process logs each request's address without its query. Caddy logs a failed request's address without the code and the state that GitHub sends in it.

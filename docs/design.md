@@ -321,7 +321,7 @@ The code under test is untrusted even when the deployer's own agent wrote it. It
 | A tester's text steers the calling agent | Length limits on every field; tool descriptions that call findings observations; the merge sees titles only |
 | A hostile page attacks the browser | Browsers run in their own container per run, under gVisor, with no secrets |
 | Someone on the internet | Sign-in only for the organisation's members; hashed tokens; rate limits; strict security headers and a content security policy; no published ports except Caddy's; a firewall on the droplet and SSH by key only |
-| The web process is compromised | It holds neither the Anthropic key nor the GitHub App's secrets; it runs outside the runner's group and cannot start containers; it cannot open the run database; the orchestrator accepts only a fixed list of requests from it |
+| The web process is compromised | It holds neither the Anthropic key nor the GitHub App's secrets; it runs outside the runner's group and cannot start containers; it cannot open the run database; the orchestrator accepts only a fixed list of requests from it; it holds the sessions and so can end or forge them; through `person` it can read the repositories of anyone who has signed in |
 | Spending runs away | The limits above, checked after every model call |
 
 Hosts in `app.egress` and `browser.assets` must be host names, never addresses or wildcards. The proxy refuses any host that resolves to a private, loopback, or link-local address. It connects to the address it checked and does not look the name up again. Anyone who can push to a tested repository can therefore widen what that repository's runs may reach but only to public hosts. Footfall lists every host a run's containers reached on the run's page.
