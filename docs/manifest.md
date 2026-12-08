@@ -132,6 +132,8 @@ Everything a tester sees goes to Anthropic's API. Seed nothing real.
 
 `footfall run` and `footfall test` copy only the files git tracks. `--untracked` adds the untracked files git does not ignore. `--all-files` copies everything and is needed outside git. Commit the manifest, the briefs, and any fixture the seed step reads. A `.env` that git ignores stays behind.
 
+A run of a repository on GitHub gets the repository's files at the commit. It has no history, no submodules, and no Git LFS content.
+
 ## When the manifest has problems
 
 Footfall reads the manifest and the brief before it copies anything. It refuses an unknown field or a value out of range. It lists every problem in a file at once with the field's name. It also refuses a persona that is not in its [personas file](personas.md).

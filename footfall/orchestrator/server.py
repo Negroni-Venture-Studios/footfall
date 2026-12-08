@@ -107,6 +107,7 @@ from footfall.orchestrator.run import (
     CANCELLED,
     FAILED_FIRST,
     DatabaseOpenError,
+    FetchFailed,
     Runner,
     execute,
     log_failure,
@@ -126,6 +127,7 @@ from footfall.runs.models import (
     new_run_id,
 )
 from footfall.spend import MOST_DOLLARS, DaySpend, is_cost_ceiling
+from footfall.tarball import UNREADABLE, TarballError, extract
 from footfall.tester.loop import Budget
 from footfall.tester.model import ModelSpecError, model_from_spec
 from footfall.webhook import BODY_MOST, DELIVERY, ENCODED_MOST, EVENT, SIGNATURE
@@ -167,6 +169,8 @@ _REPOSITORY_PATTERN: Final = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Z
 _REF_MOST: Final = 255
 _BRIEF_PATTERN: Final = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")  # as `footfall.manifest` names it
 _GITHUB_DOWN: Final = "GitHub did not answer. Try again in a minute."
+_NOT_SENT: Final = "GitHub did not send the files at {sha7}."
+_GONE: Final = "Footfall's GitHub App is no longer installed on {repository}."
 # The events the web process may add to the audit log: the two the first-run page records.
 WEB_ACTIONS: Final = frozenset({"setup_code_used", "setup_code_wrong"})
 _VALUE_MOST: Final = 2000
@@ -465,7 +469,8 @@ class Orchestrator:
     started has its event until the run ends. `limits` are the environment's and the defaults;
     each `start` reads Settings over them, and gives the queue and `day`, the day's spend, the
     values it finds. `keys` is the folder of the Anthropic key, which Settings may replace, and
-    `environ` is where its key is when the folder has none.
+    `environ` is where its key is when the folder has none. `disk_budget` is the most bytes that
+    the files of a run of a repository on GitHub may come to, as downloaded and as unpacked.
     """
 
     def __init__(
@@ -483,8 +488,10 @@ class Orchestrator:
         environ: Mapping[str, str] | None = None,
         clock: Callable[[], datetime] | None = None,
         people: "PersonSpends | None" = None,
+        disk_budget: int = 8 * 1024**3,
     ) -> None:
         self._base = limits
+        self._disk_budget = disk_budget
         self._keys = keys
         self._environ = os.environ if environ is None else environ
         self._clock = clock or _now
@@ -841,6 +848,38 @@ class Orchestrator:
         except GitHubError as error:
             LOG.warning("GitHub failed for a run of a repository (%s)", type(error).__name__)
             raise Refused(_GITHUB_DOWN) from None
+
+    async def _fetch(self, run_id: str, workspace: Path) -> None:
+        """Download the files of a run of a repository on GitHub into `workspace`, which must
+        not exist, as the run leaves the queue. The token is minted now, not when the run
+        started, because a run may wait in the queue for longer than a token lives. Raises
+        `FetchFailed` with the reason to show; the token is in no reason, and a failure is
+        logged by its class alone. No workspace is left behind on a failure."""
+        row = await Run.objects.aget(id=run_id)
+        repository, commit = row.repository, row.commit
+        sha7 = commit[:7]
+        accounts = self._github()
+
+        def unpack(token: str) -> None:
+            with accounts.github.open_tarball(token, repository, commit) as stream:
+                extract(stream, workspace, commit=commit, budget=self._disk_budget)
+
+        async def ask(token: str) -> None:
+            await asyncio.to_thread(unpack, token)
+
+        try:
+            await accounts.with_installation_token(ask)
+        except TarballError as error:
+            raise FetchFailed(error.reason) from None
+        except InstallationGone:
+            raise FetchFailed(_GONE.format(repository=repository)) from None
+        except (GitHubError, AccountsError) as error:
+            LOG.warning("the download for run %s failed (%s)", run_id, type(error).__name__)
+            raise FetchFailed(_NOT_SENT.format(sha7=sha7)) from None
+        except OSError as error:
+            # Members that clash on disk, such as a file over a folder, or a full disk.
+            LOG.warning("the unpacking for run %s failed (%s)", run_id, type(error).__name__)
+            raise FetchFailed(UNREADABLE.format(sha7=sha7)) from None
 
     async def _apply_settings(self) -> Effective:
         """Give the queue and the day the limits Settings holds now, and return all of them.
@@ -1475,6 +1514,7 @@ async def run_service(
     clock: Callable[[], datetime] = _now,
     callers: Mapping[int, frozenset[str]] | None = None,
     socket_group: int | None = None,
+    disk_budget: int = 8 * 1024**3,
 ) -> None:
     """Serve runs until cancelled.
 
@@ -1483,7 +1523,8 @@ async def run_service(
     every other workspace, sweep the old runs, then answer on `socket_path`, start runs as
     the queue allows, sweep once an hour, and check who may sign in a minute after the start,
     once an hour from then, and soon after a change on GitHub (see `footfall.orchestrator.checks`).
-    A `socket_group` shares the socket with that group. Raises DatabaseOpenError when the
+    A `socket_group` shares the socket with that group. `disk_budget`, in bytes, caps what a run
+    of a repository on GitHub downloads and unpacks. Raises DatabaseOpenError when the
     database cannot be opened, and LimitsError for a limit it cannot use. Cancelled, it stops
     accepting, fails the runs under way, each of which stops its containers as it ends, stops
     the revocations under way and the access check's threads, and removes its socket.
@@ -1517,6 +1558,7 @@ async def run_service(
             workspaces=workspaces,
             budget=budget,
             proxy_container=proxy_container,
+            fetch=orchestrator._fetch,
         )
 
     accounts = Accounts(github or GitHub(), keys)
@@ -1537,6 +1579,7 @@ async def run_service(
         environ=environ,
         clock=clock,
         people=people,
+        disk_budget=disk_budget,
     )
     # As Settings has them now, not only the environment's.
     orchestrator.queue.limits = effective_limits

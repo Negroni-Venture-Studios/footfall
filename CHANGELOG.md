@@ -6,6 +6,7 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 
 ### Added
 
+- The orchestrator starts a run of a repository on GitHub at a branch, a tag, or a commit, and downloads the commit's files when the run leaves the queue.
 - Admins change limits, the default model, and the sign-in team on a Settings page. It overrides the matching `FOOTFALL_` settings.
 - An admin pastes the Anthropic key into Settings. The orchestrator keeps it in a file on its own volume.
 - Settings holds each person's daily spending ceiling, $25 unless an admin sets another.

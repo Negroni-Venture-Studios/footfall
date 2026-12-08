@@ -105,6 +105,14 @@ The database holds the queue. When the orchestrator starts, it fails each run th
 
 The orchestrator deletes a run and its files 14 days after the run ends. It looks for old runs when it starts and then once an hour.
 
+## Runs from GitHub
+
+A person can ask the orchestrator for a run of a repository on GitHub with the `start_from_github` operation. The web process may call it. The request names the repository, the person, and a branch, a tag, or a commit. It names none to run the default branch. Footfall refuses a `refs/pull/` ref outright. A commit given by its SHA runs only when one of the repository's own branches or tags reaches it. GitHub's API also serves the commits of forks.
+
+Before the run is queued the orchestrator checks that the person can read the repository and resolves the ref to a commit. It reads `footfall.toml` and the brief at that commit through GitHub's contents API. It applies the day's and the person's ceilings to a full run as it does for any other. It then queues the run with its repository, its ref, its commit, and the person, and with no workspace.
+
+The download waits until the run leaves the queue. The orchestrator then mints a fresh installation token. A run can wait for longer than a token lives. It streams the commit's tarball from GitHub into the run's workspace, within the disk budget, before the run prepares. A failure at any point fails the run with a reason and removes the workspace.
+
 ## The runner
 
 The runner's socket answers only the orchestrator's user. It reads the caller's user from the kernel and refuses any other, or one it cannot read, before it reads a request. The runner checks everything the orchestrator sends it before anything starts. The orchestrator sends only a run id, a workspace path, a runtime, copy names, commands, a port, host names, the throwaway account, and the number of personas. The runner takes every container's settings from [`footfall/runner/spec.py`](../footfall/runner/spec.py). A function there sizes the browsers container's memory and CPUs by the run's number of personas, from 1 to 32. Nothing else in a request, a manifest, or a brief can change a container's settings.
@@ -120,7 +128,7 @@ The runner starts each container under [gVisor](https://gvisor.dev/). gVisor put
 
 The browsers container for twelve personas gets 4 GiB and 3 CPUs. For one persona it gets 1.25 GiB and 2 CPUs. The runner sizes it for a quick run's personas too because the scripted checks open a browser context for each of them.
 
-The runner stops a run that uses more than 8 GiB of disk or lasts longer than 90 minutes. The disk budget counts every copy of the app. To change them, set `FOOTFALL_DISK_BUDGET_MIB` and `FOOTFALL_RUN_LIFETIME_MINUTES` in the runner's environment in `compose.yaml`.
+The runner stops a run that uses more than 8 GiB of disk or lasts longer than 90 minutes. The disk budget counts every copy of the app. To change them, set `FOOTFALL_DISK_BUDGET_MIB` and `FOOTFALL_RUN_LIFETIME_MINUTES` in the runner's environment in `compose.yaml`. Set `FOOTFALL_DISK_BUDGET_MIB` in the orchestrator's environment too. It holds the files of a run from GitHub to the same budget.
 
 The runner holds each run's folders open and reaches the files in them one name at a time. It never follows a link. A link planted in the app cannot pull a host file into a container or send a write anywhere else.
 
@@ -318,7 +326,7 @@ The web process asks the orchestrator for the five operations that serve Setting
 | `FOOTFALL_MAX_PERSONAS_AT_ONCE` | 12 | The slots in the queue: the most personas that may run at once | Yes |
 | `FOOTFALL_MAX_QUEUED_RUNS` | 20 | The most runs that may wait in the queue | Yes |
 | `FOOTFALL_RETENTION_DAYS` | 14 | How many days Footfall keeps a run after it ends | Yes |
-| `FOOTFALL_DISK_BUDGET_MIB` | 8192 | The most disk a run may use, in MiB | No |
+| `FOOTFALL_DISK_BUDGET_MIB` | 8192 | The most disk a run may use, in MiB. The runner and the orchestrator both read it | No |
 | `FOOTFALL_RUN_LIFETIME_MINUTES` | 90 | How many minutes a run may last | No |
 | `FOOTFALL_PROXY_CONNECTIONS_PER_RUN` | 256 | The most connections a run may hold open through the proxy | No |
 | `FOOTFALL_DOMAIN` | none | The domain your server answers on. It must resolve to the server itself, not to a CDN or another proxy in front of it, because the proxy refuses every address it resolves to | No |
@@ -336,7 +344,7 @@ The web process asks the orchestrator for the five operations that serve Setting
 | `FOOTFALL_ORCHESTRATOR_CONTAINER` | `footfall-orchestrator` | The orchestrator's container | No |
 | `FOOTFALL_RUNTIME` | `runsc` | The runtime for the containers under test. `runc` runs them without gVisor | No |
 
-The orchestrator takes each value in Settings from the database and each of the others from its environment. The runner reads the disk budget and the lifetime. The proxy reads its connection cap.
+The orchestrator takes each value in Settings from the database and each of the others from its environment. The runner reads the disk budget and the lifetime. The orchestrator reads the disk budget too. The proxy reads its connection cap.
 
 ## Memory and time
 

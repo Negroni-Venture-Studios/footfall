@@ -82,6 +82,10 @@ Anyone on the internet can post to `/github/webhook`. The web process holds no s
 
 The orchestrator logs a refused delivery as one line per reason a minute, with a count of those held back. It does the same for a secret it cannot use.
 
+## Files from GitHub
+
+The orchestrator downloads the files of a run from GitHub with the installation's token. GitHub answers with one redirect to codeload.github.com. Footfall follows it once and sends the token to no host but GitHub's API. Any other redirect fails the run. Extraction uses the `data` filter of Python's `tarfile`, which refuses a path that would land outside the workspace, a link that leads out, and a device. The download and the unpacked files each stay within the disk budget. A commit given by its SHA runs only when one of the repository's own branches or tags reaches it.
+
 ## Your API key and your spend
 
 Only the orchestrator's container holds your Anthropic API key. Footfall never logs it. Make the key in an Anthropic Console workspace with a spend limit.

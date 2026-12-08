@@ -116,6 +116,7 @@ __all__ = [
     "RUNC_WARNING",
     "STOPPED",
     "DatabaseOpenError",
+    "FetchFailed",
     "NotReadyError",
     "Runner",
     "SaveError",
@@ -877,6 +878,15 @@ def _clean_tail(text: str, password: str | None) -> str:
     return text[-LOG_TAIL_CAP:]
 
 
+class FetchFailed(Exception):
+    """The files of a run from GitHub could not be downloaded. `reason` is written for the
+    person who started the run, and holds no token."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
 # Footfall's own errors, whose messages it writes. Any other error's message can quote a
 # page, the API's reply or what was typed, so a run that ends on one keeps its class alone.
 _TOLD: Final = (
@@ -888,6 +898,7 @@ _TOLD: Final = (
     BrowserConnectError,
     SignInError,
     SaveError,
+    FetchFailed,
 )
 
 
@@ -958,6 +969,7 @@ async def execute(
     budget: Budget | None = None,
     proxy_container: str = DEFAULT_PROXY_CONTAINER,
     anthropic_key: Callable[[], str | None] | None = None,
+    fetch: Callable[[str, Path], Awaitable[None]] | None = None,
 ) -> None:
     """Run the run whose row is `run_id`, from its workspace, `workspaces / run_id`, and
     record what it does in the run database.
@@ -978,7 +990,10 @@ async def execute(
     ceiling, and `proxy_container` is the egress proxy's name on the run's network.
     `anthropic_key` gives the Anthropic key, read once as a full run with a model of Claude's
     starts; the run's testers and its merge make their clients from it, and a run it finds
-    none for fails with `NO_RUN_KEY`. Raises
+    none for fails with `NO_RUN_KEY`. A run of a repository on GitHub has no workspace when
+    it leaves the queue: `fetch`, given its id and its workspace's path, downloads the files
+    there once the row is preparing, and a `FetchFailed` fails the run with its reason. A run
+    of a local folder never calls it. Raises
     when it is cancelled itself, as the orchestrator does when it is stopped, once the run is
     stopped and recorded as failed, or as cancelled when `cancelled` was set. Raises when a
     KeyboardInterrupt or SystemExit stops it, once it is stopped and recorded as failed, and
@@ -1008,6 +1023,8 @@ async def execute(
                     raise LocalRunError(NO_RUN_KEY)
             row.state, row.started_at = Run.State.PREPARING, timezone.now()
             await row.asave(update_fields=["state", "started_at"])
+            if row.repository and fetch is not None:
+                await fetch(run_id, workspace)
             run = _Run(
                 row,
                 _load(row, workspace),

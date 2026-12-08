@@ -121,12 +121,19 @@ class FakeGitHub:
     lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _installation_tokens: set[str] = field(default_factory=set, repr=False)
     _issued: int = field(default=0, repr=False)
+    _minted: list[str] = field(default_factory=list, repr=False)
     _user_tokens: dict[str, tuple[int, str]] = field(default_factory=dict, repr=False)
 
     def accept_installation_token(self, token: str) -> None:
         """Make `token` one that the fake takes as an installation token."""
         with self.lock:
             self._installation_tokens.add(token)
+
+    def issued_tokens(self) -> list[str]:
+        """The installation tokens the fake has handed out, in the order it did, whether or
+        not it takes them still."""
+        with self.lock:
+            return list(self._minted)
 
     def revoke_installation_tokens(self) -> None:
         """Refuse every installation token handed out so far, as GitHub does once the App is
@@ -172,6 +179,7 @@ class FakeGitHub:
                 self._issued += 1
                 token = f"ghs_fake_{self._issued}"
                 self._installation_tokens.add(token)
+                self._minted.append(token)
                 hour = datetime.now(UTC) + timedelta(hours=1)
                 expires = self.expires_at or hour.strftime("%Y-%m-%dT%H:%M:%SZ")
                 return 201, {}, {"token": token, "expires_at": expires}

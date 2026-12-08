@@ -5,14 +5,16 @@ import asyncio
 import base64
 import contextlib
 import gc
+import io
 import json
 import logging
 import os
 import socket
 import stat
+import tarfile
 import tempfile
 import threading
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -29,6 +31,7 @@ from footfall import audit as audit_module
 from footfall import workspace as workspace_module
 from footfall.accounts import WEBHOOK_SECRET, Accounts
 from footfall.audit import record
+from footfall.github import GitHubUnavailable, _Deadlined
 from footfall.keyfiles import write_key
 from footfall.orchestrator import client as orchestrator_client
 from footfall.orchestrator import server
@@ -50,7 +53,7 @@ from footfall.orchestrator.client import (
 from footfall.orchestrator.doctor import Check
 from footfall.orchestrator.instance_settings import NAMES
 from footfall.orchestrator.queue import RESTARTED
-from footfall.orchestrator.run import CANCELLED, FAILED_FIRST, DatabaseOpenError
+from footfall.orchestrator.run import CANCELLED, FAILED_FIRST, DatabaseOpenError, execute
 from footfall.orchestrator.server import (
     MAX_REQUEST,
     NO_KEY,
@@ -66,6 +69,7 @@ from footfall.orchestrator.server import (
 from footfall.orchestrator.settings import Limits, LimitsError, load_limits
 from footfall.peers import shared_group
 from footfall.personas import load_devices, load_personas
+from footfall.runner.service import RunnerError
 from footfall.runs.models import (
     AuditEvent,
     Charge,
@@ -86,12 +90,14 @@ from tests.orchestrator_fakes import (
     LIMITS,
     FakeExecute,
     Live,
+    RecordingRunner,
     run_id,
     serving,
     start_fields,
     wait_for_socket,
     workspace_for,
 )
+from tests.test_tarball import noise
 
 pytestmark = pytest.mark.usefixtures("async_database")
 
@@ -3075,7 +3081,9 @@ SHOP_BRIEF = b"Wander about the shop and buy something.\n"
 WALKER = 7
 
 
-async def on_github(fake: FakeGitHub, tmp_path: Path) -> Accounts:
+async def on_github(
+    fake: FakeGitHub, tmp_path: Path, clock: Callable[[], datetime] = lambda: NOW
+) -> Accounts:
     """The App created and installed on the fake, `SHOP` with a manifest and a brief at
     `SHOP_HEAD` on its default branch `trunk`, and `octocat` (person 7) able to read it."""
     fake.apps["c0de"] = new_app("c0de", organisation=True)
@@ -3084,7 +3092,7 @@ async def on_github(fake: FakeGitHub, tmp_path: Path) -> Accounts:
         "app_id": 4242,
         "account": {"id": 9001, "login": "Negroni-Venture-Studios"},
     }
-    accounts = Accounts(client_for(fake), tmp_path / "keys", clock=lambda: NOW)
+    accounts = Accounts(client_for(fake), tmp_path / "keys", clock=clock)
     await accounts.create_app("c0de")
     await accounts.install(77)
     fake.default_branches[SHOP] = "trunk"
@@ -3135,7 +3143,7 @@ async def refusal_of(live: Live, **changes: Any) -> str:
 
 def issued(fake: FakeGitHub) -> list[str]:
     """The installation tokens the fake has handed out, which must appear nowhere."""
-    tokens = sorted(fake._installation_tokens)
+    tokens = fake.issued_tokens()
     assert tokens
     return tokens
 
@@ -3409,3 +3417,180 @@ async def test_the_client_starts_a_run_from_github(workspaces: Path, tmp_path: P
                     brief="default",
                     focus=None,
                 )
+
+
+def shop_tarball(files: dict[str, bytes]) -> bytes:
+    """What GitHub sends for `SHOP` at `SHOP_HEAD`: the files under one top folder."""
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+        top = tarfile.TarInfo("Negroni-Venture-Studios-shop-7c2e91d")
+        top.type, top.mode = tarfile.DIRTYPE, 0o755
+        archive.addfile(top)
+        for name, data in files.items():
+            member = tarfile.TarInfo(f"{top.name}/{name}")
+            member.size = len(data)
+            archive.addfile(member, io.BytesIO(data))
+    return buffer.getvalue()
+
+
+SHOP_FILES = {"footfall.toml": SHOP_MANIFEST, "footfall/briefs/default.md": SHOP_BRIEF}
+
+
+@contextlib.asynccontextmanager
+async def downloading(
+    workspaces: Path,
+    tmp_path: Path,
+    fake: FakeGitHub,
+    runner: RecordingRunner,
+    *,
+    clock: Callable[[], datetime] = lambda: NOW,
+    disk_budget: int | None = None,
+) -> AsyncIterator[Live]:
+    """The orchestrator on the fake GitHub, its queue not yet served, whose runs go through
+    the real `execute` with the orchestrator's own download and a runner that records."""
+    accounts = await on_github(fake, tmp_path, clock)
+    box: list[Live] = []
+
+    async def go(run_id: str, cancelled: asyncio.Event) -> None:
+        await execute(
+            run_id,
+            runner=runner,
+            day=DaySpend(100.0, 0.0),
+            cancelled=cancelled,
+            results=tmp_path / "results",
+            workspaces=workspaces,
+            fetch=box[0].orchestrator._fetch,
+        )
+
+    async with serving(
+        workspaces,
+        go,
+        serve_queue=False,
+        accounts=accounts,
+        clock=clock,
+        disk_budget=disk_budget,
+    ) as live:
+        box.append(live)
+        yield live
+
+
+async def run_queued_run(live: Live, run: str) -> Run:
+    """Serve the queue until the run is over, and return its row."""
+    task = asyncio.create_task(live.orchestrator.queue.serve())
+    try:
+
+        async def over() -> bool:
+            return (await Run.objects.aget(id=run)).state in Run.OVER
+
+        await eventually(over)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    return await Run.objects.aget(id=run)
+
+
+async def start_quick(live: Live) -> str:
+    started = await live.client.start_from_github(
+        by=WALKER, repository=SHOP, ref="", mode="quick", brief="default", focus=None
+    )
+    return started.run_id
+
+
+async def test_the_download_uses_a_token_minted_when_the_run_leaves_the_queue(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    now = [NOW]
+    runner = RecordingRunner()
+    runner.fail["prepare"] = RunnerError("stopped after prepare")
+    with github_fake() as fake:
+        fake.expires_at = "2026-12-02T10:30:00Z"
+        fake.tarballs[(SHOP, SHOP_HEAD)] = shop_tarball(SHOP_FILES)
+        async with downloading(workspaces, tmp_path, fake, runner, clock=lambda: now[0]) as live:
+            run = await start_quick(live)
+            assert len(fake.issued_tokens()) == 1
+            # An hour and a half in the queue: the first token is spent.
+            now[0] = NOW + timedelta(minutes=90)
+            fake.expires_at = "2026-12-02T12:30:00Z"
+            ended = await run_queued_run(live, run)
+            first, second = fake.issued_tokens()
+            (download,) = [r for r in fake.requests if "/tarball/" in r.path]
+            sent = {name.lower(): value for name, value in download.headers.items()}
+            assert sent["authorization"] == f"Bearer {second}"
+            assert first != second
+            assert set(runner.workspace_files) == {"footfall.toml", "footfall"}
+            assert (ended.state, ended.reason) == ("failed", "stopped after prepare")
+
+
+async def test_files_over_the_disk_budget_fail_the_run(workspaces: Path, tmp_path: Path) -> None:
+    runner = RecordingRunner()
+    big = noise(41, 2048)
+    with github_fake() as fake:
+        fake.tarballs[(SHOP, SHOP_HEAD)] = shop_tarball({**SHOP_FILES, "assets/big.bin": big})
+        async with downloading(workspaces, tmp_path, fake, runner, disk_budget=1024) as live:
+            ended = await run_queued_run(live, await start_quick(live))
+    assert ended.state == "failed"
+    assert ended.reason == "The files at 7c2e91d need more than the disk budget of 0 MiB."
+    assert runner.called("prepare") == []
+    assert list(workspaces.iterdir()) == []
+
+
+async def test_github_failing_mid_download_fails_the_run(
+    workspaces: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reads = []
+    real_read = _Deadlined.read1
+
+    def fails_after_the_first_read(self: _Deadlined, size: int = -1) -> bytes:
+        reads.append(size)
+        if len(reads) > 1:
+            raise GitHubUnavailable("GitHub did not send the rest")
+        return real_read(self, size)
+
+    monkeypatch.setattr(_Deadlined, "read1", fails_after_the_first_read)
+    runner = RecordingRunner()
+    slow = noise(43, 4096)
+    with github_fake() as fake:
+        fake.tarballs[(SHOP, SHOP_HEAD)] = shop_tarball({**SHOP_FILES, "assets/slow.bin": slow})
+        async with downloading(workspaces, tmp_path, fake, runner) as live:
+            ended = await run_queued_run(live, await start_quick(live))
+    assert len(reads) > 1
+    assert ended.state == "failed"
+    assert ended.reason == "GitHub did not send the files at 7c2e91d."
+    assert runner.called("prepare") == []
+    assert list(workspaces.iterdir()) == []
+
+
+async def test_members_that_clash_on_disk_fail_the_run_as_unreadable(
+    workspaces: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    runner = RecordingRunner()
+    clashing = {**SHOP_FILES, "assets": b"a file", "assets/logo.png": b"under the file"}
+    with github_fake() as fake:
+        fake.tarballs[(SHOP, SHOP_HEAD)] = shop_tarball(clashing)
+        async with downloading(workspaces, tmp_path, fake, runner) as live:
+            with caplog.at_level(logging.DEBUG):
+                ended = await run_queued_run(live, await start_quick(live))
+            for token in fake.issued_tokens():
+                assert token not in caplog.text
+    assert ended.state == "failed"
+    assert ended.reason == "GitHub sent files at 7c2e91d that Footfall could not unpack."
+    assert runner.called("prepare") == []
+    assert list(workspaces.iterdir()) == []
+
+
+async def test_an_app_uninstalled_while_the_run_waited_fails_it_as_gone(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    runner = RecordingRunner()
+    with github_fake() as fake:
+        fake.tarballs[(SHOP, SHOP_HEAD)] = shop_tarball(SHOP_FILES)
+        async with downloading(workspaces, tmp_path, fake, runner) as live:
+            run = await start_quick(live)
+            fake.installations.clear()
+            fake.revoke_installation_tokens()
+            fake.fail[f"/repos/{SHOP}/tarball/{SHOP_HEAD}"] = (401, {})
+            ended = await run_queued_run(live, run)
+    assert ended.state == "failed"
+    assert ended.reason == f"Footfall's GitHub App is no longer installed on {SHOP}."
+    assert runner.called("prepare") == []
+    assert list(workspaces.iterdir()) == []

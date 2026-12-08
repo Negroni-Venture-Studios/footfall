@@ -627,6 +627,7 @@ async def test_the_orchestrator_serves_with_its_settings(
             "FOOTFALL_WORKSPACES": "/data/workspaces-3318",
             "FOOTFALL_PROXY_CONTAINER": "proxy-3318",
             "FOOTFALL_KEYS": "/data/keys-3318",
+            "FOOTFALL_DISK_BUDGET_MIB": "3318",
         }
     )
     await cli.run_orchestrator(settings)
@@ -644,6 +645,7 @@ async def test_the_orchestrator_serves_with_its_settings(
         "proxy_container": "proxy-3318",
         "keys": Path("/data/keys-3318"),
         "socket_group": shared_group(),
+        "disk_budget": 3318 * 2**20,
     }
 
 

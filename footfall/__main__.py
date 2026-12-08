@@ -73,7 +73,8 @@ its own user can ask it anything; the commands above find it there. An orchestra
 in group 10003, which the web process is in too, shares the socket with it as mode 0660.
 `FOOTFALL_RUNTIME=runc` starts containers without gVisor, for development on a machine that
 lacks it, and every command then prints a warning. `FOOTFALL_DISK_BUDGET_MIB` is the most
-disk, in MiB, that the runner lets one run use, counting every copy of its app.
+disk, in MiB, that the runner lets one run use, counting every copy of its app. The orchestrator
+reads it too, as the most that a run of a repository on GitHub may download and unpack.
 `FOOTFALL_RUN_LIFETIME_MINUTES` is the longest a run may last before the runner stops it,
 whether or not its caller is still there. A run's cost ceiling, the most it may spend on
 model calls, is `--cost-ceiling`, else the one in Settings, else the orchestrator's
@@ -391,6 +392,7 @@ async def run_orchestrator(settings: Settings) -> None:
         proxy_container=settings.proxy_container,
         keys=settings.keys,
         socket_group=shared_group(),
+        disk_budget=settings.disk_budget,
     )
 
 
