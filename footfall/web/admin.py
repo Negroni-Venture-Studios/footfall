@@ -3,6 +3,7 @@ checks again, because the page is only a view of what it holds."""
 
 import re
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Final
 
 from asgiref.sync import async_to_sync
@@ -16,6 +17,7 @@ from footfall.web.pages import page, plain, redirect
 from footfall.web.signin import current_person
 
 _SAVED: Final = "/settings?saved=1"
+# 18 digits sit inside the orchestrator's range (1 to 2^63-1), so it accepts every value passed.
 _BEFORE: Final = re.compile(r"[1-9][0-9]{0,17}", re.ASCII)
 _BAD_BEFORE: Final = "The before value must be the number of an entry in the log.\n"
 _ACTIONS: Final = {
@@ -187,7 +189,7 @@ def settings_person(request: HttpRequest, person: int) -> HttpResponse:
 
 
 def _row(entry: AuditEntry) -> tuple[str, str, str, str]:
-    when = entry.at[:16].replace("T", " ")
+    when = datetime.fromisoformat(entry.at).astimezone(UTC).strftime("%Y-%m-%d %H:%M")
     return (
         when,
         entry.login or "Not signed in",

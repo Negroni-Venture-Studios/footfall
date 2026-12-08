@@ -360,7 +360,7 @@ def test_the_audit_log_is_for_admins_only(client: Client, orchestrator: FakeOrch
     assert client.post("/audit").status_code == 405
 
 
-def test_the_audit_log_shows_entries_newest_first_with_readable_actions(
+def test_the_audit_log_keeps_the_orchestrators_order_and_shows_readable_actions(
     client: Client, admin: FakeOrchestrator
 ) -> None:
     names = [
@@ -429,3 +429,13 @@ def test_a_bad_before_value_gets_400(client: Client, admin: FakeOrchestrator, be
     assert response["Cache-Control"] == "no-store"
     assert "before" in response.content.decode()
     assert not calls(admin, "audit_log")
+
+
+def test_the_audit_log_shows_the_time_in_utc(client: Client, admin: FakeOrchestrator) -> None:
+    admin.audit_pages[None] = AuditPage(
+        entries=[AuditEntry(5, "2026-12-08T15:03:00+01:00", "signed_in", "octocat", "")],
+        more=False,
+    )
+    body = client.get("/audit").content.decode()
+    assert "<td>2026-12-08 14:03</td>" in body
+    assert "15:03" not in body
