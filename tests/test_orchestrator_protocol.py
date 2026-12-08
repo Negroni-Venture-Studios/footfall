@@ -2734,6 +2734,76 @@ async def test_change_settings_saves_the_values_and_audits_each_in_the_admins_na
     assert again == {"ok": True, "result": {"changed": []}}
 
 
+async def test_raising_personas_running_at_once_starts_a_waiting_run_at_once(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    await an_admin_and_others()
+    execute = FakeExecute()
+    limits = Limits(1, 1, 20, 50.0, 14)
+    async with serving(workspaces, execute, limits=limits) as live:
+        first, second = run_id(1), run_id(2)
+        for one in (first, second):
+            workspace_for(workspaces, one, tmp_path)
+            await live.client.start(**start_fields(one, mode="quick", personas=["skims"]))
+
+        async def first_runs() -> bool:
+            return execute.started == [first]
+
+        await eventually(first_runs)
+        await asyncio.sleep(0.05)
+        assert execute.started == [first]  # the second waits: one persona at a time
+        await live.client.change_settings(1, {"personas_at_once": "2"})
+
+        async def both_run() -> bool:
+            return execute.started == [first, second]
+
+        await eventually(both_run)
+
+
+async def test_lowering_personas_running_at_once_fails_a_waiting_run_that_could_never_start(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    await an_admin_and_others()
+    execute = FakeExecute()
+    limits = Limits(3, 3, 20, 50.0, 14)
+    async with serving(workspaces, execute, limits=limits) as live:
+        first, second = run_id(3), run_id(4)
+        for one in (first, second):
+            workspace_for(workspaces, one, tmp_path)
+        await live.client.start(**start_fields(first, mode="quick"))
+        await live.client.start(
+            **start_fields(second, personas=["low-vision", "skims", "edge-cases"])
+        )
+        await live.client.change_settings(1, {"personas_per_run": "1", "personas_at_once": "1"})
+
+        async def second_failed() -> bool:
+            return (await row(second)).state == "failed"
+
+        await eventually(second_failed)
+        assert "Personas running at once is now 1" in (await row(second)).reason
+
+
+async def test_lowering_the_days_ceiling_below_the_spend_applies_to_runs_under_way(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    await an_admin_and_others()
+    execute = FakeExecute()
+    day = DaySpend(50.0, 4.0)
+    async with serving(workspaces, execute, day=day) as live:
+        run = run_id(5)
+        workspace_for(workspaces, run, tmp_path)
+        await live.client.start(**start_fields(run, mode="quick"))
+
+        async def running() -> bool:
+            return execute.started == [run]
+
+        await eventually(running)
+        assert not day.reached()
+        await live.client.change_settings(1, {"day_ceiling_usd": "3"})
+        assert day.ceiling_usd == 3.0
+        assert day.reached()  # the testers stop at their next turn
+
+
 async def test_set_key_records_only_the_last_four_characters(
     admin_live: Live, tmp_path: Path
 ) -> None:

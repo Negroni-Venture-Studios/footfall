@@ -60,13 +60,24 @@ class Queue:
         start: Callable[[str], Awaitable[None]],
         refuse: Callable[[str, str], Awaitable[None]] | None = None,
     ) -> None:
-        self.limits = limits  # read at each submit and start, so a change applies to the next
+        self._limits = limits
         self._start = start
         self._refuse = refuse or _mark_failed
         self._waiting: deque[tuple[str, int]] = deque()
         self._used = 0  # slots the running runs hold
         self._changed = asyncio.Event()
         self._holds = 0
+
+    @property
+    def limits(self) -> Limits:
+        """The limits, read at each submit and each start. Setting them wakes the scheduler,
+        so that waiting runs are reconsidered at once."""
+        return self._limits
+
+    @limits.setter
+    def limits(self, limits: Limits) -> None:
+        self._limits = limits
+        self._changed.set()
 
     def submit(self, run_id: str, slots: int) -> int:
         """Add a run that needs `slots` and return its place, from 1. Raises `QueueFull` when

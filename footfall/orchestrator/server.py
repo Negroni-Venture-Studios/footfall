@@ -500,7 +500,9 @@ class Orchestrator:
             case "settings":
                 return await sync_to_async(self._settings)(fields["by"])
             case "change_settings":
-                return await sync_to_async(self._change_settings)(fields["by"], fields["values"])
+                changed = await sync_to_async(self._change_settings)(fields["by"], fields["values"])
+                await self._apply_settings()
+                return changed
             case "set_key":
                 return await sync_to_async(self._set_key)(fields["by"], fields["key"])
             case "set_person_ceiling":
@@ -683,10 +685,7 @@ class Orchestrator:
         """Make the run's row, and a row for each persona of a full run, and queue it. Every
         check comes first; a queue that refuses the run leaves no row."""
         run_id = fields["run_id"]
-        found = await sync_to_async(load)(self._base)
-        self.queue.limits = found.limits()
-        if self._day is not None:
-            self._day.ceiling_usd = float(found.day_ceiling_usd)
+        found = await self._apply_settings()
         fields = _filled(fields, found)
         checked = await asyncio.to_thread(self._check, fields)
         await sync_to_async(_make)(fields, checked, found.max_actions)
@@ -700,6 +699,16 @@ class Orchestrator:
             raise Refused(str(refusal)) from None
         LOG.info("run %s is queued at place %d", run_id, place)
         return {"run_id": run_id, "place": place}
+
+    async def _apply_settings(self) -> Effective:
+        """Give the queue and the day the limits Settings holds now, and return all of them.
+        The queue reconsiders the runs waiting at once; the day's ceiling covers runs under
+        way."""
+        found = await sync_to_async(load)(self._base)
+        self.queue.limits = found.limits()
+        if self._day is not None:
+            self._day.ceiling_usd = float(found.day_ceiling_usd)
+        return found
 
     def _check(self, fields: Mapping[str, Any]) -> _Checked:
         """Check what a request names, reading the shipped personas, the model's script when
