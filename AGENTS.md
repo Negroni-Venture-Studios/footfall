@@ -7,7 +7,7 @@ Instructions for AI coding agents working in this repository. People will find t
 Footfall is a self-hosted service that tests web apps the way strangers would use them. Negroni Venture Studios publishes it as MIT-licensed open source. A coding agent asks Footfall to test a change. Footfall runs the app in a sandbox and sends AI testers at it. Each plays a different person on a different emulated device. Footfall returns what they found as structured findings.
 
 - **[docs/design.md](docs/design.md) is the source of truth.**
-- The repository is at phase 2: the queue, the limits, the scripted checks, the findings, the merge, and spend. Later phases are in the design's build order. Deferred work becomes a GitHub issue rather than a note in docs/design.md.
+- The repository is at phase 3: the droplet. Its first three pull requests are merged: the security fixes, the droplet behind Caddy, and the GitHub App with sign-in. Later phases are in the design's build order. Deferred work becomes a GitHub issue rather than a note in docs/design.md.
 - If something you need is missing from docs/design.md or contradicts it, **ask rather than deciding silently.**
 
 ## Commands
@@ -29,10 +29,13 @@ Always use `uv run`. Never install into the system Python.
 
 | Path | What |
 |---|---|
-| `footfall/` | The Python package. It holds the orchestrator (`orchestrator/`), the run database's models (`runs/`), the scripted checks (`checks/`), the merge (`merge.py`), spend (`spend.py`), the runner (`runner/`), the egress proxy (`proxy/`), and the tester (`tester/`) |
+| `footfall/` | The Python package. It holds the orchestrator (`orchestrator/`), the web process (`web/`), the run database's models (`runs/`), the GitHub App and access checks (`accounts.py`, `access.py`, `github.py`, `keyfiles.py`), the audit log (`audit.py`), the scripted checks (`checks/`), the merge (`merge.py`), spend (`spend.py`), the runner (`runner/`), the egress proxy (`proxy/`), and the tester (`tester/`) |
 | `tests/` | pytest suite; `tests/isolation/` holds the tests that need the real stack, which run only in `.github/workflows/isolation.yml` |
+| `deploy/` | The server's compose file, `Caddyfile`, `cloud-init.yaml`, and the `footfall` command on the host; `deploy/dev/` the development stack |
+| `images/` | The container images' Dockerfiles |
+| `demo-app/` | Tiny Tasks, the demo app with planted bugs |
 | `scripts/` | CI and maintenance scripts (`check_licences.py`) |
-| `docs/` | `design.md` on how Footfall is designed; `docs/diagrams/` holds the diagrams' sources and `build.py`; `docs/design/` the mockups |
+| `docs/` | `design.md` on how Footfall is designed; `docs/specs/` and `docs/plans/` each phase's design and plans; `docs/diagrams/` holds the diagrams' sources and `build.py`; `docs/design/` the mockups |
 | `.github/` | CI workflows, CodeQL, Dependabot, templates |
 
 ## Rules
