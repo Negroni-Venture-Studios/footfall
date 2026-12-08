@@ -64,7 +64,9 @@ class CheckLoop:
         self._woken.set()
 
     async def run(self) -> None:
-        """Run checks until cancelled."""
+        """Run checks until cancelled. A fresh check that fails raises the flag again, so that
+        the delivery that asked for it is not lost: the retry comes `GAP` seconds after the
+        failed check began. A check that was not fresh waits for the next hourly one."""
         while True:
             self._woken.clear()  # first, so that a delivery after this still wakes the wait
             now = self._clock()
@@ -88,5 +90,8 @@ class CheckLoop:
                     type(error).__name__,
                     "".join(traceback.format_tb(error.__traceback__)),
                 )
+                if fresh:
+                    self._asked = True
+                    self._first = now
             if hourly:
                 self._hourly_due = self._clock() + CHECK_EVERY

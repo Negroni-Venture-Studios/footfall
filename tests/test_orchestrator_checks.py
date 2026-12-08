@@ -19,6 +19,7 @@ class Script:
     takes: float = 0.0  # seconds each check takes
     stop_after: int = 3  # checks, then CancelledError
     asks_during_check: bool = False  # a delivery arrives during each fresh check
+    fails: set[int] = field(default_factory=set)  # numbers of the checks that raise
     now: float = 0.0
     waits: list[float] = field(default_factory=list)
     checks: list[tuple[float, bool]] = field(default_factory=list)
@@ -42,6 +43,8 @@ class Script:
         self.now += self.takes
         if len(self.checks) == self.stop_after:
             raise asyncio.CancelledError
+        if len(self.checks) in self.fails:
+            raise RuntimeError("the check failed")
 
 
 async def played(script: Script) -> Script:
@@ -88,6 +91,11 @@ async def test_a_delivery_during_a_check_asks_for_another() -> None:
     assert script.checks == [(60.0, False), (1010.0, True), (1310.0, True)]
 
 
+async def test_a_fresh_check_that_fails_is_tried_again_five_minutes_after_it_began() -> None:
+    script = await played(Script(deliveries=[1000.0], fails={2}))
+    assert script.checks == [(60.0, False), (1010.0, True), (1310.0, True)]
+
+
 async def test_a_check_that_fails_is_logged_and_the_next_one_runs(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -110,7 +118,8 @@ async def test_a_check_that_fails_is_logged_and_the_next_one_runs(
         await loop.run()
     assert len(calls) == 2
     assert "the access check failed (PermissionError)" in caplog.text
-    assert "checks.py" in caplog.text  # the frames
+    assert "orchestrator/checks.py" in caplog.text  # the loop's own frame
+    assert "in run" in caplog.text
     assert "secret-path-marker" not in caplog.text
 
 
