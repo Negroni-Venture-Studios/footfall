@@ -52,6 +52,7 @@ from footfall.workspace import (
 
 __all__ = [
     "OVER",
+    "App",
     "OrchestratorClient",
     "OrchestratorError",
     "OrchestratorRefused",
@@ -98,6 +99,20 @@ class OrchestratorRefused(OrchestratorError):
 class Started:
     run_id: str
     place: int
+
+
+@dataclass(frozen=True)
+class App:
+    """Where the GitHub App stands: whether it exists and is installed, and what the setup
+    page shows of it."""
+
+    created: bool
+    installed: bool
+    slug: str | None
+    client_id: str | None
+    owner: str | None
+    organisation: bool
+    settings_url: str | None
 
 
 @dataclass(frozen=True)
@@ -172,6 +187,19 @@ def _number(data: Mapping[str, Any], name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, int | float):
         raise OrchestratorError(_GARBLED)
     return float(value)
+
+
+def _app(value: object) -> App:
+    data = _object(value)
+    return App(
+        created=_bool(data, "created"),
+        installed=_bool(data, "installed"),
+        slug=_optional_text(data, "slug"),
+        client_id=_optional_text(data, "client_id"),
+        owner=_optional_text(data, "owner"),
+        organisation=_bool(data, "organisation"),
+        settings_url=_optional_text(data, "settings_url"),
+    )
 
 
 def _decode(line: bytes) -> object:
@@ -286,6 +314,18 @@ class OrchestratorClient:
             )
             for line in map(_object, _list(await self._call("runs")))
         ]
+
+    async def github(self) -> App:
+        """Where the GitHub App stands."""
+        return _app(await self._call("github"))
+
+    async def create_app(self, code: str) -> App:
+        """Turn the code GitHub gave the manifest into the App."""
+        return _app(await self._call("create_app", code=code))
+
+    async def install(self, installation_id: int) -> App:
+        """Record the App's installation."""
+        return _app(await self._call("install", installation_id=installation_id))
 
     async def doctor(self) -> list[Check]:
         """Run the sandbox's checks, which take up to a minute or two, and return them."""

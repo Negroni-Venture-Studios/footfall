@@ -74,6 +74,7 @@ ENV_NAMES = (
     "FOOTFALL_RUNTIME",
     "FOOTFALL_PROXY_CONTAINER",
     "FOOTFALL_ORCHESTRATOR_CONTAINER",
+    "FOOTFALL_KEYS",
     "ANTHROPIC_API_KEY",
 )
 
@@ -124,6 +125,7 @@ def test_settings_have_the_documented_defaults() -> None:
         results=Path("/var/lib/footfall/results"),
         # In a folder of its own, which only the web process mounts.
         web_database=Path("/var/lib/footfall/web/footfall-web.sqlite3"),
+        keys=Path("/var/lib/footfall/data/keys"),
         domain=None,
         server_addresses=frozenset(),
     )
@@ -219,6 +221,7 @@ def test_settings_come_from_the_environment() -> None:
             "FOOTFALL_DATABASE": "/data/runs.sqlite3",
             "FOOTFALL_RESULTS": "/data/results",
             "FOOTFALL_WEB_DATABASE": "/data/web-2291.sqlite3",
+            "FOOTFALL_KEYS": "/data/keys-2291",
         }
     )
     assert settings == Settings(
@@ -237,6 +240,7 @@ def test_settings_come_from_the_environment() -> None:
         database=Path("/data/runs.sqlite3"),
         results=Path("/data/results"),
         web_database=Path("/data/web-2291.sqlite3"),
+        keys=Path("/data/keys-2291"),
     )
 
 
@@ -631,6 +635,7 @@ async def test_the_orchestrator_serves_with_its_settings(
             "FOOTFALL_RESULTS": "/data/results-3318",
             "FOOTFALL_WORKSPACES": "/data/workspaces-3318",
             "FOOTFALL_PROXY_CONTAINER": "proxy-3318",
+            "FOOTFALL_KEYS": "/data/keys-3318",
         }
     )
     await cli.run_orchestrator(settings)
@@ -646,6 +651,7 @@ async def test_the_orchestrator_serves_with_its_settings(
         "results": Path("/data/results-3318"),
         "workspaces": Path("/data/workspaces-3318"),
         "proxy_container": "proxy-3318",
+        "keys": Path("/data/keys-3318"),
         "socket_group": shared_group(),
     }
 

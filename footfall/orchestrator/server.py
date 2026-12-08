@@ -17,6 +17,9 @@ and lets each ask only for its own ops.
     {"op": "cancel", "run_id": "r_..."}
     {"op": "runs"}
     {"op": "doctor"}
+    {"op": "github"}
+    {"op": "create_app", "code": "..."}
+    {"op": "install", "installation_id": 12345}
 
     {"ok": true, "result": ...}
     {"ok": false, "error": "..."}
@@ -33,6 +36,7 @@ import functools
 import json
 import logging
 import os
+import re
 import socket
 import stat
 import traceback
@@ -51,7 +55,9 @@ from django.utils import timezone
 
 # Importing footfall.db configures Django, which the models need before they are imported.
 from footfall import db
+from footfall.accounts import Accounts, AccountsError
 from footfall.audit import prune
+from footfall.github import GitHub
 from footfall.manifest import ManifestError, load_brief, load_manifest
 from footfall.orchestrator.doctor import Check, sandbox_checks
 from footfall.orchestrator.queue import Queue, QueueFull, recover, remove_workspace, sweep
@@ -99,6 +105,7 @@ NO_KEY: Final = (
 _READ_TIMEOUT: Final = 30.0
 _DISCARD_LIMIT: Final = 1024 * 1024
 _MAX_ERROR: Final = 4000
+_CODE_PATTERN: Final = re.compile(r"[A-Za-z0-9_-]{1,100}")
 _SOCKET_MODE: Final = 0o600
 _FOLDER_MODE: Final = 0o700
 _SHARED_SOCKET_MODE: Final = 0o660
@@ -129,12 +136,22 @@ def _is_persona_ids(value: object) -> bool:
     return isinstance(value, list) and bool(value) and all(isinstance(i, str) for i in value)
 
 
+def _is_code(value: object) -> bool:
+    return isinstance(value, str) and _CODE_PATTERN.fullmatch(value) is not None
+
+
+def _is_installation_id(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 2**63 - 1
+
+
 _RUN = (_is_run_id, "must be a run id, r_ and 26 of the letters a to z and digits 2 to 7")
 _TEXT = (_is_text, "must be a string")
 _ABSOLUTE = (_is_absolute_path, "must be the tested folder's absolute path")
 _OPTIONAL_TEXT = (_is_optional_text, "must be a string or null")
 _MODE = (_is_mode, "must be full or quick")
 _PERSONA_IDS = (_is_persona_ids, "must be a list of persona ids, at least one")
+_CODE = (_is_code, "must be letters, digits, - and _, up to 100 of them")
+_ID = (_is_installation_id, "must be a whole number from 1 to 9223372036854775807")
 _CEILING = (
     is_cost_ceiling,
     f"must be a number of dollars from 0.01 to {MOST_DOLLARS}, with at most two decimal places",
@@ -156,15 +173,20 @@ _OPS: Final[Mapping[str, Mapping[str, tuple[Callable[[object], bool], str]]]] = 
     "cancel": {"run_id": _RUN},
     "runs": {},
     "doctor": {},
+    "github": {},
+    "create_app": {"code": _CODE},
+    "install": {"installation_id": _ID},
 }
 
 OPERATIONS: Final = frozenset(_OPS)
-WEB_OPERATIONS: Final = frozenset({"status", "results", "cancel", "runs"})
+WEB_OPERATIONS: Final = frozenset(
+    {"status", "results", "cancel", "runs", "github", "create_app", "install"}
+)
 
 
 def default_callers() -> dict[int, frozenset[str]]:
     """Who may ask for what: the orchestrator's own user for every operation, and the web
-    process's user for the four that read and cancel runs."""
+    process's user for the seven that read and cancel runs and set up the GitHub App."""
     # The orchestrator's own user comes last, so that it keeps every operation even if it
     # shares the web user's id.
     return {WEB_UID: WEB_OPERATIONS, os.geteuid(): OPERATIONS}
@@ -247,9 +269,11 @@ class Orchestrator:
         execute: Execute,
         has_key: Callable[[], bool] = _key_in_environment,
         doctor: Callable[[], Awaitable[list[Check]]] = _no_doctor,
+        accounts: Accounts | None = None,
     ) -> None:
         self._limits = limits
         self._doctor = doctor
+        self._accounts = accounts
         self._doctoring = False
         self._has_key = has_key
         self._workspaces = workspaces
@@ -276,8 +300,21 @@ class Orchestrator:
                 return await self.cancel(fields["run_id"])
             case "doctor":
                 return await self.doctor()
-            case _:
+            case "runs":
                 return await sync_to_async(_newest)()
+            case "github":
+                return await self._github().state()
+            case "create_app":
+                return await self._github().create_app(fields["code"])
+            case "install":
+                return await self._github().install(fields["installation_id"])
+            case _:
+                raise AssertionError(op)
+
+    def _github(self) -> Accounts:
+        if self._accounts is None:
+            raise Refused("this orchestrator has no GitHub settings")
+        return self._accounts
 
     async def doctor(self) -> list[dict[str, Any]]:
         """Run the sandbox's checks and return each as a name, whether it passed, and a detail.
@@ -552,7 +589,7 @@ async def _reply(
         return _failure(str(refused))
     try:
         result = await orchestrator.answer(op, fields)
-    except Refused as refused:
+    except (Refused, AccountsError) as refused:
         return _failure(str(refused))
     except Run.DoesNotExist:
         return _failure(f"there is no run {fields['run_id']}")
@@ -754,6 +791,8 @@ async def run_service(
     results: Path,
     workspaces: Path,
     proxy_container: str,
+    keys: Path,
+    github: GitHub | None = None,
     execute: Callable[..., Awaitable[None]] = execute,
     budget: Budget | None = None,
     clock: Callable[[], datetime] = _now,
@@ -798,6 +837,7 @@ async def run_service(
         doctor=functools.partial(
             sandbox_checks, runner, workspaces, proxy_container=proxy_container
         ),
+        accounts=Accounts(github or GitHub(), keys),
     )
     await recover(orchestrator.queue, runner, workspaces)
     await _sweep_once(limits, results)

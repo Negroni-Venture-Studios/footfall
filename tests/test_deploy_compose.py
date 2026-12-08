@@ -174,6 +174,11 @@ def test_each_database_is_in_a_folder_only_its_process_mounts() -> None:
     assert [n for n in SERVICES if "/var/lib/footfall/web" in BLOCKS[n]] == ["web"]
 
 
+def test_only_the_orchestrator_gets_the_key_folder() -> None:
+    assert "      - FOOTFALL_KEYS=/var/lib/footfall/data/keys" in BLOCKS["orchestrator"]
+    assert [n for n in SERVICES if "FOOTFALL_KEYS" in BLOCKS[n]] == ["orchestrator"]
+
+
 def test_every_image_is_a_release_or_pinned_by_digest() -> None:
     images = re.findall(r"^    image: (\S+)$", COMPOSE, re.MULTILINE)
     assert len(images) == 5

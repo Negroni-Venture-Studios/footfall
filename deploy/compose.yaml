@@ -106,6 +106,7 @@ services:
       - FOOTFALL_DATABASE=/var/lib/footfall/data/footfall.sqlite3
       - FOOTFALL_RESULTS=/var/lib/footfall/results
       - FOOTFALL_PROXY_CONTAINER=footfall-proxy
+      - FOOTFALL_KEYS=/var/lib/footfall/data/keys
     volumes:
       - /var/lib/footfall/data:/var/lib/footfall/data
       - /var/lib/footfall/results:/var/lib/footfall/results

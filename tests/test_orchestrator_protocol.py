@@ -23,6 +23,7 @@ from django.db import OperationalError
 from django.utils import timezone
 
 from footfall import workspace as workspace_module
+from footfall.accounts import Accounts
 from footfall.audit import record
 from footfall.orchestrator import client as orchestrator_client
 from footfall.orchestrator import server
@@ -52,6 +53,7 @@ from footfall.runs.models import AuditEvent, Charge, Run, RunPersona
 from footfall.tester.model import DEFAULT_MODEL
 from footfall.tester.report import OBSERVATIONS
 from tests.folders import two_pages
+from tests.github_fake import client_for, github_fake, new_app
 from tests.orchestrator_fakes import (
     FINISHES,
     LIMITS,
@@ -751,8 +753,92 @@ async def test_the_web_user_may_read_runs_but_not_start_one(
 
 def test_the_default_callers_are_the_orchestrators_own_user_and_the_web_process() -> None:
     assert default_callers() == {os.geteuid(): OPERATIONS, 10002: WEB_OPERATIONS}
-    assert {"start", "status", "results", "cancel", "runs", "doctor"} == OPERATIONS
-    assert {"status", "results", "cancel", "runs"} == WEB_OPERATIONS
+    assert {
+        "start",
+        "status",
+        "results",
+        "cancel",
+        "runs",
+        "doctor",
+        "github",
+        "create_app",
+        "install",
+    } == OPERATIONS
+    assert {
+        "status",
+        "results",
+        "cancel",
+        "runs",
+        "github",
+        "create_app",
+        "install",
+    } == WEB_OPERATIONS
+
+
+# ---------------------------------------------------------------- the GitHub operations
+
+
+async def test_a_code_with_a_slash_is_refused_at_the_socket(live: Live) -> None:
+    reply = await request(live.socket, "create_app", code="a/../b")
+    assert reply == {
+        "ok": False,
+        "error": "code must be letters, digits, - and _, up to 100 of them",
+    }
+
+
+@pytest.mark.parametrize("value", [True, 0, -1, 2**63, "7", 1.5, None])
+async def test_an_installation_id_that_is_not_a_whole_id_is_refused(
+    live: Live, value: object
+) -> None:
+    reply = await request(live.socket, "install", installation_id=value)
+    assert reply == {
+        "ok": False,
+        "error": "installation_id must be a whole number from 1 to 9223372036854775807",
+    }
+
+
+async def test_the_github_operations_need_accounts(live: Live) -> None:
+    for op, fields in (
+        ("github", {}),
+        ("create_app", {"code": "c0de"}),
+        ("install", {"installation_id": 7}),
+    ):
+        reply = await request(live.socket, op, **fields)
+        assert reply == {"ok": False, "error": "this orchestrator has no GitHub settings"}
+
+
+async def test_the_web_may_create_and_install_the_app(workspaces: Path, tmp_path: Path) -> None:
+    with github_fake() as fake:
+        fake.apps["c0de"] = new_app("c0de", organisation=True)
+        fake.installations[77] = {
+            "id": 77,
+            "app_id": 4242,
+            "account": {"id": 9001, "login": "Negroni-Venture-Studios"},
+        }
+        accounts = Accounts(client_for(fake), tmp_path / "keys")
+        callers = {os.getuid(): WEB_OPERATIONS}
+        async with serving(
+            workspaces, FakeExecute(), serve_queue=False, callers=callers, accounts=accounts
+        ) as live:
+            assert (await live.client.github()).created is False
+            made = await live.client.create_app("c0de")
+            assert (made.created, made.installed, made.slug) == (True, False, "footfall-test")
+            installed = await live.client.install(77)
+            assert installed.installed is True
+            assert installed.owner == "Negroni-Venture-Studios"
+            with pytest.raises(OrchestratorRefused, match="installed already"):
+                await live.client.install(77)
+            assert (await live.client.github()) == installed
+
+
+async def test_an_accounts_error_reaches_the_caller_as_its_message(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    with github_fake() as fake:
+        accounts = Accounts(client_for(fake), tmp_path / "keys")
+        async with serving(workspaces, FakeExecute(), serve_queue=False, accounts=accounts) as live:
+            reply = await request(live.socket, "install", installation_id=5)
+    assert reply == {"ok": False, "error": "There is no GitHub App yet."}
 
 
 # ---------------------------------------------------------------- the socket
@@ -946,6 +1032,7 @@ def service_options(tmp_path: Path, address: Path, **changes: Any) -> dict[str, 
         "results": tmp_path / "results",
         "workspaces": tmp_path / "workspaces",
         "proxy_container": "proxy-7731",
+        "keys": tmp_path / "keys",
     }
     options.update(changes)
     return options
