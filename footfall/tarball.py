@@ -11,10 +11,11 @@ import shutil
 import tarfile
 import zlib
 from pathlib import Path
-from typing import BinaryIO, Final, Protocol
+from typing import Any, BinaryIO, Final, Protocol
 
 __all__ = [
     "MOST_ENTRIES",
+    "MOST_HEADER",
     "OVER_BUDGET",
     "TOO_MANY",
     "UNREADABLE",
@@ -24,6 +25,17 @@ __all__ = [
 ]
 
 MOST_ENTRIES: Final = 100_000
+
+# The most that a pax, GNU long-name, or GNU long-link header may hold. tarfile reads one whole
+# into memory, and `git archive` writes a symlink's whole target as a pax `linkpath` record.
+MOST_HEADER: Final = 64 * 1024
+_HEADERS: Final = (
+    tarfile.XHDTYPE,
+    tarfile.XGLTYPE,
+    tarfile.SOLARIS_XHDTYPE,
+    tarfile.GNUTYPE_LONGNAME,
+    tarfile.GNUTYPE_LONGLINK,
+)
 
 OVER_BUDGET: Final = "The files at {sha7} need more than the disk budget of {mib} MiB."
 TOO_MANY: Final = "The files at {sha7} have more than {most:,} entries."
@@ -96,6 +108,16 @@ def extract(
     reason to show, and leaves no `destination` behind on any failure, whatever its type.
     """
     sha7 = commit[:7]
+
+    class Member(tarfile.TarInfo):
+        """A member whose header record over `MOST_HEADER` is refused before it is read."""
+
+        def _proc_member(self, tar: tarfile.TarFile) -> Any:
+            # The one place that tarfile dispatches on a header's type, in 3.12 and 3.14 alike.
+            if self.type in _HEADERS and self.size > MOST_HEADER:
+                raise TarballError(UNREADABLE.format(sha7=sha7))
+            return super()._proc_member(tar)  # type: ignore[misc]
+
     over_budget = OVER_BUDGET.format(sha7=sha7, mib=budget // 2**20)
     destination.mkdir(mode=0o750)
     try:
@@ -141,13 +163,16 @@ def extract(
         try:
             with gzip.GzipFile(fileobj=counted) as unzipped:  # type: ignore[call-overload]
                 # The cap on the unpacked stream. Each entry carries at most a header block, a
-                # pax header for a path of up to 4 KiB, and padding; the archive adds a pax
-                # global header, the end marker, and record padding.
+                # header record of up to 8 KiB in any real repository (`Member` refuses one over
+                # `MOST_HEADER`, which is what bounds memory), and padding; the archive adds a
+                # pax global header, the end marker, and record padding.
                 unpacked = _Counted(
                     unzipped, budget + 8 * 1024 * most_entries + 64 * 1024, over_budget
                 )
                 # errorlevel=2 makes an extraction error raise, not pass without a word.
-                with tarfile.open(fileobj=unpacked, mode="r|", errorlevel=2) as archive:  # type: ignore[call-overload]
+                with tarfile.open(
+                    fileobj=unpacked, mode="r|", errorlevel=2, tarinfo=Member
+                ) as archive:  # type: ignore[call-overload]
                     archive.extractall(destination, filter=check)  # noqa: S202  # the data filter
                 # tarfile never reads the gzip trailer. Reading on to the end makes a download
                 # that was cut short, or whose checksum fails, raise here.

@@ -217,18 +217,64 @@ def _tar_bytes(*members: tuple[tarfile.TarInfo, bytes]) -> bytes:
     return raw.getvalue()
 
 
-def test_a_huge_pax_header_is_refused_though_it_compresses_small(work: Path) -> None:
+def test_a_huge_pax_header_is_unreadable_though_it_compresses_small(work: Path) -> None:
     info, data = _file(f"{TOP}/a.txt", b"x")
     info.pax_headers = {"comment": "y" * 2_000_000}
     gzipped = gzip.compress(_tar_bytes((info, data)))
     assert len(gzipped) < 10_000
+    refused(gzipped, work / "ws", tarball.UNREADABLE.format(sha7="abc1234"), most_entries=3)
+
+
+def test_a_symlink_with_a_target_of_a_hundred_kibibytes_is_unreadable(work: Path) -> None:
+    # git archive writes a symlink's whole target as a pax linkpath record, which tarfile
+    # reads whole into memory.
+    link = _link(f"{TOP}/l", tarfile.SYMTYPE, "t" * 100 * 1024)
+    gzipped = gzip.compress(_tar_bytes((link, b"")))
+    refused(gzipped, work / "ws", tarball.UNREADABLE.format(sha7="abc1234"))
+
+
+def _header_of(kind: bytes, size: int) -> bytes:
+    """A tarball whose second member is a header of `kind` that claims `size` bytes of body."""
+    odd = tarfile.TarInfo("././@LongLink" if kind in (b"K", b"L") else "pax")
+    odd.type = kind
+    odd.size = size
+    raw = _directory(f"{TOP}/").tobuf(tarfile.GNU_FORMAT, "utf-8", "surrogateescape")
+    raw += odd.tobuf(tarfile.GNU_FORMAT, "utf-8", "surrogateescape")
+    raw += bytes(-(-size // 512) * 512) + bytes(1024)
+    return gzip.compress(raw)
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        tarfile.XHDTYPE,
+        tarfile.XGLTYPE,
+        tarfile.SOLARIS_XHDTYPE,
+        tarfile.GNUTYPE_LONGNAME,
+        tarfile.GNUTYPE_LONGLINK,
+    ],
+)
+def test_a_header_record_over_the_most_header_is_unreadable_before_it_is_read(
+    work: Path, kind: bytes
+) -> None:
+    assert tarball.MOST_HEADER == 64 * 1024
     refused(
-        gzipped,
+        _header_of(kind, tarball.MOST_HEADER + 1),
         work / "ws",
-        tarball.OVER_BUDGET.format(sha7="abc1234", mib=0),
-        budget=100_000,
-        most_entries=3,
+        tarball.UNREADABLE.format(sha7="abc1234"),
     )
+
+
+def test_a_pax_header_just_under_the_most_header_is_read(work: Path) -> None:
+    info, data = _file(f"{TOP}/a.txt", b"x")
+    info.pax_headers = {"comment": "y" * (tarball.MOST_HEADER - 1024)}
+    extract(
+        Trickle(gzip.compress(_tar_bytes((info, data)))),
+        work / "ws",
+        commit=COMMIT,
+        budget=10**6,
+    )
+    assert (work / "ws" / "a.txt").read_bytes() == b"x"
 
 
 def test_a_long_run_after_the_end_of_the_archive_is_refused(work: Path) -> None:
