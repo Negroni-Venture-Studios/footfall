@@ -880,6 +880,24 @@ async def test_a_callback_that_is_not_https_is_refused(live: Live, callback: obj
     }
 
 
+@pytest.mark.parametrize(("length", "accepted"), [(1999, True), (2000, False)])
+async def test_a_callback_is_accepted_up_to_1999_characters(
+    live: Live, length: int, accepted: bool
+) -> None:
+    callback = "https://" + "a" * (length - len("https://"))
+    assert len(callback) == length
+    reply = await request(
+        live.socket, "sign_in", code="c0de", verifier="v" * 43, redirect_uri=callback
+    )
+    # Accepted means it got past the checks to an orchestrator that has no GitHub settings.
+    expected = (
+        "this orchestrator has no GitHub settings"
+        if accepted
+        else "redirect_uri must be an https address of under 2,000 characters, without spaces"
+    )
+    assert reply == {"ok": False, "error": expected}
+
+
 async def test_a_person_id_that_is_not_a_whole_id_is_refused(live: Live) -> None:
     reply = await request(live.socket, "person", id=0)
     assert reply == {

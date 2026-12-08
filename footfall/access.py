@@ -71,6 +71,16 @@ async def check(
         async with slots:
             return await asyncio.to_thread(github.permission, token, name, login)
 
-    found = await asyncio.gather(*(permission(name) for name in names))
-    readable = tuple(name for name, level in zip(names, found, strict=True) if level != "none")
+    # A failed call cancels the ones still waiting. The first error is raised as itself, so
+    # that a caller catches `GitHubUnavailable` as it would from any other call.
+    try:
+        async with asyncio.TaskGroup() as group:
+            asked = [group.create_task(permission(name)) for name in names]
+    except ExceptionGroup as failed:
+        raise failed.exceptions[0] from None
+    readable = tuple(
+        name
+        for name, level in zip(names, (task.result() for task in asked), strict=True)
+        if level != "none"
+    )
     return Verdict(True, admin, "", readable)

@@ -228,25 +228,32 @@ class Accounts:
             raise AccountsError("Footfall's GitHub App is not installed yet.")
         try:
             async with asyncio.timeout(SIGN_IN_DEADLINE):
-                secret = await self._client_secret()
-                token = await asyncio.to_thread(
-                    self._github.user_token,
-                    instance.client_id,
-                    secret,
-                    code,
-                    verifier,
-                    redirect_uri,
-                )
-                person_id, login = await asyncio.to_thread(self._github.user, token)
-                verdict = await check(
-                    self._github,
-                    await self.installation_token(),
-                    instance,
-                    person_id,
-                    login,
-                )
-        except GitHubRefused:
-            raise AccountsError("GitHub did not accept the sign-in. Try again.") from None
+                try:
+                    secret = await self._client_secret()
+                    token = await asyncio.to_thread(
+                        self._github.user_token,
+                        instance.client_id,
+                        secret,
+                        code,
+                        verifier,
+                        redirect_uri,
+                    )
+                    person_id, login = await asyncio.to_thread(self._github.user, token)
+                except GitHubRefused:
+                    raise AccountsError("GitHub did not accept the sign-in. Try again.") from None
+                try:
+                    verdict = await check(
+                        self._github,
+                        await self.installation_token(),
+                        instance,
+                        person_id,
+                        login,
+                    )
+                except GitHubRefused:
+                    raise AccountsError(
+                        "GitHub refused the App's access check. "
+                        "Ask an admin to look at the App's permissions on GitHub."
+                    ) from None
         except GitHubUnavailable:
             raise AccountsError(_UNAVAILABLE) from None
         except TimeoutError:

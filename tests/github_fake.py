@@ -96,9 +96,16 @@ class FakeGitHub:
     drip: float = 0.0
     expires_at: str | None = None
     requests: list[Request] = field(default_factory=list)
+    most_at_once: int = 0
+    in_flight: int = field(default=0, repr=False)
     lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _installation_tokens: set[str] = field(default_factory=set, repr=False)
     _user_tokens: dict[str, tuple[int, str]] = field(default_factory=dict, repr=False)
+
+    def accept_installation_token(self, token: str) -> None:
+        """Make `token` one that the fake takes as an installation token."""
+        with self.lock:
+            self._installation_tokens.add(token)
 
     def answer(self, request: Request) -> Answer:
         with self.lock:
@@ -212,6 +219,15 @@ class _Handler(BaseHTTPRequestHandler):
         request = Request(self.command, split.path, split.query, dict(self.headers.items()), body)
         with fake.lock:
             fake.requests.append(request)
+            fake.in_flight += 1
+            fake.most_at_once = max(fake.most_at_once, fake.in_flight)
+        try:
+            self._answer(fake, request)
+        finally:
+            with fake.lock:
+                fake.in_flight -= 1
+
+    def _answer(self, fake: FakeGitHub, request: Request) -> None:
         if fake.delay:
             self.server.closing.wait(fake.delay)
         status, headers, payload = fake.answer(request)

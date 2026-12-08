@@ -557,3 +557,74 @@ async def test_a_persons_access_is_read_from_the_last_check(tmp_path: Path) -> N
 async def test_an_unknown_person_is_refused(tmp_path: Path) -> None:
     with github_fake() as fake, pytest.raises(AccountsError, match=r"^There is no person 5\.$"):
         await accounts(fake, tmp_path).person(5)
+
+
+@pytest.mark.parametrize("path", ["/login/oauth/access_token", "/user"])
+async def test_a_refusal_of_the_exchange_or_the_user_is_a_sign_in_not_accepted(
+    tmp_path: Path, path: str
+) -> None:
+    with github_fake() as fake:
+        subject = await installed(fake, tmp_path)
+        fake.users["one"] = (1001, "mona")
+        fake.fail[path] = (403, {})
+        with pytest.raises(
+            AccountsError, match=r"^GitHub did not accept the sign-in\. Try again\.$"
+        ):
+            await subject.sign_in("one", VERIFIER, CALLBACK)
+    assert await Person.objects.acount() == 0
+
+
+@pytest.mark.parametrize(
+    ("path", "status"),
+    [
+        (f"/orgs/{OWNER}/memberships/mona", 401),
+        ("/installation/repositories", 403),
+        (f"/repos/{REPOS[0]}/collaborators/mona/permission", 403),
+    ],
+)
+async def test_a_refusal_of_the_access_check_blames_the_apps_permissions(
+    tmp_path: Path, path: str, status: int
+) -> None:
+    message = (
+        "GitHub refused the App's access check. "
+        "Ask an admin to look at the App's permissions on GitHub."
+    )
+    with github_fake() as fake:
+        subject = await installed(fake, tmp_path)
+        fake.users["one"] = (1001, "mona")
+        fake.members[(OWNER, "mona")] = {"state": "active", "role": "member"}
+        fake.fail[path] = (status, {})
+        with pytest.raises(AccountsError) as caught:
+            await subject.sign_in("one", VERIFIER, CALLBACK)
+    assert str(caught.value) == message
+    assert await Person.objects.acount() == 0
+
+
+async def test_a_save_that_fails_leaves_everything_as_it_was(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with github_fake() as fake:
+        subject = await installed(fake, tmp_path)
+        fake.users["one"] = (1001, "mona")
+        fake.members[(OWNER, "mona")] = {"state": "active", "role": "member"}
+        fake.permissions[(REPOS[0], "mona")] = "read"
+        await subject.sign_in("one", VERIFIER, CALLBACK)
+        before = (
+            await Person.objects.values().aget(),
+            sorted([r.repository async for r in Readable.objects.all()]),
+        )
+        fake.members[(OWNER, "mona")] = {"state": "active", "role": "admin"}
+        fake.permissions[(REPOS[1], "mona")] = "write"
+        refuse_the_audit(monkeypatch)
+        with pytest.raises(RuntimeError, match="unwritable"):
+            await subject.sign_in("one", VERIFIER, CALLBACK)
+        fake.users["two"] = (2002, "hubot")
+        fake.members[(OWNER, "hubot")] = {"state": "active", "role": "member"}
+        with pytest.raises(RuntimeError, match="unwritable"):
+            await subject.sign_in("two", VERIFIER, CALLBACK)
+    after = (
+        await Person.objects.values().aget(),
+        sorted([r.repository async for r in Readable.objects.all()]),
+    )
+    assert after == before
+    assert await Person.objects.acount() == 1

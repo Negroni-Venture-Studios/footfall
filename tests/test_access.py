@@ -1,5 +1,6 @@
 """Who may sign in, who is an admin, and which repositories each person can read."""
 
+import asyncio
 from datetime import UTC, datetime
 
 import pytest
@@ -33,7 +34,7 @@ def instance(*, organisation: bool = True, team: str = "") -> Instance:
 def stocked(fake: FakeGitHub, login: str = "mona") -> GitHub:
     """A client for `fake`, whose installation token is `TOKEN` and which holds two
     repositories that `login` can read."""
-    fake._installation_tokens.add(TOKEN)
+    fake.accept_installation_token(TOKEN)
     fake.repositories = list(READABLE)
     for name in READABLE:
         fake.permissions[(name, login)] = "read"
@@ -163,5 +164,31 @@ async def test_github_not_answering_fails_the_whole_check() -> None:
             await check(github, TOKEN, instance(), MONA, "mona")
 
 
-def test_eight_checks_run_at_once() -> None:
-    assert AT_ONCE == 8
+async def test_permission_checks_run_eight_at_once() -> None:
+    with github_fake() as fake:
+        github = stocked(fake)
+        fake.members[(OWNER, "mona")] = {"state": "active", "role": "member"}
+        names = [f"{OWNER}/r{number:02d}" for number in range(20)]
+        fake.repositories = names
+        for name in names:
+            fake.permissions[(name, "mona")] = "read"
+        fake.delay = 0.05
+        await check(github, TOKEN, instance(), MONA, "mona")
+        assert (AT_ONCE, fake.most_at_once) == (8, 8)
+
+
+async def test_a_failure_cancels_the_checks_still_waiting() -> None:
+    with github_fake() as fake:
+        github = stocked(fake)
+        fake.members[(OWNER, "mona")] = {"state": "active", "role": "member"}
+        names = [f"{OWNER}/r{number:02d}" for number in range(40)]
+        fake.repositories = names
+        for name in names:
+            fake.permissions[(name, "mona")] = "read"
+        fake.delay = 0.05
+        fake.fail[f"/repos/{names[0]}/collaborators/mona/permission"] = (503, {})
+        with pytest.raises(GitHubUnavailable):
+            await check(github, TOKEN, instance(), MONA, "mona")
+        await asyncio.sleep(0.5)  # long enough for any call left running to be seen
+        asked = [r for r in fake.requests if r.path.endswith("/permission")]
+    assert len(asked) < len(names)
