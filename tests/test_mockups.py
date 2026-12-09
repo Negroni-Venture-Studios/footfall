@@ -38,7 +38,7 @@ def test_the_phase_5_mockups_keep_their_width() -> None:
 
 def test_the_page_mockups_are_drawn_wide_and_narrow() -> None:
     assert render.widths_of("runs") == (1440, 390)
-    assert render.SCALES == {1044: 2, 1440: 1, 390: 2}
+    assert render.SCALES == {1044: 2, 1440: 1, 390: 1}
 
 
 def test_an_image_is_named_by_its_width_unless_it_has_only_one() -> None:
@@ -74,6 +74,11 @@ async def test_render_names_each_width_when_a_page_has_two(tmp_path: pathlib.Pat
     assert sizes == {
         "plain-1440-light.png": 1440,
         "plain-1440-dark.png": 1440,
-        "plain-390-light.png": 780,
-        "plain-390-dark.png": 780,
+        "plain-390-light.png": 390,
+        "plain-390-dark.png": 390,
     }
+
+
+@pytest.mark.parametrize("image", sorted((ROOT / "docs/images/mockups").glob("*.png")), ids=lambda p: p.name)
+def test_each_image_is_under_the_repositorys_500_kb_limit(image: pathlib.Path) -> None:
+    assert image.stat().st_size <= 500 * 1024

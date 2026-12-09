@@ -757,7 +757,7 @@ SHOTS = {
 def main() -> None:
     (OUT / "shots").mkdir(exist_ok=True)
     for name, body in SHOTS.items():
-        (OUT / "shots" / name).write_text(PHONE.format(body))
+        (OUT / "shots" / name).write_text(PHONE.format(body) + "\n")
     page("runs.html", "Runs", runs_page())
     page("run.html", "Negroni-Venture-Studios/snug at 41be0d2 (main)", run_page(finished=False))
     page(

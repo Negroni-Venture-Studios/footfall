@@ -6,8 +6,9 @@ mockup:
     uv run python docs/design/render.py
 
 Headless Chromium draws each page once for each colour scheme at each of its widths. The
-pages are drawn 1440 CSS pixels wide at one device pixel each, and 390 wide, a phone, at
-two. The two mockups for phase 5 are drawn only 1044 wide, at two. A mockup may load
+pages are drawn 1440 CSS pixels wide and 390 wide, the width of a phone, at one device
+pixel each, which keeps every image under the repository's limit of 500 KB. The two
+mockups for phase 5 are drawn only 1044 wide, at two. A mockup may load
 nothing from the network.
 """
 
@@ -22,7 +23,7 @@ SOURCES = ROOT / "docs" / "design" / "mockups"
 OUT = ROOT / "docs" / "images" / "mockups"
 PAGE_WIDTHS = (1440, 390)
 WIDTHS = {"live-run-device-wall": (1044,), "summary-report": (1044,)}
-SCALES = {1044: 2, 1440: 1, 390: 2}
+SCALES = {1044: 2, 1440: 1, 390: 1}
 
 
 def widths_of(stem: str) -> tuple[int, ...]:
