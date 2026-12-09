@@ -82,3 +82,32 @@ def test_the_guide_points_the_app_at_its_logo() -> None:
 def test_the_guide_has_no_dashes_for_prose() -> None:
     assert chr(0x2014) not in GUIDE
     assert chr(0x2013) not in GUIDE
+
+
+def agents_section() -> str:
+    text = (ROOT / "AGENTS.md").read_text()
+    heading = "\n## Setting Footfall up with someone\n"
+    assert heading in text
+    return text.split(heading, 1)[1].split("\n## ", 1)[0]
+
+
+def test_agents_md_has_a_setup_section_an_agent_can_follow() -> None:
+    section = agents_section()
+    assert "](docs/deploy-digitalocean.md)" in section
+    assert "footfall setup-code" in section
+    steps = re.findall(r"^## (\d+)\. ", GUIDE, re.MULTILINE)
+    assert steps == [str(n) for n in range(1, 8)]
+    numbered = re.findall(r"^(\d+)\. ", section, re.MULTILINE)
+    assert numbered == steps
+
+
+def test_the_setup_section_comes_after_the_commands() -> None:
+    text = (ROOT / "AGENTS.md").read_text()
+    headings = re.findall(r"^## (.+)$", text, re.MULTILINE)
+    assert headings.index("Setting Footfall up with someone") == headings.index("Commands") + 1
+
+
+def test_the_setup_section_names_every_credential_the_agent_never_handles() -> None:
+    section = agents_section()
+    for name in ("setup code", "Anthropic key", "`footfall.env`", "App's keys", "SSH key"):
+        assert name in section, name
