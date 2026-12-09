@@ -111,7 +111,9 @@ _BROWSER_HOME: Final = "/home/pwuser"
 _WORKSPACE: Final = "/workspace"
 
 _RUNTIMES: Final = frozenset({"runsc", "runc"})
-_ALLOWED_ENV: Final = frozenset({"FOOTFALL_USERNAME", "FOOTFALL_PASSWORD", "PORT"})
+_ALLOWED_ENV: Final = frozenset(
+    {"FOOTFALL_USERNAME", "FOOTFALL_PASSWORD", "FOOTFALL_TOTP_SECRET", "PORT"}
+)
 _RUN_ID: Final = re.compile(r"r_[a-z2-7]{26}")
 _COPY: Final = re.compile(r"[a-z][a-z0-9-]{0,31}")
 _HOST_NAME: Final = re.compile(r"[a-z0-9][a-z0-9.-]{0,62}")

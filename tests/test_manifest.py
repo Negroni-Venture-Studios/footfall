@@ -7,6 +7,7 @@ from pathlib import Path, PurePosixPath
 import pytest
 
 from footfall.manifest import (
+    MAX_LABEL_LENGTH,
     Brief,
     Manifest,
     ManifestError,
@@ -398,6 +399,55 @@ def test_brief_cannot_start_signed_in_without_a_login(tmp_path: Path) -> None:
     assert caught.value.problems == [
         "default.md: start: 'signed-in' needs a [login] section in footfall.toml"
     ]
+
+
+WITH_CODE = WITH_LOGIN + 'code_label = "Authenticator code"\n'
+
+
+def test_login_reads_the_code_field_and_its_button() -> None:
+    login = parse_manifest(WITH_CODE + 'code_submit = "Verify"\n').login
+    assert login is not None
+    assert (login.code_label, login.code_submit) == ("Authenticator code", "Verify")
+
+
+def test_the_code_button_is_the_sign_in_button_unless_set() -> None:
+    login = parse_manifest(WITH_CODE).login
+    assert login is not None
+    assert login.code_submit == login.submit == "Sign in"
+
+
+def test_a_login_without_a_code_has_no_code_field() -> None:
+    login = parse_manifest(WITH_LOGIN).login
+    assert login is not None
+    assert (login.code_label, login.code_submit) == (None, None)
+
+
+def test_a_code_button_without_a_code_field_is_refused() -> None:
+    (problem,) = problems_of(WITH_LOGIN + 'code_submit = "Verify"\n')
+    assert "login.code_submit" in problem
+    assert "code_label" in problem
+
+
+def test_a_code_label_longer_than_a_label_may_be_is_refused() -> None:
+    long = "x" * (MAX_LABEL_LENGTH + 1)
+    assert problems_of(WITH_LOGIN + f'code_label = "{long}"\n') == [
+        f"login.code_label: must be at most {MAX_LABEL_LENGTH} characters, not {len(long)}"
+    ]
+
+
+def test_a_brief_cannot_start_signed_out_when_the_app_asks_for_a_code() -> None:
+    manifest = parse_manifest(WITH_CODE)
+    with pytest.raises(ManifestError) as caught:
+        parse_brief('+++\nstart = "signed-out"\n+++\nBody\n', manifest, "default")
+    assert caught.value.problems == [
+        "default.md: start: 'signed-out' cannot be used when footfall.toml sets "
+        "login.code_label because a tester cannot work out the codes"
+    ]
+
+
+def test_a_brief_starts_signed_in_by_default_when_the_app_asks_for_a_code() -> None:
+    manifest = parse_manifest(WITH_CODE)
+    assert parse_brief("Body\n", manifest, "default").start == "signed-in"
 
 
 @pytest.mark.parametrize("max_actions", [1, 120])

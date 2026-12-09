@@ -14,6 +14,7 @@ test's own process that runs `execute`.
 """
 
 import asyncio
+import base64
 import contextlib
 import dataclasses
 import hashlib
@@ -40,8 +41,14 @@ from django.utils import timezone
 from playwright.async_api import Browser, async_playwright
 from playwright.async_api import Error as PlaywrightError
 
-from footfall import anthropic_key, workspace
-from footfall.browsers import BrowserConnectError, SignInError, open_context, sign_in
+from footfall import anthropic_key, totp, workspace
+from footfall.browsers import (
+    BrowserConnectError,
+    SignInError,
+    open_context,
+    shared_state,
+    sign_in,
+)
 from footfall.checks import CHECKS_COPY
 from footfall.checks.scripted import check_pages
 from footfall.hosts import Hosts
@@ -620,10 +627,12 @@ async def test_contexts_use_the_proxy_container_and_the_device(
     real_open = open_context
     real_executor = Executor
 
-    async def recording_open(browser: Browser, persona: Any, device: Any, *rest: Any) -> Any:
+    async def recording_open(
+        browser: Browser, persona: Any, device: Any, *rest: Any, **options: Any
+    ) -> Any:
         descriptors, origin, proxy = rest
         opened.append((persona.id, origin, proxy))
-        return await real_open(browser, persona, device, descriptors, origin, proxy)
+        return await real_open(browser, persona, device, descriptors, origin, proxy, **options)
 
     def recording_executor(*args: Any, **options: Any) -> Any:
         executors.append(options["touch"])
@@ -801,9 +810,9 @@ def for_each_persona(
     `checks`, and its own, the second, with `persona`."""
     opened: dict[str, int] = {}
 
-    async def open_one(browser: Browser, who: Any, *rest: Any) -> Any:
+    async def open_one(browser: Browser, who: Any, *rest: Any, **options: Any) -> Any:
         opened[who.id] = opened.get(who.id, 0) + 1
-        return await (checks if opened[who.id] == 1 else persona)(browser, who, *rest)
+        return await (checks if opened[who.id] == 1 else persona)(browser, who, *rest, **options)
 
     return open_one
 
@@ -863,7 +872,7 @@ def without_a_browser(monkeypatch: pytest.MonkeyPatch) -> Connect:
     for."""
     stand_in = NoBrowser()
 
-    async def opened(*arguments: Any) -> NoBrowser:
+    async def opened(*arguments: Any, **options: Any) -> NoBrowser:
         return stand_in
 
     async def connect_browser(engine: str, endpoint: str) -> Any:
@@ -1042,8 +1051,8 @@ async def test_a_context_that_never_closes_closes_the_connection_to_the_browsers
     real_open = open_context
     browsers: list[Browser] = []
 
-    async def never_closes(browser: Browser, *rest: Any) -> Any:
-        context = await real_open(browser, *rest)
+    async def never_closes(browser: Browser, *rest: Any, **options: Any) -> Any:
+        context = await real_open(browser, *rest, **options)
         browsers.append(browser)
         monkeypatch.setattr(context, "close", forever)
         return context
@@ -1073,8 +1082,8 @@ async def test_a_page_that_stops_answering_ends_only_its_persona(
     closed: list[str] = []
     real_open = open_context
 
-    async def tracking_open(browser: Browser, persona: Any, *rest: Any) -> Any:
-        context = await real_open(browser, persona, *rest)
+    async def tracking_open(browser: Browser, persona: Any, *rest: Any, **options: Any) -> Any:
+        context = await real_open(browser, persona, *rest, **options)
         context.on("close", lambda _: closed.append(persona.id))
         if persona.id == "one-handed":
             # Every capture of this persona's page hangs, as a hostile page's would.
@@ -2362,11 +2371,11 @@ def test_results_are_made_for_their_owner_alone(tmp_path: Path) -> None:
     out = tmp_path / "new" / "out"
     results = export.prepare_results(out, ["low-vision"], two_pages(tmp_path))
     try:
-        run._write_json(results.out, "summary.json", {"run": "r"}, None)
+        run._write_json(results.out, "summary.json", {"run": "r"}, frozenset())
         # Each way `footfall test` writes in a persona's folder: the report, the trace's
         # lines, and the screenshots' folder and the screenshots in it (part B, Minor 9).
         persona = results.personas["low-vision"]
-        run._write_json(persona, "report.json", {"persona": "low-vision"}, None)
+        run._write_json(persona, "report.json", {"persona": "low-vision"}, frozenset())
         persona.append("trace.jsonl", b"{}\n")
         screenshots = persona.make("screenshots")
         try:
@@ -2465,7 +2474,7 @@ def test_a_results_file_is_never_written_through_a_link(tmp_path: Path) -> None:
     folder = Folder.at(tmp_path)
     try:
         with pytest.raises(FileExistsError):
-            run._write_json(folder, "report.json", {"summary": "s"}, None)
+            run._write_json(folder, "report.json", {"summary": "s"}, frozenset())
     finally:
         folder.close()
     assert not target.exists()
@@ -2597,6 +2606,19 @@ def demo_folder(tmp_path: Path) -> Path:
     shutil.copytree(DEMO, folder, ignore=shutil.ignore_patterns("*.sqlite3*", "__pycache__"))
     brief = folder / "footfall" / "briefs" / "signed-out.md"
     brief.write_text('+++\nstart = "signed-out"\n+++\n\nSign in and look at your list.\n')
+    return folder
+
+
+def with_codes(folder: Path) -> Path:
+    """`folder`, its manifest changed to say the app asks for an authenticator code after the
+    password, in the field and with the button that the demo app's code step has."""
+    manifest = folder / "footfall.toml"
+    text = manifest.read_text()
+    line = 'submit = "Sign in"\n'
+    assert text.count(line) == 1
+    manifest.write_text(
+        text.replace(line, line + 'code_label = "Authenticator code"\ncode_submit = "Verify"\n')
+    )
     return folder
 
 
@@ -2766,6 +2788,29 @@ async def test_footfall_signs_the_persona_in_when_the_brief_starts_signed_in(
     assert password not in capsys.readouterr().out
 
 
+async def test_a_persona_signs_in_with_a_code_when_the_app_asks_for_one(
+    tmp_path: Path,
+    demo_folder: Path,
+    local_runner: LocalRunner,
+    connect: tuple[Connect, list[tuple[str, str]]],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    script = tmp_path / "look.json"
+    finish = {"summary": "Looked.", "score": 5, "goal_reached": "partly", "findings": []}
+    script.write_text(json.dumps([[{"tool": "finish", "input": finish}]]))
+    reports = await run_folder(
+        with_codes(demo_folder), local_runner, connect[0], tmp_path, model=f"fake:{script}"
+    )
+    (report,) = reports
+    assert report.status == "finished", report.reason
+    secret = local_runner.envs[0]["FOOTFALL_TOTP_SECRET"]
+    trace = (tmp_path / "out" / "low-vision" / "trace.jsonl").read_text()
+    assert json.loads(trace.splitlines()[0])["path_before"] == "/"  # signed in, on the list
+    assert secret.encode() not in everything_written(tmp_path / "out")
+    assert secret.encode() not in everything_written(tmp_path / "results")
+    assert secret not in capsys.readouterr().out
+
+
 SIGN_IN_FAILED = "could not sign in: could not press Sign in"
 
 
@@ -2782,11 +2827,11 @@ async def test_a_sign_in_that_fails_in_the_checks_is_a_finding_not_a_failed_run(
     attempts: list[str] = []
     checked: list[str] = []
 
-    async def fails_once(page: Any, *arguments: Any) -> None:
+    async def fails_once(page: Any, *arguments: Any, **options: Any) -> None:
         attempts.append(page.url)
         if len(attempts) == 1:
             raise SignInError(SIGN_IN_FAILED)
-        await sign_in(page, *arguments)
+        await sign_in(page, *arguments, **options)
 
     async def counting(context: Any, **options: Any) -> Any:
         checked.append(options["device"].name)
@@ -2826,7 +2871,7 @@ async def test_a_sign_in_that_fails_in_the_quick_checks_still_finishes_the_run(
     connect: tuple[Connect, list[tuple[str, str]]],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    async def fails(page: Any, *arguments: Any) -> None:
+    async def fails(page: Any, *arguments: Any, **options: Any) -> None:
         raise SignInError(SIGN_IN_FAILED)
 
     monkeypatch.setattr(run, "sign_in", fails)
@@ -2858,9 +2903,9 @@ async def test_the_password_is_never_in_the_database(
     monkeypatch.setattr(run, "model_from_spec", lambda spec, api_key=None: tester)
     signed_in: list[str] = []
 
-    async def recording_sign_in(page: Any, *arguments: Any) -> None:
+    async def recording_sign_in(page: Any, *arguments: Any, **options: Any) -> None:
         signed_in.append(page.url)
-        await sign_in(page, *arguments)
+        await sign_in(page, *arguments, **options)
 
     monkeypatch.setattr(run, "sign_in", recording_sign_in)
     row = await run_row(demo_folder, local_runner, connect[0], tmp_path, brief="signed-out")
@@ -2880,6 +2925,247 @@ async def test_the_password_is_never_in_the_database(
     assert "[password]" in everything
     assert password not in everything
     assert password not in strip_invisible(everything)
+
+
+async def test_an_app_that_asks_for_a_code_gives_its_seed_a_secret(
+    tmp_path: Path,
+    demo_folder: Path,
+    local_runner: LocalRunner,
+    connect: tuple[Connect, list[tuple[str, str]]],
+) -> None:
+    await run_row(with_codes(demo_folder), local_runner, connect[0], tmp_path, mode="quick")
+    secret = local_runner.envs[0]["FOOTFALL_TOTP_SECRET"]
+    assert len(base64.b32decode(secret)) == 20
+
+
+async def test_the_run_signs_in_with_the_code_its_secret_gives(
+    tmp_path: Path,
+    demo_folder: Path,
+    local_runner: LocalRunner,
+    connect: tuple[Connect, list[tuple[str, str]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    typed: list[tuple[float, str]] = []
+
+    async def recording_sign_in(*arguments: Any, code: Any = None) -> None:
+        typed.append((time.time(), await code()))
+
+    monkeypatch.setattr(run, "sign_in", recording_sign_in)
+    await run_row(with_codes(demo_folder), local_runner, connect[0], tmp_path, mode="quick")
+    secret = local_runner.envs[0]["FOOTFALL_TOTP_SECRET"]
+    assert typed
+    for at, given in typed:
+        assert given in {totp.code(secret, at), totp.code(secret, at + totp.PERIOD)}
+
+
+async def test_an_app_without_a_code_gives_its_seed_no_secret(
+    tmp_path: Path,
+    demo_folder: Path,
+    local_runner: LocalRunner,
+    connect: tuple[Connect, list[tuple[str, str]]],
+) -> None:
+    await run_row(demo_folder, local_runner, connect[0], tmp_path, mode="quick")
+    assert "FOOTFALL_TOTP_SECRET" not in local_runner.envs[0]
+
+
+class QuotingTester:
+    """A scripted tester that finishes at once and reports what `said` gives, as a tester
+    that read an app's setup key off its settings page would."""
+
+    def __init__(self, said: Callable[[], str]) -> None:
+        self.said = said
+
+    async def turn(
+        self, system: str, tools: list[dict[str, Any]], messages: list[dict[str, Any]]
+    ) -> ModelTurn:
+        said = self.said()
+        finish = {
+            "summary": f"The settings page shows the key {said}.",
+            "score": 5,
+            "goal_reached": "yes",
+            "findings": [
+                {
+                    "title": f"The key {said} is on show",
+                    "severity": "minor",
+                    "page": "/settings",
+                    "steps": [f"Read {said}"],
+                    "expected": "The key hidden.",
+                    "actual": f"It shows {said}.",
+                    "screenshots": [],
+                }
+            ],
+        }
+        block = {"type": "tool_use", "id": "toolu_001", "name": "finish", "input": finish}
+        return ModelTurn([block], "tool_use", Usage(0, 0, 0, 0), "fake")
+
+
+async def test_the_authenticator_secret_is_never_in_the_database_or_the_results(
+    tmp_path: Path,
+    demo_folder: Path,
+    local_runner: LocalRunner,
+    connect: tuple[Connect, list[tuple[str, str]]],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def setup_key() -> str:
+        secret = local_runner.envs[0]["FOOTFALL_TOTP_SECRET"]
+        return f"{secret.lower()} (otpauth://totp/tiny?secret={secret})"
+
+    monkeypatch.setattr(run, "model_from_spec", lambda spec, api_key=None: QuotingTester(setup_key))
+    row = await run_row(with_codes(demo_folder), local_runner, connect[0], tmp_path)
+    assert row.state == "finished", row.reason
+    secret = local_runner.envs[0]["FOOTFALL_TOTP_SECRET"].lower()
+    (finding,) = [f for f in await findings_of(row) if f.source == "low-vision"]
+    assert finding.actual.startswith("It shows [password]")
+    everything = await sync_to_async(every_value_in_the_database)()
+    assert secret not in strip_invisible(everything).lower()
+    for folder in (tmp_path / "out", tmp_path / "results"):
+        if folder.exists():
+            assert secret.encode() not in everything_written(folder).lower()
+    assert secret not in capsys.readouterr().out.lower()
+
+
+def counting_sign_ins(origins: list[str], fail_first: bool = False) -> Any:
+    """A `sign_in` that notes the origin of each call, and fails the first call, which is on
+    the scripted checks' copy, when asked to."""
+
+    async def counted(page: Any, *arguments: Any, **options: Any) -> None:
+        origins.append(arguments[-1])
+        if fail_first and len(origins) == 1:
+            raise SignInError(SIGN_IN_FAILED)
+        await sign_in(page, *arguments, **options)
+
+    return counted
+
+
+def counting_checks(checked: list[str], cookies: list[set[str]] | None = None) -> Any:
+    """A `check_pages` that notes each persona it checks, and the names of the cookies its
+    context starts with."""
+
+    async def counted(context: Any, **options: Any) -> Any:
+        checked.append(options["persona"])
+        if cookies is not None:
+            cookies.append({cookie["name"] for cookie in await context.cookies()})
+        return await check_pages(context, **options)
+
+    return counted
+
+
+async def test_the_scripted_checks_sign_in_once_when_the_app_asks_for_a_code(
+    tmp_path: Path,
+    demo_folder: Path,
+    local_runner: LocalRunner,
+    connect: tuple[Connect, list[tuple[str, str]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    origins: list[str] = []
+    checked: list[str] = []
+    cookies: list[set[str]] = []
+    taken: list[Any] = []
+
+    async def taking(context: Any) -> Any:
+        taken.append(context)
+        return await shared_state(context)
+
+    monkeypatch.setattr(run, "sign_in", counting_sign_ins(origins))
+    monkeypatch.setattr(run, "check_pages", counting_checks(checked, cookies))
+    monkeypatch.setattr(run, "shared_state", taking)
+    row = await run_row(
+        with_codes(demo_folder), local_runner, connect[0], tmp_path, personas=CHROMIUM_PERSONAS
+    )
+    assert row.state == "finished", row.reason
+    assert origins.count(origins[0]) == 1  # the checks' copy, signed in to once
+    assert len(taken) == 1  # its session taken as every engine can keep it
+    assert checked == CHROMIUM_PERSONAS
+    assert all("session" in names for names in cookies)  # each began signed in
+    assert not [f for f in await findings_of(row) if f.title == "Signing in failed"]
+
+
+async def test_a_shared_sign_in_that_fails_stops_every_persona_s_checks(
+    tmp_path: Path,
+    demo_folder: Path,
+    local_runner: LocalRunner,
+    connect: tuple[Connect, list[tuple[str, str]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    origins: list[str] = []
+    checked: list[str] = []
+    monkeypatch.setattr(run, "sign_in", counting_sign_ins(origins, fail_first=True))
+    monkeypatch.setattr(run, "check_pages", counting_checks(checked))
+    row = await run_row(
+        with_codes(demo_folder), local_runner, connect[0], tmp_path, personas=CHROMIUM_PERSONAS
+    )
+    assert row.state == "finished", row.reason
+    (failed,) = [f for f in await findings_of(row) if f.title == "Signing in failed"]
+    assert failed.device == "Pixel 7"  # low-vision's, the one device it ran on
+    assert failed.steps == ["Sign in on Pixel 7 as low-vision for every persona's checks"]
+    assert failed.actual == SIGN_IN_FAILED
+    assert checked == []
+    assert {p.status for p in (await personas_of(row)).values()} == {"finished"}
+
+
+async def test_a_device_that_loses_the_shared_session_gives_its_checks_the_finding(
+    tmp_path: Path,
+    demo_folder: Path,
+    local_runner: LocalRunner,
+    connect: tuple[Connect, list[tuple[str, str]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    checked: list[str] = []
+
+    async def lost(context: Any) -> Any:  # as a session kept in session storage would be
+        return {"cookies": [], "origins": []}
+
+    monkeypatch.setattr(run, "shared_state", lost)
+    monkeypatch.setattr(run, "check_pages", counting_checks(checked))
+    row = await run_row(
+        with_codes(demo_folder), local_runner, connect[0], tmp_path, personas=CHROMIUM_PERSONAS
+    )
+    assert row.state == "finished", row.reason
+    failed = [f for f in await findings_of(row) if f.title == "Signing in failed"]
+    assert sorted(f.device for f in failed) == ["Pixel 5", "Pixel 7"]
+    assert {f.actual for f in failed} == {
+        "could not sign in: this device did not keep the session from signing in on Pixel 7, "
+        'and "/" went to "/login"'
+    }
+    assert checked == []
+
+
+async def test_a_shared_sign_in_that_never_ends_fails_the_run_at_its_hard_limit(
+    tmp_path: Path, app_server: AppServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    serve_two_pages(app_server)
+    connect_browser = without_a_browser(monkeypatch)
+    monkeypatch.setattr(run, "sign_in", forever)
+    monkeypatch.setattr(run, "PAGE_TIMEOUT", 0.1)
+    monkeypatch.setattr(run, "BROWSER_ALLOWANCE", 0.2)  # a hard limit of 1 * 3 * 0.1 + 0.2 s
+    runner = FakeRunner(lambda copy: f"127.0.0.1:{app_server.port}")
+    manifest = MANIFEST + (
+        '\n[login]\npage = "/"\nusername_label = "Email"\npassword_label = "Password"\n'
+        'submit = "Sign in"\ncode_label = "Code"\n'
+    )
+    async with asyncio.timeout(15):  # a bound for this test, should the sign-in keep none
+        row = await run_row(two_pages(tmp_path, manifest), runner, connect_browser, tmp_path)
+    assert row.state == "failed"
+    assert row.reason == (
+        "signing in for the scripted checks on Pixel 7 ran past its hard limit of 0.5 s, so "
+        "Footfall stopped the run"
+    )
+    assert runner.ops()[-2:] == ["stop", "hosts"]
+
+
+async def test_an_app_without_a_code_still_signs_in_each_persona_s_checks(
+    tmp_path: Path,
+    demo_folder: Path,
+    local_runner: LocalRunner,
+    connect: tuple[Connect, list[tuple[str, str]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    origins: list[str] = []
+    monkeypatch.setattr(run, "sign_in", counting_sign_ins(origins))
+    row = await run_row(demo_folder, local_runner, connect[0], tmp_path, personas=CHROMIUM_PERSONAS)
+    assert row.state == "finished", row.reason
+    assert origins.count(origins[0]) == len(CHROMIUM_PERSONAS)
 
 
 # ---------------------------------------------------------------- which files are copied
@@ -3188,6 +3474,29 @@ async def test_a_runner_errors_message_never_rebuilds_the_password(tmp_path: Pat
     assert passwords[0] not in strip_invisible(clean_text(message, 10**9))
 
 
+async def test_a_runner_error_never_shows_the_secret_in_any_case(tmp_path: Path) -> None:
+    """A seed can print the secret in an `otpauth://` address, and in lower case."""
+    folder = with_codes(two_pages(tmp_path, LOGIN_MANIFEST))
+    secrets: list[str] = []
+
+    class StartFails(FakeRunner):
+        async def prepare(self, run_id: str, workspace: Path, *rest: Any) -> str:
+            secrets.append(rest[-1]["FOOTFALL_TOTP_SECRET"])
+            return "runsc"
+
+        async def start_app(self, *arguments: Any) -> str:
+            raise RunnerError(f"seed said otpauth://totp/x?secret={secrets[0].lower()}")
+
+    async def no_browsers(engine: str, endpoint: str) -> Browser:
+        raise BrowserConnectError("not reached in this test")
+
+    row = await run_row(folder, StartFails(lambda copy: "127.0.0.1:9"), no_browsers, tmp_path)
+    message = row.reason
+    assert message.startswith("seed said otpauth://totp/x?secret=")
+    assert "[password]" in message
+    assert secrets[0].lower() not in message.lower()
+
+
 async def test_an_app_log_tail_never_rebuilds_the_password(
     tmp_path: Path, connect: tuple[Connect, list[tuple[str, str]]]
 ) -> None:
@@ -3237,11 +3546,11 @@ async def test_a_report_that_cannot_be_written_stops_nothing(
     runner = FakeRunner(lambda copy: f"127.0.0.1:{app_server.port}")
     real_write = run._write_json
 
-    def write(folder: Folder, name: str, data: object, password: str | None) -> None:
+    def write(folder: Folder, name: str, data: object, redact: frozenset[str]) -> None:
         runner.calls.append(("written", folder.path.name, name))
         if folder.path.name == "one-handed":
             raise OSError(28, "No space left on device")
-        real_write(folder, name, data, password)
+        real_write(folder, name, data, redact)
 
     monkeypatch.setattr(run, "_write_json", write)
     row = await run_row(

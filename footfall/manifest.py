@@ -111,10 +111,17 @@ class BrowserSection:
 
 @dataclass(frozen=True)
 class LoginSection:
+    """How to sign in to the app. `code_label` names the field for a code from an
+    authenticator app, when the app asks for one after the password, and `code_submit` the
+    button that sends it. `code_submit` is `submit` unless the manifest sets it, and `None`
+    only when there is no `code_label`."""
+
     page: str
     username_label: str
     password_label: str
     submit: str
+    code_label: str | None = None
+    code_submit: str | None = None
 
 
 @dataclass(frozen=True)
@@ -338,12 +345,18 @@ def _login_section(table: Mapping[str, Any], problems: list[str]) -> LoginSectio
     username = reader.text("username_label", required=True, limit=MAX_LABEL_LENGTH)
     password = reader.text("password_label", required=True, limit=MAX_LABEL_LENGTH)
     submit = reader.text("submit", required=True, limit=MAX_LABEL_LENGTH)
+    code_label = reader.text("code_label", limit=MAX_LABEL_LENGTH)
+    code_submit = reader.text("code_submit", limit=MAX_LABEL_LENGTH)
+    if code_submit is not None and code_label is None:
+        reader.problem("code_submit", "needs code_label, the label of the field for the code")
     reader.finish()
     if len(problems) > before or page is None or username is None:
         return None
     if password is None or submit is None:
         return None
-    return LoginSection(page, username, password, submit)
+    if code_label is not None and code_submit is None:
+        code_submit = submit
+    return LoginSection(page, username, password, submit, code_label, code_submit)
 
 
 def _briefs_folder_problem(value: str) -> str | None:
@@ -583,6 +596,13 @@ def parse_brief(text: str, manifest: Manifest, name: str) -> Brief:
             reader.problem("start", f"'signed-in' needs a [login] section in {MANIFEST_FILE}")
     elif raw_start is not None:
         reader.problem("start", f"must be signed-in or signed-out, not {raw_start!r}")
+    if start == "signed-out" and manifest.login is not None and manifest.login.code_label:
+        # A persona who starts signed out signs in itself, and it cannot work out a code.
+        reader.problem(
+            "start",
+            f"'signed-out' cannot be used when {MANIFEST_FILE} sets login.code_label because "
+            "a tester cannot work out the codes",
+        )
     max_actions = reader.integer("max_actions", 1, MAX_ACTIONS_CEILING)
     reader.finish()
     text = _LEADING_BLANK_LINES.sub("", body)
