@@ -1,4 +1,4 @@
-# Footfall
+# <img src="docs/design/logo/footfall-icon-campari.svg" alt="" width="40" height="40"> Footfall
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/mockups/live-run-device-wall-dark.png">
