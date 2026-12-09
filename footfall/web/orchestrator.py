@@ -12,8 +12,11 @@ from footfall.orchestrator.client import (
     AuditPage,
     OrchestratorClient,
     PersonAccess,
+    RunListing,
+    RunPage,
     SettingsView,
     SignIn,
+    Started,
 )
 
 
@@ -30,6 +33,20 @@ class Orchestrator(Protocol):
     async def set_key(self, by: int, key: str) -> str: ...
     async def set_person_ceiling(self, by: int, person: int, usd: str) -> None: ...
     async def audit_log(self, by: int, before: int | None = None) -> AuditPage: ...
+    async def start_from_github(
+        self,
+        *,
+        by: int,
+        repository: str,
+        ref: str,
+        mode: str,
+        brief: str,
+        focus: str | None,
+    ) -> Started: ...
+    async def runs_for(self, by: int) -> list[RunListing]: ...
+    async def run_page(self, by: int, run_id: str) -> RunPage: ...
+    async def stop(self, by: int, run_id: str) -> str: ...
+    async def screenshot(self, by: int, run_id: str, path: str) -> bytes: ...
 
 
 def connect() -> Orchestrator:

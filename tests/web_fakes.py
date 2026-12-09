@@ -1,5 +1,5 @@
-"""A stand-in for the orchestrator, for the web process's tests: it answers the twelve calls the
-web process makes from state a test sets, and records each call."""
+"""A stand-in for the orchestrator, for the web process's tests: it answers the seventeen calls
+the web process makes from state a test sets, and records each call."""
 
 import asyncio
 from collections.abc import Mapping
@@ -13,9 +13,14 @@ from footfall.orchestrator.client import (
     OrchestratorRefused,
     OrchestratorUnreachable,
     PersonAccess,
+    RunListing,
+    RunPage,
     SettingsView,
     SignIn,
+    Started,
 )
+from footfall.orchestrator.run_page import NO_SUCH_SCREENSHOT
+from footfall.orchestrator.visible import NO_SUCH_RUN
 
 NO_APP = App(
     created=False,
@@ -26,13 +31,15 @@ NO_APP = App(
     organisation=False,
     settings_url=None,
 )
+FIRST_IN_QUEUE = Started("r_" + "a" * 26, 1)
 
 
 @dataclass
 class FakeOrchestrator:
     """`down` makes every call raise `OrchestratorUnreachable`, and `dropped` makes it raise
     the error of an orchestrator that closes the connection mid-request; `refusals[operation]`
-    makes that operation raise `OrchestratorRefused` with the message."""
+    makes that operation raise `OrchestratorRefused` with the message. A run or a screenshot
+    it does not hold is refused as the orchestrator refuses one that is not there."""
 
     app: App = NO_APP
     creates: App | None = None  # what `create_app` returns, and then what `github` reports
@@ -43,6 +50,10 @@ class FakeOrchestrator:
     changes: list[str] = field(default_factory=list)  # what `change_settings` says it changed
     last4: str = "wxyz"  # what `set_key` gives
     audit_pages: dict[int | None, AuditPage] = field(default_factory=dict)  # by `before`
+    started: Started = FIRST_IN_QUEUE  # what `start_from_github` gives
+    runs: list[RunListing] = field(default_factory=list)  # what `runs_for` gives
+    pages: dict[str, RunPage] = field(default_factory=dict)  # what `run_page` gives, by run id
+    screenshots: dict[tuple[str, str], bytes] = field(default_factory=dict)  # by run id and path
     taken: bool = True  # what `deliver` gives: whether the orchestrator took the delivery
     stalls: bool = False  # makes `deliver` wait for ever, as an orchestrator that never answers
     down: bool = False
@@ -108,3 +119,44 @@ class FakeOrchestrator:
     async def audit_log(self, by: int, before: int | None = None) -> AuditPage:
         self._call("audit_log", by=by, before=before)
         return self.audit_pages.get(before, AuditPage(entries=[], more=False))
+
+    async def start_from_github(
+        self,
+        *,
+        by: int,
+        repository: str,
+        ref: str,
+        mode: str,
+        brief: str,
+        focus: str | None,
+    ) -> Started:
+        self._call(
+            "start_from_github",
+            by=by,
+            repository=repository,
+            ref=ref,
+            mode=mode,
+            brief=brief,
+            focus=focus,
+        )
+        return self.started
+
+    async def runs_for(self, by: int) -> list[RunListing]:
+        self._call("runs_for", by=by)
+        return self.runs
+
+    async def run_page(self, by: int, run_id: str) -> RunPage:
+        self._call("run_page", by=by, run_id=run_id)
+        if run_id not in self.pages:
+            raise OrchestratorRefused(NO_SUCH_RUN.format(run_id=run_id))
+        return self.pages[run_id]
+
+    async def stop(self, by: int, run_id: str) -> str:
+        self._call("stop", by=by, run_id=run_id)
+        return "cancelled"
+
+    async def screenshot(self, by: int, run_id: str, path: str) -> bytes:
+        self._call("screenshot", by=by, run_id=run_id, path=path)
+        if (run_id, path) not in self.screenshots:
+            raise OrchestratorRefused(NO_SUCH_SCREENSHOT.format(run_id=run_id))
+        return self.screenshots[(run_id, path)]

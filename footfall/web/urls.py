@@ -2,7 +2,7 @@
 
 from django.urls import path
 
-from footfall.web import admin, setup, signin, views, webhook
+from footfall.web import admin, runs, setup, signin, views, webhook
 
 urlpatterns = [
     path("", views.root),
@@ -18,6 +18,7 @@ urlpatterns = [
     path("settings/key", admin.settings_key),
     path("settings/people/<int:person>", admin.settings_person),
     path("audit", admin.audit_page),
+    path("runs", runs.runs_page),
     path("static/footfall.css", views.stylesheet),
     path("github/webhook", webhook.receive),
     path("health", views.health),
