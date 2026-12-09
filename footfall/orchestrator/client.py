@@ -673,6 +673,15 @@ class OrchestratorClient:
         """Stop the run for the person `by`, and return its state as it stands."""
         return _text(_object(await self._call("stop", by=by, run_id=run_id)), "state")
 
+    async def screenshot(self, by: int, run_id: str, path: str) -> bytes:
+        """The JPEG at `path` in the run's folder, one of its findings' screenshots, for the
+        person `by`."""
+        data = _object(await self._call("screenshot", by=by, run_id=run_id, path=path))
+        try:
+            return base64.b64decode(_text(data, "jpeg"), validate=True)
+        except ValueError as error:  # binascii.Error is one
+            raise OrchestratorError(_GARBLED) from error
+
     async def github(self) -> App:
         """Where the GitHub App stands."""
         return _app(await self._call("github"))

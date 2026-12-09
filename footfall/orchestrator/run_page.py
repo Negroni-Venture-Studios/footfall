@@ -1,15 +1,23 @@
-"""A run's page, as the orchestrator gives it to the web process.
+"""A run's page, as the orchestrator gives it to the web process, and its screenshots.
 
 `page_of` reads a run's testers, groups and findings from the run database, synchronously, for
 `sync_to_async`; call it inside a transaction, so that what it reads is one snapshot, and read
 the personas before opening it. Each tester is named by its persona's device, language, text
 size and theme, as `describe` gives them. The findings' text is the testers' own, so the page
 carries the note that it is their observations.
+
+`screenshot_of` reads one of a run's screenshots from its folder of results, which the web
+process cannot open. The path comes from a person's request, so it is read only when one of
+the run's findings lists it, it leads into the run's folder, nothing on the way is a link, and
+it is a file of at most MOST_SCREENSHOT bytes. Each check stands on its own.
 """
 
+import os
+import stat
 from collections import Counter
 from collections.abc import Mapping
 from decimal import Decimal
+from pathlib import Path, PurePosixPath
 from typing import Any, Final, get_args
 
 from django.db.models import Max
@@ -20,7 +28,18 @@ from footfall.personas import Persona
 from footfall.runs.models import Charge, Finding, FindingGroup, Person, Run, RunPersona, Step
 from footfall.tester.report import OBSERVATIONS, Severity
 
-__all__ = ["LANGUAGES", "describe", "page_of"]
+__all__ = [
+    "LANGUAGES",
+    "MOST_SCREENSHOT",
+    "NO_SUCH_SCREENSHOT",
+    "NoSuchScreenshot",
+    "describe",
+    "page_of",
+    "screenshot_of",
+]
+
+NO_SUCH_SCREENSHOT: Final = "Run {run_id} has no such screenshot."
+MOST_SCREENSHOT: Final = 4 * 1024**2
 
 # A name for each locale of the shipped personas. Any other is shown as its tag.
 LANGUAGES: Final[Mapping[str, str]] = {
@@ -42,6 +61,13 @@ _ENDED: Final = frozenset(
     {RunPersona.Status.FINISHED, RunPersona.Status.INCOMPLETE, RunPersona.Status.FAILED}
 )
 _RANK: Final = {severity: rank for rank, severity in enumerate(get_args(Severity))}
+_FOLDER: Final = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+# O_NONBLOCK so that a pipe does not wait for a writer; it changes nothing for a file.
+_FILE: Final = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+
+
+class NoSuchScreenshot(Exception):
+    """The run has no screenshot at that path that the orchestrator will send."""
 
 
 def describe(persona: Persona) -> str:
@@ -159,3 +185,46 @@ def page_of(
         "ungrouped": [shown(finding) for finding in members.get(None, [])],
         "note": OBSERVATIONS,
     }
+
+
+def screenshot_of(run: Run, path: str, results: Path) -> bytes:
+    """The screenshot at `path` in the run's folder, `results / run.id`, read synchronously,
+    for `sync_to_async`. Raises NoSuchScreenshot unless one of the run's findings lists the
+    path, the path resolves to somewhere inside the run's folder, nothing it names under that
+    folder is a link, and it is a regular file of at most MOST_SCREENSHOT bytes."""
+    listed = Finding.objects.filter(run=run).values_list("screenshots", flat=True)
+    if not any(path in shots for shots in listed):
+        raise NoSuchScreenshot
+    folder = results / run.id
+    try:
+        inside = folder.resolve() in (folder / path).resolve().parents
+    except (OSError, RuntimeError):  # RuntimeError: a loop of links
+        raise NoSuchScreenshot from None
+    if not inside:
+        raise NoSuchScreenshot
+    try:
+        return _read(folder, PurePosixPath(path).parts)
+    except OSError:
+        raise NoSuchScreenshot from None
+
+
+def _read(folder: Path, parts: tuple[str, ...]) -> bytes:
+    """Open the run's folder, then each of `parts` in turn by its name in the folder opened
+    before it, never following a link, and read the file at the end. A link anywhere raises
+    OSError."""
+    fd = os.open(folder, _FOLDER)
+    try:
+        for part in parts[:-1]:
+            inner = os.open(part, _FOLDER, dir_fd=fd)
+            os.close(fd)
+            fd = inner
+        file = os.open(parts[-1], _FILE, dir_fd=fd)
+    finally:
+        os.close(fd)
+    with os.fdopen(file, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise NoSuchScreenshot
+        data = handle.read(MOST_SCREENSHOT + 1)
+    if len(data) > MOST_SCREENSHOT:
+        raise NoSuchScreenshot
+    return data

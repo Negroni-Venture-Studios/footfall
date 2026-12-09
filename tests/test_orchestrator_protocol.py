@@ -66,6 +66,7 @@ from footfall.orchestrator.run import (
     FetchFailed,
     execute,
 )
+from footfall.orchestrator.run_page import NO_SUCH_SCREENSHOT
 from footfall.orchestrator.server import (
     MAX_REQUEST,
     NO_KEY,
@@ -133,7 +134,7 @@ async def exchange(path: Path, data: bytes) -> dict[str, Any]:
     return reply
 
 
-async def request(path: Path, op: str, **fields: Any) -> dict[str, Any]:
+async def request(path: Path, op: str, /, **fields: Any) -> dict[str, Any]:
     return await exchange(path, json.dumps({"op": op, **fields}).encode() + b"\n")
 
 
@@ -953,6 +954,7 @@ def test_the_default_callers_are_the_orchestrators_own_user_and_the_web_process(
         "runs_for",
         "run_page",
         "stop",
+        "screenshot",
         "doctor",
         "github",
         "create_app",
@@ -972,6 +974,7 @@ def test_the_default_callers_are_the_orchestrators_own_user_and_the_web_process(
         "runs_for",
         "run_page",
         "stop",
+        "screenshot",
         "github",
         "create_app",
         "install",
@@ -4048,8 +4051,17 @@ async def world(async_database: Path) -> World:
 
 
 @pytest.fixture
-async def people_live(workspaces: Path, world: World) -> AsyncIterator[Live]:
-    async with serving(workspaces, FakeExecute(), serve_queue=False, clock=lambda: NOW) as value:
+def results(tmp_path: Path) -> Path:
+    folder = tmp_path / "results"
+    folder.mkdir()
+    return folder
+
+
+@pytest.fixture
+async def people_live(workspaces: Path, results: Path, world: World) -> AsyncIterator[Live]:
+    async with serving(
+        workspaces, FakeExecute(), serve_queue=False, clock=lambda: NOW, results=results
+    ) as value:
         yield value
 
 
@@ -4239,6 +4251,7 @@ def test_the_refusals_say_what_the_copy_says() -> None:
     assert NO_ACCESS == "You no longer have access to Footfall. Sign in again."
     assert NO_SUCH_RUN.format(run_id="r_x") == "There is no run r_x."
     assert NOT_YOURS == "Only the person who started this run, or an admin, can stop it."
+    assert NO_SUCH_SCREENSHOT.format(run_id="r_x") == "Run r_x has no such screenshot."
 
 
 async def test_repository_names_match_whatever_their_case(people_live: Live, world: World) -> None:
@@ -4485,3 +4498,111 @@ async def test_the_personas_are_read_before_the_run_s_snapshot(
     monkeypatch.setattr(server, "load_personas", reading)
     await people_live.client.run_page(WALKER, world.walkers)
     assert in_transaction == [False]
+
+
+# ---------------------------------------------------------------- A run's screenshots
+
+SHOT = "walker/screenshots/03.jpg"
+SHOP_03 = b"\xff\xd8shop-03"
+PATH_RULE = "path must be a path to a .jpg, of letters, digits, - . _ and /, up to 255 of them"
+
+
+async def a_screenshot(results: Path, run: str, path: str = SHOT, data: bytes = SHOP_03) -> None:
+    """Save `data` at `path` in the run's folder, and list it in a finding of the run."""
+    file = results / run / path
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_bytes(data)
+    await Finding.objects.acreate(
+        run_id=run,
+        source="walker",
+        device="iPhone 13",
+        title="Pay is hidden",
+        severity="major",
+        page="/checkout",
+        steps=["Opened /checkout"],
+        expected="Pay is in view.",
+        actual="Pay is under the keyboard.",
+        screenshots=[path],
+        order=0,
+    )
+
+
+async def test_a_screenshot_goes_to_a_reader_of_its_repository(
+    people_live: Live, world: World, results: Path
+) -> None:
+    await a_screenshot(results, world.hoppers)  # HOPPER's run, of SHOP, which WALKER reads
+    assert await people_live.client.screenshot(WALKER, world.hoppers, SHOT) == SHOP_03
+    unlisted = "walker/screenshots/04.jpg"
+    (results / world.hoppers / unlisted).write_bytes(b"\xff\xd8shop-04")
+    reply = await request(
+        people_live.socket, "screenshot", by=WALKER, run_id=world.hoppers, path=unlisted
+    )
+    assert reply == {"ok": False, "error": NO_SUCH_SCREENSHOT.format(run_id=world.hoppers)}
+    with pytest.raises(OrchestratorRefused) as refused:
+        await people_live.client.screenshot(WALKER, world.hoppers, unlisted)
+    assert str(refused.value) == NO_SUCH_SCREENSHOT.format(run_id=world.hoppers)
+
+
+async def test_a_screenshot_of_a_run_the_person_cannot_see_is_no_such_run(
+    people_live: Live, world: World, results: Path
+) -> None:
+    nowhere = "r_" + "a" * 26
+    for run in (world.other, world.local):
+        await a_screenshot(results, run)
+    for run in (world.other, world.local, nowhere):
+        reply = await request(people_live.socket, "screenshot", by=WALKER, run_id=run, path=SHOT)
+        assert reply == {"ok": False, "error": NO_SUCH_RUN.format(run_id=run)}
+    for run in (world.other, world.local):
+        assert await people_live.client.screenshot(ROOT, run, SHOT) == SHOP_03
+    await Person.objects.filter(github_id=ROOT).aupdate(allowed=False)
+    reply = await request(people_live.socket, "screenshot", by=ROOT, run_id=world.other, path=SHOT)
+    assert reply == {"ok": False, "error": NO_ACCESS}
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "walker/screenshots/03.png",
+        "walker/screenshots/03.jpg.png",
+        "walker/screenshots/03.jpg\n",
+        "/etc/x.jpg",
+        "walker//03.jpg",
+        "walker/screenshots/03 4.jpg",
+        "walker\\screenshots\\03.jpg",
+        "",
+        "a" * 252 + ".jpg",  # 256 characters
+        3,
+        None,
+    ],
+)
+async def test_a_path_that_is_not_a_jpg_fails_the_field_rule(
+    people_live: Live, world: World, path: object
+) -> None:
+    reply = await request(
+        people_live.socket, "screenshot", by=WALKER, run_id=world.walkers, path=path
+    )
+    assert reply == {"ok": False, "error": PATH_RULE}
+
+
+async def test_a_path_of_255_characters_passes_the_field_rule(
+    people_live: Live, world: World
+) -> None:
+    reply = await request(
+        people_live.socket, "screenshot", by=WALKER, run_id=world.walkers, path="a" * 251 + ".jpg"
+    )
+    assert reply == {"ok": False, "error": NO_SUCH_SCREENSHOT.format(run_id=world.walkers)}
+
+
+async def test_the_client_refuses_a_screenshot_that_is_not_base64() -> None:
+    async def answer(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        await reader.readline()
+        writer.write(b'{"ok": true, "result": {"jpeg": "not base64!"}}\n')
+        await writer.drain()
+        writer.close()
+
+    with tempfile.TemporaryDirectory(prefix="ff") as directory:
+        path = Path(directory) / "o.sock"
+        listening = await asyncio.start_unix_server(answer, str(path))
+        async with listening:
+            with pytest.raises(OrchestratorError, match="reply"):
+                await OrchestratorClient(path).screenshot(WALKER, run_id(25), SHOT)

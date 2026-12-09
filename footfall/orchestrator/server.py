@@ -21,6 +21,7 @@ and lets each ask only for its own ops.
     {"op": "runs_for", "by": 583231}
     {"op": "run_page", "by": 583231, "run_id": "r_..."}
     {"op": "stop", "by": 583231, "run_id": "r_..."}
+    {"op": "screenshot", "by": 583231, "run_id": "r_...", "path": "walker/screenshots/03.jpg"}
     {"op": "doctor"}
     {"op": "github"}
     {"op": "create_app", "code": "..."}
@@ -43,10 +44,11 @@ and lets each ask only for its own ops.
 model and the cost ceiling as the command line checks them, and the manifest and the brief
 read from the workspace, all before the run's row exists. Then the run waits in the queue.
 
-`runs_for`, `run_page` and `stop` serve the pages of runs. Each names the person `by` who
-asks, and answers only about the runs they may see (see `footfall.orchestrator.visible`);
+`runs_for`, `run_page`, `stop` and `screenshot` serve the pages of runs. Each names the person
+`by` who asks, and answers only about the runs they may see (see `footfall.orchestrator.visible`);
 `status`, `results`, `cancel` and `runs` name nobody, so only the command line may ask for
-them.
+them. `screenshot` sends one of a run's findings' screenshots in base64, as `{"jpeg": "..."}`,
+since the web process cannot open a run's folder of results.
 
 The last five serve Settings and the audit log. Each names the person `by` who asks, and is
 refused unless they are an allowed admin, which is checked in the transaction of the work.
@@ -121,13 +123,19 @@ from footfall.orchestrator.records import end_persona_rows, results_of, when
 from footfall.orchestrator.run import (
     CANCELLED,
     FAILED_FIRST,
+    RESULTS,
     DatabaseOpenError,
     FetchFailed,
     Runner,
     execute,
     log_failure,
 )
-from footfall.orchestrator.run_page import page_of
+from footfall.orchestrator.run_page import (
+    NO_SUCH_SCREENSHOT,
+    NoSuchScreenshot,
+    page_of,
+    screenshot_of,
+)
 from footfall.orchestrator.settings import Limits, load_limits
 from footfall.orchestrator.visible import (
     NO_ACCESS,
@@ -203,6 +211,9 @@ _REPOSITORY_PATTERN: Final = re.compile(
 )
 _REF_MOST: Final = 255
 _BRIEF_PATTERN: Final = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")  # as `footfall.manifest` names it
+# A screenshot's path in its run's folder, as `footfall.orchestrator.run_page` checks it again.
+_SCREENSHOT_PATTERN: Final = re.compile(r"[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*\.jpg")
+_SCREENSHOT_MOST: Final = 255
 _GITHUB_DOWN: Final = "GitHub did not answer. Try again in a minute."
 # The events the web process may add to the audit log: the two the first-run page records.
 WEB_ACTIONS: Final = frozenset({"setup_code_used", "setup_code_wrong"})
@@ -318,6 +329,14 @@ def _is_web_action(value: object) -> bool:
     return isinstance(value, str) and value in WEB_ACTIONS
 
 
+def _is_screenshot_path(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) <= _SCREENSHOT_MOST
+        and _SCREENSHOT_PATTERN.fullmatch(value) is not None
+    )
+
+
 _RUN = (_is_run_id, "must be a run id, r_ and 26 of the letters a to z and digits 2 to 7")
 _TEXT = (_is_text, "must be a string")
 _ABSOLUTE = (_is_absolute_path, "must be the tested folder's absolute path")
@@ -349,6 +368,10 @@ _REPOSITORY = (_is_repository, "must be a repository's owner and name, as owner/
 _BRIEF = (_is_brief_name, "must be lower-case letters, digits and -, up to 64 of them")
 _REF = (_is_ref, f"must be a string of at most {_REF_MOST} characters")
 _WEB_ACTION = (_is_web_action, f"must be one of {', '.join(sorted(WEB_ACTIONS))}")
+_SCREENSHOT = (
+    _is_screenshot_path,
+    f"must be a path to a .jpg, of letters, digits, - . _ and /, up to {_SCREENSHOT_MOST} of them",
+)
 
 _OPTIONAL_CEILING = (
     _is_optional_cost_ceiling,
@@ -382,6 +405,7 @@ _OPS: Final[Mapping[str, Mapping[str, tuple[Callable[[object], bool], str]]]] = 
     "runs_for": {"by": _ID},
     "run_page": {"by": _ID, "run_id": _RUN},
     "stop": {"by": _ID, "run_id": _RUN},
+    "screenshot": {"by": _ID, "run_id": _RUN, "path": _SCREENSHOT},
     "doctor": {},
     "github": {},
     "create_app": {"code": _CODE},
@@ -404,6 +428,7 @@ WEB_OPERATIONS: Final = frozenset(
         "runs_for",
         "run_page",
         "stop",
+        "screenshot",
         "github",
         "create_app",
         "install",
@@ -423,9 +448,9 @@ WEB_OPERATIONS: Final = frozenset(
 def default_callers() -> dict[int, frozenset[str]]:
     """Who may ask for what: the orchestrator's own user for every operation, and the web
     process's user for those that start runs of GitHub repositories, list, show and stop the
-    runs a person may see, set up the GitHub App, sign people in, add the web process's own
-    audit events, pass on GitHub's deliveries, and serve Settings and the audit log to
-    admins."""
+    runs a person may see and send their screenshots, set up the GitHub App, sign people in,
+    add the web process's own audit events, pass on GitHub's deliveries, and serve Settings
+    and the audit log to admins."""
     # The orchestrator's own user comes last, so that it keeps every operation even if it
     # shares the web user's id.
     return {WEB_UID: WEB_OPERATIONS, os.geteuid(): OPERATIONS}
@@ -530,7 +555,8 @@ class Orchestrator:
     values it finds. `keys` is the folder of the Anthropic key, which Settings may replace, and
     `environ` is where its key is when the folder has none. `disk_budget` is the most bytes that
     the files of a run of a repository on GitHub may come to, as downloaded and as unpacked, and
-    `disk_free` says how many bytes are free where a folder is.
+    `disk_free` says how many bytes are free where a folder is. `results` is the folder of the
+    runs' results, which `execute` writes into and `screenshot` reads from.
     """
 
     def __init__(
@@ -550,8 +576,10 @@ class Orchestrator:
         people: "PersonSpends | None" = None,
         disk_budget: int = 8 * 1024**3,
         disk_free: Callable[[Path], int] = _free_bytes,
+        results: Path = RESULTS,
     ) -> None:
         self._base = limits
+        self._results = results
         self._disk_budget = disk_budget
         self._disk_free = disk_free
         self._downloading = 0
@@ -603,6 +631,10 @@ class Orchestrator:
                 return await self.run_page(fields["by"], fields["run_id"])
             case "stop":
                 return await self.stop(fields["by"], fields["run_id"])
+            case "screenshot":
+                return await sync_to_async(_screenshot)(
+                    fields["by"], fields["run_id"], fields["path"], self._results
+                )
             case "github":
                 return await self._github().state()
             case "create_app":
@@ -1177,6 +1209,18 @@ def _stoppable(by: int, run_id: str) -> tuple[Person, Run]:
         if not may_stop(person, run):
             raise Refused(NOT_YOURS)
     return person, run
+
+
+def _screenshot(by: int, run_id: str, path: str, results: Path) -> dict[str, str]:
+    """The screenshot at `path` of the run, in base64, for the person `by`, or Refused. The
+    file is read after the transaction that finds the run."""
+    with transaction.atomic():
+        _, run = _visible(by, run_id)
+    try:
+        data = screenshot_of(run, path, results)
+    except NoSuchScreenshot:
+        raise Refused(NO_SUCH_SCREENSHOT.format(run_id=run_id)) from None
+    return {"jpeg": base64.b64encode(data).decode("ascii")}
 
 
 def _run_page(by: int, run_id: str, place: int | None) -> dict[str, object]:
@@ -1774,6 +1818,7 @@ async def run_service(
         clock=clock,
         people=people,
         disk_budget=disk_budget,
+        results=results,
     )
     # As Settings has them now, not only the environment's.
     orchestrator.queue.limits = effective_limits

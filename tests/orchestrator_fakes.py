@@ -167,11 +167,13 @@ async def serving(
     environ: Mapping[str, str] | None = None,
     disk_budget: int | None = None,
     disk_free: Callable[[Path], int] | None = None,
+    results: Path | None = None,
 ) -> AsyncIterator[Live]:
     """An orchestrator on a socket of its own, at `socket` or in a temporary folder, its queue
     served unless `serve_queue` is false, so that every run it takes stays queued. `callers` is
     who may ask for what; the default is the server's own. `has_key` says whether the
-    orchestrator has an API key; the default has one."""
+    orchestrator has an API key; the default has one. `results` is the folder of the runs'
+    results that it reads screenshots from."""
     options: dict[str, Any] = {} if doctor is None else {"doctor": doctor}
     options["accounts"] = accounts
     options["deliveries"] = deliveries
@@ -184,6 +186,8 @@ async def serving(
         options["disk_budget"] = disk_budget
     # Plenty of disk unless a test says otherwise, so that no test depends on the host's.
     options["disk_free"] = (lambda _: 1 << 60) if disk_free is None else disk_free
+    if results is not None:
+        options["results"] = results
     orchestrator = Orchestrator(
         limits, workspaces=workspaces, execute=execute, has_key=has_key, **options
     )

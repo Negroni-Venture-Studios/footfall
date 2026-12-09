@@ -1,14 +1,26 @@
 """A run's page as the orchestrator builds it: how each tester is described, and what the page
-holds of a run, its testers, its groups of findings, and the findings no group holds."""
+holds of a run, its testers, its groups of findings, and the findings no group holds. Then the
+screenshots, which the orchestrator sends only when a finding lists them and they are files in
+the run's own folder."""
 
+import os
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
 
 import pytest
 
-from footfall.orchestrator.run_page import LANGUAGES, describe, page_of
+from footfall.orchestrator.run_page import (
+    LANGUAGES,
+    MOST_SCREENSHOT,
+    NoSuchScreenshot,
+    describe,
+    page_of,
+    screenshot_of,
+)
 from footfall.personas import Persona, load_devices, load_personas
 from footfall.runs.models import Charge, Finding, FindingGroup, Person, Run, RunPersona, Step
 from footfall.tester.report import OBSERVATIONS
@@ -356,3 +368,143 @@ def test_a_place_counts_only_while_the_run_is_queued() -> None:
     assert shown(a_run(state="queued"), place=3)["run"]["place"] == 3
     # The queue let the run go and it started between the two reads.
     assert shown(a_run(state="preparing"), place=3)["run"]["place"] is None
+
+
+# ---------------------------------------------------------------- screenshots
+
+SHOT = "walker/screenshots/03.jpg"
+SHOP_03 = b"\xff\xd8shop-03"
+
+
+@pytest.fixture
+def results(tmp_path: Path) -> Path:
+    folder = tmp_path / "results"
+    folder.mkdir(mode=0o700)
+    return folder
+
+
+def saved_shot(results: Path, run: Run, path: str, data: bytes) -> None:
+    """Write `data` at `path` in the run's folder of results, as a run saves a screenshot."""
+    file = results / run.id / path
+    file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    file.write_bytes(data)
+
+
+def listing(run: Run, *paths: str) -> Finding:
+    """A finding of the run that lists `paths` as its screenshots."""
+    return a_finding(run, "walker", "Pay is hidden", order=0, screenshots=paths)
+
+
+@pytest.mark.usefixtures("database")
+def test_a_finding_s_screenshot_comes_back_whole(results: Path) -> None:
+    run = a_run(state="finished")
+    checked = "checks/less-motion/small-text.jpg"
+    saved_shot(results, run, SHOT, SHOP_03)
+    saved_shot(results, run, checked, b"\xff\xd8small-text")
+    listing(run, "walker/screenshots/02.jpg", SHOT)
+    a_finding(run, "scripted", "Text too small", order=1, screenshots=(checked,))
+    assert screenshot_of(run, SHOT, results) == SHOP_03
+    assert screenshot_of(run, checked, results) == b"\xff\xd8small-text"
+
+
+@pytest.mark.usefixtures("database")
+def test_a_path_no_finding_lists_is_refused(results: Path) -> None:
+    run = a_run(state="finished")
+    saved_shot(results, run, SHOT, SHOP_03)
+    saved_shot(results, run, "walker/screenshots/04.jpg", b"\xff\xd8shop-04")
+    listing(run, "walker/screenshots/04.jpg")
+    # A step's screenshot, and another run's finding, list the path; neither is this run's
+    # finding.
+    saved_steps(a_tester(run, "walker", "finished"), 3)
+    listing(a_run(state="finished"), SHOT)
+    with pytest.raises(NoSuchScreenshot):
+        screenshot_of(run, SHOT, results)
+
+
+@pytest.mark.usefixtures("database")
+def test_a_listed_screenshot_that_is_not_there_is_refused(results: Path) -> None:
+    run = a_run(state="finished")
+    listing(run, SHOT)
+    with pytest.raises(NoSuchScreenshot):  # the run has no folder
+        screenshot_of(run, SHOT, results)
+    saved_shot(results, run, "walker/screenshots/04.jpg", b"\xff\xd8shop-04")
+    with pytest.raises(NoSuchScreenshot):  # it has a folder without the file
+        screenshot_of(run, SHOT, results)
+
+
+@pytest.mark.usefixtures("database")
+@pytest.mark.parametrize("path", ["../other/x.jpg", "/etc/x.jpg", "walker/../../x.jpg"])
+def test_paths_that_leave_the_run_s_folder_are_refused(results: Path, path: str) -> None:
+    run = a_run(state="finished")
+    saved_shot(results, run, SHOT, SHOP_03)
+    # Files where ../other/x.jpg and walker/../../x.jpg lead, so that nothing but the check of
+    # where a path leads refuses them.
+    (results / "other").mkdir()
+    (results / "other" / "x.jpg").write_bytes(b"\xff\xd8other")
+    (results / "x.jpg").write_bytes(b"\xff\xd8results")
+    listing(run, SHOT, path)
+    with pytest.raises(NoSuchScreenshot):
+        screenshot_of(run, path, results)
+
+
+@pytest.mark.usefixtures("database")
+@pytest.mark.parametrize(
+    ("link", "target", "path"),
+    [
+        ("walker/screenshots/04.jpg", None, "walker/screenshots/04.jpg"),
+        ("walker/screenshots/04.jpg", "03.jpg", "walker/screenshots/04.jpg"),
+        ("walker/shots", "screenshots", "walker/shots/03.jpg"),
+        ("walker/screenshots/04.jpg", "04.jpg", "walker/screenshots/04.jpg"),
+    ],
+    ids=["to-a-file-outside", "to-a-file-inside", "a-folder-on-the-way", "to-itself"],
+)
+def test_a_symlinked_screenshot_is_refused(
+    results: Path, tmp_path: Path, link: str, target: str | None, path: str
+) -> None:
+    run = a_run(state="finished")
+    saved_shot(results, run, SHOT, SHOP_03)
+    outside = tmp_path / "outside.jpg"
+    outside.write_bytes(b"\xff\xd8outside")
+    (results / run.id / link).symlink_to(outside if target is None else target)
+    listing(run, SHOT, path)
+    with pytest.raises(NoSuchScreenshot):
+        screenshot_of(run, path, results)
+    assert screenshot_of(run, SHOT, results) == SHOP_03
+
+
+@pytest.mark.usefixtures("database")
+def test_a_run_folder_that_is_a_link_is_refused(results: Path, tmp_path: Path) -> None:
+    run = a_run(state="finished")
+    elsewhere = tmp_path / "elsewhere"
+    (elsewhere / "walker" / "screenshots").mkdir(parents=True)
+    (elsewhere / SHOT).write_bytes(SHOP_03)
+    (results / run.id).symlink_to(elsewhere)
+    listing(run, SHOT)
+    with pytest.raises(NoSuchScreenshot):
+        screenshot_of(run, SHOT, results)
+
+
+@pytest.mark.usefixtures("database")
+def test_a_screenshot_over_the_limit_is_refused(results: Path) -> None:
+    run = a_run(state="finished")
+    at_most = b"\xff\xd8" + b"\x01" * (MOST_SCREENSHOT - 2)
+    saved_shot(results, run, "walker/screenshots/04.jpg", at_most)
+    saved_shot(results, run, "walker/screenshots/05.jpg", at_most + b"\x02")
+    listing(run, "walker/screenshots/04.jpg", "walker/screenshots/05.jpg")
+    assert screenshot_of(run, "walker/screenshots/04.jpg", results) == at_most
+    with pytest.raises(NoSuchScreenshot):
+        screenshot_of(run, "walker/screenshots/05.jpg", results)
+    assert MOST_SCREENSHOT == 4 * 1024**2
+
+
+@pytest.mark.usefixtures("database")
+@pytest.mark.parametrize("make", [os.mkdir, os.mkfifo], ids=["folder", "pipe"])
+def test_a_screenshot_that_is_not_a_regular_file_is_refused(
+    results: Path, make: Callable[[Path], None]
+) -> None:
+    run = a_run(state="finished")
+    saved_shot(results, run, SHOT, SHOP_03)
+    make(results / run.id / "walker/screenshots/04.jpg")  # a pipe must not block the read
+    listing(run, "walker/screenshots/04.jpg")
+    with pytest.raises(NoSuchScreenshot):
+        screenshot_of(run, "walker/screenshots/04.jpg", results)
