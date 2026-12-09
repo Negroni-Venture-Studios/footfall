@@ -222,8 +222,8 @@ class FakeClock:
 class FakeProxy:
     """The egress proxy's control interface, holding allow lists by address.
 
-    As the proxy does, it opens a run's record of hosts, empty, with the run's first allow
-    list, and keeps it after `revoke_run`. A test sets what the record holds in `run_hosts`.
+    As the proxy does, it opens a run's record of hosts, empty, when it starts listening for
+    the run, and keeps it after `revoke_run`. A test sets what the record holds in `run_hosts`.
     """
 
     def __init__(self) -> None:
@@ -241,7 +241,6 @@ class FakeProxy:
         if owner != run_id:
             raise ProxyRefused(f"{ip} already has an allow list for another run")
         self.allowed[ip] = (run_id, tuple(hosts))
-        self.run_hosts.setdefault(run_id, Hosts([], [], 0))
 
     def revoke(self, ip: str) -> None:
         self.calls.append(("revoke", ip))
@@ -269,6 +268,7 @@ class FakeProxy:
         if "listen" in self.failures:
             raise self.failures["listen"]
         self.listening[ip] = run_id
+        self.run_hosts.setdefault(run_id, Hosts([], [], 0))
 
     def runs(self) -> list[str]:
         self.calls.append(("runs",))

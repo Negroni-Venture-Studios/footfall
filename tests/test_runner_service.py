@@ -577,7 +577,7 @@ REACHED = Hosts(["api.example.com", "fonts.gstatic.com"], ["tracker.example.net"
 def test_hosts_come_from_the_proxy_after_the_run_stops(h: Harness) -> None:
     prepare(h, egress=["api.example.com"])
     h.service.start_app(RUN, "anna", "python3 serve.py", 8000, ["api.example.com"])
-    assert h.service.hosts(RUN) == Hosts([], [], 0)  # opened by the run's first allow list
+    assert h.service.hosts(RUN) == Hosts([], [], 0)  # opened as the proxy began to listen
     h.proxy.run_hosts[RUN] = REACHED
     h.service.stop(RUN)
     assert_nothing_left(h)

@@ -1051,10 +1051,11 @@ async def test_the_proxy_listens_only_where_the_runner_tells_it() -> None:
             run_id = "r_" + "b" * 26
             assert await asyncio.to_thread(client.hosts, run_id) is None
             await asyncio.to_thread(client.allow, "10.89.0.7", run_id, ["example.org"])
+            assert await asyncio.to_thread(client.hosts, run_id) is None  # allow opens no record
+            await asyncio.to_thread(client.listen, "127.0.0.1", run_id)
             assert await asyncio.to_thread(client.hosts, run_id) == Hosts(
                 reached=[], refused=[], more_refused=0
             )
-            await asyncio.to_thread(client.listen, "127.0.0.1", run_id)
             reader, writer = await asyncio.open_connection("127.0.0.1", port)
             writer.write(b"CONNECT example.org:443 HTTP/1.1\r\nHost: example.org:443\r\n\r\n")
             answer = await reader.readline()

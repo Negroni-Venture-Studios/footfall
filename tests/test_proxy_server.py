@@ -179,6 +179,7 @@ async def running(
 @pytest.fixture
 async def live() -> AsyncIterator[Live]:
     async with running() as value:
+        value.policy.open(RUN)  # as listening for the run does
         value.policy.allow(CLIENT, RUN, [ALLOWED, PRIVATE])
         yield value
 
@@ -398,15 +399,58 @@ async def test_metadata_address_refused_by_the_real_resolution() -> None:
 
 
 @pytest.mark.parametrize(
-    "authority",
-    [f"{ALLOWED}:8080", f"{ALLOWED}:80", f"{ALLOWED}:22", f"{ALLOWED}:0", f"{ALLOWED}:99999"],
+    ("authority", "code"),
+    [
+        (f"{ALLOWED}:8080", 403),
+        (f"{ALLOWED}:80", 403),
+        (f"{ALLOWED}:22", 403),
+        (f"{ALLOWED}:0", 403),
+        (f"{ALLOWED}:99999", 400),
+    ],
 )
-async def test_port_8080_403(live: Live, authority: str) -> None:
+async def test_port_8080_403(live: Live, authority: str, code: int) -> None:
     reply = await exchange(live.port, get(authority, method="CONNECT"))
-    assert status(reply) in (400, 403)
+    assert status(reply) == code
     assert live.connects == []
     assert live.resolved == []
-    assert live.policy.hosts(RUN) == NONE  # a port refusal records nothing
+    # A port the proxy does not allow is a refusal of the name; a port it cannot read is not.
+    refused = [ALLOWED] if code == 403 else []
+    assert live.policy.hosts(RUN) == Hosts(reached=[], refused=refused, more_refused=0)
+
+
+async def test_a_name_asked_for_on_another_port_is_recorded_as_refused(
+    live: Live, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger="footfall.proxy.server")
+    reply = await exchange(live.port, get(f"{ALLOWED}:8443", method="CONNECT"))
+    assert status(reply) == 403
+    assert b"CONNECT is allowed only to port 443" in reply
+    reply = await exchange(live.port, get("http://metrics.example.net:8080/collect"))
+    assert status(reply) == 403
+    assert b"plain HTTP is allowed only to port 80" in reply
+    assert live.policy.hosts(RUN) == Hosts(
+        reached=[], refused=[ALLOWED, "metrics.example.net"], more_refused=0
+    )
+    assert live.resolved == []  # a refused name is never looked up
+    # Logged as before, under no run.
+    lines = proxy_lines(caplog)
+    assert len(lines) == 2
+    assert all(" run=- " in line for line in lines)
+    assert "host=api.example.com port=8443 refused (403)" in lines[0]
+    assert "host=metrics.example.net port=8080 refused (403)" in lines[1]
+
+
+async def test_a_port_refusal_from_an_unknown_client_records_nothing() -> None:
+    async with running(unknown_wait=0.05, unknown_poll=0.01) as live:
+        live.policy.open(RUN)
+        live.policy.allow(CLIENT, RUN, [ALLOWED])
+        live.policy.revoke(CLIENT)  # the address once held the run's list, and holds none now
+        for request in (
+            get(f"{ALLOWED}:8443", method="CONNECT"),
+            get("http://metrics.example.net:8080/"),
+        ):
+            assert status(await exchange(live.port, request)) == 403
+        assert live.policy.hosts(RUN) == NONE
 
 
 @pytest.mark.parametrize(
@@ -1074,6 +1118,7 @@ async def test_upstream_that_cannot_be_reached_is_502() -> None:
         raise ConnectionRefusedError(61, "Connection refused")
 
     async with running(open_upstream=nowhere) as live:
+        live.policy.open(RUN)
         live.policy.allow(CLIENT, RUN, [ALLOWED])
         reply = await exchange(live.port, get(f"http://{ALLOWED}/"))
         assert status(reply) == 502
@@ -1101,6 +1146,7 @@ async def test_unknown_client_403() -> None:
 
 async def test_an_unknown_client_records_nothing() -> None:
     async with running(unknown_wait=0.05, unknown_poll=0.01) as live:
+        live.policy.open(RUN)
         live.policy.allow(CLIENT, RUN, [ALLOWED])
         live.policy.revoke(CLIENT)  # the address once held the run's list, and holds none now
         for request in (get("evil.example.com:443", method="CONNECT"), get(f"http://{ALLOWED}/")):
@@ -1535,6 +1581,7 @@ async def test_a_runs_lookups_are_bounded_across_its_clients(lookups: Lookups) -
 async def test_an_abandoned_lookup_counts_until_its_thread_returns(lookups: Lookups) -> None:
     settings: dict[str, Any] = {"max_lookups_per_client": 1, "idle_timeout": 0.3}
     async with running(real_resolve=True, **settings) as live:
+        live.policy.open(RUN)
         live.policy.allow(CLIENT, RUN, ["slow0.example.com", ALLOWED])
         async with connecting(CLIENT, live.port, ["slow0.example.com:443"]) as [(reader, _)]:
             reply = await head(reader)
@@ -1651,6 +1698,7 @@ async def test_a_lookup_queued_after_its_run_ended_does_not_resolve() -> None:
 async def test_a_lookup_its_run_ended_refuses_no_name(lookups: Lookups) -> None:
     """The name was never looked up, so the run's page must not say the proxy refused it."""
     async with running(real_resolve=True) as live:
+        live.policy.open(RUN)
         live.policy.allow(CLIENT, RUN, [ALLOWED])
         live.proxy._lookup_pool(RUN).shutdown()  # as a revoke between decision and lookup does
         with pytest.raises(_Refusal, match="its run has ended"):
@@ -1682,6 +1730,7 @@ async def test_an_off_list_refusal_is_known_by_its_decision_not_its_wording(
 ) -> None:
     caplog.set_level(logging.INFO, logger="footfall.proxy.server")
     async with running(routine_refusal_lines=1, refusal_window=60.0) as live:
+        live.policy.open(RUN)
         live.policy.allow(CLIENT, RUN, [ALLOWED])
         decide = live.policy.decide
 

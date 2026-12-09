@@ -30,10 +30,11 @@ gone.
 
 `hosts` answers the proxy's record of a run: the hosts it reached and the names it was refused,
 each list sorted, and how many requests were refused for names past those the proxy keeps, as
-`{"reached": [...], "refused": [...], "more_refused": n}`. The record opens with the run's first
-`allow` and outlives `revoke_run`, so the runner can ask for it once the run has stopped. For a
-run the proxy holds no record of, never allowed, forgotten, or allowed before the proxy
-restarted, the result is null rather than empty lists.
+`{"reached": [...], "refused": [...], "more_refused": n}`. The record opens when the proxy starts
+listening for the run, at its first `listen`, and never at an `allow`. It outlives `revoke_run`,
+so the runner can ask for it once the run has stopped. For a run the proxy holds no record of,
+never listened for, forgotten, or listened for before the proxy restarted, the result is null
+rather than empty lists.
 
 `ProxyControlClient` is the runner's side. It is synchronous, as the runner's `ProxyControl` is.
 It raises OSError when the proxy cannot be reached or does not answer properly, and

@@ -133,6 +133,7 @@ def test_the_client_is_a_proxy_control() -> None:
 async def test_allow_revoke_and_hosts_round_trip(live: Live) -> None:
     policy, client = live.policy, live.client
     assert await call(client.hosts, RUN) is None  # the proxy has never seen the run
+    await call(client.listen, "127.0.0.1", RUN)
     await call(client.allow, APP, RUN, ["api.example.com", "Tiles.Example.org"])
     assert policy.decide(APP, "api.example.com", 443).allowed
     assert policy.decide(APP, "tiles.example.org", 80).allowed
@@ -161,9 +162,27 @@ async def test_hosts_of_a_run_the_proxy_never_saw_is_null(live: Live) -> None:
     request = json.dumps({"op": "hosts", "run_id": RUN}).encode() + b"\n"
     assert await exchange(live.socket, request) == {"ok": True, "result": None}
     await call(live.client.allow, APP, RUN, ["api.example.com"])
+    # An allow alone opens no record: after a restart, the proxy is never told to listen for
+    # the run again, and what it saw from then on is not all the run asked for.
+    assert await exchange(live.socket, request) == {"ok": True, "result": None}
+    await call(live.client.listen, "127.0.0.1", RUN)
     reply = await exchange(live.socket, request)
     assert reply == {"ok": True, "result": {"reached": [], "refused": [], "more_refused": 0}}
     assert await call(live.client.hosts, RUN) == NONE
+
+
+async def test_listening_for_a_run_opens_its_record(live: Live) -> None:
+    await call(live.client.listen, "127.0.0.1", RUN)
+    assert await call(live.client.hosts, RUN) == NONE
+    live.policy.refuse(RUN, "evil.example.com")
+    await call(live.client.listen, "127.0.0.1", RUN)  # listening again keeps the record
+    assert await call(live.client.hosts, RUN) == Hosts(
+        reached=[], refused=["evil.example.com"], more_refused=0
+    )
+    await call(live.client.revoke_run, RUN)  # closes the listener and keeps the record
+    assert await call(live.client.hosts, RUN) == Hosts(
+        reached=[], refused=["evil.example.com"], more_refused=0
+    )
 
 
 async def test_allow_replaces_the_earlier_list_of_the_same_run(live: Live) -> None:
@@ -209,6 +228,7 @@ async def test_listen_on_another_runs_address_is_refused(live: Live) -> None:
     await call(live.client.listen, "127.0.0.1", RUN)
     with pytest.raises(ProxyRefused, match="another run"):
         await call(live.client.listen, "127.0.0.1", OTHER)
+    assert await call(live.client.hosts, OTHER) is None  # a refused listen opens no record
     await call(live.client.revoke_run, OTHER)  # the other run holds nothing to close
     assert await connects(live.port)
 
@@ -345,8 +365,10 @@ async def test_listen_that_cannot_bind_is_refused_with_the_reason(live: Live) ->
     with pytest.raises(ProxyRefused, match=r"could not listen on 192\.0\.2\.1") as caught:
         await call(live.client.listen, "192.0.2.1", RUN)
     assert "assign" in str(caught.value).lower()  # the operating system's own words
+    assert await call(live.client.hosts, RUN) is None  # nor was a record opened
     await call(live.client.listen, "127.0.0.1", RUN)  # nothing was held for the failure
     assert await connects(live.port)
+    assert await call(live.client.hosts, RUN) == NONE
 
 
 @pytest.mark.parametrize(

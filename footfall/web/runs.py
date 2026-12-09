@@ -60,7 +60,7 @@ _SAYS: Final = {
 # What a run's page says of its hosts when it has no list of them to show.
 _HOSTS_LATER: Final = "The hosts appear here when the run ends."
 _NO_RECORD: Final = "Footfall has no record of the hosts this run reached."
-_NO_HOSTS: Final = "The run's containers asked for no host outside the server."
+_NO_HOSTS: Final = "The egress proxy recorded no host for this run's containers."
 # The note under a list that holds a refused name. The code under test chose that name.
 _MAY_MISLEAD: Final = (
     "The code under test chose every name on this list. A refused name may be written to mislead."
@@ -316,9 +316,9 @@ def _tester(line: PersonaLine) -> str:
 
 
 def _hosts(state: str, hosts: HostsView | None) -> _Hosts:
-    """The hosts outside the server that the run's containers asked the egress proxy for, once
-    the run has ended. Those it reached come first. The names it refused follow. Each list
-    keeps the order the run saved. A name is shown as text, never as a link."""
+    """The egress proxy's record of the run's hosts outside the server, once the run has
+    ended. Those it reached come first. The names it refused follow. Each list keeps the order
+    the run saved. A name is shown as text, never as a link."""
     if state not in Run.OVER:
         return _Hosts(says=_HOSTS_LATER)
     if hosts is None:

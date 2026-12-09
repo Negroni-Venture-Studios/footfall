@@ -300,7 +300,7 @@ class RecordingRunner:
     `runtime` is what `prepare` returns. `fail` maps a call's name to the error it raises, after
     it is recorded. `address` is what `start_app` gives, which a test points at a loopback
     server. `workspace_files` is what the workspace held when `prepare` was called.
-    `hosts_answer` is what `hosts` gives: by default the hosts of a run that asked for none.
+    `hosts_answer` is what `hosts` gives: by default an empty record.
     """
 
     def __init__(self, address: str = "127.0.0.1:9", runtime: str | None = "runsc") -> None:

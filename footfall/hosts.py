@@ -44,11 +44,12 @@ MOST_REFUSED: Final = 32  # distinct refused names the proxy keeps for each run
 
 @dataclass(frozen=True, slots=True)
 class Hosts:
-    """The hosts outside the server that a run's containers asked the egress proxy for.
+    """The egress proxy's record of a run's hosts outside the server.
 
-    `reached` holds the hosts the proxy connected to, and `refused` the names it refused,
-    each list sorted and without repeats. The proxy keeps at most `MOST_REFUSED` refused
-    names, and `more_refused` counts the requests it refused for any other. A refused name
+    `reached` holds the hosts the proxy connected to. `refused` holds the names it recorded as
+    refused. Each list is sorted and without repeats. The proxy keeps at most `MOST_REFUSED`
+    refused names, and `more_refused` counts the requests it refused for any other. Some
+    refusals, such as a request for an address, are only in the proxy's log. A refused name
     was chosen by the code under test.
     """
 

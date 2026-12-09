@@ -832,7 +832,8 @@ class ProxyServer:
     # ------------------------------------------------------------ listeners
 
     async def listen(self, ip: str, run_id: str) -> None:
-        """Accept connections at `ip`, on the proxy's port, for the run `run_id`.
+        """Accept connections at `ip`, on the proxy's port, for the run `run_id`, and open the
+        run's record of hosts once the listener is up.
 
         `ip` is the proxy's own address on the run's network, so that only that network's
         containers can reach the listener. Listening again where the same run listens is
@@ -866,6 +867,7 @@ class ProxyServer:
                     f"could not listen on {address} port {self._port}: {reason}"
                 ) from None
             self._listeners[address] = (run_id, server)
+            self._policy.open(run_id)
 
     async def close_run(self, run_id: str) -> int:
         """Stop listening wherever a run listens, and shut its lookup pool down. Returns how
@@ -1012,8 +1014,10 @@ class ProxyServer:
             request = _parse(head)
             host, port = request.host, request.port
             if request.method == "CONNECT" and request.port != _TLS_PORT:
+                self._refuse_port(client, request.host)
                 raise _Refusal(403, "CONNECT is allowed only to port 443")
             if request.method != "CONNECT" and request.port != _HTTP_PORT:
+                self._refuse_port(client, request.host)
                 raise _Refusal(403, "plain HTTP is allowed only to port 80")
             decision = await self._decide(client, request.host, request.port)
             run_id = decision.run_id
@@ -1041,6 +1045,14 @@ class ProxyServer:
         else:
             self._decisions.write(client, run_id, host, port, "allowed", kind="allowed connections")
             await self._forward(client, run_id, request, address, reader, writer)
+
+    def _refuse_port(self, client: str, host: str) -> None:
+        """Record a checked name as refused to the client's run when the client asked for it on
+        a port the proxy does not allow. Only a client that holds an allow list now has a run.
+        The proxy does not wait for one that has none, and records nothing for it."""
+        run_id = self._policy.run_of(client)
+        if run_id is not None:
+            self._policy.refuse(run_id, host)
 
     async def _decide(self, client: str, host: str, port: int) -> Decision:
         """The policy's decision, waiting a little for the allow of a client not yet known."""

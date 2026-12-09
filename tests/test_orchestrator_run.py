@@ -139,7 +139,7 @@ async def rows(
 
 class FakeRunner:
     """Answers as the runner would, and records every request. `hosts_answer` is what
-    `hosts` gives: by default the hosts of a run that asked for none."""
+    `hosts` gives: by default an empty record."""
 
     def __init__(self, address: Callable[[str], str]) -> None:
         self.address = address
@@ -3491,9 +3491,9 @@ async def test_a_hosts_answer_that_cannot_be_redacted_leaves_the_run_as_it_ended
 async def test_a_run_the_proxy_has_no_record_of_keeps_no_hosts(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """The proxy has no record of a run it never allowed, or of one it has forgotten since it
-    restarted or since it remembered too many runs. That is not a run that asked for no host,
-    so its hosts stay null."""
+    """The proxy has no record of a run it never listened for, or of one it has forgotten since
+    it restarted or since it remembered too many runs. That is not an empty record, so the
+    run's hosts stay null."""
     runner = FakeRunner(lambda copy: "127.0.0.1:9")
     runner.fail["start_app"] = RunnerError("start went wrong")
     runner.hosts_answer = None

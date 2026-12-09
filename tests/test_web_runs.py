@@ -1148,7 +1148,7 @@ HOSTS = HostsView(
 )
 LATER = "The hosts appear here when the run ends."
 NO_RECORD = "Footfall has no record of the hosts this run reached."
-NONE_ASKED = "The run's containers asked for no host outside the server."
+NONE_RECORDED = "The egress proxy recorded no host for this run's containers."
 MISLEAD = (
     "The code under test chose every name on this list. A refused name may be written to mislead."
 )
@@ -1198,11 +1198,11 @@ def test_an_ended_run_with_no_record_of_its_hosts_says_so(
     assert hosts_of(client) == f"<p>{NO_RECORD}</p>\n"
 
 
-def test_an_ended_run_that_asked_for_no_host_says_so(
+def test_an_ended_run_whose_record_is_empty_says_only_what_the_proxy_recorded(
     client: Client, signed_in: FakeOrchestrator
 ) -> None:
     signed_in.pages[SNUG.id] = ended(HostsView(reached=[], refused=[], more_refused=0), "failed")
-    assert hosts_of(client) == f"<p>{NONE_ASKED}</p>\n"
+    assert hosts_of(client) == f"<p>{NONE_RECORDED}</p>\n"
 
 
 def test_the_hosts_reached_come_first_then_those_refused_with_the_note(

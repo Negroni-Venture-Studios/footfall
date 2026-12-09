@@ -7,14 +7,19 @@ no addresses. Only ports 80 and 443 are ever allowed. A client address with no l
 everything.
 
 The policy also remembers, for the run's page, the hosts each run reached and the names it was
-refused. A run's record opens with its first allow list, so that a run which asked for nothing
-has an empty record while a run the policy never saw has none. The proxy records a host as
-reached once it has connected to it, and a name as refused when the name is not on the client's
-allow list, or is on it but does not resolve to public addresses only. A refused name is chosen
-by the code under test, so each run keeps only the first `MOST_REFUSED` names it is refused, and
-counts each later request for any other. A run's record outlives `revoke_run`, so that the
-runner can ask for it once the run has stopped, and only the last `remembered_runs` runs are
-kept.
+refused. A run's record opens, empty, when the proxy starts listening for the run. The runner
+asks for that once, as it prepares the run. A run the policy never saw has no record. Nothing
+else opens one: neither an allow list, nor a host reached, nor a name refused. A proxy that
+restarts in the middle of a run is never told to listen for it again, so it holds no record of
+the run. A run forgotten past `remembered_runs` gains no new record either. Neither holds a
+record of only what came later. The proxy records a host as reached once it has connected to
+it. It records a name as refused when the name is not on the client's allow list, is on it but
+does not resolve to public addresses only, or is asked for on a port the proxy does not allow.
+Other refusals, such as a request for an address, are only in the proxy's log. A refused name is
+chosen by the code under test, so each run keeps only the first `MOST_REFUSED` names it is
+refused, and counts each later request for any other. A run's record outlives `revoke_run`, so
+that the runner can ask for it once the run has stopped, and only the last `remembered_runs`
+runs are kept.
 """
 
 import ipaddress
@@ -100,7 +105,21 @@ class Policy:
         self._remembered_runs = remembered_runs
         self._lock = threading.Lock()
         self._lists: dict[str, tuple[str, frozenset[str]]] = {}
-        self._records: dict[str, _Record] = {}  # in the order each run was first recorded
+        self._records: dict[str, _Record] = {}  # in the order each run's record opened
+
+    def open(self, run_id: str) -> None:
+        """Open a run's record of hosts, empty, as the proxy starts listening for the run. A run
+        that has a record keeps it. Past `remembered_runs`, the oldest run's record goes.
+
+        Raises ValueError for a bad run id.
+        """
+        check_run_id(run_id)
+        with self._lock:
+            if run_id in self._records:
+                return
+            if len(self._records) >= self._remembered_runs:
+                del self._records[next(iter(self._records))]  # forget the oldest run
+            self._records[run_id] = _Record()
 
     def allow(self, ip: str, run_id: str, hosts: Iterable[str]) -> None:
         """Give an address its allow list, replacing any list the same run gave it; it never
@@ -119,7 +138,6 @@ class Policy:
             if current is not None and current[0] != run_id:
                 raise ValueError(f"{key} already has an allow list for another run")
             self._lists[key] = (run_id, names)
-            self._record_of(run_id)
 
     def revoke(self, ip: str) -> str | None:
         """Take away an address's allow list, and return the run it belonged to. Revoking one
@@ -180,18 +198,22 @@ class Policy:
         return Decision(True, ALLOWED, run_id)
 
     def record(self, run_id: str, host: str) -> None:
-        """Note that a run reached a host. The caller records only allowed, checked hosts."""
+        """Note that a run reached a host, if the run has a record. The caller records only
+        allowed, checked hosts."""
         with self._lock:
-            self._record_of(run_id).reached.add(host)
+            record = self._records.get(run_id)
+            if record is not None:
+                record.reached.add(host)
 
     def refuse(self, run_id: str, host: str) -> None:
-        """Note that a run was refused a host. The caller refuses only checked names.
+        """Note that a run was refused a host, if the run has a record. The caller refuses only
+        checked names.
 
         Past `MOST_REFUSED` names, a request for a name not kept is counted instead.
         """
         with self._lock:
-            record = self._record_of(run_id)
-            if host in record.refused:
+            record = self._records.get(run_id)
+            if record is None or host in record.refused:
                 return
             if len(record.refused) < MOST_REFUSED:
                 record.refused.add(host)
@@ -200,8 +222,9 @@ class Policy:
 
     def hosts(self, run_id: str) -> Hosts | None:
         """The hosts a run reached and the names it was refused, each list sorted, each name
-        once; or None if the policy holds no record of the run, as when it was never allowed,
-        was forgotten past `remembered_runs`, or was allowed before the proxy restarted."""
+        once; or None if the policy holds no record of the run, as when the proxy never
+        listened for it, forgot it past `remembered_runs`, or has restarted since it began to
+        listen for it."""
         check_run_id(run_id)
         with self._lock:
             record = self._records.get(run_id)
@@ -212,13 +235,3 @@ class Policy:
                 refused=sorted(record.refused),
                 more_refused=record.more_refused,
             )
-
-    def _record_of(self, run_id: str) -> _Record:
-        """A run's record, made if it has none, forgetting the oldest run past the bound. The
-        caller holds the lock."""
-        record = self._records.get(run_id)
-        if record is None:
-            if len(self._records) >= self._remembered_runs:
-                del self._records[next(iter(self._records))]  # forget the oldest run
-            record = self._records[run_id] = _Record()
-        return record

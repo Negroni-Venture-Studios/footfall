@@ -17,6 +17,7 @@ NONE = Hosts(reached=[], refused=[], more_refused=0)
 @pytest.fixture
 def policy() -> Policy:
     value = Policy()
+    value.open(RUN)  # as the proxy does when it starts listening for the run
     value.allow(APP, RUN, ["api.example.com", "Tiles.Example.ORG"])
     return value
 
@@ -145,9 +146,12 @@ def test_revoke_refuses_bad_input() -> None:
         policy.revoke_run("r_short")
     with pytest.raises(ValueError, match="run id"):
         policy.hosts("r_short")
+    with pytest.raises(ValueError, match="run id"):
+        policy.open("r_short")
 
 
 def test_reached_is_deduplicated_and_sorted(policy: Policy) -> None:
+    policy.open(OTHER)
     policy.record(RUN, "tiles.example.org")
     policy.record(RUN, "api.example.com")
     policy.record(RUN, "tiles.example.org")
@@ -159,6 +163,7 @@ def test_reached_is_deduplicated_and_sorted(policy: Policy) -> None:
 
 
 def test_refused_names_are_kept_sorted_and_without_repeats(policy: Policy) -> None:
+    policy.open(OTHER)
     policy.refuse(RUN, "zeta.example.net")
     policy.refuse(RUN, "evil.example.com")
     policy.refuse(RUN, "zeta.example.net")
@@ -206,36 +211,76 @@ def test_hosts_survive_revoke_run(policy: Policy) -> None:
 
 
 def test_hosts_of_a_run_with_no_record_is_none(policy: Policy) -> None:
+    policy.open(OTHER)
     policy.record(OTHER, "fonts.gstatic.com")
     policy.refuse(OTHER, "evil.example.com")
-    assert policy.hosts("r_" + "z" * 26) is None  # never allowed, so the policy never saw it
+    assert policy.hosts("r_" + "z" * 26) is None  # never opened, so the policy never saw it
 
 
-def test_an_allowed_run_that_reached_nothing_has_empty_hosts(policy: Policy) -> None:
-    assert policy.hosts(RUN) == NONE  # the fixture allowed it, and it asked for nothing
+def test_an_opened_run_that_reached_nothing_has_empty_hosts(policy: Policy) -> None:
+    assert policy.hosts(RUN) == NONE  # the fixture opened it, and nothing was recorded
     policy.revoke(APP)
     assert policy.hosts(RUN) == NONE
+    policy.open(OTHER)
     policy.allow(BROWSERS, OTHER, ["fonts.gstatic.com"])
     policy.revoke_run(OTHER)
     assert policy.hosts(OTHER) == NONE  # revoking the run keeps its record
 
 
-def test_an_allow_refused_opens_no_record(policy: Policy) -> None:
-    with pytest.raises(ValueError, match="another run"):
-        policy.allow(APP, OTHER, ["fonts.gstatic.com"])
-    with pytest.raises(ValueError, match="host name"):
-        policy.allow(BROWSERS, OTHER, ["169.254.169.254"])
-    assert policy.hosts(OTHER) is None
+def test_opening_a_record_again_keeps_what_it_holds(policy: Policy) -> None:
+    policy.record(RUN, "api.example.com")
+    policy.refuse(RUN, "evil.example.com")
+    policy.open(RUN)  # as listening again for the same run does
+    assert policy.hosts(RUN) == Hosts(
+        reached=["api.example.com"], refused=["evil.example.com"], more_refused=0
+    )
 
 
-def test_allow_opens_records_under_the_same_bound() -> None:
+def test_allow_alone_opens_no_record() -> None:
+    """A proxy that restarted in the middle of a run is never told to listen for it again,
+    so the allow of the run's next container must not start a record that would read as
+    every host the run asked for."""
+    policy = Policy()
+    policy.allow(APP, RUN, ["api.example.com"])
+    policy.allow(BROWSERS, RUN, ["fonts.gstatic.com"])
+    assert policy.hosts(RUN) is None
+
+
+def test_record_and_refuse_add_nothing_to_a_run_with_no_record() -> None:
+    policy = Policy(remembered_runs=1)
+    policy.open(OTHER)
+    policy.allow(APP, RUN, ["api.example.com"])
+    policy.record(RUN, "api.example.com")
+    policy.refuse(RUN, "evil.example.com")
+    assert policy.hosts(RUN) is None
+    assert policy.hosts(OTHER) == NONE  # nor did they make a record that forgot another run's
+
+
+def test_open_opens_records_under_the_same_bound() -> None:
     policy = Policy(remembered_runs=2)
     first, second, third = ["r_" + letter * 26 for letter in "abc"]
+    policy.open(first)
     policy.allow(APP, first, ["api.example.com"])
+    policy.open(second)
     policy.refuse(second, "evil.example.com")
-    policy.allow(BROWSERS, third, ["api.example.com"])  # forgets the first, which is still allowed
+    policy.open(third)  # forgets the first, which is still allowed
     assert policy.hosts(first) is None
     assert policy.hosts(second) == Hosts(reached=[], refused=["evil.example.com"], more_refused=0)
+    assert policy.hosts(third) == NONE
+
+
+def test_a_forgotten_run_gains_no_new_record() -> None:
+    policy = Policy(remembered_runs=2)
+    first, second, third = ["r_" + letter * 26 for letter in "abc"]
+    policy.open(first)
+    policy.allow(APP, first, ["api.example.com"])
+    policy.open(second)
+    policy.open(third)  # forgets the first while its containers still run
+    policy.allow(BROWSERS, first, ["fonts.gstatic.com"])  # its next container
+    policy.refuse(first, "evil.example.com")
+    policy.record(first, "api.example.com")
+    assert policy.hosts(first) is None
+    assert policy.hosts(second) == NONE
     assert policy.hosts(third) == NONE
 
 
@@ -243,6 +288,7 @@ def test_reached_remembers_a_bounded_number_of_runs() -> None:
     policy = Policy(remembered_runs=2)
     runs = ["r_" + letter * 26 for letter in "abc"]
     for run_id in runs:
+        policy.open(run_id)
         policy.record(run_id, "api.example.com")
     assert policy.hosts(runs[0]) is None
     assert policy.hosts(runs[1]) == Hosts(reached=["api.example.com"], refused=[], more_refused=0)
@@ -254,10 +300,13 @@ def test_reached_remembers_a_bounded_number_of_runs() -> None:
 def test_refused_names_share_the_bound_on_remembered_runs() -> None:
     policy = Policy(remembered_runs=2)
     first, second, third = ["r_" + letter * 26 for letter in "abc"]
+    policy.open(first)
     policy.record(first, "api.example.com")
+    policy.open(second)
     policy.refuse(second, "evil.example.com")
     policy.record(second, "api.example.com")
-    policy.refuse(third, "evil.example.com")  # a third run forgets the first, reached and all
+    policy.open(third)  # a third run forgets the first, reached and all
+    policy.refuse(third, "evil.example.com")
     assert policy.hosts(first) is None
     assert policy.hosts(second) == Hosts(
         reached=["api.example.com"], refused=["evil.example.com"], more_refused=0
