@@ -493,15 +493,15 @@ def test_the_audit_log_keeps_the_orchestrators_order_and_shows_readable_actions(
     assert response.status_code == 200
     assert response["Cache-Control"] == "no-store"
     assert calls(admin, "audit_log") == [{"by": OCTOCAT, "before": None}]
-    assert "<h1>Audit log</h1>" in body
+    assert '<h1 class="page-title">Audit log</h1>' in body
     for heading in ("When (UTC)", "Who", "What", "Detail"):
         assert f'<th scope="col">{heading}</th>' in body
     assert "2026-12-08 14:03" in body
     assert "2026-12-08T14" not in body
-    positions = [body.index(f"<td>{label}</td>") for _, label in names]
+    positions = [body.index(f'<td class="full">{label}</td>') for _, label in names]
     assert positions == sorted(positions)
     assert "Not signed in" in body
-    assert "<td>brand_new_action</td>" in body
+    assert '<td class="full">brand_new_action</td>' in body
     assert "&lt;b&gt;x&lt;/b&gt; &amp; y" in body
     assert "<b>x</b>" not in body
     assert "Older entries" not in body
@@ -522,7 +522,7 @@ def test_older_entries_follow_the_before_link(client: Client, admin: FakeOrchest
     first = client.get("/audit").content.decode()
     assert '<a href="/audit?before=31">Older entries</a>' in first
     second = client.get("/audit?before=31").content.decode()
-    assert "<td>App created</td>" in second
+    assert '<td class="full">App created</td>' in second
     assert "Older entries" not in second
     assert calls(admin, "audit_log") == [
         {"by": OCTOCAT, "before": None},
@@ -545,8 +545,27 @@ def test_the_audit_log_shows_the_time_in_utc(client: Client, admin: FakeOrchestr
         more=False,
     )
     body = client.get("/audit").content.decode()
-    assert "<td>2026-12-08 14:03</td>" in body
+    assert '<td class="when">2026-12-08 14:03</td>' in body
     assert "15:03" not in body
+
+
+def test_the_audit_log_is_one_table_that_stacks_on_a_phone(
+    client: Client, admin: FakeOrchestrator
+) -> None:
+    changed_at = "2026-12-09T14:55:00+00:00"
+    detail = "Days runs are kept: 14 to 30"
+    admin.audit_pages[None] = AuditPage(
+        entries=[AuditEntry(7, changed_at, "setting_changed", "octocat", detail)], more=True
+    )
+    body = client.get("/audit").content.decode()
+    assert body.count("<table") == 1
+    assert '<div class="table-wrap"><table class="data stack">' in body
+    assert (
+        '<tr><td class="when">2026-12-09 14:55</td><td>octocat</td>'
+        '<td class="full">Setting changed</td>'
+        f'<td class="muted full">{detail}</td></tr>'
+    ) in body
+    assert '<p class="source"><a href="/audit?before=7">Older entries</a></p>' in body
 
 
 # A refusal from `settings` or `audit_log`: an admin who lost the role since signing in is turned

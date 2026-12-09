@@ -1,19 +1,14 @@
 {% extends "footfall/base.html" %}
 {% block title %}Audit log{% endblock %}
 {% block content %}
-<h1>Audit log</h1>
-{% if rows %}<table>
+<div class="title-row"><h1 class="page-title">Audit log</h1></div>
+{% if rows %}<div class="table-wrap"><table class="data stack">
 <thead><tr><th scope="col">When (UTC)</th><th scope="col">Who</th><th scope="col">What</th><th scope="col">Detail</th></tr></thead>
 <tbody>
-{% for when, who, what, detail in rows %}<tr>
-<td>{{ when }}</td>
-<td>{{ who }}</td>
-<td>{{ what }}</td>
-<td>{{ detail }}</td>
-</tr>
+{% for when, who, what, detail in rows %}<tr><td class="when">{{ when }}</td><td>{{ who }}</td><td class="full">{{ what }}</td><td class="muted full">{{ detail }}</td></tr>
 {% endfor %}</tbody>
-</table>
-{% if older %}<p><a href="/audit?before={{ older }}">Older entries</a></p>{% endif %}
+</table></div>
+{% if older %}<p class="source"><a href="/audit?before={{ older }}">Older entries</a></p>{% endif %}
 {% else %}<p>Nothing yet.</p>
 {% endif %}
 {% endblock %}
