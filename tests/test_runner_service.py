@@ -196,6 +196,18 @@ def test_a_proxy_that_cannot_listen_fails_the_prepare_and_leaves_nothing(h: Harn
     assert_nothing_left(h)
 
 
+def test_a_listen_on_another_runs_address_fails_the_prepare_and_opens_no_record(
+    h: Harness,
+) -> None:
+    address = OUTSIDE_IPS[PROXY]
+    h.proxy.listening[address] = OTHER  # as the real proxy refuses, so does the fake
+    with pytest.raises(RunnerError, match="another run"):
+        prepare(h)
+    assert h.engine.names("create") == []
+    assert h.proxy.listening == {address: OTHER}  # the other run's listener stays
+    assert h.service.hosts(RUN) is None
+
+
 def test_install_failure_raises_with_log_tail_and_cleans_its_container(h: Harness) -> None:
     h.engine.exit_codes["install"] = 2
     h.engine.output["install"] = "ERROR: No matching distribution found for nothing\n"

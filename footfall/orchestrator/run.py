@@ -1084,7 +1084,7 @@ async def execute(
             await _finish(runner, run_id, workspaces, quiet=state != Run.State.FINISHED)
         except Exception as error:  # noqa: BLE001  # a stop that failed fails the run
             state, reason = Run.State.FAILED, _reason(error, password)
-        # Once the containers are gone, so that the proxy's record holds all they asked for.
+        # Once the containers are gone, so that the proxy's record of the run is complete.
         hosts = await _hosts(runner, run_id, run.redactor if run else Redactor())
         try:
             await saver.drain()
