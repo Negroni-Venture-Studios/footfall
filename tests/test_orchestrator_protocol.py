@@ -3797,7 +3797,7 @@ async def test_only_two_downloads_run_at_once_and_a_cancel_reaches_one_that_wait
 DISK_BUDGET = 3 * 1024**2
 
 
-def tarball_requests(fake: FakeGitHub) -> list[Any]:
+def tarball_requests_of(fake: FakeGitHub) -> list[Any]:
     return [r for r in fake.requests if "/tarball/" in r.path]
 
 
@@ -3821,7 +3821,7 @@ async def test_a_download_with_too_little_disk_free_fails_the_run(
             assert len(fake.issued_tokens()) == tokens
     assert ended.state == "failed"
     assert ended.reason == SHORT_OF_DISK
-    assert tarball_requests(fake) == []
+    assert tarball_requests_of(fake) == []
     assert runner.called("prepare") == []
     assert list(workspaces.iterdir()) == []
 
@@ -3882,7 +3882,7 @@ async def test_two_downloads_at_once_each_need_room_for_both(
                     await live.orchestrator._fetch(second, workspaces / second)
                 assert refused.value.reason == SHORT_OF_DISK
                 assert not (workspaces / second).exists()
-                assert len(tarball_requests(fake)) == 1
+                assert len(tarball_requests_of(fake)) == 1
             finally:
                 release.set()
             await one

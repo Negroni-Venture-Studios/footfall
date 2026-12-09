@@ -182,8 +182,8 @@ async def serving(
     options["environ"] = {} if environ is None else environ
     if disk_budget is not None:
         options["disk_budget"] = disk_budget
-    if disk_free is not None:
-        options["disk_free"] = disk_free
+    # Plenty of disk unless a test says otherwise, so that no test depends on the host's.
+    options["disk_free"] = (lambda _: 1 << 60) if disk_free is None else disk_free
     orchestrator = Orchestrator(
         limits, workspaces=workspaces, execute=execute, has_key=has_key, **options
     )

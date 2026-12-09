@@ -932,7 +932,9 @@ class Orchestrator:
             # A place is waited for before the token is asked for, and held to the end.
             async with self._downloads:
                 # Each download under way may come to `disk_budget`, this one too, and the
-                # reserve stays free beyond that. Checked before the token is asked for.
+                # reserve stays free beyond that. Checked before the token is asked for. The
+                # count includes a download still in its own check, which errs towards refusing,
+                # and leaves out one that has finished, whose files `disk_free` already sees.
                 self._downloading += 1
                 try:
                     free = await asyncio.to_thread(self._disk_free, self._workspaces)
