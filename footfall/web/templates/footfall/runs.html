@@ -1,51 +1,62 @@
 {% extends "footfall/base.html" %}
 {% block title %}Runs{% endblock %}
-{% block main %} class="wide"{% endblock %}
 {% block content %}
-<h1>Runs</h1>
-
-<h2>Start a run</h2>
+<div class="title-row"><h1 class="page-title">Runs</h1></div>
+<div class="runs-layout">
+<section aria-labelledby="recent">
+<div class="section-head"><h2 id="recent">Recent runs</h2></div>
+{% if rows %}<div class="table-wrap"><table class="data stack">
+<thead><tr><th scope="col">Run</th><th scope="col">State</th><th scope="col" class="r">Findings</th><th scope="col">Started by</th><th scope="col">Started (UTC)</th></tr></thead>
+<tbody>
+{% for run in rows %}<tr>
+<td class="full"><a class="run-link" href="/runs/{{ run.id }}">{{ run.repository }} <span class="at">{% if run.commit %}at <span class="mono">{{ run.commit }}</span>{% if run.ref %} ({{ run.ref }}){% endif %}{% else %}from a local folder{% endif %}</span></a><span class="sub">{{ run.mode }}</span></td>
+<td><span class="label{% if run.state_kind %} label-{{ run.state_kind }}{% endif %}">{{ run.state }}</span></td>
+<td class="r" data-label="Findings">{{ run.findings }}</td>
+<td class="muted" data-label="By">{{ run.by }}</td>
+<td class="when">{{ run.started }}</td>
+</tr>
+{% endfor %}</tbody>
+</table></div>
+{% else %}<p>No runs yet.</p>
+{% endif %}
+</section>
+<aside class="panel start" aria-labelledby="start">
+<h2 id="start">Start a run</h2>
 {% if message %}<p class="error" role="alert">{{ message }}</p>{% endif %}
-{% if repositories %}<form method="post" action="/runs">
+{% if repositories %}<form class="form" method="post" action="/runs">
 {% csrf_token %}
 <input type="hidden" name="start_token" value="{{ start_token }}">
+<div class="field">
 <label for="repository">Repository</label>
 <select id="repository" name="repository">
 {% for name in repositories %}<option value="{{ name }}"{% if name == typed.repository %} selected{% endif %}>{{ name }}</option>
 {% endfor %}</select>
+</div>
+<div class="field">
 <label for="ref">Branch, tag, or commit</label>
-<input id="ref" name="ref" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="ref-hint" value="{{ typed.ref }}">
-<p class="source" id="ref-hint">Leave it empty for the default branch.</p>
-<fieldset>
+<input class="mono-input" id="ref" name="ref" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="ref-hint" value="{{ typed.ref }}">
+<p class="hint" id="ref-hint">Leave it empty for the default branch.</p>
+</div>
+<fieldset class="field">
 <legend>Mode</legend>
-<label class="check"><input type="radio" name="mode" value="quick"{% if typed.mode != "full" %} checked{% endif %} aria-describedby="quick-hint"> Quick</label>
-<p class="source" id="quick-hint">Footfall runs only the scripted checks and uses no model.</p>
-<label class="check"><input type="radio" name="mode" value="full"{% if typed.mode == "full" %} checked{% endif %} aria-describedby="full-hint"> Full</label>
-<p class="source" id="full-hint">The AI testers follow the scripted checks and spend money on the model.</p>
+<div class="choices">
+<label class="check"><input type="radio" name="mode" value="quick"{% if typed.mode != "full" %} checked{% endif %} aria-describedby="quick-hint"><span>Quick<span class="hint" id="quick-hint">Footfall runs only the scripted checks and uses no model.</span></span></label>
+<label class="check"><input type="radio" name="mode" value="full"{% if typed.mode == "full" %} checked{% endif %} aria-describedby="full-hint"><span>Full<span class="hint" id="full-hint">The AI testers follow the scripted checks and spend money on the model.</span></span></label>
+</div>
 </fieldset>
+<div class="field">
 <label for="brief">Brief</label>
-<input id="brief" name="brief" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="brief-hint" value="{{ typed.brief }}">
-<p class="source" id="brief-hint">The name of a brief in the repository's briefs folder.</p>
+<input class="mono-input" id="brief" name="brief" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="brief-hint" value="{{ typed.brief }}">
+<p class="hint" id="brief-hint">The name of a brief in the repository's briefs folder.</p>
+</div>
+<div class="field">
 <label for="focus">Focus (optional)</label>
 <textarea id="focus" name="focus" rows="3">{{ typed.focus }}</textarea>
-<button type="submit">Start the run</button>
+</div>
+<button class="btn btn-primary btn-wide" type="submit">Start the run</button>
 </form>
 {% else %}<p>Footfall's GitHub App cannot read any of your repositories yet.</p>
 {% endif %}
-
-<h2>Recent runs</h2>
-{% if rows %}<table>
-<thead><tr><th scope="col">Run</th><th scope="col">Repository</th><th scope="col">State</th><th scope="col">Started by</th><th scope="col">Started</th></tr></thead>
-<tbody>
-{% for run in rows %}<tr>
-<td><code>{{ run.id }}</code></td>
-<td><a href="/runs/{{ run.id }}">{{ run.source }}</a></td>
-<td>{{ run.state }}</td>
-<td>{{ run.by }}</td>
-<td>{{ run.started }}</td>
-</tr>
-{% endfor %}</tbody>
-</table>
-{% else %}<p>No runs yet.</p>
-{% endif %}
+</aside>
+</div>
 {% endblock %}

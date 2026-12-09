@@ -675,6 +675,16 @@ def test_every_field_is_drawn_with_the_field_border() -> None:
     assert "border: 1px solid var(--field)" in rule[: rule.index("}")]
 
 
+def test_a_long_word_in_a_finding_wraps_inside_its_panel() -> None:
+    """A tester's path or word with no break in it would otherwise widen the page."""
+    sheet = STYLESHEET.read_text()
+    rule = sheet[sheet.index(".problem-body {") :]
+    rule = rule[: rule.index("}")]
+    assert "grid-template-columns: minmax(0, 1fr)" in rule
+    assert "min-width: 0" in rule
+    assert "overflow-wrap: anywhere" in rule
+
+
 def test_the_stylesheet_has_no_mockup_rules() -> None:
     sheet = STYLESHEET.read_text()
     assert "mock-switch" not in sheet

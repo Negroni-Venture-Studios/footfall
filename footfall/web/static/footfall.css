@@ -209,12 +209,13 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--focus); out
 /* ---------- Findings ---------- */
 .problems { display: grid; gap: 1rem; }
 .problem { border: 1px solid var(--border); border-radius: var(--r); background: var(--surface); padding: 1.1rem 1.25rem; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 1rem 1.5rem; align-items: start; }
-.problem-body { display: grid; gap: 0.6rem; align-content: start; }
+.problem-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.6rem; align-content: start; min-width: 0; overflow-wrap: anywhere; }
 .problem h3 { font-size: 1rem; font-weight: 500; display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap; }
 .problem .where { font-size: 0.85rem; color: var(--text-2); display: flex; gap: 0.3rem 1rem; flex-wrap: wrap; }
 .problem .where code { color: var(--text); }
 .problem .summary { max-width: 52rem; }
-.problem .shots { display: flex; gap: 0.5rem; }
+/* Three thumbnails to a row, so that a problem with many keeps room for its words. */
+.problem .shots { display: flex; flex-wrap: wrap; gap: 0.5rem; max-width: calc(3 * 160px + 2 * 0.5rem); }
 .problem .shots img { width: 160px; height: 200px; object-fit: cover; object-position: top; border-radius: var(--r-sm); border: 1px solid var(--border); display: block; }
 .problem details { font-size: 0.875rem; }
 .problem summary { cursor: pointer; color: var(--link); width: fit-content; }
@@ -265,7 +266,7 @@ p.error, .card p.error { color: var(--danger); }
 @media (max-width: 860px) {
     .settings-section { grid-template-columns: minmax(0, 1fr); }
     .problem { grid-template-columns: minmax(0, 1fr); }
-    .problem .shots { overflow-x: auto; }
+    .problem .shots { overflow-x: auto; flex-wrap: nowrap; max-width: none; }
     .field-row { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 640px) {

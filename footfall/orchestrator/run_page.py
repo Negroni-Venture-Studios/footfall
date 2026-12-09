@@ -206,6 +206,7 @@ def page_of(
             "merge_status": run.merge_status,
             "may_stop": may_stop and not stopping and run.state not in Run.OVER,
             "stopping": stopping and run.state not in Run.OVER,
+            "max_actions": run.max_actions,
         },
         "testers": [
             {

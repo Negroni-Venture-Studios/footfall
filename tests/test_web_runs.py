@@ -30,7 +30,16 @@ from footfall.orchestrator.client import (
 from footfall.orchestrator.run_page import NO_SUCH_SCREENSHOT
 from footfall.orchestrator.visible import NO_ACCESS, NO_SUCH_RUN, NOT_YOURS
 from footfall.tester.report import OBSERVATIONS
-from footfall.web.runs import START_TOKENS
+from footfall.web.runs import (
+    START_TOKENS,
+    _Figure,
+    _figures,
+    _meta,
+    _problem,
+    _reason,
+    _row,
+    _tile,
+)
 from footfall.web.sessions import SessionStore, end_sessions_of
 from tests.test_web import (
     DOMAIN,
@@ -56,6 +65,8 @@ FROM_GITHUB = RunListing(
     started_by_login="hubot",
     created_at="2026-12-09T15:02:41+00:00",
     finished_at=None,
+    findings=4,
+    testers=12,
 )
 FROM_A_FOLDER = RunListing(
     id="r_hello2world3tiny4tasks5abc",
@@ -68,6 +79,8 @@ FROM_A_FOLDER = RunListing(
     started_by_login="",
     created_at="2026-12-08T09:05:00+01:00",
     finished_at="2026-12-08T09:07:00+01:00",
+    findings=0,
+    testers=1,
 )
 STARTED = Started("r_started2run3for4octocat5xy", 3)
 NO_SUCH_REF = f"{READABLE} has no branch, tag, or commit called trunk."
@@ -135,39 +148,120 @@ def test_the_runs_page_lists_the_person_s_runs(client: Client, signed_in: FakeOr
     body = response.content.decode()
     assert response.status_code == 200
     assert calls(signed_in, "runs_for") == [{"by": OCTOCAT}]
-    assert "<h1>Runs</h1>" in body
-    assert "<h2>Recent runs</h2>" in body
-    for column in ("Run", "Repository", "State", "Started by", "Started"):
+    assert '<h1 class="page-title">Runs</h1>' in body
+    assert '<h2 id="recent">Recent runs</h2>' in body
+    for column in ("Run", "State", "Started by", "Started (UTC)"):
         assert f'<th scope="col">{column}</th>' in body
+    assert '<th scope="col" class="r">Findings</th>' in body
     github = row_of(body, FROM_GITHUB.id)
-    assert f"<td><code>{FROM_GITHUB.id}</code></td>" in github
     assert (
-        f'<td><a href="/runs/{FROM_GITHUB.id}">Negroni-Venture-Studios/snug at 3f2a9c1</a></td>'
-        in github
-    )
+        f'<a class="run-link" href="/runs/{FROM_GITHUB.id}">Negroni-Venture-Studios/snug '
+        '<span class="at">at <span class="mono">3f2a9c1</span> (main)</span></a>'
+    ) in github
     assert github.count("<a ") == 1
-    assert "<td>Running</td>" in github
-    assert "<td>hubot</td>" in github
-    assert "<td>9 Dec 2026, 15:02 UTC</td>" in github
+    assert '<span class="sub">Full, 12 testers</span>' in github
+    assert '<span class="label label-live">Running</span>' in github
+    assert '<td class="r" data-label="Findings">4 so far</td>' in github
+    assert '<td class="muted" data-label="By">hubot</td>' in github
+    assert '<td class="when">9 Dec 2026, 15:02</td>' in github
     local = row_of(body, FROM_A_FOLDER.id)
-    assert f"<td><code>{FROM_A_FOLDER.id}</code></td>" in local
     assert (
-        f'<td><a href="/runs/{FROM_A_FOLDER.id}">Tiny Tasks, from a local folder</a></td>' in local
-    )
+        f'<a class="run-link" href="/runs/{FROM_A_FOLDER.id}">Tiny Tasks '
+        '<span class="at">from a local folder</span></a>'
+    ) in local
     assert local.count("<a ") == 1
-    assert "<td>Finished</td>" in local
-    assert "<td>Command line</td>" in local
-    assert "<td>8 Dec 2026, 08:05 UTC</td>" in local
+    assert '<span class="sub">Quick</span>' in local
+    assert '<span class="label label-ok">Finished</span>' in local
+    assert '<td class="r" data-label="Findings">None</td>' in local
+    assert '<td class="muted" data-label="By">Command line</td>' in local
+    assert '<td class="when">8 Dec 2026, 08:05</td>' in local
     assert body.index(FROM_GITHUB.id) < body.index(FROM_A_FOLDER.id)
     assert "No runs yet." not in body
     assert "<script" not in body
     assert " style=" not in body
 
 
+def test_a_row_names_the_repository_its_commit_and_its_ref() -> None:
+    row = _row(FROM_GITHUB)
+    assert (row.id, row.repository, row.commit, row.ref) == (
+        FROM_GITHUB.id,
+        READABLE,
+        "3f2a9c1",
+        "main",
+    )
+    assert _row(replace(FROM_GITHUB, ref="")).ref == ""
+    local = _row(FROM_A_FOLDER)
+    assert (local.repository, local.commit, local.ref) == ("Tiny Tasks", "", "")
+
+
+@pytest.mark.parametrize(
+    ("mode", "testers", "shown"),
+    [
+        ("full", 12, "Full, 12 testers"),
+        ("full", 1, "Full, 1 tester"),
+        ("full", 0, "Full"),
+        ("quick", 1, "Quick"),
+    ],
+)
+def test_a_full_run_says_how_many_testers_it_has(mode: str, testers: int, shown: str) -> None:
+    assert _row(replace(FROM_GITHUB, mode=mode, testers=testers)).mode == shown
+
+
+@pytest.mark.parametrize(
+    ("state", "count", "shown"),
+    [
+        ("finished", 3, "3"),
+        ("finished", 0, "None"),
+        ("failed", 0, "None"),
+        ("running", 9, "9 so far"),
+        ("queued", 0, "None yet"),
+    ],
+)
+def test_the_findings_column(state: str, count: int, shown: str) -> None:
+    assert _row(replace(FROM_GITHUB, state=state, findings=count)).findings == shown
+
+
+@pytest.mark.parametrize(
+    ("state", "label", "kind"),
+    [
+        ("finished", "Finished", "ok"),
+        ("failed", "Failed", "danger"),
+        ("preparing", "Preparing", "live"),
+        ("checking", "Checking", "live"),
+        ("running", "Running", "live"),
+        ("merging", "Merging", "live"),
+        ("cancelled", "Stopped", ""),
+        ("queued", "Queued", ""),
+    ],
+)
+def test_a_states_label_has_its_colour(state: str, label: str, kind: str) -> None:
+    row = _row(replace(FROM_GITHUB, state=state))
+    assert (row.state, row.state_kind) == (label, kind)
+
+
+def test_the_page_puts_the_list_beside_the_form(
+    client: Client, signed_in: FakeOrchestrator
+) -> None:
+    signed_in.runs = [FROM_GITHUB]
+    body = client.get("/runs").content.decode()
+    layout = body.split('<div class="runs-layout">', 1)[1]
+    listing, start = layout.split('<aside class="panel start" aria-labelledby="start">', 1)
+    assert '<table class="data stack">' in listing
+    assert '<h2 id="start">Start a run</h2>' in start
+    assert '<form class="form" method="post" action="/runs">' in start
+
+
+def test_the_stacked_cells_name_themselves(client: Client, signed_in: FakeOrchestrator) -> None:
+    signed_in.runs = [FROM_GITHUB]
+    row = row_of(client.get("/runs").content.decode(), FROM_GITHUB.id)
+    assert 'data-label="Findings"' in row
+    assert 'data-label="By"' in row
+
+
 def test_a_cancelled_run_is_listed_as_stopped(client: Client, signed_in: FakeOrchestrator) -> None:
     signed_in.runs = [replace(FROM_GITHUB, state="cancelled")]
     body = client.get("/runs").content.decode()
-    assert "<td>Stopped</td>" in row_of(body, FROM_GITHUB.id)
+    assert '<span class="label">Stopped</span>' in row_of(body, FROM_GITHUB.id)
     assert "ancelled" not in body
 
 
@@ -192,15 +286,15 @@ def test_the_month_is_in_english_whatever_the_locale(
 ) -> None:
     signed_in.runs = [FROM_GITHUB]
     body = client.get("/runs").content.decode()
-    assert "<td>9 Dec 2026, 15:02 UTC</td>" in row_of(body, FROM_GITHUB.id)
+    assert '<td class="when">9 Dec 2026, 15:02</td>' in row_of(body, FROM_GITHUB.id)
 
 
 def test_the_form_asks_for_a_quick_run_of_the_default_brief(
     client: Client, signed_in: FakeOrchestrator
 ) -> None:
     body = unescape(client.get("/runs").content.decode())
-    assert "<h2>Start a run</h2>" in body
-    assert '<form method="post" action="/runs">' in body
+    assert '<h2 id="start">Start a run</h2>' in body
+    assert '<form class="form" method="post" action="/runs">' in body
     assert 'name="csrfmiddlewaretoken"' in body
     assert '<option value="Negroni-Venture-Studios/footfall">' in body
     assert '<option value="Negroni-Venture-Studios/snug">' in body
@@ -216,7 +310,7 @@ def test_the_form_asks_for_a_quick_run_of_the_default_brief(
     assert 'value="full" checked' not in body
     assert QUICK_HINT in body
     assert FULL_HINT in body
-    assert '<button type="submit">Start the run</button>' in body
+    assert '<button class="btn btn-primary btn-wide" type="submit">Start the run</button>' in body
 
 
 def test_starting_a_run_redirects_to_its_page(client: Client, signed_in: FakeOrchestrator) -> None:
@@ -546,6 +640,7 @@ SNUG = RunSummary(
     merge_status="",
     may_stop=True,
     stopping=False,
+    max_actions=25,
 )
 SNUG_PAGE = RunPage(
     run=SNUG,
@@ -585,6 +680,7 @@ TINY = RunSummary(
     merge_status="skipped",
     may_stop=False,
     stopping=False,
+    max_actions=12,
 )
 SHOT = "walker/screenshots/03.jpg"
 SHOP_03 = b"\xff\xd8\xff\xe0shop-03"
@@ -619,7 +715,7 @@ def csrf_client(client: Client, page: str) -> tuple[Client, str]:
     return checking, client.cookies[settings.CSRF_COOKIE_NAME].value
 
 
-def test_a_run_s_page_shows_its_top_line_testers_and_findings(
+def test_a_run_s_page_shows_its_figures_testers_and_findings(
     client: Client, signed_in: FakeOrchestrator
 ) -> None:
     signed_in.pages[SNUG.id] = SNUG_PAGE
@@ -629,18 +725,46 @@ def test_a_run_s_page_shows_its_top_line_testers_and_findings(
     assert response["Cache-Control"] == "no-store"
     assert calls(signed_in, "run_page") == [{"by": OCTOCAT, "run_id": SNUG.id}]
     assert "<title>Negroni-Venture-Studios/snug at 3f2a9c1 (main)</title>" in body
-    assert "<h1>Negroni-Venture-Studios/snug at 3f2a9c1 (main)</h1>" in body
     assert (
-        "<p>Started by hubot at 15:02 UTC on 9 December 2026. "
-        "Running, 1 of 3 testers done. $12.50 so far.</p>"
+        '<h1 class="page-title">Negroni-Venture-Studios/snug '
+        '<span class="at">at 3f2a9c1 (main)</span></h1>'
     ) in body
-    assert "<h2>Testers</h2>" in body
-    assert "<li>iPhone SE, French, 200% text, dark: finished, 3 findings</li>" in body
-    assert "<li>Pixel 7, Arabic, light: running, step 14</li>" in body
-    assert "<li>Laptop, Swedish, dark: running, step 5, 1 finding</li>" in body
-    assert "<h2>Findings, most severe first</h2>" in body
-    assert "<h3>Major: Pay button hidden under the keyboard</h3>" in body
-    assert "<p><code>/checkout</code>, <code>/cart</code>. Seen by 2 testers.</p>" in body
+    assert (
+        '<p class="page-meta"><span>Started by hubot at 15:02 UTC on 9 December 2026.</span>'
+        f'<span class="mono">{SNUG.id}</span></p>'
+    ) in body
+    for value, caption in (
+        ("Running", "State"),
+        ("1<small>of 3</small>", "Testers done"),
+        ("3", "Findings so far"),
+        ("$12.50", "Spent so far"),
+    ):
+        assert f'<div class="value">{value}</div><div class="caption">{caption}</div>' in body
+    assert '<h2 id="testers">Testers</h2>' in body
+    assert (
+        '<li class="tester"><div class="tester-head"><span class="mono">walker</span>'
+        '<span class="label label-ok">Finished</span></div>'
+        '<p class="device">iPhone SE, French, 200% text, dark</p>'
+        '<progress max="25" value="9" aria-label="9 of 25 steps"></progress>'
+        '<p class="progress"><span>9 of 25 steps</span><span>3 findings</span></p></li>'
+    ) in body
+    assert (
+        '<li class="tester live"><div class="tester-head"><span class="mono">reader</span>'
+        '<span class="label label-live">Running</span></div>'
+        '<p class="device">Pixel 7, Arabic, light</p>'
+        '<progress max="25" value="14" aria-label="14 of 25 steps"></progress>'
+        '<p class="progress"><span>14 of 25 steps</span><span>No findings</span></p></li>'
+    ) in body
+    assert "<span>5 of 25 steps</span><span>1 finding</span>" in body
+    assert '<h2 id="findings">Findings so far, most severe first</h2>' in body
+    assert (
+        '<h3><span class="label label-warn">Major</span> Pay button hidden under the keyboard</h3>'
+    ) in body
+    assert (
+        '<p class="where"><span><code>/checkout</code>, <code>/cart</code></span>'
+        "<span>Seen by 2 testers.</span></p>"
+    ) in body
+    assert '<p class="summary">The keyboard covers the Pay button.</p>' in body
     for path, tester in (
         (SHOT, WALKER.tester),
         ("reader/screenshots/07.jpg", READER.tester),
@@ -648,37 +772,54 @@ def test_a_run_s_page_shows_its_top_line_testers_and_findings(
     ):
         address = shot_address(path)
         assert (
-            f'<a href="{address}"><img class="thumb" src="{address}" '
-            f'alt="Screenshot from {tester}" loading="lazy" width="96"></a>'
+            f'<a href="{address}"><img src="{address}" alt="Screenshot from {tester}" '
+            'loading="lazy" width="160" height="200"></a>'
         ) in body
     assert body.count("<summary>What each tester saw</summary>") == 2
-    assert "<h4>iPhone SE, French, 200% text, dark</h4>" in body
+    assert '<div class="seen">\n<h4>iPhone SE, French, 200% text, dark</h4>' in body
     assert "<li>Opened /checkout</li>\n<li>Tapped the card number</li>" in body
     assert "<dt>Expected</dt>\n<dd>The Pay button stays in view.</dd>" in body
     assert "<dt>Actual</dt>\n<dd>The keyboard covers the Pay button.</dd>" in body
     assert "<h4>Pixel 7, Arabic, light</h4>" in body
-    assert "<h2>Findings not grouped</h2>" in body
-    assert "<h3>Minor: Text too small on /about</h3>" in body
-    assert "<p><code>/about</code>. Seen by 1 tester.</p>" in body
+    assert '<h2 id="ungrouped">Findings not grouped</h2>' in body
+    assert '<h3><span class="label">Minor</span> Text too small on /about</h3>' in body
+    assert (
+        '<p class="where"><span><code>/about</code></span><span>Seen by 1 tester.</span></p>'
+    ) in body
     assert "<h4>Scripted checks</h4>" in body
     in_order = [
-        "<h1>",
-        "<h2>Testers</h2>",
-        "<h2>Findings, most severe first</h2>",
-        "<h3>Major:",
+        "<h1 ",
+        '<div class="stats">',
+        '<h2 id="testers">',
+        '<h2 id="findings">',
+        "Major</span>",
+        '<p class="summary">',
         "<h4>iPhone SE",
         "<dt>Steps</dt>",
         "<dt>Expected</dt>",
         "<dt>Actual</dt>",
         "<h4>Pixel 7",
-        "<h2>Findings not grouped</h2>",
-        "<h3>Minor:",
+        '<div class="shots">',
+        '<h2 id="ungrouped">',
+        "Minor</span>",
+        '<h2 id="hosts">',
     ]
     assert [body.index(one) for one in in_order] == sorted(body.index(one) for one in in_order)
     assert "No findings yet." not in body
-    assert '<p><a href="/runs">All runs</a></p>' in body
     assert "<script" not in body
     assert " style=" not in body
+
+
+def test_the_page_has_the_figures_the_tiles_and_stop(
+    client: Client, signed_in: FakeOrchestrator
+) -> None:
+    signed_in.pages[SNUG.id] = SNUG_PAGE
+    body = client.get(run_address()).content.decode()
+    title_row, after = body.split('<div class="title-row">', 1)[1].split('<div class="stats">', 1)
+    assert '<button class="btn btn-danger" type="submit">Stop the run</button>' in title_row
+    figures, after = after.split('<ul class="testers">', 1)
+    assert figures.count('<div class="stat">') == 4
+    assert '<progress max="25" value="14" aria-label="14 of 25 steps"></progress>' in after
 
 
 def test_tester_text_is_escaped(client: Client, signed_in: FakeOrchestrator) -> None:
@@ -709,7 +850,10 @@ def test_the_findings_carry_the_observations_label(
 ) -> None:
     signed_in.pages[SNUG.id] = SNUG_PAGE
     body = client.get(run_address()).content.decode()
-    label = f'<h2>Findings, most severe first</h2>\n<p class="source">{escape(OBSERVATIONS)}</p>'
+    label = (
+        '<h2 id="findings">Findings so far, most severe first</h2></div>\n'
+        f'<p class="observations">{escape(OBSERVATIONS)}</p>'
+    )
     assert label in body
     assert body.count(escape(OBSERVATIONS)) == 1
 
@@ -719,9 +863,12 @@ def test_findings_none_of_which_is_grouped_carry_the_label_too(
 ) -> None:
     signed_in.pages[SNUG.id] = replace(SNUG_PAGE, groups=[])
     body = client.get(run_address()).content.decode()
-    label = f'<h2>Findings not grouped</h2>\n<p class="source">{escape(OBSERVATIONS)}</p>'
+    label = (
+        '<h2 id="ungrouped">Findings not grouped</h2></div>\n'
+        f'<p class="observations">{escape(OBSERVATIONS)}</p>'
+    )
     assert label in body
-    assert "Findings, most severe first" not in body
+    assert "most severe first" not in body
 
 
 def test_the_stop_button_shows_only_when_the_person_may_stop(
@@ -733,7 +880,7 @@ def test_the_stop_button_shows_only_when_the_person_may_stop(
     assert form is not None
     assert f'action="/runs/{SNUG.id}/stop"' in form[0]
     assert 'name="csrfmiddlewaretoken"' in form[0]
-    assert '<button type="submit">Stop the run</button>' in form[0]
+    assert '<button class="btn btn-danger" type="submit">Stop the run</button>' in form[0]
     signed_in.pages[SNUG.id] = a_page(may_stop=False)
     body = client.get(run_address()).content.decode()
     assert "/stop" not in body
@@ -746,8 +893,8 @@ def test_a_run_being_stopped_says_so_and_has_no_stop_button(
     # The orchestrator says the person may not stop a run already asked to stop.
     signed_in.pages[SNUG.id] = a_page(stopping=True, may_stop=False)
     body = client.get(run_address()).content.decode()
-    assert "on 9 December 2026. Stopping. $12.50 so far.</p>" in body
-    assert "Running, 1 of 3" not in body
+    assert '<div class="value">Stopping</div><div class="caption">State</div>' in body
+    assert '<div class="value">Running</div>' not in body
     assert "/stop" not in body
     assert "Stop the run" not in body
 
@@ -773,7 +920,8 @@ def test_a_stop_refused_as_not_yours_shows_why(client: Client, signed_in: FakeOr
     assert response.status_code == 403
     assert response["Cache-Control"] == "no-store"
     assert f'<p class="error" role="alert">{NOT_YOURS}</p>' in body
-    assert "<h1>Negroni-Venture-Studios/snug at 3f2a9c1 (main)</h1>" in body
+    assert "<title>Negroni-Venture-Studios/snug at 3f2a9c1 (main)</title>" in body
+    assert body.index("</h1>") < body.index(NOT_YOURS) < body.index('<div class="stats">')
     assert calls(signed_in, "run_page") == [{"by": OCTOCAT, "run_id": SNUG.id}]
 
 
@@ -949,45 +1097,24 @@ def test_a_run_refused_for_another_reason_is_unavailable(
 
 
 @pytest.mark.parametrize(
-    ("run", "sentence"),
+    ("run", "value", "caption"),
     [
-        ({"state": "queued", "place": 4, "cost_usd": 0.0}, "Waiting in the queue, number 4."),
-        ({"state": "queued", "place": None, "cost_usd": 0.0}, "Waiting in the queue."),
-        ({"state": "preparing", "cost_usd": 0.0}, "Preparing. $0.00 so far."),
-        ({"state": "checking", "cost_usd": 0.25}, "Running the scripted checks. $0.25 so far."),
-        ({"state": "running"}, "Running, 1 of 3 testers done. $12.50 so far."),
-        ({"state": "merging", "cost_usd": 7.0}, "Merging the findings. $7.00 so far."),
-        ({"state": "finished", "cost_usd": 3.456}, "Finished. $3.46 spent."),
+        ({"state": "queued", "place": None}, "Waiting", "State"),
+        ({"state": "preparing"}, "Preparing", "State"),
+        ({"state": "checking"}, "Checking", "State"),
+        ({"state": "running"}, "Running", "State"),
+        ({"state": "merging"}, "Merging", "State"),
+        ({"state": "finished"}, "Finished", "State"),
+        ({"state": "failed", "reason": "The app crashed"}, "Failed", "State"),
+        ({"state": "cancelled"}, "Stopped", "State"),
+        ({"state": "running", "stopping": True, "may_stop": False}, "Stopping", "State"),
         (
-            {"state": "failed", "reason": "the orchestrator restarted"},
-            "Failed: the orchestrator restarted. $12.50 spent.",
-        ),
-        (
-            {"state": "failed", "reason": "The server has too little disk space free."},
-            "Failed: The server has too little disk space free. $12.50 spent.",
-        ),
-        (
-            {"state": "failed", "reason": "The app stopped answering..."},
-            "Failed: The app stopped answering... $12.50 spent.",
-        ),
-        (
-            {"state": "failed", "reason": "Did the seed step finish?"},
-            "Failed: Did the seed step finish? $12.50 spent.",
-        ),
-        (
-            {"state": "failed", "reason": "The app crashed!"},
-            "Failed: The app crashed! $12.50 spent.",
-        ),
-        ({"state": "failed", "reason": ""}, "Failed. $12.50 spent."),
-        ({"state": "cancelled", "cost_usd": 1.0}, "Stopped. $1.00 spent."),
-        ({"state": "running", "stopping": True, "may_stop": False}, "Stopping. $12.50 so far."),
-        (
-            {"state": "queued", "place": 2, "stopping": True, "may_stop": False, "cost_usd": 0.0},
-            "Stopping.",
+            {"state": "queued", "place": 2, "stopping": True, "may_stop": False},
+            "Stopping",
+            "State",
         ),
     ],
     ids=[
-        "queued",
         "queued-no-place",
         "preparing",
         "checking",
@@ -995,47 +1122,188 @@ def test_a_run_refused_for_another_reason_is_unavailable(
         "merging",
         "finished",
         "failed",
-        "failed-with-a-full-stop",
-        "failed-with-an-ellipsis",
-        "failed-with-a-question",
-        "failed-with-an-exclamation",
-        "failed-without-a-reason",
         "cancelled",
         "stopping",
         "stopping-before-it-starts",
     ],
 )
-def test_each_state_has_its_sentence(
-    client: Client, signed_in: FakeOrchestrator, run: dict[str, object], sentence: str
-) -> None:
-    signed_in.pages[SNUG.id] = a_page(**run)
-    body = unescape(client.get(run_address()).content.decode())
-    assert f"on 9 December 2026. {sentence}" in body
-    if run["state"] == "queued":
-        assert f"on 9 December 2026. {sentence} $0.00 so far.</p>" in body
-    assert "ancelled" not in body
+def test_each_state_has_its_figure(run: dict[str, object], value: str, caption: str) -> None:
+    state = _figures(a_page(**run))[0]
+    assert (state.value, state.small, state.caption) == (value, "", caption)
+
+
+def test_a_queued_runs_state_gives_its_place() -> None:
+    assert _figures(a_page(state="queued", place=3))[0] == _Figure(
+        "Waiting", "", "Number 3 in the queue"
+    )
+
+
+def test_the_figures_of_a_running_run() -> None:
+    four = replace(SNUG_PAGE, ungrouped=[SCRIPTED, replace(SCRIPTED, title="Low contrast")])
+    assert _figures(four) == [
+        _Figure("Running", "", "State"),
+        _Figure("1", "of 3", "Testers done"),
+        _Figure("4", "", "Findings so far"),
+        _Figure("$12.50", "", "Spent so far"),
+    ]
+
+
+@pytest.mark.parametrize("state", ["finished", "failed", "cancelled"])
+def test_the_figures_of_a_run_that_is_over(state: str) -> None:
+    over = replace(SNUG_PAGE, run=replace(SNUG, state=state, cost_usd=3.456), done=2)
+    assert [(one.value, one.small, one.caption) for one in _figures(over)[1:]] == [
+        ("2", "of 3", "Testers done"),
+        ("3", "", "Findings"),
+        ("$3.46", "", "Spent"),
+    ]
 
 
 @pytest.mark.parametrize(
-    ("run", "heading"),
+    ("reason", "said"),
     [
-        ({}, "Negroni-Venture-Studios/snug at 3f2a9c1 (main)"),
-        ({"ref": ""}, "Negroni-Venture-Studios/snug at 3f2a9c1"),
-        ({"ref": "v2.1.0"}, "Negroni-Venture-Studios/snug at 3f2a9c1 (v2.1.0)"),
+        ("the orchestrator restarted", "Failed: the orchestrator restarted."),
+        ("The run's disk is full.", "Failed: The run's disk is full."),
+        ("The app stopped answering...", "Failed: The app stopped answering..."),
+        ("Did the seed step finish?", "Failed: Did the seed step finish?"),
+        ("The app crashed!", "Failed: The app crashed!"),
+        ("", ""),
+    ],
+    ids=["no-full-stop", "full-stop", "ellipsis", "question", "exclamation", "no-reason"],
+)
+def test_a_failed_runs_reason_is_a_notice(reason: str, said: str) -> None:
+    assert _reason(a_page(state="failed", reason=reason)) == said
+
+
+@pytest.mark.parametrize("state", ["queued", "running", "finished", "cancelled"])
+def test_only_a_failed_run_gives_a_reason(state: str) -> None:
+    assert _reason(a_page(state=state, reason="The orchestrator restarted.")) == ""
+
+
+def test_the_reason_shows_under_the_title(client: Client, signed_in: FakeOrchestrator) -> None:
+    signed_in.pages[SNUG.id] = a_page(state="failed", reason="The run's disk is full.")
+    body = unescape(client.get(run_address()).content.decode())
+    notice = '<p class="error">Failed: The run\'s disk is full.</p>'
+    assert notice in body
+    assert body.index("</h1>") < body.index(notice) < body.index('<div class="stats">')
+
+
+@pytest.mark.parametrize(
+    ("run", "said"),
+    [
+        ({}, "Started by hubot at 15:02 UTC on 9 December 2026."),
+        (
+            {"started_by_login": ""},
+            "Started by someone Footfall no longer knows at 15:02 UTC on 9 December 2026.",
+        ),
+        (
+            {"repository": "", "ref": "", "commit": "", "app_name": "Tiny Tasks"},
+            "Started from the command line at 15:02 UTC on 9 December 2026.",
+        ),
+        (
+            {"state": "finished", "finished_at": "2026-12-09T17:49:12+01:00"},
+            "Started by hubot at 15:02 UTC on 9 December 2026. Finished at 16:49.",
+        ),
+        (
+            {"state": "failed", "finished_at": "2026-12-09T16:20:00+00:00"},
+            "Started by hubot at 15:02 UTC on 9 December 2026. Ended at 16:20.",
+        ),
+        (
+            {"state": "cancelled", "finished_at": "2026-12-10T00:10:00+00:00"},
+            "Started by hubot at 15:02 UTC on 9 December 2026. "
+            "Ended at 00:10 UTC on 10 December 2026.",
+        ),
+    ],
+    ids=["by", "no-longer-known", "local", "finished", "failed", "stopped-the-next-day"],
+)
+def test_the_meta_line_says_who_started_the_run_and_when(run: dict[str, object], said: str) -> None:
+    assert _meta(a_page(**run)) == said
+
+
+def test_a_tile_says_its_steps_and_findings() -> None:
+    tile = _tile(PersonaLine("reader", "Pixel 7, Arabic, light", "running", 14, 1), 25)
+    assert (tile.persona, tile.description) == ("reader", "Pixel 7, Arabic, light")
+    assert (tile.status, tile.kind, tile.live) == ("Running", "live", True)
+    assert (tile.step, tile.actions, tile.steps, tile.findings) == (
+        14,
+        25,
+        "14 of 25 steps",
+        "1 finding",
+    )
+
+
+@pytest.mark.parametrize(
+    ("status", "shown", "kind"),
+    [
+        ("waiting", "Waiting", ""),
+        ("running", "Running", "live"),
+        ("finished", "Finished", "ok"),
+        ("incomplete", "Incomplete", ""),
+        ("failed", "Failed", "danger"),
+    ],
+)
+def test_a_tiles_label_has_its_colour(status: str, shown: str, kind: str) -> None:
+    tile = _tile(PersonaLine("walker", "Laptop", status, 3, 2), 25)
+    assert (tile.status, tile.kind, tile.live) == (shown, kind, status == "running")
+    assert tile.findings == "2 findings"
+
+
+def test_a_waiting_tile_has_not_started() -> None:
+    tile = _tile(PersonaLine("walker", "Laptop", "waiting", 0, 0), 25)
+    assert (tile.step, tile.steps, tile.findings) == (0, "Not started", "No findings")
+
+
+def test_a_tile_never_passes_its_actions() -> None:
+    tile = _tile(PersonaLine("walker", "Laptop", "finished", 31, 2), 30)
+    assert (tile.step, tile.actions, tile.steps) == (30, 30, "30 of 30 steps")
+
+
+def test_a_problem_carries_its_first_findings_actual() -> None:
+    problem = _problem("major", "Pay hidden", ["/cart", "/checkout"], [READER, WALKER])
+    assert problem.summary == READER.actual
+
+
+@pytest.mark.parametrize(
+    ("severity", "kind"),
+    [("blocker", "danger"), ("major", "warn"), ("minor", ""), ("cosmetic", "")],
+)
+def test_a_severitys_label_has_its_colour(severity: str, kind: str) -> None:
+    problem = _problem(severity, "Pay hidden", [], [WALKER])
+    assert (problem.severity, problem.kind) == (severity.capitalize(), kind)
+
+
+@pytest.mark.parametrize(
+    ("run", "title", "heading"),
+    [
+        (
+            {},
+            "Negroni-Venture-Studios/snug at 3f2a9c1 (main)",
+            'Negroni-Venture-Studios/snug <span class="at">at 3f2a9c1 (main)</span>',
+        ),
+        (
+            {"ref": ""},
+            "Negroni-Venture-Studios/snug at 3f2a9c1",
+            'Negroni-Venture-Studios/snug <span class="at">at 3f2a9c1</span>',
+        ),
+        (
+            {"ref": "v2.1.0"},
+            "Negroni-Venture-Studios/snug at 3f2a9c1 (v2.1.0)",
+            'Negroni-Venture-Studios/snug <span class="at">at 3f2a9c1 (v2.1.0)</span>',
+        ),
         (
             {"repository": "", "ref": "", "commit": "", "app_name": "Tiny Tasks"},
             "Tiny Tasks, from a local folder",
+            'Tiny Tasks <span class="at">from a local folder</span>',
         ),
     ],
     ids=["branch", "bare-commit", "tag", "local"],
 )
 def test_the_heading_names_the_source(
-    client: Client, signed_in: FakeOrchestrator, run: dict[str, object], heading: str
+    client: Client, signed_in: FakeOrchestrator, run: dict[str, object], title: str, heading: str
 ) -> None:
     signed_in.pages[SNUG.id] = a_page(**run)
     body = unescape(client.get(run_address()).content.decode())
-    assert f"<h1>{heading}</h1>" in body
-    assert f"<title>{heading}</title>" in body
+    assert f'<h1 class="page-title">{heading}</h1>' in body
+    assert f"<title>{title}</title>" in body
 
 
 QUEUED = replace(
@@ -1061,36 +1329,45 @@ UNGROUPED = replace(
         (
             QUEUED,
             [
-                "Waiting in the queue, number 2. $0.00 so far.",
-                "<li>iPhone SE, French, 200% text, dark: waiting</li>",
+                '<div class="value">Waiting</div><div class="caption">Number 2 in the queue</div>',
+                '<div class="value">$0.00</div><div class="caption">Spent so far</div>',
+                '<span class="mono">walker</span><span class="label">Waiting</span>',
+                "<span>Not started</span><span>No findings</span>",
                 "<p>No findings yet.</p>",
                 "Stop the run",
             ],
-            ["<h2>Findings not grouped</h2>", "<h3>", "<details>"],
+            ['id="ungrouped"', "<h3>", "<details>"],
         ),
         (
             QUICK,
             [
-                "<h1>Tiny Tasks, from a local folder</h1>",
-                "<p>Started from the command line at 08:05 UTC on 8 December 2026. "
-                "Finished. $0.00 spent.</p>",
-                "<h2>Findings not grouped</h2>",
-                "<h3>Minor: Text too small on /about</h3>",
+                '<h1 class="page-title">Tiny Tasks '
+                '<span class="at">from a local folder</span></h1>',
+                "<span>Started from the command line at 08:05 UTC on 8 December 2026. "
+                "Finished at 08:07.</span>",
+                '<div class="value">Quick</div><div class="caption">Mode</div>',
+                '<div class="value">$0.00</div><div class="caption">Spent</div>',
+                '<h2 id="ungrouped">Findings not grouped</h2>',
+                '<h3><span class="label">Minor</span> Text too small on /about</h3>',
             ],
-            ["<h2>Testers</h2>", "No findings yet.", "Stop the run", "<img"],
+            ['id="testers"', "<p>No findings", "Stop the run", "<img"],
         ),
         (
             UNGROUPED,
             [
-                "<h2>Findings not grouped</h2>",
-                "<h3>Major: Pay is hidden under the keyboard</h3>",
-                "<p><code>/checkout</code>. Seen by 1 tester.</p>",
-                "<h3>Major: Cannot reach Pay with the keyboard up</h3>",
-                "<p><code>/cart</code>. Seen by 1 tester.</p>",
-                "<h3>Minor: Text too small on /about</h3>",
+                '<h2 id="ungrouped">Findings not grouped</h2>',
+                '<h3><span class="label label-warn">Major</span> '
+                "Pay is hidden under the keyboard</h3>",
+                '<p class="where"><span><code>/checkout</code></span>'
+                "<span>Seen by 1 tester.</span></p>",
+                '<h3><span class="label label-warn">Major</span> '
+                "Cannot reach Pay with the keyboard up</h3>",
+                '<p class="where"><span><code>/cart</code></span>'
+                "<span>Seen by 1 tester.</span></p>",
+                '<h3><span class="label">Minor</span> Text too small on /about</h3>',
                 f'src="{shot_address("reader/screenshots/08.jpg", SNUG.id)}"',
             ],
-            ["Findings, most severe first", "No findings yet.", "Stop the run"],
+            ["most severe first", "<p>No findings", "Stop the run"],
         ),
     ],
     ids=["queued", "quick", "ungrouped"],
@@ -1116,10 +1393,10 @@ def test_a_run_from_github_whose_starter_footfall_no_longer_knows_says_so(
     signed_in.runs = [replace(FROM_GITHUB, started_by_login="")]
     signed_in.pages[SNUG.id] = a_page(started_by_login="")
     row = row_of(client.get("/runs").content.decode(), FROM_GITHUB.id)
-    assert "<td>Someone Footfall no longer knows</td>" in row
+    assert '<td class="muted" data-label="By">Someone Footfall no longer knows</td>' in row
     assert "Command line" not in row
     body = client.get(run_address()).content.decode()
-    said = "<p>Started by someone Footfall no longer knows at 15:02 UTC on 9 December 2026. "
+    said = "<span>Started by someone Footfall no longer knows at 15:02 UTC on 9 December 2026."
     assert said in body
     assert "command line" not in body
 
@@ -1130,10 +1407,34 @@ def test_a_finding_without_a_page_or_steps_says_neither(
     bare = replace(SCRIPTED, page="", steps=[])
     signed_in.pages[SNUG.id] = replace(SNUG_PAGE, groups=[], ungrouped=[bare])
     body = client.get(run_address()).content.decode()
-    assert "<p>Seen by 1 tester.</p>" in body
+    assert '<p class="where"><span>Seen by 1 tester.</span></p>' in body
     assert "<code>" not in body
     assert "<dt>Steps</dt>" not in body
     assert "<dt>Expected</dt>" in body
+
+
+def test_a_run_quick_to_test_shows_its_mode_and_no_testers(
+    client: Client, signed_in: FakeOrchestrator
+) -> None:
+    signed_in.pages[QUICK.run.id] = QUICK
+    body = client.get(run_address(QUICK.run.id)).content.decode()
+    assert '<div class="value">Quick</div><div class="caption">Mode</div>' in body
+    assert "Testers done" not in body
+    assert 'id="testers"' not in body
+
+
+def test_a_full_run_with_no_testers_yet_shows_its_mode() -> None:
+    assert _figures(replace(QUEUED, testers=[]))[1] == _Figure("Full", "", "Mode")
+
+
+def test_a_run_over_without_findings_says_it_has_none(
+    client: Client, signed_in: FakeOrchestrator
+) -> None:
+    signed_in.pages[SNUG.id] = replace(ended(None), groups=[], ungrouped=[])
+    body = client.get(run_address()).content.decode()
+    assert '<h2 id="findings">Findings, most severe first</h2>' in body
+    assert "<p>No findings.</p>" in body
+    assert "No findings yet." not in body
 
 
 # ---------------------------------------------------------------- A run's hosts
@@ -1160,10 +1461,10 @@ def ended(hosts: HostsView | None, state: str = "finished") -> RunPage:
 
 
 def hosts_of(client: Client) -> str:
-    """The Hosts section of Snug's page, unescaped: from its heading to the link to all runs."""
+    """The Hosts section of Snug's page, unescaped: from its heading to the section's end."""
     body = unescape(client.get(run_address()).content.decode())
-    found = re.search(r"<h2>Hosts</h2>\n(.*)<p><a href=\"/runs\">All runs</a></p>", body, re.DOTALL)
-    assert found is not None, "the page should have a Hosts section before the link"
+    found = re.search(r'<h2 id="hosts">Hosts</h2></div>\n(.*?)</section>', body, re.DOTALL)
+    assert found is not None, "the page should have a Hosts section"
     return found[1]
 
 
@@ -1184,7 +1485,7 @@ def test_a_run_not_ended_says_its_hosts_come_when_it_ends(
 ) -> None:
     # Whatever the page holds of hosts, as a run only has them once it has ended.
     signed_in.pages[SNUG.id] = replace(a_page(**run), hosts=HOSTS)
-    assert hosts_of(client) == f"<p>{LATER}</p>\n"
+    assert hosts_of(client) == f'<p class="lede">{LATER}</p>\n'
 
 
 @pytest.mark.parametrize("state", ["finished", "failed", "cancelled"])
@@ -1192,14 +1493,14 @@ def test_an_ended_run_with_no_record_of_its_hosts_says_so(
     client: Client, signed_in: FakeOrchestrator, state: str
 ) -> None:
     signed_in.pages[SNUG.id] = ended(None, state)
-    assert hosts_of(client) == f"<p>{NO_RECORD}</p>\n"
+    assert hosts_of(client) == f'<p class="lede">{NO_RECORD}</p>\n'
 
 
 def test_an_ended_run_whose_record_is_empty_says_only_what_the_proxy_recorded(
     client: Client, signed_in: FakeOrchestrator
 ) -> None:
     signed_in.pages[SNUG.id] = ended(HostsView(reached=[], refused=[], more_refused=0), "failed")
-    assert hosts_of(client) == f"<p>{NONE_RECORDED}</p>\n"
+    assert hosts_of(client) == f'<p class="lede">{NONE_RECORDED}</p>\n'
 
 
 def test_the_hosts_reached_come_first_then_those_refused_with_the_note(
@@ -1208,7 +1509,7 @@ def test_the_hosts_reached_come_first_then_those_refused_with_the_note(
     signed_in.pages[SNUG.id] = ended(HOSTS)
     section = hosts_of(client)
     assert section == (
-        "<table>\n"
+        '<div class="table-wrap narrow"><table class="data">\n'
         f"{HOST_HEADINGS}\n"
         "<tbody>\n"
         "<tr><td><code>tile.openstreetmap.org</code></td><td>Reached</td></tr>\n"
@@ -1216,13 +1517,16 @@ def test_the_hosts_reached_come_first_then_those_refused_with_the_note(
         "<tr><td><code>evil.example</code></td><td>Refused</td></tr>\n"
         "<tr><td><code>[password].example.org</code></td><td>Refused</td></tr>\n"
         "</tbody>\n"
-        "</table>\n"
+        "</table></div>\n"
         f'<p class="source">{MISLEAD}</p>\n'
     )
     assert "<a" not in section
     body = unescape(client.get(run_address()).content.decode())
-    in_order = ["<h2>Findings, most severe first</h2>", "<h2>Findings not grouped</h2>"]
-    assert all(body.index(one) < body.index("<h2>Hosts</h2>") for one in in_order)
+    in_order = [
+        '<h2 id="findings">Findings, most severe first</h2>',
+        '<h2 id="ungrouped">Findings not grouped</h2>',
+    ]
+    assert all(body.index(one) < body.index('<h2 id="hosts">Hosts</h2>') for one in in_order)
 
 
 def test_hosts_reached_with_none_refused_have_no_note(
@@ -1239,7 +1543,7 @@ def test_one_more_refused_request_is_counted(client: Client, signed_in: FakeOrch
     signed_in.pages[SNUG.id] = ended(replace(HOSTS, more_refused=1))
     section = hosts_of(client)
     assert (
-        "</table>\n<p>The proxy also refused 1 request for another host.</p>\n"
+        "</table></div>\n<p>The proxy also refused 1 request for another host.</p>\n"
         f'<p class="source">{MISLEAD}</p>\n'
     ) == section[section.index("</table>") :]
 

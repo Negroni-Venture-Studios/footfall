@@ -27,7 +27,6 @@ from footfall.web import orchestrator
 from footfall.web.pages import RefusalPage, page, plain, redirect, turned_away
 from footfall.web.signin import current_person
 
-_SAVED: Final = "/settings?saved=1"
 # 18 digits sit inside the orchestrator's range (1 to 2^63-1), so it accepts every value passed.
 _BEFORE: Final = re.compile(r"[1-9][0-9]{0,17}", re.ASCII)
 _BAD_BEFORE: Final = "The before value must be the number of an entry in the log.\n"
@@ -63,6 +62,16 @@ _RUNS: Final = (
 _SPENDING: Final = (("run_ceiling_usd", "decimal"), ("day_ceiling_usd", "decimal"))
 _ACCESS: Final = (("team", "text"), ("retention_days", "numeric"))
 _DOLLARS: Final = ("run_ceiling_usd", "day_ceiling_usd")
+# The sections the form at /settings saves, each with the names it sends. A section sends
+# only its own, so that a value typed in another section and not saved is never sent.
+_SECTIONS: Final[dict[str, tuple[str, ...]]] = {
+    "runs": (*(name for name, _ in _RUNS), "default_personas"),
+    "spending": tuple(name for name, _ in _SPENDING),
+    "records": tuple(name for name, _ in _ACCESS),
+}
+# Every section a save returns to. The key and the people have forms of their own.
+_RETURNS: Final = (*_SECTIONS, "key", "people")
+_NO_SECTION: Final = "Nothing was saved. Use a section's Save button."
 
 
 @dataclass(frozen=True)
@@ -101,9 +110,16 @@ def _read_settings(request: HttpRequest, person: PersonAccess) -> SettingsView |
         return turned_away(request, refusal, _NO_LONGER_AN_ADMIN)
 
 
+def _saved(section: str) -> HttpResponse:
+    """Back to the section that was saved, which says so."""
+    return redirect(f"/settings?saved={section}#{section}")
+
+
 def _fields(
     view: SettingsView, rows: tuple[tuple[str, str], ...], typed: dict[str, str] | None
 ) -> list[_Field]:
+    """The inputs of `rows`, each holding what was typed in it if it is in `typed`, else what
+    the orchestrator holds."""
     fields = []
     for name, mode in rows:
         if name == "team" and not view.organisation:
@@ -116,7 +132,7 @@ def _fields(
                 name=name,
                 label=label,
                 mode=mode,
-                typed=one.set if typed is None else typed.get(name, ""),
+                typed=typed[name] if typed is not None and name in typed else one.set,
                 placeholder=one.value,
                 source=_source(name, one.source),
                 note=note,
@@ -136,7 +152,8 @@ def _render(
     ceilings: dict[int, str] | None = None,
 ) -> HttpResponse:
     """The page as the orchestrator holds it now. After a refusal `typed` and `personas` are
-    what the admin sent, so that nothing is lost. The key's field is never filled."""
+    what the admin sent in the section they saved, so that nothing is lost. The key's field is
+    never filled."""
     view = _read_settings(request, person)
     if isinstance(view, HttpResponse):
         return view
@@ -146,17 +163,20 @@ def _render(
         ticked = {one.strip() for one in chosen.set.split(",") if one.strip()}
     else:
         ticked = set(personas)
+    saved = request.GET.get("saved", "")
+    model, *runs = _fields(view, _RUNS, typed)
     context = {
-        "runs": _fields(view, _RUNS, typed),
+        "model": model,
+        "runs": runs,
         "spending": _fields(view, _SPENDING, typed),
-        "access": _fields(view, _ACCESS, typed),
+        "records": _fields(view, _ACCESS, typed),
         "personas": [(one, one in ticked) for one in view.personas],
         "personas_source": _source("default_personas", chosen.source),
         "key": view.key,
-        "person_default": f"${PERSON_DAY_CEILING_USD:.0f}",
+        "person_default": f"${PERSON_DAY_CEILING_USD:.2f}",
         "people": [(one, (ceilings or {}).get(one.id, one.ceiling_set)) for one in view.people],
         "message": message,
-        "saved": request.GET.get("saved") == "1" and not message,
+        "saved": "" if message or saved not in _RETURNS else saved,
         "app_settings": app.settings_url,
     }
     return page(request, "footfall/settings.html", context, status=status)
@@ -164,28 +184,36 @@ def _render(
 
 @require_http_methods(["GET", "POST"])
 def settings_page(request: HttpRequest) -> HttpResponse:
-    """Show the values, or save every one the form carries. Blank clears a value."""
+    """Show the values, or save the values of the section the form names. Blank clears a
+    value."""
     person = admin_or_refusal(request)
     if isinstance(person, HttpResponse):
         return person
     if request.method == "GET":
         return _render(request, person)
+    section = request.POST.get("section", "")
+    if section not in _SECTIONS:
+        return _render(request, person, status=400, message=_NO_SECTION)
     view = _read_settings(request, person)
     if isinstance(view, HttpResponse):
         return view
-    names = [name for name, _ in (*_RUNS, *_SPENDING, *_ACCESS)]
-    if not view.organisation:
-        names.remove("team")
-    typed = {name: request.POST.get(name, "").strip() for name in names}
-    chosen = [one for one in view.personas if one in request.POST.getlist("default_personas")]
-    values = {**typed, "default_personas": ",".join(chosen)}
+    names = _SECTIONS[section]
+    texts = [one for one in names if one != "default_personas"]
+    if not view.organisation and "team" in texts:
+        texts.remove("team")
+    typed = {name: request.POST.get(name, "").strip() for name in texts}
+    values = dict(typed)
+    chosen = None
+    if "default_personas" in names:
+        chosen = [one for one in view.personas if one in request.POST.getlist("default_personas")]
+        values["default_personas"] = ",".join(chosen)
     try:
         async_to_sync(orchestrator.connect().change_settings)(person.id, values)
     except OrchestratorRefused as refusal:
         return _render(
             request, person, status=400, message=str(refusal), typed=typed, personas=chosen
         )
-    return redirect(_SAVED)
+    return _saved(section)
 
 
 @require_http_methods(["POST"])
@@ -198,7 +226,7 @@ def settings_key(request: HttpRequest) -> HttpResponse:
         async_to_sync(orchestrator.connect().set_key)(person.id, request.POST.get("key", ""))
     except OrchestratorRefused as refusal:
         return _render(request, person, status=400, message=str(refusal))
-    return redirect(_SAVED)
+    return _saved("key")
 
 
 @require_http_methods(["POST"])
@@ -212,7 +240,7 @@ def settings_person(request: HttpRequest, person: int) -> HttpResponse:
         async_to_sync(orchestrator.connect().set_person_ceiling)(admin.id, person, typed)
     except OrchestratorRefused as refusal:
         return _render(request, admin, status=400, message=str(refusal), ceilings={person: typed})
-    return redirect(_SAVED)
+    return _saved("people")
 
 
 def _row(entry: AuditEntry) -> tuple[str, str, str, str]:

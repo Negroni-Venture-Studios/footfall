@@ -1,10 +1,11 @@
-<section class="problem">
-<h3>{{ problem.severity }}: {{ problem.title }}</h3>
-<p>{% for one in problem.pages %}<code>{{ one }}</code>{% if not forloop.last %}, {% endif %}{% endfor %}{% if problem.pages %}. {% endif %}{{ problem.seen_by }}.</p>
-{% if problem.shots %}<p>{% for shot in problem.shots %}<a href="/runs/{{ run.id }}/screenshots/{{ shot.path|urlencode }}"><img class="thumb" src="/runs/{{ run.id }}/screenshots/{{ shot.path|urlencode }}" alt="Screenshot from {{ shot.tester }}" loading="lazy" width="96"></a>{% endfor %}</p>
-{% endif %}<details>
+<article class="problem"><div class="problem-body">
+<h3><span class="label{% if problem.kind %} label-{{ problem.kind }}{% endif %}">{{ problem.severity }}</span> {{ problem.title }}</h3>
+<p class="where">{% if problem.pages %}<span>{% for one in problem.pages %}<code>{{ one }}</code>{% if not forloop.last %}, {% endif %}{% endfor %}</span>{% endif %}<span>{{ problem.seen_by }}.</span></p>
+<p class="summary">{{ problem.summary }}</p>
+<details>
 <summary>What each tester saw</summary>
-{% for finding in problem.findings %}<h4>{{ finding.tester }}</h4>
+{% for finding in problem.findings %}<div class="seen">
+<h4>{{ finding.tester }}</h4>
 <dl>
 {% if finding.steps %}<dt>Steps</dt>
 <dd><ol>
@@ -15,5 +16,8 @@
 <dt>Actual</dt>
 <dd>{{ finding.actual }}</dd>
 </dl>
+</div>
 {% endfor %}</details>
-</section>
+</div>{% if problem.shots %}
+<div class="shots">{% for shot in problem.shots %}<a href="/runs/{{ run.id }}/screenshots/{{ shot.path|urlencode }}"><img src="/runs/{{ run.id }}/screenshots/{{ shot.path|urlencode }}" alt="Screenshot from {{ shot.tester }}" loading="lazy" width="160" height="200"></a>{% endfor %}</div>{% endif %}
+</article>
