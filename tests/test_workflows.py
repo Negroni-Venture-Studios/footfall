@@ -104,3 +104,10 @@ def test_ci_checks_the_compose_file_with_a_releases_pins() -> None:
         f"FOOTFALL_NODE_IMAGE: {registry}/footfall-node26:0.3.0@$node",
     ):
         assert f'grep -F "{line}" ' in step, line
+
+
+def test_ci_shellchecks_both_shell_scripts() -> None:
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+    lint = ci.split("\n  lint:\n", 1)[1].split("\n  typecheck:\n", 1)[0]
+    for script in ("deploy/footfall", "scripts/release_files.sh"):
+        assert f"shellcheck --shell=sh {script}\n" in lint, script

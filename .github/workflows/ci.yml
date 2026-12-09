@@ -59,8 +59,10 @@ jobs:
           sudo apt-get install -y cloud-init shellcheck
       - name: The droplet's cloud-init file matches cloud-init's schema
         run: cloud-init schema --config-file deploy/cloud-init.yaml
-      - name: The footfall command passes shellcheck
-        run: shellcheck --shell=sh deploy/footfall
+      - name: The footfall command and the release's script pass shellcheck
+        run: |
+          shellcheck --shell=sh deploy/footfall
+          shellcheck --shell=sh scripts/release_files.sh
 
   typecheck:
     name: typecheck

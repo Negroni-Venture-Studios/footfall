@@ -19,6 +19,14 @@ REPOSITORY=https://github.com/Negroni-Venture-Studios/footfall.git
 REGISTRY=ghcr.io/negroni-venture-studios
 METADATA=http://169.254.169.254/metadata/v1
 
+# What a release publishes. The release workflow and scripts/release_files.sh
+# read these four lines with sed, so each stays on one line. RELEASE_FILES are
+# the files update installs, and IMAGES the images it pulls, in this order.
+RELEASES=https://github.com/Negroni-Venture-Studios/footfall/releases
+RELEASE_FILES="compose.yaml Caddyfile footfall"
+IMAGES="footfall footfall-browsers footfall-python3.13 footfall-node26"
+RELEASE_PATTERN='v(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})'
+
 COMMAND=footfall
 
 say() {
