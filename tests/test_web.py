@@ -499,13 +499,19 @@ STYLESHEET = Path(__file__).parent.parent / "footfall" / "web" / "static" / "foo
 
 
 def colour(token: str, scheme: str) -> tuple[int, int, int]:
-    """One token's colour in a scheme, read from its light-dark() pair in the stylesheet."""
-    found = re.search(
+    """One token's colour in a scheme, read from its light-dark() pair in the stylesheet, or
+    from a plain hex colour that both schemes share."""
+    sheet = STYLESHEET.read_text()
+    pair = re.search(
         rf"{re.escape(token)}:\s*light-dark\(\s*(#[0-9a-fA-F]{{6}})\s*,\s*(#[0-9a-fA-F]{{6}})\s*\)",
-        STYLESHEET.read_text(),
+        sheet,
     )
-    assert found, f"{token} is not a light-dark() pair of hex colours"
-    hexed = found.group(1 if scheme == "light" else 2)
+    if pair:
+        hexed = pair.group(1 if scheme == "light" else 2)
+    else:
+        plain = re.search(rf"{re.escape(token)}:\s*(#[0-9a-fA-F]{{6}})\s*;", sheet)
+        assert plain, f"{token} is neither a light-dark() pair nor a hex colour"
+        hexed = plain.group(1)
     return int(hexed[1:3], 16), int(hexed[3:5], 16), int(hexed[5:7], 16)
 
 
@@ -527,12 +533,20 @@ def contrast(first: tuple[int, int, int], second: tuple[int, int, int]) -> float
 @pytest.mark.parametrize(
     ("text", "background"),
     [
+        ("--text", "--bg"),
         ("--text", "--surface"),
-        ("--text-muted", "--surface"),
-        ("--on-accent", "--accent"),
-        ("--error", "--surface"),
-        ("--on-accent", "--accent-hover"),
-        ("--text", "--raised"),
+        ("--text", "--tint"),
+        ("--text-2", "--surface"),
+        ("--text-2", "--tint"),
+        ("--text-3", "--surface"),
+        ("--text-3", "--bg"),
+        ("--link", "--surface"),
+        ("--link", "--bg"),
+        ("--link", "--tint"),
+        ("--ok", "--surface"),
+        ("--warn", "--surface"),
+        ("--danger", "--surface"),
+        ("--on-action", "--action"),
     ],
 )
 def test_text_is_readable_in_both_themes(scheme: str, text: str, background: str) -> None:
@@ -540,8 +554,21 @@ def test_text_is_readable_in_both_themes(scheme: str, text: str, background: str
 
 
 @pytest.mark.parametrize("scheme", ["light", "dark"])
-def test_the_input_border_is_visible_in_both_themes(scheme: str) -> None:
-    assert contrast(colour("--border", scheme), colour("--surface", scheme)) >= 3
+@pytest.mark.parametrize("background", ["--surface", "--bg"])
+def test_a_field_border_is_visible_in_both_themes(scheme: str, background: str) -> None:
+    assert contrast(colour("--field", scheme), colour(background, scheme)) >= 3
+
+
+def test_every_field_is_drawn_with_the_field_border() -> None:
+    sheet = STYLESHEET.read_text()
+    rule = sheet[sheet.index('input[type="text"], input[type="password"], select, textarea {') :]
+    assert "border: 1px solid var(--field)" in rule[: rule.index("}")]
+
+
+def test_the_stylesheet_has_no_mockup_rules() -> None:
+    sheet = STYLESHEET.read_text()
+    assert "mock-switch" not in sheet
+    assert ":target" not in sheet
 
 
 def test_the_error_is_tied_to_the_field(client: Client) -> None:
