@@ -12,7 +12,7 @@ from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 
 from footfall.orchestrator.client import OrchestratorError
-from footfall.web import orchestrator
+from footfall.web import chrome, orchestrator
 from footfall.web.pages import page, redirect
 from footfall.web.signin import current_person
 
@@ -79,6 +79,16 @@ def root(request: HttpRequest) -> HttpResponse:
     if current_person(request) is None:
         return redirect("/signin")
     return redirect("/runs")
+
+
+def not_found(request: HttpRequest, exception: Exception) -> HttpResponse:
+    """The page for an address with nothing at it. A person signed in keeps the header. The
+    view may already have asked who they are; otherwise this asks, and an orchestrator that
+    cannot answer leaves the page without the header."""
+    if chrome.viewer(request) is None:
+        with suppress(OrchestratorError):
+            current_person(request)
+    return page(request, "footfall/not_found.html", status=404)
 
 
 def csrf_failure(request: HttpRequest, reason: str = "") -> HttpResponse:

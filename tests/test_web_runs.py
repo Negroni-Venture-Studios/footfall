@@ -829,12 +829,15 @@ def test_a_screenshot_no_finding_lists_is_a_404(
         ("get", f"/runs/R_UPPER/screenshots/{SHOT}"),
     ],
 )
-def test_a_bad_run_id_is_a_404_without_asking_the_orchestrator(
+def test_a_bad_run_id_is_a_404_that_never_reaches_the_orchestrator(
     client: Client, signed_in: FakeOrchestrator, method: str, address: str
 ) -> None:
+    """The not-found page asks only who the person is, for its header."""
     before = len(signed_in.calls)
     assert getattr(client, method)(address).status_code == 404
-    assert len(signed_in.calls) == before
+    asked = signed_in.calls[before:]
+    assert [name for name, _ in asked] in ([], ["person"])
+    assert all(address.split("/")[2] not in str(arguments) for _, arguments in asked)
 
 
 @pytest.mark.parametrize("address", ["/runs/R_UPPER", "/runs/R_UPPER/stop", "/nowhere"])
@@ -847,7 +850,8 @@ def test_an_address_with_no_page_has_footfall_s_own_404(client: Client, address:
     assert '<link rel="stylesheet" href="/static/footfall.css">' in body
     assert "<h1>Not found</h1>" in body
     assert "<p>There is no page at this address.</p>" in body
-    assert '<p><a href="/runs">All runs</a></p>' in body
+    assert '<div class="card">' in body
+    assert response["Cache-Control"] == "no-store"
     assert "requested resource" not in body
 
 

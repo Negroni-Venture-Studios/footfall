@@ -11,7 +11,7 @@ from django.utils.safestring import SafeString, mark_safe
 register = template.Library()
 
 _STATIC: Final = Path(__file__).resolve().parent.parent / "static"
-_NAME: Final = re.compile(r"^[a-z0-9-]+$")
+_NAME: Final = re.compile(r"[a-z0-9-]+")
 
 
 @cache
@@ -22,7 +22,7 @@ def _read(relative: str) -> str:
 @register.simple_tag
 def icon(name: str, extra_class: str = "") -> SafeString:
     """A Phosphor icon, or the GitHub mark, inline and coloured by the text around it."""
-    if not _NAME.match(name) or (extra_class and not _NAME.match(extra_class)):
+    if not _NAME.fullmatch(name) or (extra_class and not _NAME.fullmatch(extra_class)):
         raise template.TemplateSyntaxError(f"Bad icon name or class: {name!r} {extra_class!r}")
     svg = _read(f"icons/{name}.svg")
     attributes = f'class="{f"icon {extra_class}".strip()}" aria-hidden="true" focusable="false" '

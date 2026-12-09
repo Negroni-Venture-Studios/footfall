@@ -14,7 +14,7 @@
 <a class="brand" href="/">{% logo_tile %}<span class="name">Footfall</span></a>
 <div class="header-tools">
 {% if viewer %}<span class="who-am-i">{{ viewer.login }}</span>{% endif %}
-<form method="post" action="/theme">{% csrf_token %}<input type="hidden" name="next" value="{{ request.get_full_path }}"><button class="theme-toggle" type="submit">{% icon theme_icon theme_icon %}<span class="visually-hidden">Theme: {{ theme }}. Change it</span></button></form>
+<form method="post" action="/theme">{% csrf_token %}<input type="hidden" name="next" value="{{ back }}"><button class="theme-toggle" type="submit">{% icon theme_icon theme_icon %}<span class="visually-hidden">Theme: {{ theme }}. Change it</span></button></form>
 {% if viewer %}<form method="post" action="/signout">{% csrf_token %}<button class="btn btn-quiet" type="submit">{% icon "sign-out" %}Sign out</button></form>{% endif %}
 </div>
 </div>

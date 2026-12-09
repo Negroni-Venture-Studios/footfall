@@ -636,6 +636,33 @@ def test_text_is_readable_in_both_themes(scheme: str, text: str, background: str
     assert contrast(colour(text, scheme), colour(background, scheme)) >= 4.5
 
 
+def tinted(tint: str, under: str, scheme: str) -> tuple[int, int, int]:
+    """A translucent tint's colour where it lies over a background, from its light-dark()
+    pair of rgba() colours."""
+    sheet = STYLESHEET.read_text()
+    pair = re.search(
+        rf"{re.escape(tint)}:\s*light-dark\(\s*(rgba\([^)]*\))\s*,\s*(rgba\([^)]*\))\s*\)", sheet
+    )
+    assert pair, f"{tint} is not a light-dark() pair of rgba() colours"
+    red, green, blue, alpha = (
+        float(v) for v in re.findall(r"[\d.]+", pair[1 if scheme == "light" else 2])
+    )
+    base = colour(under, scheme)
+    return (
+        round(alpha * red + (1 - alpha) * base[0]),
+        round(alpha * green + (1 - alpha) * base[1]),
+        round(alpha * blue + (1 - alpha) * base[2]),
+    )
+
+
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+@pytest.mark.parametrize("under", ["--surface", "--bg"])
+@pytest.mark.parametrize("kind", ["ok", "warn", "danger"])
+def test_a_label_is_readable_on_its_tint(scheme: str, under: str, kind: str) -> None:
+    on = tinted(f"--{kind}-tint", under, scheme)
+    assert contrast(colour(f"--{kind}", scheme), on) >= 4.5
+
+
 @pytest.mark.parametrize("scheme", ["light", "dark"])
 @pytest.mark.parametrize("background", ["--surface", "--bg"])
 def test_a_field_border_is_visible_in_both_themes(scheme: str, background: str) -> None:
