@@ -64,7 +64,7 @@ On a server `compose.yaml` sets the services' settings. Because `footfall update
 | `FOOTFALL_BROWSERS_IMAGE` | `footfall-browsers:dev` | runner | The image for a run's browsers. On a server it is the release's image, pinned by its digest. |
 | `FOOTFALL_PYTHON_IMAGE` | `footfall-python3.13:dev` | runner | The image for an app on Python. On a server it is the release's image, pinned by its digest. |
 | `FOOTFALL_NODE_IMAGE` | `footfall-node26:dev` | runner | The image for an app on Node. On a server it is the release's image, pinned by its digest. |
-| `FOOTFALL_DOMAIN` | none | web, proxy | The domain your server answers on. The web process will not start without it. The proxy refuses any host that resolves to an address the domain had when the proxy started. |
+| `FOOTFALL_DOMAIN` | none | web, proxy, Caddy | The domain your server answers on. Caddy serves Footfall at it and gets its certificate. The web process will not start without it. The proxy refuses any host that resolves to an address the domain had when the proxy started. |
 | `FOOTFALL_SERVER_ADDRESSES` | none | proxy | Your server's own IP addresses, separated by commas. The proxy refuses any host that resolves to one of them. |
 | `FOOTFALL_SECRET_KEY` | none | web | Signs the web process's sessions. It needs at least 50 characters with at least five different ones. The web process will not start without it. |
 

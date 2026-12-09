@@ -395,7 +395,7 @@ A run of twelve personas against [Tiny Tasks](../demo-app/README.md), the demo a
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/diagrams/memory-dark.svg">
-  <img alt="A bar chart of the first run of twelve personas on a droplet with 4 vCPUs and 8 GB. One browsers container served all twelve personas. It peaked at 1,985 MiB under an earlier limit of 2 GiB. Its limit is now 4 GiB. Each of the twelve app copies peaked at 47 MiB of its 512 MiB limit, 564 MiB in all. The orchestrator peaked at 200 MiB, the egress proxy at 96, and the runner at 96. None of them has a limit. The seed step runs once before the copies start. It peaked at 31 MiB of 512. At its busiest moment the whole stack used 2,706 MiB. Each container peaked at its own moment. Counting all twelve copies, their peaks add up to 2,972 MiB." src="images/diagrams/memory-light.svg">
+  <img alt="A bar chart of the first run of twelve personas on a droplet with 4 vCPUs and 8 GB. One browsers container served all twelve personas. It peaked at 1,985 MiB under an earlier limit of 2 GiB. Its limit is now 4 GiB. Each of the twelve app copies peaked at 47 MiB of its 512 MiB limit, 564 MiB in all. The orchestrator peaked at 200 MiB, the egress proxy at 96, and the runner at 96. None of them had a limit then. They now have 1 GiB, 256 MiB, and 256 MiB. The seed step runs once before the copies start. It peaked at 31 MiB of 512. At its busiest moment the whole stack used 2,706 MiB. Each container peaked at its own moment. Counting all twelve copies, their peaks add up to 2,972 MiB." src="images/diagrams/memory-light.svg">
 </picture>
 
 <details>
