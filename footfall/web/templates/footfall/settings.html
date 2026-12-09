@@ -47,4 +47,6 @@
 {% endfor %}</tbody>
 </table>
 <p>A blank ceiling means the default of {{ person_default }}.</p>
-{% endblock %}
+{% if app_settings %}<h2>GitHub App</h2>
+<p><a href="{{ app_settings }}">Open the App's settings on GitHub</a>. Its Advanced page lists each webhook delivery and Footfall's answer. GitHub shows them only to the people who manage the App.</p>
+{% endif %}{% endblock %}

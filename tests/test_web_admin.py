@@ -1,5 +1,6 @@
 """The Settings page: who may see it, what it shows, and what it sends the orchestrator."""
 
+from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 
@@ -135,6 +136,25 @@ def test_the_page_shows_only_the_keys_last_four_characters(
     body = client.get("/settings").content.decode()
     assert "None yet. Footfall refuses full runs until you add one." in body
     assert "Add the key" in body
+
+
+def test_the_page_links_to_the_apps_settings_on_github(
+    client: Client, admin: FakeOrchestrator
+) -> None:
+    body = client.get("/settings").content.decode()
+    assert (
+        '<a href="https://github.com/organizations/negroni/settings/apps/footfall-test">'
+        "Open the App's settings on GitHub</a>"
+    ) in body
+    assert "Its Advanced page lists each webhook delivery and Footfall's answer." in body
+
+
+def test_the_page_has_no_link_when_the_orchestrator_gives_no_address(
+    client: Client, admin: FakeOrchestrator
+) -> None:
+    admin.app = replace(admin.app, settings_url=None)
+    body = client.get("/settings").content.decode()
+    assert "settings on GitHub" not in body
 
 
 def test_a_personal_instance_has_no_team_field(client: Client, admin: FakeOrchestrator) -> None:

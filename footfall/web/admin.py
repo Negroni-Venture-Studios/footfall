@@ -140,6 +140,7 @@ def _render(
     view = _read_settings(request, person)
     if isinstance(view, HttpResponse):
         return view
+    app = async_to_sync(orchestrator.connect().github)()
     chosen = view.values["default_personas"]
     if personas is None:
         ticked = {one.strip() for one in chosen.set.split(",") if one.strip()}
@@ -156,6 +157,7 @@ def _render(
         "people": [(one, (ceilings or {}).get(one.id, one.ceiling_set)) for one in view.people],
         "message": message,
         "saved": request.GET.get("saved") == "1" and not message,
+        "app_settings": app.settings_url,
     }
     return page(request, "footfall/settings.html", context, status=status)
 
