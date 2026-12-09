@@ -32,6 +32,7 @@ from footfall import workspace as workspace_module
 from footfall.accounts import WEBHOOK_SECRET, Accounts
 from footfall.audit import record
 from footfall.keyfiles import write_key
+from footfall.manifest import MAX_NAME_LENGTH
 from footfall.orchestrator import client as orchestrator_client
 from footfall.orchestrator import server
 from footfall.orchestrator.checks import Deliveries
@@ -3222,7 +3223,12 @@ async def test_a_person_starts_a_run_from_github(
             assert not any(workspaces.iterdir())
             started = [e async for e in AuditEvent.objects.filter(action="run_started")]
             assert [(e.at, e.person_id, e.login, e.detail) for e in started] == [
-                (NOW, WALKER, "octocat", f"{SHOP} at {SHOP_HEAD[::-1][:7]} (feature/x)")
+                (
+                    NOW,
+                    WALKER,
+                    "octocat",
+                    f"{SHOP} at {SHOP_HEAD[::-1][:7]} (feature/x), run {run.id}",
+                )
             ]
             # Nothing of any token is kept where the rows or the log reach.
             kept = repr([r.__dict__ async for r in Run.objects.all()])
@@ -3244,7 +3250,7 @@ async def test_a_run_of_the_default_branch_has_no_ref_and_a_quick_run_no_persona
             assert (run.ref, run.commit, run.mode) == ("trunk", SHOP_HEAD, "quick")
             assert not await RunPersona.objects.aexists()
             entry = await AuditEvent.objects.aget(action="run_started")
-            assert entry.detail == f"{SHOP} at {SHOP_HEAD[:7]} (trunk)"
+            assert entry.detail == f"{SHOP} at {SHOP_HEAD[:7]} (trunk), run {started.run_id}"
 
 
 async def test_a_run_of_a_commit_has_an_empty_ref_and_no_ref_in_its_audit_detail(
@@ -3265,7 +3271,24 @@ async def test_a_run_of_a_commit_has_an_empty_ref_and_no_ref_in_its_audit_detail
             run = await Run.objects.aget(id=started.run_id)
             assert (run.ref, run.commit) == ("", SHOP_HEAD)
             entry = await AuditEvent.objects.aget(action="run_started")
-            assert entry.detail == f"{SHOP} at {SHOP_HEAD[:7]}"
+            assert entry.detail == f"{SHOP} at {SHOP_HEAD[:7]}, run {started.run_id}"
+
+
+async def test_the_longest_start_s_audit_detail_still_names_the_run(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    longest = "feature/" + "x" * 247
+    with github_fake() as fake:
+        async with github_live(workspaces, tmp_path, fake) as live:
+            fake.refs[(SHOP, f"refs/heads/{longest}")] = SHOP_HEAD
+            started = await live.client.start_from_github(
+                by=WALKER, repository=SHOP, ref=longest, mode="quick", brief="default", focus=None
+            )
+            assert (await Run.objects.aget(id=started.run_id)).ref == longest
+            entry = await AuditEvent.objects.aget(action="run_started")
+            assert len(entry.detail) == audit_module.DETAIL_MOST
+            assert entry.detail.startswith(f"{SHOP} at {SHOP_HEAD[:7]} (feature/xxx")
+            assert entry.detail.endswith(f"x..., run {started.run_id}")
 
 
 async def test_the_web_process_may_start_a_run_from_github() -> None:
@@ -4176,7 +4199,9 @@ async def test_the_starter_can_stop_their_run_and_it_is_audited(
     assert people_live.orchestrator.queue.place(world.hoppers) == 1
     assert [
         (e.at, e.action, e.person_id, e.login, e.detail) async for e in AuditEvent.objects.all()
-    ] == [(NOW, "run_stopped", WALKER, "octocat", f"{SHOP} at {SHOP_HEAD[:7]}")]
+    ] == [
+        (NOW, "run_stopped", WALKER, "octocat", f"{SHOP} at {SHOP_HEAD[:7]}, run {world.walkers}")
+    ]
 
 
 async def test_an_admin_can_stop_anyone_s_run(people_live: Live, world: World) -> None:
@@ -4188,9 +4213,20 @@ async def test_an_admin_can_stop_anyone_s_run(people_live: Live, world: World) -
     assert (await row(world.hoppers)).state == "cancelled"
     assert people_live.orchestrator.running() == [world.local]
     assert await audit_rows() == [
-        ("run_stopped", ROOT, "root", f"{SHOP} at {SHOP_HEAD[::-1][:7]}"),
-        ("run_stopped", ROOT, "root", "Two Pages"),
+        ("run_stopped", ROOT, "root", f"{SHOP} at {SHOP_HEAD[::-1][:7]}, run {world.hoppers}"),
+        ("run_stopped", ROOT, "root", f"Two Pages, run {world.local}"),
     ]
+
+
+async def test_the_longest_stop_s_audit_detail_still_names_the_run(
+    people_live: Live, world: World
+) -> None:
+    longest = "A" * MAX_NAME_LENGTH  # the longest name a manifest gives an app
+    await Run.objects.filter(id=world.local).aupdate(state="running", app_name=longest)
+    assert await people_live.client.stop(ROOT, world.local) == "running"
+    [(_, _, _, detail)] = await audit_rows()
+    assert len(detail) == audit_module.DETAIL_MOST
+    assert detail == "A" * (audit_module.DETAIL_MOST - 37) + f"..., run {world.local}"
 
 
 async def test_a_reader_who_did_not_start_the_run_cannot_stop_it(
@@ -4276,7 +4312,12 @@ async def test_repository_names_match_whatever_their_case(people_live: Live, wor
     assert (await row(typed)).state == "queued"
     assert await people_live.client.stop(casual, typed) == "cancelled"
     assert await audit_rows() == [
-        ("run_stopped", casual, "casual", f"Negroni-Venture-Studios/Shop at {SHOP_HEAD[:7]}")
+        (
+            "run_stopped",
+            casual,
+            "casual",
+            f"Negroni-Venture-Studios/Shop at {SHOP_HEAD[:7]}, run {typed}",
+        )
     ]
 
 
@@ -4337,9 +4378,9 @@ async def test_only_the_stop_that_asks_a_run_to_stop_is_audited(
     assert pressed == ["running", "running", "running"]
     assert sorted(people_live.orchestrator.running()) == sorted([world.walkers, world.local])
     assert await audit_rows() == [
-        ("run_stopped", ROOT, "root", f"{SHOP} at {SHOP_HEAD[::-1][:7]}"),
-        ("run_stopped", WALKER, "octocat", f"{SHOP} at {SHOP_HEAD[:7]}"),
-        ("run_stopped", ROOT, "root", "Two Pages"),
+        ("run_stopped", ROOT, "root", f"{SHOP} at {SHOP_HEAD[::-1][:7]}, run {world.hoppers}"),
+        ("run_stopped", WALKER, "octocat", f"{SHOP} at {SHOP_HEAD[:7]}, run {world.walkers}"),
+        ("run_stopped", ROOT, "root", f"Two Pages, run {world.local}"),
     ]
 
 

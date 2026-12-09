@@ -897,15 +897,15 @@ class Orchestrator:
             await sync_to_async(_unmake)(run_id)
             self._cancels.pop(run_id, None)
             raise Refused(str(refusal)) from None
-        detail = f"{repository} at {resolved.commit[:7]}"
+        source = f"{repository} at {resolved.commit[:7]}"
         if resolved.ref:
-            detail += f" ({resolved.ref})"
+            source += f" ({resolved.ref})"
         await sync_to_async(audit.record)(
             AuditEvent.Action.RUN_STARTED,
             at=self._clock(),
             person_id=by,
             login=person.login,
-            detail=detail,
+            detail=_run_detail(source, run_id),
         )
         LOG.info("run %s of %s is queued at place %d", run_id, repository, place)
         return {"run_id": run_id, "place": place}
@@ -1151,12 +1151,13 @@ class Orchestrator:
         except Run.DoesNotExist:  # swept since it was read
             raise Refused(NO_SUCH_RUN.format(run_id=run_id)) from None
         if asked:
+            source = f"{run.repository} at {run.commit[:7]}" if run.repository else run.app_name
             await sync_to_async(audit.record)(
                 AuditEvent.Action.RUN_STOPPED,
                 at=self._clock(),
                 person_id=by,
                 login=person.login,
-                detail=f"{run.repository} at {run.commit[:7]}" if run.repository else run.app_name,
+                detail=_run_detail(source, run_id),
             )
         return stopped
 
@@ -1185,6 +1186,17 @@ class Orchestrator:
         except DatabaseError as error:
             LOG.error("could not record that run %s failed (%s)", run_id, type(error).__name__)
         await asyncio.to_thread(remove_workspace, self._workspaces, run_id)
+
+
+def _run_detail(source: str, run_id: str) -> str:
+    """An audit entry's detail for a run: where its files came from, then its id, so that two
+    runs of one commit can be told apart. The id is never what the log's limit cuts: a source
+    too long to fit with it is cut with an ellipsis."""
+    named = f", run {run_id}"
+    room = audit.DETAIL_MOST - len(named)
+    if len(source) > room:
+        source = source[: room - 3] + "..."
+    return source + named
 
 
 def _admin(by: int) -> Person:
