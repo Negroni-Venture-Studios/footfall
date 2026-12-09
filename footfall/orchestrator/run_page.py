@@ -1,10 +1,10 @@
 """A run's page, as the orchestrator gives it to the web process.
 
 `page_of` reads a run's testers, groups and findings from the run database, synchronously, for
-`sync_to_async`; call it inside a transaction, so that what it reads is one snapshot. Each
-tester is named by its persona's device, language, text size and theme, as `describe` gives
-them. The findings' text is the testers' own, so the page carries the note that it is their
-observations.
+`sync_to_async`; call it inside a transaction, so that what it reads is one snapshot, and read
+the personas before opening it. Each tester is named by its persona's device, language, text
+size and theme, as `describe` gives them. The findings' text is the testers' own, so the page
+carries the note that it is their observations.
 """
 
 from collections import Counter
@@ -16,7 +16,7 @@ from django.db.models import Max
 
 from footfall import db  # noqa: F401  # configures Django before the models import
 from footfall.orchestrator.records import when
-from footfall.personas import Persona, load_devices, load_personas
+from footfall.personas import Persona
 from footfall.runs.models import Charge, Finding, FindingGroup, Person, Run, RunPersona, Step
 from footfall.tester.report import OBSERVATIONS, Severity
 
@@ -48,24 +48,26 @@ def describe(persona: Persona) -> str:
     """The persona's device, language, text size when it is not the usual one, and theme, as
     in "iPhone SE, French, 200% text, dark"."""
     parts = [persona.device, LANGUAGES.get(persona.locale, persona.locale)]
-    if persona.text_scale != 1.0:
-        parts.append(f"{round(persona.text_scale * 100)}% text")
+    percent = round(persona.text_scale * 100)
+    if percent != 100:
+        parts.append(f"{percent}% text")
     parts.append(persona.color_scheme)
     return ", ".join(parts)
 
 
-def page_of(run: Run, *, place: int | None, may_stop: bool) -> dict[str, object]:
+def page_of(
+    run: Run, *, place: int | None, may_stop: bool, personas: Mapping[str, Persona]
+) -> dict[str, object]:
     """What the run's page shows, as plain JSON values. `place` is the run's place in the
     queue, which counts only while the run's row says it is queued: the queue may have let
     it go since. `may_stop` is whether the person who asks started the run or is an admin;
-    nobody may stop a run that is over.
+    nobody may stop a run that is over. `personas` are the personas there are, by id.
 
     The testers come in the run's order of personas. A quick run has none. A persona since
     removed from the personas file is named by its id. The groups come most severe first,
     then in the order they were made. A group's pages are its findings' pages, each once,
     leaving out a finding that names none. The findings, in each group and outside any, come
     in the order the run saved them."""
-    personas = load_personas(load_devices())
 
     def named(persona: str) -> str:
         found = personas.get(persona)

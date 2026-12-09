@@ -62,6 +62,7 @@ __all__ = [
     "OrchestratorRefused",
     "OrchestratorUnreachable",
     "PersonAccess",
+    "PersonaLine",
     "PersonaStatus",
     "RunLine",
     "RunListing",
@@ -70,7 +71,6 @@ __all__ = [
     "RunSummary",
     "SignIn",
     "Started",
-    "TesterLine",
     "checks_line",
     "export_results",
     "failure_of",
@@ -284,7 +284,7 @@ class RunSummary:
 
 
 @dataclass(frozen=True)
-class TesterLine:
+class PersonaLine:
     """One tester of a run: its persona's id, how its device and browser are set, its status,
     the last step it saved, and how many findings it has made."""
 
@@ -329,7 +329,7 @@ class RunPage:
     findings are the testers' observations."""
 
     run: RunSummary
-    testers: list[TesterLine]
+    testers: list[PersonaLine]
     done: int
     groups: list[GroupView]
     ungrouped: list[FindingView]
@@ -423,9 +423,9 @@ def _audit_entry(value: object) -> AuditEntry:
     )
 
 
-def _tester_line(value: object) -> TesterLine:
+def _persona_line(value: object) -> PersonaLine:
     data = _object(value)
-    return TesterLine(
+    return PersonaLine(
         persona=_text(data, "persona"),
         description=_text(data, "description"),
         status=_text(data, "status"),
@@ -662,7 +662,7 @@ class OrchestratorClient:
                 merge_status=_text(run, "merge_status"),
                 may_stop=_bool(run, "may_stop"),
             ),
-            testers=[_tester_line(one) for one in _list(data.get("testers"))],
+            testers=[_persona_line(one) for one in _list(data.get("testers"))],
             done=_whole(data, "done"),
             groups=[_group_view(one) for one in _list(data.get("groups"))],
             ungrouped=[_finding_view(one) for one in _list(data.get("ungrouped"))],

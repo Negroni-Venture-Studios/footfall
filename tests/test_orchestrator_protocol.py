@@ -23,7 +23,7 @@ from typing import Any
 
 import pytest
 from asgiref.sync import sync_to_async
-from django.db import OperationalError
+from django.db import OperationalError, connection
 from django.utils import timezone
 
 from footfall import anthropic_key
@@ -44,6 +44,7 @@ from footfall.orchestrator.client import (
     OrchestratorError,
     OrchestratorRefused,
     OrchestratorUnreachable,
+    PersonaLine,
     PersonSpend,
     RunListing,
     RunPage,
@@ -80,7 +81,7 @@ from footfall.orchestrator.server import (
 from footfall.orchestrator.settings import Limits, LimitsError, load_limits
 from footfall.orchestrator.visible import NO_ACCESS, NO_SUCH_RUN, NOT_YOURS
 from footfall.peers import shared_group
-from footfall.personas import load_devices, load_personas
+from footfall.personas import Persona, load_devices, load_personas
 from footfall.runner.service import RunnerError
 from footfall.runs.models import (
     AuditEvent,
@@ -4456,12 +4457,7 @@ async def test_the_client_reads_every_part_of_a_run_s_page(people_live: Live, wo
             merge_status="not run",
             may_stop=True,
         ),
-        # Through the module: pytest would take a name that starts with Test for a test.
-        testers=[
-            orchestrator_client.TesterLine(
-                "less-motion", "iPhone 13, French, light", "running", 2, 1
-            )
-        ],
+        testers=[PersonaLine("less-motion", "iPhone 13, French, light", "running", 2, 1)],
         done=0,
         groups=[
             GroupView(
@@ -4475,3 +4471,17 @@ async def test_the_client_reads_every_part_of_a_run_s_page(people_live: Live, wo
         ungrouped=[seen("scripted", "Scripted checks", "04")],
         note=OBSERVATIONS,
     )
+
+
+async def test_the_personas_are_read_before_the_run_s_snapshot(
+    people_live: Live, world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    in_transaction: list[bool] = []
+
+    def reading(*args: Any, **kwargs: Any) -> dict[str, Persona]:
+        in_transaction.append(connection.in_atomic_block)
+        return load_personas(*args, **kwargs)
+
+    monkeypatch.setattr(server, "load_personas", reading)
+    await people_live.client.run_page(WALKER, world.walkers)
+    assert in_transaction == [False]

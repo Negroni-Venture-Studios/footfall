@@ -34,7 +34,7 @@ ARABIC_LAPTOP = Persona(
 
 
 def shown(run: Run, *, place: int | None = None, may_stop: bool = False) -> dict[str, Any]:
-    return page_of(run, place=place, may_stop=may_stop)
+    return page_of(run, place=place, may_stop=may_stop, personas=load_personas(load_devices()))
 
 
 def a_run(**fields: Any) -> Run:
@@ -115,6 +115,10 @@ def test_describe_gives_a_larger_text_size() -> None:
         ARABIC_LAPTOP, device="iPhone SE", locale="fr-FR", text_scale=2.0, color_scheme="dark"
     )
     assert describe(small_phone) == "iPhone SE, French, 200% text, dark"
+
+
+def test_describe_leaves_out_a_text_size_that_rounds_to_the_usual_one() -> None:
+    assert describe(replace(ARABIC_LAPTOP, text_scale=1.004)) == "Laptop (Chrome), Arabic, light"
 
 
 def test_describe_gives_the_tag_of_a_language_it_has_no_name_for() -> None:
@@ -312,7 +316,7 @@ def test_the_run_says_who_started_it_and_what_it_has_cost() -> None:
             cache_write_tokens=0,
             at=CREATED,
         )
-    assert shown(run, may_stop=True)["run"] == {
+    assert shown(run, place=4, may_stop=True)["run"] == {
         "id": run.id,
         "state": "failed",
         "reason": "The app did not answer.",
@@ -325,7 +329,7 @@ def test_the_run_says_who_started_it_and_what_it_has_cost() -> None:
         "created_at": CREATED.isoformat(),
         "started_at": (CREATED + timedelta(minutes=1)).isoformat(),
         "finished_at": (CREATED + timedelta(minutes=9)).isoformat(),
-        "place": None,
+        "place": None,  # it is not queued
         "cost_usd": 0.6254,
         "merge_status": "failed",
         "may_stop": False,  # it is over

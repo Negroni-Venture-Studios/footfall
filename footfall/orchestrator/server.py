@@ -1180,10 +1180,12 @@ def _stoppable(by: int, run_id: str) -> tuple[Person, Run]:
 
 
 def _run_page(by: int, run_id: str, place: int | None) -> dict[str, object]:
-    """The run's page for the person `by`, read as one snapshot, or Refused."""
+    """The run's page for the person `by`, read as one snapshot, or Refused. The personas'
+    files are read before the snapshot is opened."""
+    personas = load_personas(load_devices())
     with transaction.atomic():
         person, run = _visible(by, run_id)
-        return page_of(run, place=place, may_stop=may_stop(person, run))
+        return page_of(run, place=place, may_stop=may_stop(person, run), personas=personas)
 
 
 def _runs_for(by: int) -> list[dict[str, Any]]:
