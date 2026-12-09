@@ -31,9 +31,9 @@ def page(
     return response
 
 
-def redirect(address: str) -> HttpResponseRedirect:
+def redirect(address: str, status: int = 302) -> HttpResponseRedirect:
     """A redirect that no cache keeps: where it leads depends on the person and the setup."""
-    response = HttpResponseRedirect(address)
+    response = HttpResponseRedirect(address, status=status)
     response["Cache-Control"] = "no-store"
     return response
 

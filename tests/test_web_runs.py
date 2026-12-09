@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from asgiref.sync import sync_to_async
 from django.conf import settings
 from django.test import Client
 
@@ -25,6 +26,8 @@ from footfall.orchestrator.client import (
 from footfall.orchestrator.run_page import NO_SUCH_SCREENSHOT
 from footfall.orchestrator.visible import NO_ACCESS, NO_SUCH_RUN, NOT_YOURS
 from footfall.tester.report import OBSERVATIONS
+from footfall.web.runs import START_TOKENS
+from footfall.web.sessions import SessionStore
 from tests.test_web import (
     DOMAIN,
     INSTALLED,
@@ -98,6 +101,19 @@ def form(**typed: str) -> dict[str, str]:
     at a ref that is not the default branch, and what else the test typed."""
     sent = {"repository": READABLE, "ref": "trunk", "mode": "full", "brief": "checkout"}
     return {**sent, "focus": "", **typed}
+
+
+def token_in(body: str) -> str:
+    """The single-use token that the form in a Runs page carries."""
+    found = re.findall(r'<input type="hidden" name="start_token" value="([^"]+)">', body)
+    assert len(found) == 1, "the form should carry one token"
+    return str(found[0])
+
+
+def loaded(client: Client, **typed: str) -> dict[str, str]:
+    """The form as the browser sends it from a Runs page it has just loaded, with that
+    page's token."""
+    return form(start_token=token_in(client.get("/runs").content.decode()), **typed)
 
 
 def test_the_runs_page_needs_sign_in(client: Client, orchestrator: FakeOrchestrator) -> None:
@@ -201,7 +217,9 @@ def test_the_form_asks_for_a_quick_run_of_the_default_brief(
 
 def test_starting_a_run_redirects_to_its_page(client: Client, signed_in: FakeOrchestrator) -> None:
     signed_in.started = STARTED
-    assert client.get("/runs").status_code == 200  # sets the CSRF cookie
+    loading = client.get("/runs")  # sets the CSRF cookie
+    assert loading.status_code == 200
+    start_token = token_in(loading.content.decode())
     checking = Client(
         enforce_csrf_checks=True,
         HTTP_HOST=DOMAIN,
@@ -211,9 +229,11 @@ def test_starting_a_run_redirects_to_its_page(client: Client, signed_in: FakeOrc
     )
     checking.cookies = client.cookies
     token = client.cookies[settings.CSRF_COOKIE_NAME].value
-    assert checking.post("/runs", form()).status_code == 403
+    assert checking.post("/runs", form(start_token=start_token)).status_code == 403
     assert not calls(signed_in, "start_from_github")
-    response = checking.post("/runs", {**form(), "csrfmiddlewaretoken": token})
+    response = checking.post(
+        "/runs", {**form(start_token=start_token), "csrfmiddlewaretoken": token}
+    )
     assert (response.status_code, response["Location"]) == (302, f"/runs/{STARTED.run_id}")
     assert response["Cache-Control"] == "no-store"
     assert calls(signed_in, "start_from_github") == [
@@ -234,7 +254,7 @@ def test_a_refused_start_shows_why_and_keeps_what_was_typed(
     signed_in.refusals["start_from_github"] = NO_SUCH_REF
     signed_in.runs = [FROM_GITHUB]
     focus = "the gauge cards on /gauges"
-    response = client.post("/runs", form(focus=f"  {focus}  "))
+    response = client.post("/runs", loaded(client, focus=f"  {focus}  "))
     body = unescape(response.content.decode())
     assert response.status_code == 400
     assert f'<p class="error" role="alert">{NO_SUCH_REF}</p>' in body
@@ -248,6 +268,91 @@ def test_a_refused_start_shows_why_and_keeps_what_was_typed(
     assert 'value="quick" checked' not in body
     assert f">{focus}</textarea>" in body
     assert FROM_GITHUB.id in body  # the list is still there
+
+
+def test_a_token_starts_one_run_and_a_second_press_starts_nothing(
+    client: Client, signed_in: FakeOrchestrator
+) -> None:
+    signed_in.started = STARTED
+    sent = loaded(client)
+    first = client.post("/runs", sent)
+    assert (first.status_code, first["Location"]) == (302, f"/runs/{STARTED.run_id}")
+    again = client.post("/runs", sent)
+    assert (again.status_code, again["Location"]) == (303, "/runs")
+    assert again["Cache-Control"] == "no-store"
+    assert len(calls(signed_in, "start_from_github")) == 1
+
+
+def test_a_form_without_a_token_the_session_holds_starts_nothing(
+    client: Client, signed_in: FakeOrchestrator
+) -> None:
+    other = Client(HTTP_HOST=DOMAIN, HTTP_X_FORWARDED_PROTO="https")
+    sign_in(other, signed_in, code="def456")
+    elsewhere = loaded(other)["start_token"]  # good, but in another session
+    assert client.get("/runs").status_code == 200  # this session holds a token of its own
+    for sent in (
+        form(),
+        form(start_token=""),
+        form(start_token="no-session-holds-this-token"),
+        form(start_token=elsewhere),
+    ):
+        response = client.post("/runs", sent)
+        assert (response.status_code, response["Location"]) == (303, "/runs")
+    assert not calls(signed_in, "start_from_github")
+
+
+def test_a_refused_start_gives_a_new_token_that_works(
+    client: Client, signed_in: FakeOrchestrator
+) -> None:
+    signed_in.started = STARTED
+    signed_in.refusals["start_from_github"] = NO_SUCH_REF
+    sent = loaded(client)
+    refused = client.post("/runs", sent)
+    assert refused.status_code == 400
+    fresh = token_in(refused.content.decode())
+    assert fresh != sent["start_token"]
+    del signed_in.refusals["start_from_github"]
+    assert client.post("/runs", sent)["Location"] == "/runs"  # spent by the refused start
+    started = client.post("/runs", {**sent, "start_token": fresh})
+    assert (started.status_code, started["Location"]) == (302, f"/runs/{STARTED.run_id}")
+    assert len(calls(signed_in, "start_from_github")) == 2
+
+
+def test_the_session_keeps_the_ten_newest_tokens(
+    client: Client, signed_in: FakeOrchestrator
+) -> None:
+    signed_in.started = STARTED
+    tokens = [token_in(client.get("/runs").content.decode()) for _ in range(11)]
+    assert len(set(tokens)) == 11
+    assert client.session[START_TOKENS] == tokens[1:]
+    dropped = client.post("/runs", form(start_token=tokens[0]))
+    assert (dropped.status_code, dropped["Location"]) == (303, "/runs")
+    assert not calls(signed_in, "start_from_github")
+    oldest_kept = client.post("/runs", form(start_token=tokens[1]))
+    assert oldest_kept["Location"] == f"/runs/{STARTED.run_id}"
+
+
+def test_the_token_is_spent_before_the_orchestrator_is_asked(
+    client: Client, signed_in: FakeOrchestrator, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A second request that arrives while the first is still starting its run reads the
+    session as saved, so the token must be gone from the database by then."""
+    sent = loaded(client)
+    key = client.session.session_key
+    held: list[bool] = []
+    starting = signed_in.start_from_github
+
+    def stored() -> bool:
+        return sent["start_token"] in SessionStore(key).get(START_TOKENS, [])
+
+    async def checking(**fields: Any) -> Started:
+        held.append(await sync_to_async(stored)())
+        return await starting(**fields)
+
+    monkeypatch.setattr(signed_in, "start_from_github", checking)
+    assert stored()
+    assert client.post("/runs", sent).status_code == 302
+    assert held == [False]
 
 
 def test_a_person_who_reads_no_repositories_sees_no_form(
@@ -264,11 +369,13 @@ def test_a_person_who_reads_no_repositories_sees_no_form(
 
 def test_the_runs_page_is_not_cached(client: Client, signed_in: FakeOrchestrator) -> None:
     assert client.get("/runs")["Cache-Control"] == "no-store"
-    started = client.post("/runs", form())
+    started = client.post("/runs", loaded(client))
     assert (started.status_code, started["Cache-Control"]) == (302, "no-store")
     signed_in.refusals["start_from_github"] = NO_SUCH_REF
-    refused = client.post("/runs", form())
+    refused = client.post("/runs", loaded(client))
     assert (refused.status_code, refused["Cache-Control"]) == (400, "no-store")
+    spent = client.post("/runs", form())
+    assert (spent.status_code, spent["Cache-Control"]) == (303, "no-store")
 
 
 def test_someone_the_orchestrator_no_longer_lets_in_is_asked_to_sign_in_again(
@@ -287,10 +394,10 @@ def test_someone_the_orchestrator_no_longer_lets_in_is_asked_to_sign_in_again(
 def test_someone_who_lost_access_since_the_page_loaded_starts_nothing(
     client: Client, signed_in: FakeOrchestrator
 ) -> None:
-    assert client.get("/runs").status_code == 200
+    sent = loaded(client)
     person = signed_in.people[OCTOCAT]
     signed_in.people[OCTOCAT] = replace(person, allowed=False)
-    response = client.post("/runs", form())
+    response = client.post("/runs", sent)
     assert (response.status_code, response["Location"]) == (302, "/signin")
     assert not calls(signed_in, "start_from_github")
 

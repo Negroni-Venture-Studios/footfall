@@ -2,6 +2,7 @@
 GitHub. A run's page, its Stop button, and its findings' screenshots. The orchestrator checks
 the person again on every call, because the pages are only a view of what it holds."""
 
+import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Final
@@ -53,6 +54,12 @@ _SAYS: Final = {
     "cancelled": "Stopped.",
 }
 _SIGN_IN_AGAIN: Final = RefusalPage("footfall/signin.html", NO_ACCESS, 403)
+# The tokens of the forms the Runs page has shown, newest last, kept in the session. Each lets
+# its form start one run, so that a double-click on Start, which a page without JavaScript
+# cannot stop, starts one run and not two. The token is no secret: the CSRF token guards the
+# form.
+START_TOKENS: Final = "start_tokens"
+_TOKENS_KEPT: Final = 10
 
 
 class RunId:
@@ -137,6 +144,27 @@ def _row(run: RunListing) -> _Row:
     )
 
 
+def _new_token(request: HttpRequest) -> str:
+    """A token for a form the page shows, kept in the session with the newest before it."""
+    token = secrets.token_urlsafe(16)
+    kept: list[str] = request.session.get(START_TOKENS, [])
+    request.session[START_TOKENS] = [*kept, token][-_TOKENS_KEPT:]
+    return token
+
+
+def _spend_token(request: HttpRequest) -> bool:
+    """Whether the form sent a token the session holds. The token is taken out and the session
+    saved before anything else, so that a second request with it, one that arrives while the
+    first is still starting its run included, finds it gone."""
+    token = request.POST.get("start_token", "")
+    kept: list[str] = request.session.get(START_TOKENS, [])
+    if token not in kept:
+        return False
+    request.session[START_TOKENS] = [one for one in kept if one != token]
+    request.session.save()
+    return True
+
+
 def _render(
     request: HttpRequest,
     person: PersonAccess,
@@ -145,14 +173,15 @@ def _render(
     message: str = "",
     typed: dict[str, str] | None = None,
 ) -> HttpResponse:
-    """The list and the form. After a refusal `typed` is what the person sent, so that nothing
-    is lost."""
+    """The list and the form, with a new token. After a refusal `typed` is what the person
+    sent, so that nothing is lost."""
     try:
         runs = async_to_sync(orchestrator.connect().runs_for)(person.id)
     except OrchestratorRefused as refusal:
         return turned_away(request, refusal, {NO_ACCESS: _SIGN_IN_AGAIN})
     context = {
         "repositories": person.repositories,
+        "start_token": _new_token(request) if person.repositories else "",
         "typed": typed or _BLANK,
         "message": message,
         "rows": [_row(one) for one in runs],
@@ -162,12 +191,15 @@ def _render(
 
 @require_http_methods(["GET", "POST"])
 def runs_page(request: HttpRequest) -> HttpResponse:
-    """Show the runs and the form, or start the run the form asks for and open its page."""
+    """Show the runs and the form, or start the run the form asks for and open its page. A
+    form whose token is spent, or that has none, starts nothing and shows the list again."""
     person = current_person(request)
     if person is None:
         return redirect("/signin")
     if request.method == "GET":
         return _render(request, person)
+    if not _spend_token(request):
+        return redirect("/runs", status=303)
     typed = {name: request.POST.get(name, "").strip() for name in _FORM}
     try:
         started = async_to_sync(orchestrator.connect().start_from_github)(

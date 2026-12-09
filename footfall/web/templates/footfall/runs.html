@@ -8,6 +8,7 @@
 {% if message %}<p class="error" role="alert">{{ message }}</p>{% endif %}
 {% if repositories %}<form method="post" action="/runs">
 {% csrf_token %}
+<input type="hidden" name="start_token" value="{{ start_token }}">
 <label for="repository">Repository</label>
 <select id="repository" name="repository">
 {% for name in repositories %}<option value="{{ name }}"{% if name == typed.repository %} selected{% endif %}>{{ name }}</option>
