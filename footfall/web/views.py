@@ -2,10 +2,11 @@
 
 from functools import cache
 from pathlib import Path
+from typing import Final
 
 from asgiref.sync import async_to_sync
 from django.db import DatabaseError, connection
-from django.http import HttpRequest, HttpResponse
+from django.http import Http404, HttpRequest, HttpResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 
@@ -33,16 +34,39 @@ def health(request: HttpRequest) -> HttpResponse:
     return response
 
 
+STATIC = Path(__file__).parent / "static"
+
+# The files served under /static/, each with its content type. Nothing else in the folder is
+# served: the licence texts, the icons, and the logo's glyph, which the templates draw inline,
+# stay on the disk.
+ASSETS: Final[dict[str, tuple[str, str]]] = {
+    "footfall.css": ("footfall.css", "text/css; charset=utf-8"),
+    "fonts/Geist-Variable.woff2": ("fonts/Geist-Variable.woff2", "font/woff2"),
+    "fonts/GeistMono-Variable.woff2": ("fonts/GeistMono-Variable.woff2", "font/woff2"),
+}
+
+
 @cache
-def _stylesheet() -> bytes:
-    return (Path(__file__).parent / "static" / "footfall.css").read_bytes()
+def _read(relative: str) -> bytes:
+    return (STATIC / relative).read_bytes()
+
+
+def _serve(relative: str, kind: str) -> HttpResponse:
+    response = HttpResponse(_read(relative), content_type=kind)
+    response["Cache-Control"] = "public, max-age=3600"
+    return response
 
 
 @require_http_methods(["GET", "HEAD"])
-def stylesheet(request: HttpRequest) -> HttpResponse:
-    response = HttpResponse(_stylesheet(), content_type="text/css; charset=utf-8")
-    response["Cache-Control"] = "public, max-age=3600"
-    return response
+def asset(request: HttpRequest, name: str) -> HttpResponse:
+    if name not in ASSETS:
+        raise Http404
+    return _serve(*ASSETS[name])
+
+
+@require_http_methods(["GET", "HEAD"])
+def favicon(request: HttpRequest) -> HttpResponse:
+    return _serve("favicon.svg", "image/svg+xml")
 
 
 def root(request: HttpRequest) -> HttpResponse:

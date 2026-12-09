@@ -141,12 +141,15 @@ def test_an_unknown_path_is_not_found(client: Client) -> None:
     assert client.get("/admin/").status_code == 404
 
 
+POLICY = (
+    "default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; "
+    "form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+)
+
+
 def test_the_content_security_policy_is_the_strict_one(client: Client) -> None:
     policy = client.get("/health")["Content-Security-Policy"]
-    assert policy == (
-        "default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; "
-        "base-uri 'none'; frame-ancestors 'none'"
-    )
+    assert policy == POLICY
 
 
 def test_the_web_process_is_configured_for_caddy() -> None:
@@ -411,10 +414,7 @@ def test_a_post_without_the_cookie_explains_itself() -> None:
 
 def test_the_pages_carry_the_security_headers(client: Client) -> None:
     response = client.get("/setup")
-    assert response["Content-Security-Policy"] == (
-        "default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; "
-        "base-uri 'none'; frame-ancestors 'none'"
-    )
+    assert response["Content-Security-Policy"] == POLICY
     assert response["Strict-Transport-Security"] == "max-age=31536000"
     assert response["X-Frame-Options"] == "DENY"
     assert response["Referrer-Policy"] == "same-origin"
@@ -443,8 +443,49 @@ def test_the_stylesheet_is_served_and_cached(client: Client) -> None:
     assert b"color-scheme: dark" in response.content
 
 
-def test_the_stylesheet_takes_only_get_and_head(client: Client) -> None:
-    assert client.post("/static/footfall.css").status_code == 405
+@pytest.mark.parametrize(
+    "address", ["/static/footfall.css", "/static/fonts/Geist-Variable.woff2", "/favicon.svg"]
+)
+def test_an_asset_takes_only_get_and_head(client: Client, address: str) -> None:
+    assert client.post(address).status_code == 405
+    assert client.head(address).status_code == 200
+
+
+@pytest.mark.parametrize(
+    ("address", "kind"),
+    [
+        ("/static/footfall.css", "text/css"),
+        ("/static/fonts/Geist-Variable.woff2", "font/woff2"),
+        ("/static/fonts/GeistMono-Variable.woff2", "font/woff2"),
+        ("/favicon.svg", "image/svg+xml"),
+    ],
+)
+def test_each_asset_is_served_and_cached_for_an_hour(
+    client: Client, address: str, kind: str
+) -> None:
+    response = client.get(address)
+    assert response.status_code == 200
+    assert response["Content-Type"].startswith(kind)
+    assert response["Cache-Control"] == "public, max-age=3600"
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "/static/fonts/OFL.txt",
+        "/static/../settings.py",
+        "/static/icons/moon.svg",
+        "/static/footfall-glyph.svg",
+        "/static/nothing.css",
+    ],
+)
+def test_only_the_listed_assets_are_served(client: Client, address: str) -> None:
+    assert client.get(address).status_code == 404
+
+
+def test_the_favicon_is_the_logos(client: Client) -> None:
+    logo = Path(__file__).parent.parent / "docs" / "design" / "logo" / "favicon.svg"
+    assert client.get("/favicon.svg").content == logo.read_bytes()
 
 
 def test_the_setup_code_is_never_logged(client: Client, caplog: pytest.LogCaptureFixture) -> None:

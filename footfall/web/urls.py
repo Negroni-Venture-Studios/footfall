@@ -24,7 +24,8 @@ urlpatterns = [
     path("runs/<run:run_id>", runs.run_view, name="run"),
     path("runs/<run:run_id>/stop", runs.stop_view, name="stop"),
     path("runs/<run:run_id>/screenshots/<path:path>", runs.screenshot_view, name="screenshot"),
-    path("static/footfall.css", views.stylesheet),
+    path("static/<path:name>", views.asset),
+    path("favicon.svg", views.favicon),
     path("github/webhook", webhook.receive),
     path("health", views.health),
 ]
