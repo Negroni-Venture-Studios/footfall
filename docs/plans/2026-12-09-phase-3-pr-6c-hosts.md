@@ -33,7 +33,7 @@
 | Section heading | `Hosts` |
 | Run not ended | `The hosts appear here when the run ends.` |
 | Ended, no record | `Footfall has no record of the hosts this run reached.` |
-| Ended, none | `The run's containers asked for no host outside the server.` |
+| Ended, none | `The egress proxy recorded no host for this run's containers.` |
 | Column headings | `Host`, `What the proxy did` |
 | Outcomes | `Reached`, `Refused` |
 | More refused | `The proxy also refused 1 request for another host.` / `The proxy also refused {n} requests for other hosts.` |
