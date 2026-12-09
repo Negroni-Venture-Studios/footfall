@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200">
+  <!-- Footfall's glyph: two footprints walking up from left to right, and the Negroni sparkle. -->
+  <g fill="currentColor">
+    <path d="M40 26 Q42.5 43.5 60 46 Q42.5 48.5 40 66 Q37.5 48.5 20 46 Q37.5 43.5 40 26 Z"/>
+    <ellipse cx="82" cy="120" rx="16" ry="23"/>
+    <ellipse cx="84" cy="161" rx="12" ry="12"/>
+    <ellipse cx="124" cy="76" rx="16" ry="23"/>
+    <ellipse cx="126" cy="117" rx="12" ry="12"/>
+  </g>
+</svg>
