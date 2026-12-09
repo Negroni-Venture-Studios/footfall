@@ -37,7 +37,7 @@
 | Column headings | `Host`, `What the proxy did` |
 | Outcomes | `Reached`, `Refused` |
 | More refused | `The proxy also refused 1 request for another host.` / `The proxy also refused {n} requests for other hosts.` |
-| Note under a list with a refused host | `The code under test chooses the names it asks for, so a refused name may be made to mislead.` |
+| Note under a list with a refused host | `The code under test chose every name on this list. A refused name may be written to mislead.` |
 
 ## Review focus
 
