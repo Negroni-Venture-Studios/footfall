@@ -46,6 +46,7 @@ from tests.test_web import (
     INSTALLED,
     OCTOCAT,
     READABLE,
+    STYLESHEET,
     orchestrator,
     sign_in,
     the_domain,
@@ -172,7 +173,7 @@ def test_the_runs_page_lists_the_person_s_runs(client: Client, signed_in: FakeOr
     assert local.count("<a ") == 1
     assert '<span class="sub">Quick</span>' in local
     assert '<span class="label label-ok">Finished</span>' in local
-    assert '<td class="r" data-label="Findings">None</td>' in local
+    assert '<td class="r" data-label="Findings">0</td>' in local
     assert '<td class="muted" data-label="By">Command line</td>' in local
     assert '<td class="when">8 Dec 2026, 08:05</td>' in local
     assert body.index(FROM_GITHUB.id) < body.index(FROM_A_FOLDER.id)
@@ -211,10 +212,11 @@ def test_a_full_run_says_how_many_testers_it_has(mode: str, testers: int, shown:
     ("state", "count", "shown"),
     [
         ("finished", 3, "3"),
-        ("finished", 0, "None"),
-        ("failed", 0, "None"),
+        ("finished", 0, "0"),
+        ("failed", 0, "0"),
+        ("cancelled", 0, "0"),
         ("running", 9, "9 so far"),
-        ("queued", 0, "None yet"),
+        ("queued", 0, "0 so far"),
     ],
 )
 def test_the_findings_column(state: str, count: int, shown: str) -> None:
@@ -677,7 +679,7 @@ TINY = RunSummary(
     finished_at="2026-12-08T09:07:00+01:00",
     place=None,
     cost_usd=0.0,
-    merge_status="skipped",
+    merge_status="not run",
     may_stop=False,
     stopping=False,
     max_actions=12,
@@ -764,7 +766,7 @@ def test_a_run_s_page_shows_its_figures_testers_and_findings(
         '<p class="where"><span><code>/checkout</code>, <code>/cart</code></span>'
         "<span>Seen by 2 testers.</span></p>"
     ) in body
-    assert '<p class="summary">The keyboard covers the Pay button.</p>' in body
+    assert '<p class="summary lines">The keyboard covers the Pay button.</p>' in body
     for path, tester in (
         (SHOT, WALKER.tester),
         ("reader/screenshots/07.jpg", READER.tester),
@@ -778,8 +780,8 @@ def test_a_run_s_page_shows_its_figures_testers_and_findings(
     assert body.count("<summary>What each tester saw</summary>") == 2
     assert '<div class="seen">\n<h4>iPhone SE, French, 200% text, dark</h4>' in body
     assert "<li>Opened /checkout</li>\n<li>Tapped the card number</li>" in body
-    assert "<dt>Expected</dt>\n<dd>The Pay button stays in view.</dd>" in body
-    assert "<dt>Actual</dt>\n<dd>The keyboard covers the Pay button.</dd>" in body
+    assert '<dt>Expected</dt>\n<dd class="lines">The Pay button stays in view.</dd>' in body
+    assert '<dt>Actual</dt>\n<dd class="lines">The keyboard covers the Pay button.</dd>' in body
     assert "<h4>Pixel 7, Arabic, light</h4>" in body
     assert '<h2 id="ungrouped">Findings not grouped</h2>' in body
     assert '<h3><span class="label">Minor</span> Text too small on /about</h3>' in body
@@ -793,7 +795,7 @@ def test_a_run_s_page_shows_its_figures_testers_and_findings(
         '<h2 id="testers">',
         '<h2 id="findings">',
         "Major</span>",
-        '<p class="summary">',
+        '<p class="summary lines">',
         "<h4>iPhone SE",
         "<dt>Steps</dt>",
         "<dt>Expected</dt>",
@@ -820,6 +822,26 @@ def test_the_page_has_the_figures_the_tiles_and_stop(
     figures, after = after.split('<ul class="testers">', 1)
     assert figures.count('<div class="stat">') == 4
     assert '<progress max="25" value="14" aria-label="14 of 25 steps"></progress>' in after
+
+
+LISTED = replace(
+    SCRIPTED,
+    title="Controls are too small",
+    expected="Every control is at least 24 by 24 pixels.\nSmaller ones are hard to press.",
+    actual="2 small controls:\n- link, 40 by 20\n- link 'Back to your tasks', 169 by 16",
+)
+
+
+def test_a_finding_s_lines_stay_on_their_own_lines(
+    client: Client, signed_in: FakeOrchestrator
+) -> None:
+    """A scripted check lists what it found one to a line, and a browser would join them."""
+    signed_in.pages[SNUG.id] = replace(SNUG_PAGE, groups=[], ungrouped=[LISTED])
+    body = unescape(client.get(run_address()).content.decode())
+    assert f'<p class="summary lines">{LISTED.actual}</p>' in body
+    assert f'<dd class="lines">{LISTED.expected}</dd>' in body
+    assert f'<dd class="lines">{LISTED.actual}</dd>' in body
+    assert ".lines { white-space: pre-line; }" in STYLESHEET.read_text()
 
 
 def test_tester_text_is_escaped(client: Client, signed_in: FakeOrchestrator) -> None:
@@ -861,7 +883,7 @@ def test_the_findings_carry_the_observations_label(
 def test_findings_none_of_which_is_grouped_carry_the_label_too(
     client: Client, signed_in: FakeOrchestrator
 ) -> None:
-    signed_in.pages[SNUG.id] = replace(SNUG_PAGE, groups=[])
+    signed_in.pages[SNUG.id] = replace(SNUG_PAGE, run=MERGE_FAILED, groups=[])
     body = client.get(run_address()).content.decode()
     label = (
         '<h2 id="ungrouped">Findings not grouped</h2></div>\n'
@@ -869,6 +891,49 @@ def test_findings_none_of_which_is_grouped_carry_the_label_too(
     )
     assert label in body
     assert "most severe first" not in body
+
+
+MERGE_FAILED = replace(SNUG, state="finished", merge_status="failed", may_stop=False)
+
+
+@pytest.mark.parametrize(
+    ("merge", "heading"),
+    [
+        ("not run", '<h2 id="findings">Findings, most severe first</h2>'),
+        ("skipped", '<h2 id="ungrouped">Findings not grouped</h2>'),
+        ("failed", '<h2 id="ungrouped">Findings not grouped</h2>'),
+    ],
+)
+def test_findings_are_not_grouped_only_when_the_merge_left_them_so(
+    client: Client, signed_in: FakeOrchestrator, merge: str, heading: str
+) -> None:
+    """A quick run never calls the merge, and a run stopped before it never got there."""
+    over = replace(SNUG, state="finished", merge_status=merge, may_stop=False)
+    signed_in.pages[SNUG.id] = replace(SNUG_PAGE, run=over, groups=[])
+    body = client.get(run_address()).content.decode()
+    assert heading in body
+    assert body.count("<h2 id=") == 3  # the testers, the findings, and the hosts
+
+
+def test_findings_before_the_merge_are_findings_so_far(
+    client: Client, signed_in: FakeOrchestrator
+) -> None:
+    signed_in.pages[SNUG.id] = replace(SNUG_PAGE, groups=[], ungrouped=[SCRIPTED])
+    body = client.get(run_address()).content.decode()
+    assert '<h2 id="findings">Findings so far, most severe first</h2>' in body
+    assert 'id="ungrouped"' not in body
+    assert '<h3><span class="label">Minor</span> Text too small on /about</h3>' in body
+
+
+@pytest.mark.parametrize(
+    "run", [replace(TINY, id=SNUG.id), MERGE_FAILED], ids=["quick", "merge-failed"]
+)
+def test_findings_no_group_holds_come_most_severe_first(
+    client: Client, signed_in: FakeOrchestrator, run: RunSummary
+) -> None:
+    signed_in.pages[SNUG.id] = replace(SNUG_PAGE, run=run, groups=[], ungrouped=[SCRIPTED, READER])
+    body = client.get(run_address()).content.decode()
+    assert body.index(READER.title) < body.index(SCRIPTED.title)
 
 
 def test_the_stop_button_shows_only_when_the_person_may_stop(
@@ -923,6 +988,63 @@ def test_a_stop_refused_as_not_yours_shows_why(client: Client, signed_in: FakeOr
     assert "<title>Negroni-Venture-Studios/snug at 3f2a9c1 (main)</title>" in body
     assert body.index("</h1>") < body.index(NOT_YOURS) < body.index('<div class="stats">')
     assert calls(signed_in, "run_page") == [{"by": OCTOCAT, "run_id": SNUG.id}]
+
+
+REFRESH_TAG = '<meta http-equiv="refresh" content="10">'
+
+
+@pytest.mark.parametrize("state", ["queued", "preparing", "checking", "running", "merging"])
+def test_a_run_s_page_refreshes_itself_until_the_run_ends(
+    client: Client, signed_in: FakeOrchestrator, state: str
+) -> None:
+    signed_in.pages[SNUG.id] = a_page(state=state)
+    body = client.get(run_address()).content.decode()
+    assert body.count(REFRESH_TAG) == 1
+    assert body.index(REFRESH_TAG) < body.index("</head>")
+    said = (
+        '<p class="refresh">This page refreshes every 10 seconds until the run ends. '
+        f'<a href="/runs/{SNUG.id}?refresh=off">Stop refreshing</a></p>'
+    )
+    assert said in body
+    # The way to turn it off comes before anything the refresh changes.
+    assert body.index(said) < body.index('<div class="stats">')
+
+
+def test_a_run_being_stopped_refreshes_until_it_has_stopped(
+    client: Client, signed_in: FakeOrchestrator
+) -> None:
+    signed_in.pages[SNUG.id] = a_page(stopping=True, may_stop=False)
+    assert REFRESH_TAG in client.get(run_address()).content.decode()
+
+
+@pytest.mark.parametrize("state", ["finished", "failed", "cancelled"])
+def test_a_run_that_is_over_does_not_refresh(
+    client: Client, signed_in: FakeOrchestrator, state: str
+) -> None:
+    signed_in.pages[SNUG.id] = a_page(state=state, may_stop=False)
+    body = client.get(run_address()).content.decode()
+    assert 'http-equiv="refresh"' not in body
+    assert 'class="refresh"' not in body
+
+
+def test_stop_refreshing_turns_the_refresh_off(client: Client, signed_in: FakeOrchestrator) -> None:
+    signed_in.pages[SNUG.id] = SNUG_PAGE
+    body = client.get(f"{run_address()}?refresh=off").content.decode()
+    assert 'http-equiv="refresh"' not in body
+    assert "Stop refreshing" not in body
+    assert f'<p class="refresh"><a href="/runs/{SNUG.id}">Refresh every 10 seconds</a></p>' in body
+
+
+def test_a_page_shown_in_answer_to_a_stop_does_not_refresh(
+    client: Client, signed_in: FakeOrchestrator
+) -> None:
+    # A refresh of the answer to a form would load the form's address, which takes only POST.
+    signed_in.pages[SNUG.id] = a_page(may_stop=False)
+    signed_in.refusals["stop"] = NOT_YOURS
+    body = client.post(f"{run_address()}/stop").content.decode()
+    assert NOT_YOURS in unescape(body)
+    assert 'http-equiv="refresh"' not in body
+    assert f'<p class="refresh"><a href="/runs/{SNUG.id}">Refresh every 10 seconds</a></p>' in body
 
 
 def test_the_stop_takes_only_post(client: Client, signed_in: FakeOrchestrator) -> None:
@@ -1347,10 +1469,10 @@ UNGROUPED = replace(
                 "Finished at 08:07.</span>",
                 '<div class="value">Quick</div><div class="caption">Mode</div>',
                 '<div class="value">$0.00</div><div class="caption">Spent</div>',
-                '<h2 id="ungrouped">Findings not grouped</h2>',
+                '<h2 id="findings">Findings, most severe first</h2>',
                 '<h3><span class="label">Minor</span> Text too small on /about</h3>',
             ],
-            ['id="testers"', "<p>No findings", "Stop the run", "<img"],
+            ['id="testers"', 'id="ungrouped"', "<p>No findings", "Stop the run", "<img"],
         ),
         (
             UNGROUPED,

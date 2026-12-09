@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from functools import cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any
+from typing import Any, Final
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from cryptography.exceptions import InvalidSignature
@@ -52,6 +52,11 @@ def test_key() -> str:
 
 # The name starts with `test_`, so tell pytest this is not a test if a test module imports it.
 test_key.__test__ = False  # type: ignore[attr-defined]
+
+
+# A hold ends before the 2 seconds `client_for` gives a request, so that a count never
+# reached fails a test on the count and not on a timeout.
+HOLD_LIMIT: Final = 1.5
 
 
 @dataclass(frozen=True)
@@ -89,7 +94,9 @@ class FakeGitHub:
     with `encoding: "none"` and no content. A tarball is sent on a 302 to the fake's own
     `/codeload/` path, which needs no token. `fail` maps a path, as sent,
     to a status and headers that the fake answers instead, with a body that is not JSON, as a
-    proxy's error page is. `delay` holds every answer back, and
+    proxy's error page is. `hold_until` holds each answer until that many requests have been in
+    flight at once, for at most `HOLD_LIMIT` seconds. When `held` is set, it holds only the
+    paths that end in it. `delay` then holds every answer back, and
     `drip` sends each answer `drip_size` bytes at a time, that many seconds apart. `cut_short`
     makes a tarball's answer promise its whole length, send half of it, and close.
     `expires_at`, when set, is what every installation token says it expires at.
@@ -113,6 +120,8 @@ class FakeGitHub:
     files: dict[tuple[str, str, str], bytes | str] = field(default_factory=dict)
     tarballs: dict[tuple[str, str], bytes] = field(default_factory=dict)
     fail: dict[str, tuple[int, dict[str, str]]] = field(default_factory=dict)
+    hold_until: int = 0
+    held: str = ""
     delay: float = 0.0
     drip: float = 0.0
     drip_size: int = 1
@@ -122,10 +131,14 @@ class FakeGitHub:
     most_at_once: int = 0
     in_flight: int = field(default=0, repr=False)
     lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    gate: threading.Condition = field(init=False, repr=False)
     _installation_tokens: set[str] = field(default_factory=set, repr=False)
     _issued: int = field(default=0, repr=False)
     _minted: list[str] = field(default_factory=list, repr=False)
     _user_tokens: dict[str, tuple[int, str]] = field(default_factory=dict, repr=False)
+
+    def __post_init__(self) -> None:
+        self.gate = threading.Condition(self.lock)
 
     def accept_installation_token(self, token: str) -> None:
         """Make `token` one that the fake takes as an installation token."""
@@ -320,6 +333,7 @@ class _Handler(BaseHTTPRequestHandler):
             fake.requests.append(request)
             fake.in_flight += 1
             fake.most_at_once = max(fake.most_at_once, fake.in_flight)
+            fake.gate.notify_all()
         try:
             self._answer(fake, request)
         finally:
@@ -327,6 +341,12 @@ class _Handler(BaseHTTPRequestHandler):
                 fake.in_flight -= 1
 
     def _answer(self, fake: FakeGitHub, request: Request) -> None:
+        if fake.hold_until and request.path.endswith(fake.held):
+            with fake.gate:
+                fake.gate.wait_for(
+                    lambda: fake.most_at_once >= fake.hold_until or self.server.closing.is_set(),
+                    timeout=HOLD_LIMIT,
+                )
         if fake.delay:
             self.server.closing.wait(fake.delay)
         status, headers, payload = fake.answer(request)

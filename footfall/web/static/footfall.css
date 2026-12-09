@@ -109,6 +109,7 @@ h1.page-title { font-size: 2.1rem; font-weight: 300; letter-spacing: -0.025em; l
 h1.page-title .at { color: var(--text-2); }
 .page-meta { margin-top: 0.5rem; display: flex; gap: 0.4rem 1.25rem; flex-wrap: wrap; color: var(--text-2); font-size: 0.875rem; }
 .page-meta .mono { color: var(--text-3); }
+.refresh { margin-top: 0.35rem; color: var(--text-2); font-size: 0.875rem; }
 .narrow { max-width: var(--measure); }
 .notice p { color: var(--text-2); margin-top: 0.75rem; }
 .section { margin-bottom: 3rem; }
@@ -214,6 +215,8 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--focus); out
 .problem .where { font-size: 0.85rem; color: var(--text-2); display: flex; gap: 0.3rem 1rem; flex-wrap: wrap; }
 .problem .where code { color: var(--text); }
 .problem .summary { max-width: 52rem; }
+/* A scripted check lists what it found one to a line. */
+.lines { white-space: pre-line; }
 /* Three thumbnails to a row, so that a problem with many keeps room for its words. */
 .problem .shots { display: flex; flex-wrap: wrap; gap: 0.5rem; max-width: calc(3 * 160px + 2 * 0.5rem); }
 .problem .shots img { width: 160px; height: 200px; object-fit: cover; object-position: top; border-radius: var(--r-sm); border: 1px solid var(--border); display: block; }

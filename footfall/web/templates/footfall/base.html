@@ -6,7 +6,7 @@
 <title>{% block title %}Footfall{% endblock %}</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/static/footfall.css">
-</head>
+{% block head %}{% endblock %}</head>
 <body{% block body_class %}{% endblock %}>
 <a class="skip" href="#main">Skip to the content</a><div class="chrome"></div>
 <header class="site-head frame">

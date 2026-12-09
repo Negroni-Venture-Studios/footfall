@@ -1,9 +1,12 @@
 """Who may sign in, who is an admin, and which repositories each person can read."""
 
 import asyncio
+import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
+from urllib.error import HTTPError
+from urllib.request import urlopen
 
 import pytest
 
@@ -179,6 +182,27 @@ async def test_github_not_answering_fails_the_whole_check(pool: ThreadPoolExecut
             await check(github, TOKEN, instance(), MONA, "mona", pool=pool)
 
 
+def test_the_fake_holds_answers_until_eight_are_in_flight() -> None:
+    """On a slow machine the eighth request can reach the fake after the first is answered.
+    The fake holds every answer until eight are in flight, so the count does not depend on
+    how fast the machine is."""
+    with github_fake() as fake, ThreadPoolExecutor(max_workers=8) as threads:
+        fake.hold_until = 8
+        fake.delay = 0.1
+
+        def ask(number: int) -> None:
+            time.sleep(number * 0.15)  # slower than the delay, as a slow machine is
+            address = f"{fake.url}/zen"
+            try:
+                with urlopen(address, timeout=5) as answer:  # noqa: S310  # the fake's own address
+                    answer.read()
+            except HTTPError as error:  # the fake refuses a request without a token
+                error.close()  # Python 3.14 warns of an error dropped unclosed
+
+        list(threads.map(ask, range(8)))
+    assert fake.most_at_once == 8
+
+
 async def test_permission_checks_run_eight_at_once(pool: ThreadPoolExecutor) -> None:
     with github_fake() as fake:
         github = stocked(fake)
@@ -187,7 +211,9 @@ async def test_permission_checks_run_eight_at_once(pool: ThreadPoolExecutor) -> 
         fake.repositories = names
         for name in names:
             fake.permissions[(name, "mona")] = "read"
-        fake.delay = 0.2
+        fake.hold_until = 8
+        fake.held = "/permission"
+        fake.delay = 0.2  # time for a ninth to arrive, if the check sent one
         await check(github, TOKEN, instance(), MONA, "mona", pool=pool)
         assert (AT_ONCE, fake.most_at_once) == (8, 8)
 
@@ -205,7 +231,9 @@ async def test_permission_checks_run_eight_at_once_whatever_the_default_threads(
         fake.repositories = names
         for name in names:
             fake.permissions[(name, "mona")] = "read"
-        fake.delay = 0.2
+        fake.hold_until = AT_ONCE
+        fake.held = "/permission"
+        fake.delay = 0.2  # time for one more to arrive, if the check sent it
         await check(github, TOKEN, instance(), MONA, "mona", pool=pool)
         assert fake.most_at_once == AT_ONCE
 

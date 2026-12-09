@@ -1,9 +1,14 @@
 {% extends "footfall/base.html" %}
 {% block title %}{{ heading }}{% endblock %}
+{% block head %}{% if refresh %}<meta http-equiv="refresh" content="{{ refresh }}">
+{% endif %}{% endblock %}
 {% block content %}
 <div class="title-row">
 <div><h1 class="page-title">{{ name }} <span class="at">{{ at }}</span></h1>
-<p class="page-meta"><span>{{ meta }}</span><span class="mono">{{ run.id }}</span></p></div>
+<p class="page-meta"><span>{{ meta }}</span><span class="mono">{{ run.id }}</span></p>
+{% if refresh %}<p class="refresh">This page refreshes every {{ refresh }} seconds until the run ends. <a href="/runs/{{ run.id }}?refresh=off">Stop refreshing</a></p>
+{% elif live %}<p class="refresh"><a href="/runs/{{ run.id }}">Refresh every {{ every }} seconds</a></p>
+{% endif %}</div>
 {% if run.may_stop %}<form method="post" action="/runs/{{ run.id }}/stop">
 {% csrf_token %}
 <button class="btn btn-danger" type="submit">Stop the run</button>
