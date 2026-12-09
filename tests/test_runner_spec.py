@@ -251,8 +251,14 @@ def test_env_fixed_entries() -> None:
 
 
 def test_env_allowed_keys_are_passed_through() -> None:
-    env = make(env={"FOOTFALL_USERNAME": "u", "FOOTFALL_PASSWORD": "p", "PORT": "8000"})["Env"]
-    assert {"FOOTFALL_USERNAME=u", "FOOTFALL_PASSWORD=p", "PORT=8000"} <= set(env)
+    given = {
+        "FOOTFALL_USERNAME": "u",
+        "FOOTFALL_PASSWORD": "p",
+        "FOOTFALL_TOTP_SECRET": "s",
+        "PORT": "8000",
+    }
+    env = make(env=given)["Env"]
+    assert {f"{key}={value}" for key, value in given.items()} <= set(env)
 
 
 @pytest.mark.parametrize(

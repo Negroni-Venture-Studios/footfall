@@ -129,7 +129,8 @@ _COPY: Final = re.compile(r"[a-z][a-z0-9-]{0,31}")
 _PREPARE: Final = "prepare"  # the copy name of the install and seed containers
 _PREPARED: Final = "prepared"
 _COPIES: Final = "copies"
-_SEED_ENV: Final = frozenset({"FOOTFALL_USERNAME", "FOOTFALL_PASSWORD"})
+_SEED_ENV: Final = frozenset({"FOOTFALL_USERNAME", "FOOTFALL_PASSWORD", "FOOTFALL_TOTP_SECRET"})
+_SECRET_ENV: Final = frozenset({"FOOTFALL_PASSWORD", "FOOTFALL_TOTP_SECRET"})  # redacted
 _SPEC_RUNTIMES: Final = frozenset({"runsc", "runc"})
 _LOG_LINES: Final = 200
 _TAIL_CHARS: Final = 20_000
@@ -984,7 +985,7 @@ class RunnerService:
             self._refuse_stopped(run_id)
             if self._has_folder(run_id):
                 raise RunnerError(f"run {run_id} already exists")
-            secrets = tuple(v for k, v in env.items() if k == "FOOTFALL_PASSWORD" and v)
+            secrets = tuple(v for k, v in env.items() if k in _SECRET_ENV and v)
             run = _Run(run_id, image, directory, secrets, deadline=self._clock() + self._lifetime)
             failure: RunnerError | None = None
             with run.lock:

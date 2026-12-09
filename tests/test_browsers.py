@@ -19,6 +19,7 @@ from footfall.browsers import (
     SignInError,
     connect_run_server,
     open_context,
+    shared_state,
     sign_in,
 )
 from footfall.manifest import LoginSection
@@ -59,6 +60,28 @@ def login_page(action: str) -> str:
         '<label for="p">Passphrase</label><input id="p" name="p" type="password">'
         "<button>Log me in</button></form>"
     )
+
+
+CODE_LOGIN = replace(LOGIN, code_label="Authenticator code", code_submit="Verify")
+CODE = "492039"
+CODE_FORM = (
+    '<label for="c">Authenticator code</label><input id="c" name="c"><button>Verify</button></form>'
+)
+
+
+def code_page(action: str) -> str:
+    return f'<!doctype html><title>Code</title><form method="get" action="{action}">{CODE_FORM}'
+
+
+class Codes:
+    """Gives the same code each time it is asked, and counts the asking."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def __call__(self) -> str:
+        self.calls += 1
+        return CODE
 
 
 @pytest.fixture
@@ -297,6 +320,217 @@ async def test_sign_in_without_the_fields_fails_without_the_password(
     assert PASSWORD not in str(caught.value)
     assert caught.value.__cause__ is None
     assert caught.value.__suppress_context__
+
+
+async def test_sign_in_types_the_code_on_the_page_that_asks_for_it(
+    loopback_browser: Browser,
+    playwright: Playwright,
+    app_server: AppServer,
+    contexts: list[BrowserContext],
+) -> None:
+    app_server.page("/", PAGE)
+    app_server.page("/login", login_page("/session"))
+    app_server.redirect("/session", "/code")
+    app_server.page("/code", code_page("/verify"))
+    app_server.redirect("/verify", "/home")
+    app_server.page("/home", "<!doctype html><title>Home</title><h1>Signed in</h1>")
+    context = await persona_context(loopback_browser, playwright, app_server, contexts)
+    page = await context.new_page()
+    await page.goto(app_server.origin + "/")
+    codes = Codes()
+    await sign_in(page, CODE_LOGIN, USERNAME, PASSWORD, app_server.origin, code=codes)
+    assert urlsplit(page.url).path == "/home"
+    (sent,) = [hit.path for hit in app_server.hits if hit.path.startswith("/verify")]
+    assert parse_qs(urlsplit(sent).query) == {"c": [CODE]}
+    assert codes.calls == 1
+
+
+async def test_sign_in_types_the_code_when_the_field_appears_in_place(
+    loopback_browser: Browser,
+    playwright: Playwright,
+    app_server: AppServer,
+    contexts: list[BrowserContext],
+) -> None:
+    in_place = (
+        "<!doctype html><title>Sign in</title>"
+        '<label for="u">Email address</label><input id="u">'
+        '<label for="p">Passphrase</label><input id="p" type="password">'
+        '<button type="button" id="next">Log me in</button>'
+        f'<form id="code" method="get" action="/verify" hidden>{CODE_FORM}'
+        '<script>document.getElementById("next").onclick = () => {'
+        'document.getElementById("code").hidden = false; };</script>'
+    )
+    app_server.page("/", PAGE)
+    app_server.page("/login", in_place)
+    app_server.redirect("/verify", "/home")
+    app_server.page("/home", "<!doctype html><title>Home</title><h1>Signed in</h1>")
+    context = await persona_context(loopback_browser, playwright, app_server, contexts)
+    page = await context.new_page()
+    await page.goto(app_server.origin + "/")
+    await sign_in(page, CODE_LOGIN, USERNAME, PASSWORD, app_server.origin, code=Codes())
+    assert urlsplit(page.url).path == "/home"
+
+
+async def test_a_code_the_app_refuses_fails_the_sign_in(
+    loopback_browser: Browser,
+    playwright: Playwright,
+    app_server: AppServer,
+    contexts: list[BrowserContext],
+) -> None:
+    app_server.page("/", PAGE)
+    app_server.page("/login", login_page("/session"))
+    app_server.redirect("/session", "/code")
+    app_server.page("/code", code_page("/verify"))
+    app_server.redirect("/verify", "/code")
+    context = await persona_context(loopback_browser, playwright, app_server, contexts)
+    page = await context.new_page()
+    await page.goto(app_server.origin + "/")
+    with pytest.raises(SignInError) as caught:
+        await sign_in(page, CODE_LOGIN, USERNAME, PASSWORD, app_server.origin, code=Codes())
+    assert 'still asked for a code after pressing "Verify"' in str(caught.value)
+    assert PASSWORD not in str(caught.value)
+    assert CODE not in str(caught.value)
+
+
+async def test_a_code_the_app_refuses_by_going_back_to_sign_in_fails_the_sign_in(
+    loopback_browser: Browser,
+    playwright: Playwright,
+    app_server: AppServer,
+    contexts: list[BrowserContext],
+) -> None:
+    app_server.page("/", PAGE)
+    app_server.page("/login", login_page("/session"))
+    app_server.redirect("/session", "/code")
+    app_server.page("/code", code_page("/verify"))
+    app_server.redirect("/verify", "/login")
+    context = await persona_context(loopback_browser, playwright, app_server, contexts)
+    page = await context.new_page()
+    await page.goto(app_server.origin + "/")
+    with pytest.raises(SignInError) as caught:
+        await sign_in(page, CODE_LOGIN, USERNAME, PASSWORD, app_server.origin, code=Codes())
+    assert 'back on "/login" after pressing "Verify"' in str(caught.value)
+    assert CODE not in str(caught.value)
+
+
+async def test_a_wrong_password_fails_at_the_code_field(
+    loopback_browser: Browser,
+    playwright: Playwright,
+    app_server: AppServer,
+    contexts: list[BrowserContext],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(browsers, "SIGN_IN_TIMEOUT", 0.5)
+    app_server.page("/", PAGE)
+    app_server.page("/login", login_page("/session"))
+    app_server.redirect("/session", "/login")
+    context = await persona_context(loopback_browser, playwright, app_server, contexts)
+    page = await context.new_page()
+    await page.goto(app_server.origin + "/")
+    codes = Codes()
+    with pytest.raises(SignInError) as caught:
+        await sign_in(page, CODE_LOGIN, USERNAME, PASSWORD, app_server.origin, code=codes)
+    assert 'could not find the field labelled "Authenticator code"' in str(caught.value)
+    assert PASSWORD not in str(caught.value)
+    assert codes.calls == 0
+
+
+async def test_a_code_page_off_the_app_is_never_given_a_code(
+    loopback_browser: Browser,
+    playwright: Playwright,
+    app_server: AppServer,
+    other_server: AppServer,
+    contexts: list[BrowserContext],
+) -> None:
+    app_server.page("/", PAGE)
+    app_server.page("/login", login_page("/session"))
+    app_server.redirect("/session", f"http://assets.test:{other_server.port}/code")
+    other_server.page("/code", code_page("/verify"))
+    context = await persona_context(
+        loopback_browser, playwright, app_server, contexts, proxy=other_server.origin
+    )
+    page = await context.new_page()
+    await page.goto(app_server.origin + "/")
+    codes = Codes()
+    with pytest.raises(SignInError) as caught:
+        await sign_in(page, CODE_LOGIN, USERNAME, PASSWORD, app_server.origin, code=codes)
+    assert "left the app" in str(caught.value)
+    assert codes.calls == 0
+    assert not [hit for hit in other_server.hits if "/verify" in hit.path]
+
+
+SAVE_TOKEN = """new Promise((done, failed) => {
+    const open = indexedDB.open("auth", 1);
+    open.onupgradeneeded = () => open.result.createObjectStore("tokens");
+    open.onerror = () => failed(open.error);
+    open.onsuccess = () => {
+        const saving = open.result.transaction("tokens", "readwrite");
+        saving.objectStore("tokens").put("t0k3n-Zq8", "session");
+        saving.oncomplete = () => done(null);
+        saving.onerror = () => failed(saving.error);
+    };
+})"""
+READ_TOKEN = """new Promise((done, failed) => {
+    const open = indexedDB.open("auth", 1);
+    open.onupgradeneeded = () => open.result.createObjectStore("tokens");
+    open.onerror = () => failed(open.error);
+    open.onsuccess = () => {
+        const reading = open.result.transaction("tokens").objectStore("tokens").get("session");
+        reading.onsuccess = () => done(reading.result ?? null);
+        reading.onerror = () => failed(reading.error);
+    };
+})"""
+
+
+async def test_a_shared_state_keeps_a_session_the_app_holds_in_indexed_db(
+    loopback_browser: Browser, app_server: AppServer, contexts: list[BrowserContext]
+) -> None:
+    app_server.page("/", PAGE)
+    signed_in = await loopback_browser.new_context()
+    contexts.append(signed_in)
+    page = await signed_in.new_page()
+    await page.goto(app_server.origin + "/")
+    await page.evaluate(SAVE_TOKEN)
+    state = await shared_state(signed_in)
+    other = await loopback_browser.new_context(storage_state=state)
+    contexts.append(other)
+    page = await other.new_page()
+    await page.goto(app_server.origin + "/")
+    assert await page.evaluate(READ_TOKEN) == "t0k3n-Zq8"
+
+
+@pytest.mark.parametrize("loopback_browser", ["webkit"], indirect=True)
+async def test_a_session_made_on_webkit_keeps_a_chromium_context_signed_in(
+    loopback_browser: Browser, playwright: Playwright, app_server: AppServer
+) -> None:
+    # Flask's and Express's session cookies, like this one, say nothing of SameSite.
+    app_server.reply(
+        "/session",
+        PAGE,
+        headers={"Content-Type": "text/html", "Set-Cookie": "session=s3ss-Kq4; Path=/"},
+    )
+    app_server.page("/", PAGE)
+    signed_in = await loopback_browser.new_context()
+    try:
+        page = await signed_in.new_page()
+        await page.goto(app_server.origin + "/session")
+        state = await shared_state(signed_in)
+    finally:
+        await signed_in.close()
+    chromium = await playwright.chromium.launch(
+        args=["--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"]
+    )
+    try:
+        context = await chromium.new_context(storage_state=state)
+        page = await context.new_page()
+        await page.goto(app_server.origin + "/")
+        assert "session=s3ss-Kq4" in await page.evaluate("document.cookie")
+    finally:
+        await chromium.close()
+
+
+async def test_sign_in_needs_a_code_when_the_app_asks_for_one() -> None:
+    with pytest.raises(ValueError, match="code"):
+        await sign_in(cast(Any, None), CODE_LOGIN, USERNAME, PASSWORD, "http://app.test")
 
 
 # ---------------------------------------------------------------- the run's browsers

@@ -6,6 +6,7 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 
 ### Added
 
+- Footfall signs in to an app that asks for a code from an authenticator app after the password. The manifest's `[login]` section takes `code_label` and `code_submit`.
 - Footfall has a logo, two footprints on a Campari tile. A modified version you distribute as your own product needs a different icon as well as a different name.
 - The pages have a header with tabs, a theme toggle, and room to 1440 pixels wide. Signing in leads to Runs.
 - The list of runs shows each run's findings, beside the form to start a run.
