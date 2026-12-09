@@ -12,9 +12,13 @@ the hosts outside the server that its containers asked the egress proxy for, and
 them with how the run ended.
 
 When the manifest has a `[login]` section, the run makes a throwaway username and password.
-The password reaches a container only through the seed step's environment (AGENTS.md rule 3).
+When the section has a `code_label` too, the run makes a throwaway authenticator secret as well.
+The password and the secret reach a container only through the seed step's environment
+(AGENTS.md rule 3), and every redaction of the password below redacts the secret too.
 Footfall signs in each browser context of the scripted checks, and each persona when the
-brief starts signed in. Either way the tester is given the account in its first message, and
+brief starts signed in. An app that asks for a code takes each code once, so the scripted
+checks then sign in once, on the first persona's device, and every persona's checks share
+that session. Either way the tester is given the account in its first message, and
 every executor redacts the password from the trace and the report wherever it appears whole,
 once characters that show nothing are taken out, and whatever whitespace stands where it has
 whitespace. The match ignores case. Otherwise it is exact: the password typed in two parts,
@@ -49,12 +53,13 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Final, Protocol
+from typing import Any, Final, NamedTuple, Protocol
 from urllib.parse import quote as url_quote
+from urllib.parse import urljoin, urlsplit
 
 from asgiref.sync import sync_to_async
 from django.utils import timezone
-from playwright.async_api import Browser, BrowserContext, Page, async_playwright
+from playwright.async_api import Browser, BrowserContext, Page, StorageState, async_playwright
 from playwright.async_api import Error as PlaywrightError
 
 # Importing footfall.db configures Django, which the models need before they are imported.
@@ -64,6 +69,7 @@ from footfall.browsers import (
     SignInError,
     connect_run_server,
     open_context,
+    shared_state,
     sign_in,
 )
 from footfall.checks import CHECKS_COPY
@@ -101,10 +107,11 @@ from footfall.tester.report import (
     Finding,
     PersonaReport,
     clean_text,
-    strip_invisible,
 )
+from footfall.tester.screen import quote
 from footfall.tester.tools import REDACTED, Executor, Redactor
 from footfall.tester.trace import Step
+from footfall.totp import fresh_code, new_secret
 from footfall.workspace import LocalRunError
 
 __all__ = [
@@ -263,30 +270,40 @@ def _failed(
     )
 
 
-def _write_json(folder: Folder, name: str, data: object, password: str | None) -> None:
-    """Write `data` as JSON to the new file `name` in `folder`, with the password taken out
-    once more in case anything held it. The file is made exclusively, which never follows a
-    link, even one to nothing: a name already there, link or not, raises FileExistsError. It
-    is the operator's alone, mode 0o600."""
+def _write_json(folder: Folder, name: str, data: object, redact: frozenset[str]) -> None:
+    """Write `data` as JSON to the new file `name` in `folder`, with the password and any
+    secret taken out once more in case anything held them. The file is made exclusively,
+    which never follows a link, even one to nothing: a name already there, link or not,
+    raises FileExistsError. It is the operator's alone, mode 0o600."""
     text = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
-    if password:
-        text = text.replace(password, REDACTED)
+    for secret in redact:
+        text = text.replace(secret, REDACTED)
     folder.write(name, text.encode("utf-8"))
 
 
 # ---------------------------------------------------------------- one run
 
 
+class _Shared(NamedTuple):
+    """The session that every persona's scripted checks start from, and the name of the
+    device it was made on."""
+
+    state: StorageState
+    device: str
+
+
 @dataclass(frozen=True)
 class _App:
     """What a run tests: the manifest and the brief in its workspace, its personas and their
-    devices, and the throwaway account when the app has its own sign-in."""
+    devices, and the throwaway account when the app has its own sign-in. `totp_secret` is
+    the account's authenticator secret, when the app asks for a code after the password."""
 
     manifest: Manifest
     brief: Brief
     devices: Mapping[str, Device]
     personas: list[Persona]
     account: tuple[str, str] | None
+    totp_secret: str | None = None
 
 
 def _load(row: Run, workspace: Path) -> _App:
@@ -295,11 +312,14 @@ def _load(row: Run, workspace: Path) -> _App:
     devices = load_devices()
     personas = select(load_personas(devices), list(row.persona_ids))
     account = None
+    totp_secret = None
     if manifest.login is not None:
         account = ("tester-" + secrets.token_urlsafe(6), secrets.token_urlsafe(24))
         # Never masked here: this process's output reaches a job log only through `docker
         # compose logs`, which prefixes each line, so a mask command would print the password.
-    return _App(manifest, brief, devices, personas, account)
+        if manifest.login.code_label is not None:
+            totp_secret = new_secret()
+    return _App(manifest, brief, devices, personas, account, totp_secret)
 
 
 def _run_folder(results: Path, run_id: str) -> Folder:
@@ -343,7 +363,8 @@ class _Run:
         self.personas = app.personas
         self.account = app.account
         self.password = app.account[1] if app.account else None
-        self.redact = frozenset({self.password}) if self.password else frozenset[str]()
+        self.totp_secret = app.totp_secret
+        self.redact = frozenset(x for x in (self.password, self.totp_secret) if x)
         self.redactor = Redactor(self.redact)
         self.saver = saver
         self.runner = runner
@@ -408,7 +429,7 @@ class _Run:
         if not isinstance(error, Exception):
             raise error  # KeyboardInterrupt or SystemExit: recorded and raised by `execute`
         log_failure(self.run_id, error)
-        return Run.State.FAILED, _reason(error, self.password)
+        return Run.State.FAILED, _reason(error, self.redact)
 
     async def stage(self, state: str) -> None:
         # A run that has lost a row fails here, before its next stage and what that costs.
@@ -446,7 +467,7 @@ class _Run:
                 reports = await self.run_personas(browsers, addresses)
                 await self.stage(Run.State.MERGING)
                 await self.merging()
-            _write_json(self.folder, "summary.json", self.summary(reports), self.password)
+            _write_json(self.folder, "summary.json", self.summary(reports), self.redact)
 
     async def prepare(self) -> dict[str, str]:
         """Prepare the app, start its copies, and wait until each answers. Returns each copy's
@@ -455,6 +476,8 @@ class _Run:
         env: dict[str, str] = {}
         if self.account is not None:
             env = {"FOOTFALL_USERNAME": self.account[0], "FOOTFALL_PASSWORD": self.account[1]}
+        if self.totp_secret is not None:
+            env["FOOTFALL_TOTP_SECRET"] = self.totp_secret
         LOG.info("preparing run %s", self.run_id)
         runtime = await self.runner.prepare(
             self.run_id, self.workspace, app.runtime, app.install, app.seed, app.egress, env
@@ -488,13 +511,23 @@ class _Run:
         their own, since two personas can share a device and its screenshots' names."""
         origin = f"http://{address}"
         found: list[Finding] = []
+        shared: _Shared | None = None
+        if self.can_sign_in and self.totp_secret is not None and self.personas:
+            first = self.personas[0]
+            device = self.devices[first.device]
+            signed = await self.shared_session(first, browsers[device.engine], origin)
+            if isinstance(signed, SignInError):
+                # No persona's checks can sign in, and the sign-in ran on one device only.
+                return [self.sign_in_failed(first, device, signed, for_every_persona=True)]
+            shared = _Shared(signed, device.name)
         folder = self.folder.make(CHECKS_COPY)
         try:
             for persona in self.personas:
                 shots = folder.make(persona.id)
                 try:
                     device = self.devices[persona.device]
-                    findings = await self.check(persona, browsers[device.engine], origin, shots)
+                    browser = browsers[device.engine]
+                    findings = await self.check(persona, browser, origin, shots, shared)
                 finally:
                     shots.close()
                 found += _in_folder(findings, f"{CHECKS_COPY}/{persona.id}")
@@ -502,12 +535,14 @@ class _Run:
             folder.close()
         return merge_identical(found)
 
-    async def check(
-        self, persona: Persona, browser: Browser, origin: str, shots: Folder
-    ) -> list[Finding]:
-        """The scripted checks on one persona's device, in a context of their own, signed in
-        first when the app has its own sign-in. They must end within `checks_limit()`
-        seconds, or the run fails."""
+    async def shared_session(
+        self, persona: Persona, browser: Browser, origin: str
+    ) -> StorageState | SignInError:
+        """Sign the run's account in once for every persona's scripted checks, on `persona`'s
+        device, and give the context's session as contexts on either engine can start from
+        it, or the sign-in's error. An app that asks for a code takes each code once, so a
+        second sign-in on the checks' copy could fail. The session is never logged or saved.
+        It must be had within `checks_limit()` seconds, or the run fails."""
         device = self.devices[persona.device]
         context = None
         limit = self.checks_limit()
@@ -515,7 +550,54 @@ class _Run:
         try:
             async with deadline:
                 context, _ = await self.open_guarded(persona, device, browser, origin)
-                if self.can_sign_in:
+                page = await context.new_page()
+                try:
+                    await self.sign_in_to(page, origin)
+                except SignInError as error:
+                    return error
+                return await shared_state(context)
+        except TimeoutError:
+            if deadline.expired():
+                raise LocalRunError(
+                    f"signing in for the scripted checks on {device.name} ran past its hard "
+                    f"limit of {limit:g} s, so Footfall stopped the run"
+                ) from None
+            raise
+        finally:
+            if context is not None:
+                await _close(context, browser)
+
+    async def check(
+        self,
+        persona: Persona,
+        browser: Browser,
+        origin: str,
+        shots: Folder,
+        shared: _Shared | None = None,
+    ) -> list[Finding]:
+        """The scripted checks on one persona's device, in a context of their own, signed in
+        first when the app has its own sign-in. `shared` is the session the checks share
+        when the app asks for a code. A device that does not keep it gives the sign-in's
+        finding and loads no more pages. They must end within `checks_limit()` seconds, or
+        the run fails."""
+        device = self.devices[persona.device]
+        context = None
+        limit = self.checks_limit()
+        deadline = asyncio.timeout(limit)
+        try:
+            async with deadline:
+                context, _ = await self.open_guarded(
+                    persona,
+                    device,
+                    browser,
+                    origin,
+                    storage_state=shared.state if shared is not None else None,
+                )
+                if shared is not None:
+                    lost = await self.session_lost(context, origin, shared.device)
+                    if lost is not None:
+                        return [self.sign_in_failed(persona, device, lost)]
+                elif self.can_sign_in:
                     page = await context.new_page()  # the first page, which the checks use
                     try:
                         await self.sign_in_to(page, origin)
@@ -550,18 +632,63 @@ class _Run:
         return self.manifest.login is not None and self.account is not None
 
     async def sign_in_to(self, page: Page, origin: str) -> None:
-        """Sign the run's account in on `page`, if the app has a sign-in."""
+        """Sign the run's account in on `page`, if the app has a sign-in, with a fresh code
+        from the account's secret when the app asks for one."""
         login = self.manifest.login
         if login is not None and self.account is not None:
-            await sign_in(page, login, *self.account, origin)
+            code = None
+            if self.totp_secret is not None:
+                code = functools.partial(fresh_code, self.totp_secret)
+            await sign_in(page, login, *self.account, origin, code=code)
+
+    async def session_lost(
+        self, context: BrowserContext, origin: str, made_on: str
+    ) -> SignInError | None:
+        """Whether `context`, which started from the session made on the device `made_on`,
+        is signed out, or None when it is not or this cannot tell. It loads the first of the
+        manifest's pages that is not the sign-in page, in the page the checks then use. An
+        app that sends that page to its sign-in page has not kept the session, as an app
+        that holds its session in session storage does not."""
+        login = self.manifest.login
+        if login is None:
+            return None
+        sign_in_path = urlsplit(urljoin(origin + "/", login.page)).path
+        pages = self.manifest.test.pages
+        first = next((p for p in pages if urlsplit(p).path != sign_in_path), None)
+        if first is None:
+            return None
+        page = context.pages[0] if context.pages else await context.new_page()
+        try:
+            await page.goto(urljoin(origin + "/", first), timeout=PAGE_TIMEOUT * 1000)
+        except PlaywrightError:
+            return None  # the checks give a page that does not load its own finding
+        if urlsplit(page.url).path != sign_in_path:
+            return None
+        return SignInError(
+            f"could not sign in: this device did not keep the session from signing in on "
+            f"{made_on}, and {quote(first, 80)} went to {quote(login.page, 80)}"
+        )
 
     async def open_guarded(
-        self, persona: Persona, device: Device, browser: Browser, origin: str
+        self,
+        persona: Persona,
+        device: Device,
+        browser: Browser,
+        origin: str,
+        *,
+        storage_state: StorageState | None = None,
     ) -> tuple[BrowserContext, Guard]:
         """Open the persona's context on its device, with the guard installed, which keeps it
-        on the app at `origin`. A context that cannot be guarded is closed."""
+        on the app at `origin`, and with `storage_state` when given. A context that cannot
+        be guarded is closed."""
         context = await open_context(
-            browser, persona, device, self.descriptors, origin, self.proxy_url
+            browser,
+            persona,
+            device,
+            self.descriptors,
+            origin,
+            self.proxy_url,
+            storage_state=storage_state,
         )
         try:
             guard = Guard(
@@ -573,20 +700,29 @@ class _Run:
             raise
         return context, guard
 
-    def sign_in_failed(self, persona: Persona, device: Device, error: SignInError) -> Finding:
+    def sign_in_failed(
+        self,
+        persona: Persona,
+        device: Device,
+        error: SignInError,
+        *,
+        for_every_persona: bool = False,
+    ) -> Finding:
         """The scripted finding for a persona's context whose sign-in failed, with its cleaned
-        reason."""
+        reason. `for_every_persona` says that it was the one sign-in the checks share."""
         login = self.manifest.login
         page = login.page if login is not None else "/"
         name = clean_text(device.name, CAPS["title"], single_line=True)
         step = f"Sign in on {device.name} as {persona.id}"
+        if for_every_persona:
+            step += " for every persona's checks"
         return Finding(
             title="Signing in failed",
             severity="blocker",
             page=clean_text(page, PAGE_CAP, single_line=True),
             steps=(clean_text(step, CAPS["step"], single_line=True),),
             expected="The run's account signs in",
-            actual=clean_text(_clean_tail(str(error), self.password), CAPS["actual"]),
+            actual=clean_text(_clean_tail(str(error), self.redact), CAPS["actual"]),
             screenshots=(),
             source="scripted",
             device=name,
@@ -670,6 +806,7 @@ class _Run:
                         budget=self.budget,
                         account=self.account,
                         spend=self.spend,
+                        asks_for_code=self.totp_secret is not None,
                     )
             except SignInError as error:
                 report = self._failed(persona, device, str(error), started)
@@ -691,7 +828,7 @@ class _Run:
                 if screenshots is not None:
                     screenshots.close()
             try:
-                _write_json(folder, "report.json", report.to_json(), self.password)
+                _write_json(folder, "report.json", report.to_json(), self.redact)
             except OSError as error:
                 # The report is still saved, and goes in the summary and the table.
                 path = folder.path / "report.json"
@@ -877,17 +1014,16 @@ async def _close_browsers(browsers: Mapping[str, Browser]) -> None:
                 await browser.close()
 
 
-def _clean_tail(text: str, password: str | None) -> str:
-    """A log tail, safe to print: no terminal control characters and the password out.
+def _clean_tail(text: str, redact: frozenset[str]) -> str:
+    """A log tail, safe to print: no terminal control characters and the password and any
+    secret out.
 
-    It is cleaned, then stripped of characters that show nothing, then redacted, as the
-    executor does, so that cleaning can never join a password split by such a character.
-    It is cut to its last `LOG_TAIL_CAP` characters only then, so no cut leaves part of one.
+    It is cleaned, then redacted as the executor redacts, which takes out the characters
+    that show nothing first and ignores case. Cleaning can then never join a password split
+    by such a character, and a secret a seed printed in lower case is still found. It is cut
+    to its last `LOG_TAIL_CAP` characters only then, so no cut leaves part of one.
     """
-    text = clean_text(text, sys.maxsize)
-    if password:
-        text = strip_invisible(text).replace(password, REDACTED)
-    return text[-LOG_TAIL_CAP:]
+    return Redactor(redact)(clean_text(text, sys.maxsize))[-LOG_TAIL_CAP:]
 
 
 class FetchFailed(Exception):
@@ -924,7 +1060,7 @@ NO_RUN_KEY: Final = (
 )
 
 
-def _reason(error: BaseException, password: str | None) -> str:
+def _reason(error: BaseException, redact: frozenset[str]) -> str:
     """Why a run failed, as its row keeps it. A Footfall error gives its message, cleaned and
     redacted as a log tail is, and the app's last output after `APP_OUTPUT` when it holds
     some. The runner redacts its logs and messages, but by plain replacement, which a
@@ -932,9 +1068,9 @@ def _reason(error: BaseException, password: str | None) -> str:
     path the seed named. Any other error gives its class alone."""
     if not isinstance(error, _TOLD):
         return type(error).__name__
-    message = _clean_tail(str(error), password)
+    message = _clean_tail(str(error), redact)
     tail = getattr(error, "log_tail", "")
-    tail = _clean_tail(tail, password) if isinstance(tail, str) else ""
+    tail = _clean_tail(tail, redact) if isinstance(tail, str) else ""
     return f"{message}\n\n{APP_OUTPUT}\n{tail}" if tail.strip() else message
 
 
@@ -962,7 +1098,7 @@ async def _ready(run: _Run, copy: str, address: str) -> None:
         raise NotReadyError(
             f"the copy of the app for {copy} did not answer {app.ready} within "
             f"{app.ready_timeout} seconds",
-            _clean_tail(tail, run.password),
+            _clean_tail(tail, run.redact),
         ) from None
 
 
@@ -1073,19 +1209,19 @@ async def execute(
             state, reason = Run.State.FAILED, STOPPED
     except Exception as error:  # noqa: BLE001  # the run's failure, recorded below
         log_failure(run_id, error)
-        state, reason = Run.State.FAILED, _reason(error, run.password if run else None)
+        state, reason = Run.State.FAILED, _reason(error, run.redact if run else frozenset())
     except BaseException as error:  # noqa: BLE001  # recorded, then raised again
         # KeyboardInterrupt, SystemExit: the run is stopped and recorded as failed below,
         # then the exception goes on.
         interrupted = error
         state, reason = Run.State.FAILED, type(error).__name__
-    password = run.password if run else None
+    redact = run.redact if run else frozenset[str]()
     try:
         # The runner first: whatever else goes wrong from here, the run is stopped.
         try:
             await _finish(runner, run_id, workspaces, quiet=state != Run.State.FINISHED)
         except Exception as error:  # noqa: BLE001  # a stop that failed fails the run
-            state, reason = Run.State.FAILED, _reason(error, password)
+            state, reason = Run.State.FAILED, _reason(error, redact)
         # Once the containers are gone, so that the proxy's record of the run is complete.
         hosts = await _hosts(runner, run_id, run.redactor if run else Redactor())
         try:

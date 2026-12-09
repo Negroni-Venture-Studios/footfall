@@ -5,6 +5,10 @@ Reads FOOTFALL_USERNAME and FOOTFALL_PASSWORD from the environment, as Footfall 
 them to a seed step. The password is hashed and never printed. Running it again resets
 that account's tasks.
 
+When FOOTFALL_TOTP_SECRET is set too, the account asks for a code from an authenticator
+app after the password. The secret is kept for the app to check the codes, and never
+printed. Without it the account asks for no code.
+
 The due dates are fixed, not relative to today, so that the data is the same on every
 run. One task falls at 23:58 on the last day of November, just before midnight.
 """
@@ -34,6 +38,7 @@ TASKS: list[tuple[str, str | None, bool]] = [
 def main() -> int:
     username = os.environ.get("FOOTFALL_USERNAME", "").strip()
     password = os.environ.get("FOOTFALL_PASSWORD", "")
+    secret = os.environ.get("FOOTFALL_TOTP_SECRET", "").strip()
     missing = [
         name
         for name, value in (("FOOTFALL_USERNAME", username), ("FOOTFALL_PASSWORD", password))
@@ -51,6 +56,14 @@ def main() -> int:
             (username, salt, hashed),
         )
         (user_id,) = db.execute("select id from users where username = ?", (username,)).fetchone()
+        if secret:
+            db.execute(
+                "insert into codes (user_id, secret, last_step) values (?, ?, 0) "
+                "on conflict (user_id) do update set secret = excluded.secret, last_step = 0",
+                (user_id, secret),
+            )
+        else:
+            db.execute("delete from codes where user_id = ?", (user_id,))
         db.execute("delete from tasks where user_id = ?", (user_id,))
         db.executemany(
             "insert into tasks (user_id, text, due, done) values (?, ?, ?, ?)",

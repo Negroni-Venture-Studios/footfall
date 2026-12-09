@@ -46,6 +46,7 @@ Tiny Tasks has nothing to install. Its seed step makes an account and a dozen ta
 | `app.egress` | The hosts the app may reach while it seeds and runs | None |
 | `browser.assets` | The other hosts from which the pages may load, such as a map's tile server | None |
 | `login` | The app's sign-in page, the labels of its two fields, and the text of its button | No sign-in |
+| `login.code_label`, `login.code_submit` | For an app that asks for a code from an authenticator app after the password: the label of the field for the code and the text of the button that sends it | No code. The button is `login.submit` |
 | `test.pages` | The paths the scripted checks load | `["/"]` |
 | `test.briefs` | The folder in the repository that holds the briefs | `footfall/briefs` |
 | `test.personas` | The ids of the personas a run uses unless it names others | The instance's default personas, else every persona up to the personas allowed in a run |
@@ -76,7 +77,21 @@ The username is `tester-` and eight more characters. The password has 32 charact
 
 To sign in, Footfall opens `login.page` and fills the two fields whose labels match `username_label` and `password_label` exactly. It then presses the button whose name matches `submit` exactly. The app must then take the browser to another of its pages. A sign-in that leaves the browser on the sign-in page has failed.
 
-The scripted checks sign in for each persona before they load the pages. If a sign-in fails, Footfall records a blocker finding for that persona and its device. It skips the rest of that persona's checks and carries on with the run. The personas meet the same failure when they sign in.
+Some apps ask for a code from an authenticator app after the password. Give the label of the field for the code. Give the text of its button too if it differs from `submit`.
+
+```toml
+[login]
+page = "/login"
+username_label = "Username"
+password_label = "Password"
+submit = "Sign in"
+code_label = "Authenticator code"
+code_submit = "Verify"
+```
+
+Footfall then makes a throwaway authenticator secret for each run as well. It is 20 random bytes in base32. Your seed step gets it as `FOOTFALL_TOTP_SECRET` and sets up the account with it. Only the seed step gets the secret. Footfall works out each code by [RFC 6238](https://datatracker.ietf.org/doc/html/rfc6238) with SHA-1, six digits, and 30 seconds. After pressing `submit` it waits for the field labelled `code_label`, types the current code, and presses `code_submit`. With fewer than 5 seconds of a code left it waits for the next one. The sign-in has failed if the browser is still where the code was typed or is back on the sign-in page.
+
+The scripted checks sign in for each persona before they load the pages. If a sign-in fails, Footfall records a blocker finding for that persona and its device. It skips the rest of that persona's checks and carries on with the run. The personas meet the same failure when they sign in. An app that asks for a code takes each code once. The scripted checks then sign in once on the first persona's device. Every persona's checks start from that session. If that one sign-in fails, the checks load no pages and give one finding for the first persona's device. A device has lost the session when its first page goes back to the sign-in page. Its checks then give the finding.
 
 Each persona starts signed in unless the brief says otherwise. A persona that starts signed out gets the account in its first message and signs in itself.
 
@@ -113,7 +128,7 @@ The lines between the two `+++` are optional TOML front matter. They do not coun
 
 | Setting | What it does | When left out |
 |---|---|---|
-| `start` | `signed-in` or `signed-out`. `signed-in` needs a `[login]` section | `signed-in` when the manifest has a `[login]` section, else `signed-out` |
+| `start` | `signed-in` or `signed-out`. `signed-in` needs a `[login]` section. `signed-out` cannot be used with `login.code_label` because a tester cannot work out the codes | `signed-in` when the manifest has a `[login]` section, else `signed-out` |
 | `max_actions` | How many actions each persona may take, from 1 to 120 | 30 |
 
 `footfall run --focus 'the new filter on the list'` adds that note to every persona's prompt for one run.

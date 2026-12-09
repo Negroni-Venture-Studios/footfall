@@ -22,12 +22,14 @@ import pytest
 
 from footfall.manifest import load_brief, load_manifest
 from footfall.personas import load_devices, load_personas
+from footfall.totp import PERIOD, code
 
 ROOT = Path(__file__).resolve().parent.parent
 DEMO = ROOT / "demo-app"
 USERNAME = "tester-ada"
 PASSWORD = "fake-pass-for-tests-only"  # gitleaks:allow
 BUGS = DEMO / "BUGS.md"
+SECRET = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"  # gitleaks:allow  # an authenticator secret
 
 
 def free_port() -> int:
@@ -195,6 +197,97 @@ def test_seed_twice_keeps_one_account_and_twelve_tasks(demo: Demo) -> None:
         assert db.execute("select count(*) from users").fetchone() == (1,)
         assert db.execute("select count(*) from tasks").fetchone() == (12,)
     db.close()
+
+
+@pytest.fixture
+def coded(tmp_path: Path) -> Iterator[Demo]:
+    """The demo app, seeded with an authenticator secret, so that it asks for a code."""
+    app = Demo(free_port(), tmp_path / "tiny.sqlite3", tmp_path)
+    seeded = app.seed({"FOOTFALL_TOTP_SECRET": SECRET})
+    assert seeded.returncode == 0, seeded.stderr
+    yield from start(app)
+
+
+def stored_secrets(db_file: Path) -> list[tuple[str]]:
+    with sqlite3.connect(db_file) as db:
+        rows: list[tuple[str]] = db.execute("select secret from codes").fetchall()
+    db.close()
+    return rows
+
+
+def test_the_seed_keeps_an_authenticator_secret_when_given_one(tmp_path: Path) -> None:
+    app = Demo(free_port(), tmp_path / "tiny.sqlite3", tmp_path)
+    done = app.seed({"FOOTFALL_TOTP_SECRET": SECRET})
+    assert done.returncode == 0, done.stderr
+    assert SECRET not in done.stdout + done.stderr
+    assert stored_secrets(app.db) == [(SECRET,)]
+
+
+def test_without_a_secret_the_seed_keeps_none(tmp_path: Path) -> None:
+    app = Demo(free_port(), tmp_path / "tiny.sqlite3", tmp_path)
+    assert app.seed({"FOOTFALL_TOTP_SECRET": SECRET}).returncode == 0
+    done = app.seed()
+    assert done.returncode == 0, done.stderr
+    assert stored_secrets(app.db) == []
+
+
+def test_with_a_secret_the_password_leads_to_the_code_page(coded: Demo) -> None:
+    client = Client(coded.port)
+    signed = client.sign_in()
+    assert signed.status == 303
+    assert signed.headers["location"] == "/login/code"
+    assert [cookie.split("=", 1)[0] for cookie in client.cookies_seen] == ["tt_pending"]
+    asked = client.get("/login/code")
+    assert asked.status == 200
+    assert '<label for="code">Authenticator code</label>' in asked.body
+    assert ">Verify</button>" in asked.body
+    assert client.get("/").headers["location"] == "/login"
+
+
+def test_the_right_code_signs_in(coded: Demo) -> None:
+    client = Client(coded.port)
+    client.sign_in()
+    verified = client.post("/login/code", {"code": code(SECRET, time.time())})
+    assert verified.status == 303
+    assert verified.headers["location"] == "/"
+    listed = client.get("/")
+    assert listed.status == 200
+    assert len(task_texts(listed.body)) == 12
+
+
+def test_a_code_is_accepted_once(coded: Demo) -> None:
+    first, second = Client(coded.port), Client(coded.port)
+    typed = code(SECRET, time.time())
+    first.sign_in()
+    assert first.post("/login/code", {"code": typed}).status == 303
+    second.sign_in()
+    assert second.post("/login/code", {"code": typed}).status == 401
+
+
+def test_a_wrong_code_is_refused_on_the_code_page(coded: Demo) -> None:
+    client = Client(coded.port)
+    client.sign_in()
+    stale = code(SECRET, time.time() - 100 * PERIOD)
+    refused = client.post("/login/code", {"code": stale})
+    assert refused.status == 401
+    assert '<label for="code">Authenticator code</label>' in refused.body
+    assert client.get("/").headers["location"] == "/login"
+
+
+def test_a_code_in_other_digits_is_refused_on_the_code_page(coded: Demo) -> None:
+    client = Client(coded.port)
+    client.sign_in()
+    refused = client.post("/login/code", {"code": "\u0661\u0662\u0663\u0664\u0665\u0666"})
+    assert refused.status == 401
+    assert '<label for="code">Authenticator code</label>' in refused.body
+
+
+def test_the_code_page_without_a_password_first_leads_to_sign_in(coded: Demo) -> None:
+    client = Client(coded.port)
+    assert client.get("/login/code").headers["location"] == "/login"
+    posted = client.post("/login/code", {"code": code(SECRET, time.time())})
+    assert posted.status == 303
+    assert posted.headers["location"] == "/login"
 
 
 def test_healthz(demo: Demo) -> None:

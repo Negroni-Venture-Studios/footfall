@@ -24,3 +24,12 @@ The session cookie has no `Secure` flag only because Footfall's sandbox serves p
 ## Run Footfall against it
 
 `footfall.toml` is the app's manifest and `footfall/briefs/default.md` is the brief the testers read. Footfall makes a username and password for each run and passes them to `seed.py`. It does the same for any app with its own sign-in.
+
+Tiny Tasks can also ask for a code from an authenticator app after the password. Add these two lines to the `[login]` section of `footfall.toml` to try it:
+
+```toml
+code_label = "Authenticator code"
+code_submit = "Verify"
+```
+
+Footfall then makes an authenticator secret for each run as well and passes it to `seed.py` as `FOOTFALL_TOTP_SECRET`. The account asks for a code once the seed has kept a secret. Footfall types the code when it signs in.

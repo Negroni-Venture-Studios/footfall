@@ -16,7 +16,7 @@ Only the runner holds Docker's socket. Its own socket answers only the orchestra
 
 By default `footfall run` and `footfall test` copy only the files git tracks. `--untracked` adds the untracked files git does not ignore. `--all-files` copies everything. A `.env` that git ignores then reaches the app. A secret committed to the repository always reaches it.
 
-The app's containers hold none of your secrets. When the app has its own sign-in, Footfall makes a throwaway username and password for the run. The seed step gets the password in its environment so that it can create the account. It is the only container that does. The account ends with the run.
+The app's containers hold none of your secrets. When the app has its own sign-in, Footfall makes a throwaway username and password for the run. When the app asks for a code from an authenticator app after the password, Footfall makes a throwaway authenticator secret for the account as well. The seed step gets the password and any secret in its environment so that it can create the account. It is the only container that does. The browsers see only the codes Footfall works out from the secret. The account ends with the run.
 
 ## What a run can reach
 
@@ -50,7 +50,7 @@ After the personas end Footfall sends the titles, pages, devices, and severities
 
 ## What Footfall keeps
 
-The orchestrator keeps each run in a SQLite database. The database holds what each tester did and reported, the findings, and what each model call cost. Footfall cleans and caps the testers' text and removes the run's password before it saves anything. Anyone who can read the database can read what the testers wrote.
+The orchestrator keeps each run in a SQLite database. The database holds what each tester did and reported, the findings, and what each model call cost. Footfall cleans and caps the testers' text and removes the run's password and any authenticator secret before it saves anything. Anyone who can read the database can read what the testers wrote.
 
 Each run's screenshots, reports, and traces go in a folder in `/var/lib/footfall/results`. Only the orchestrator's user can read them.
 
@@ -119,12 +119,12 @@ Caddy, the web process, the runner, the orchestrator, and the egress proxy run o
 | Caddy | Your domain's certificate and its key. It runs as a user of its own | The internet, on ports 80 and 443, and the web process |
 | Web process | Django's secret key, and the sessions and the setup code's hash in a database of its own. It holds no GitHub secret. It does not mount the results, and asks the orchestrator for a screenshot | Caddy, and the orchestrator's socket. It has no route to the internet |
 | Runner | Docker's socket, as root, and every run's files | Docker and the proxy's control socket. It has no network |
-| Orchestrator | On a server, the run database, the results, the workspaces in `/var/lib/footfall/workspaces`, and each run's throwaway account. Only it opens the run database. It holds the GitHub App's private key, client secret, and webhook secret in files of mode 0600 in the folder `FOOTFALL_KEYS` names. It holds your Anthropic key in the file `anthropic-key` in the same folder, mode 0600. In the development stack it also holds the repository it tests, and `ANTHROPIC_API_KEY` serves when Settings holds no key | The internet and your server, directly; each run's network; the runner's socket |
+| Orchestrator | On a server, the run database, the results, the workspaces in `/var/lib/footfall/workspaces`, and each run's throwaway account and any authenticator secret. Only it opens the run database. It holds the GitHub App's private key, client secret, and webhook secret in files of mode 0600 in the folder `FOOTFALL_KEYS` names. It holds your Anthropic key in the file `anthropic-key` in the same folder, mode 0600. In the development stack it also holds the repository it tests, and `ANTHROPIC_API_KEY` serves when Settings holds no key | The internet and your server, directly; each run's network; the runner's socket |
 | Egress proxy | The allow lists. It runs as a user of its own, which cannot reach the runner's socket | Public addresses on ports 80 and 443. It listens only on runs' networks |
 | Install | The app's files | The run's other containers; the package registries and the manifest's hosts through the proxy |
-| Seed | The app's files and the throwaway password | The run's other containers; the manifest's hosts through the proxy |
+| Seed | The app's files, the throwaway password, and any authenticator secret | The run's other containers; the manifest's hosts through the proxy |
 | Each app copy | The seeded app | The run's other containers; the manifest's hosts through the proxy |
-| Browsers | The run's path, every persona's pages, and the throwaway password, which it types to sign in | The app's copies; the manifest's asset hosts through the proxy |
+| Browsers | The run's path, every persona's pages, the throwaway password, and any authenticator code, which it types to sign in | The app's copies; the manifest's asset hosts through the proxy |
 
 ## Where gVisor differs from Linux
 
@@ -147,7 +147,7 @@ The runner measures a run's disk use by walking its folders. An app can hide wha
 
 On a server, each of Footfall's five services has a memory limit, and its swap limit is the same. The development stack's three containers have none. One that grows without limit there can take all of your machine's memory.
 
-Footfall removes the throwaway password wherever it appears whole in what it keeps or prints. It removes it from the reports, the step traces, the run database, the results, and the app's output in a failed run's reason. The isolation tests run a seed step that prints the password. They check that the commands' error output and the results show a marker in its place. The isolation workflow then checks the logs of the proxy, the runner, and the orchestrator the same way. A screenshot can still show the password when the app shows what was typed. Hiding it in screenshots is [issue #7](https://github.com/Negroni-Venture-Studios/footfall/issues/7).
+Footfall removes the throwaway password and any authenticator secret wherever either appears whole in what it keeps or prints. It removes them from the reports, the step traces, the run database, the results, and the app's output in a failed run's reason. The isolation tests run a seed step that prints the password and the secret. They check that the commands' error output and the results show a marker in place of each. The isolation workflow then checks the logs of the proxy, the runner, and the orchestrator the same way. A screenshot can still show the password when the app shows what was typed. Hiding it in screenshots is [issue #7](https://github.com/Negroni-Venture-Studios/footfall/issues/7).
 
 Someone with the webhook secret can end a person's sessions and start checks. A check costs one call to GitHub for each person on each repository. They can start at most 12 an hour beyond the hourly one. Deleting the App and making it again replaces the secret.
 
