@@ -79,7 +79,12 @@ def release_env(version: str = VERSION, digests: Mapping[str, str] = DIGESTS) ->
 PRELUDE = '#!/bin/sh\nprintf \'%s %s\\n\' "${0##*/}" "$*" >> "$FAKE_LOG"\n'
 FAKES = {
     "id": '[ "$1" = "-u" ] && echo "${FAKE_UID:-0}"\n',
-    "chown": "exit 0\n",
+    # With FAKE_CHOWN_FAILS, a chown of the new footfall command fails, as a full disk might.
+    "chown": """\
+case "$*" in
+  *footfall.new) [ -z "${FAKE_CHOWN_FAILS:-}" ] || exit 1 ;;
+esac
+""",
     "hostname": 'echo "${FAKE_HOSTNAME:-footfall.example}"\n',
     # The mount of the runs' disk, as `findmnt --noheadings --output FSTYPE,SIZE,AVAIL` prints it.
     "findmnt": """\
@@ -1564,3 +1569,125 @@ def test_a_release_downloads_into_a_folder_only_root_can_read(host: Host) -> Non
     assert host.lines("folder") == ["folder drwx------"] * len(ASSETS)
     assert host.path("compose.yaml").read_bytes() == (ROOT / "deploy" / "compose.yaml").read_bytes()
     assert not stale.exists()
+
+
+# Replacing the files as a set. update stages each new file beside the old as .new, then writes
+# the marker .switching, then moves them in. A marker means a whole set is waiting.
+
+
+def stage_interrupted_switch(host: Host, marker: bool) -> None:
+    """What an update left when it stopped between two moves: compose.yaml.new, footfall.new,
+    and version.env.new are waiting. Caddyfile.new has already been moved in.
+    """
+    host.install_previous()
+    host.path("compose.yaml.new").write_text("new compose\n")
+    (host.bin / "footfall.new").write_text("#!/bin/sh\necho new\n")
+    (host.bin / "footfall.new").chmod(0o755)
+    host.path("version.env.new").write_text(release_env())
+    if marker:
+        host.path(".switching").write_text("")
+
+
+def run_after_interruption(host: Host, command: str) -> subprocess.CompletedProcess[str]:
+    if command == "setup":
+        return host.run("setup", stdin=DOMAIN + "\n")
+    return host.run("update", "--build", env={"FOOTFALL_REF": "main"}, clone_fails=True)
+
+
+def new_files(host: Host) -> list[Path]:
+    return [*host.home.glob("*.new"), *host.bin.glob("*.new")]
+
+
+@pytest.mark.parametrize("command", ["update", "setup"])
+def test_an_interrupted_switch_is_finished_first(host: Host, command: str) -> None:
+    stage_interrupted_switch(host, marker=True)
+    result = run_after_interruption(host, command)
+    assert f"footfall {command}: Finishing the update that was interrupted.\n" in result.stderr
+    assert host.path("compose.yaml").read_text() == "new compose\n"
+    assert (host.bin / "footfall").read_text() == "#!/bin/sh\necho new\n"
+    assert host.path("version.env").read_text() == release_env()
+    assert host.path("Caddyfile").read_text() == "old caddyfile\n"
+    assert not host.path(".switching").exists()
+    assert new_files(host) == []
+    if command == "update":
+        assert result.returncode == 1
+        assert "The build failed. Nothing was changed." in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+
+
+def test_the_switch_is_finished_before_anything_else(host: Host) -> None:
+    stage_interrupted_switch(host, marker=True)
+    result = host.run("update", "--build", env={"FOOTFALL_REF": "main"})
+    assert result.returncode == 0, result.stderr
+    # The build's files replace the finished set, and nothing is left over.
+    assert host.path("compose.yaml").read_bytes() == (ROOT / "deploy" / "compose.yaml").read_bytes()
+    assert not host.path(".switching").exists()
+    assert new_files(host) == []
+
+
+@pytest.mark.parametrize("command", ["update", "setup"])
+def test_staged_files_without_the_marker_are_thrown_away(host: Host, command: str) -> None:
+    stage_interrupted_switch(host, marker=False)
+    host.path("release.new").mkdir()
+    (host.path("release.new") / "compose.yaml").write_text("half downloaded\n")
+    host.path("src.new").mkdir()
+    result = run_after_interruption(host, command)
+    assert "Finishing" not in result.stderr
+    assert host.path("compose.yaml").read_text() == "old compose\n"
+    assert (host.bin / "footfall").read_text() == "#!/bin/sh\necho old\n"
+    assert host.path("version.env").read_text() == BUILD_ENV
+    assert new_files(host) == []
+    assert not host.path("release.new").exists()
+    assert not host.path("src.new").exists()
+
+
+@pytest.mark.parametrize("path", ["release", "build"])
+def test_a_failure_while_staging_leaves_the_old_set(host: Host, path: str) -> None:
+    host.publish()
+    host.install_previous()
+    env = {"FAKE_CHOWN_FAILS": "1"}
+    if path == "build":
+        result = host.run("update", "--build", env={**env, "FOOTFALL_REF": "main"})
+    else:
+        result = host.run("update", env=env)
+    assert result.returncode != 0
+    assert host.path("compose.yaml").read_text() == "old compose\n"
+    assert host.path("Caddyfile").read_text() == "old caddyfile\n"
+    assert host.path("version.env").read_text() == BUILD_ENV
+    assert (host.bin / "footfall").read_text() == "#!/bin/sh\necho old\n"
+    assert not host.path(".switching").exists()
+    assert "docker compose" not in host.log()
+
+
+@pytest.mark.parametrize("path", ["release", "build"])
+def test_the_marker_is_written_after_the_last_new_file_and_removed_after_the_moves(
+    host: Host, path: str
+) -> None:
+    host.publish()
+    host.install_previous()
+    # Fakes that record, at each call, whether the marker is there.
+    marked = (
+        'if [ -e "$FOOTFALL_HOME/.switching" ]; then echo "marked ${0##*/} $*" >> "$FAKE_LOG"; fi\n'
+    )
+    (host.fakes / "chown").write_text(PRELUDE + marked)
+    (host.fakes / "mv").write_text(PRELUDE + marked + 'exec /bin/mv "$@"\n')
+    (host.fakes / "mv").chmod(0o755)
+    if path == "build":
+        result = host.run("update", "--build", env={"FOOTFALL_REF": "main"})
+    else:
+        result = host.run("update")
+    assert result.returncode == 0, result.stderr
+    # No file is staged once the marker is there, and every one of the set moves under it.
+    assert [line for line in host.lines("marked") if line.startswith("marked chown ")] == []
+    moved = [line for line in host.lines("marked") if line.startswith("marked mv ")]
+    assert sorted(moved) == sorted(
+        [
+            *(
+                f"marked mv {host.home}/{name}.new {host.home}/{name}"
+                for name in ("compose.yaml", "Caddyfile", "version.env")
+            ),
+            f"marked mv {host.bin}/footfall.new {host.bin}/footfall",
+        ]
+    )
+    assert not host.path(".switching").exists()

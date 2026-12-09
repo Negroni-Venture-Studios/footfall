@@ -179,6 +179,7 @@ cmd_setup() {
     [ -f "$FOOTFALL_HOME/version.env" ] ||
         die 1 "Footfall is not installed. Run sudo footfall update first."
     take_lock
+    finish_switch
 
     env_file=$FOOTFALL_HOME/footfall.env
     current=
@@ -357,10 +358,10 @@ fetch_and_build() {
     return 0
 }
 
-# Puts the three files from the folder in $1 and version.env, whose lines are
-# in $2, in place as a set. They are put beside their places first and moved in
-# together, so that a failed copy leaves the old set.
-install_files() {
+# Stages the three files from the folder in $1, and version.env with the lines
+# in $2, beside their places as .new, with their modes and owners. A failure
+# here leaves the old set.
+stage_files() {
     home=$FOOTFALL_HOME
     cp "$1/compose.yaml" "$home/compose.yaml.new"
     cp "$1/Caddyfile" "$home/Caddyfile.new"
@@ -377,10 +378,33 @@ install_files() {
     if ! cmp -s "$home/Caddyfile.new" "$home/Caddyfile"; then
         : >"$home/.caddy-changed"
     fi
+    : >"$home/.switching"
+}
+
+# Moves each staged file onto its name, then removes the marker. The marker is
+# written only after the last .new file is complete, so a marker always means a
+# whole set is waiting. A stop before the marker leaves .new files that the next
+# run throws away. A stop after it, even between two moves, leaves a set that the
+# next run finishes. Each move replaces one file at once.
+switch_files() {
     for name in compose.yaml Caddyfile version.env; do
-        mv "$home/$name.new" "$home/$name"
+        [ ! -e "$FOOTFALL_HOME/$name.new" ] || mv "$FOOTFALL_HOME/$name.new" "$FOOTFALL_HOME/$name"
     done
-    mv "$FOOTFALL_BIN/footfall.new" "$FOOTFALL_BIN/footfall"
+    [ ! -e "$FOOTFALL_BIN/footfall.new" ] || mv "$FOOTFALL_BIN/footfall.new" "$FOOTFALL_BIN/footfall"
+    rm -f "$FOOTFALL_HOME/.switching"
+}
+
+# Runs right after the lock is taken. It finishes a switch that a stop left half
+# done, or throws away what an update staged before it stopped.
+finish_switch() {
+    if [ -e "$FOOTFALL_HOME/.switching" ]; then
+        say "Finishing the update that was interrupted."
+        switch_files
+    else
+        rm -f "$FOOTFALL_HOME/compose.yaml.new" "$FOOTFALL_HOME/Caddyfile.new" \
+            "$FOOTFALL_HOME/version.env.new" "$FOOTFALL_BIN/footfall.new"
+    fi
+    rm -rf "$FOOTFALL_HOME/release.new" "$FOOTFALL_HOME/src.new"
 }
 
 # Starts the stack with the new files, once setup has made footfall.env.
@@ -411,6 +435,7 @@ build_update() {
     require_root
     make_home
     take_lock
+    finish_switch
 
     src_new=$FOOTFALL_HOME/src.new
     if ! fetch_and_build; then
@@ -419,9 +444,10 @@ build_update() {
     fi
 
     # Only now does anything change.
-    install_files "$src_new/deploy" "FOOTFALL_VERSION=$tag
+    stage_files "$src_new/deploy" "FOOTFALL_VERSION=$tag
 FOOTFALL_REF=$ref
 FOOTFALL_COMMIT=$commit"
+    switch_files
     rm -rf "$FOOTFALL_HOME/src"
     mv "$src_new" "$FOOTFALL_HOME/src"
     start_stack
@@ -480,6 +506,7 @@ release_update() {
     require_root
     make_home
     take_lock
+    finish_switch
 
     # GitHub's latest-release address redirects to the latest release's page.
     # Anything else, or no answer, stops the update: it never falls back to main.
@@ -544,7 +571,8 @@ $(pin_variable "$name")=@$digest"
             refuse "Could not pull $name for $tag."
     done
 
-    install_files "$new" "$lines"
+    stage_files "$new" "$lines"
+    switch_files
     rm -rf "$new" "$FOOTFALL_HOME/src"
     start_stack
     printf 'Footfall %s is installed.\n' "$version"
