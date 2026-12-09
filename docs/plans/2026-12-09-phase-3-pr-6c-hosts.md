@@ -42,7 +42,7 @@
 ## Review focus
 
 1. Code in a run asks the proxy for thousands of distinct names not on its list. The proxy keeps 32 names and counts the rest. The runner's reply, the saved row, and the page stay small. Task 1 and Task 4.
-2. The proxy has restarted, or the runner cannot be reached, when a run ends. The run ends as it would have and its page says Footfall has no record of its hosts. Task 3.
+2. The proxy has restarted, or the runner cannot be reached, when a run ends. The run ends as it would have and its page says Footfall has no record of its hosts, never that the run asked for none. Tasks 1 and 3.
 3. A run is cancelled, fails at install, or is stopped by the runner for its lifetime or its disk. Its hosts are still collected. Task 3.
 4. A refused name holds the run's throwaway password as a label, as in `s3cret.evil.example`. The saved name and the page show it redacted. Task 3.
 5. A run that an orchestrator restart failed (`recover`) never reaches the end of `execute`. Its page says Footfall has no record of its hosts. Task 4.
@@ -58,8 +58,8 @@
 
 **Interfaces:**
 - Produces: `footfall.hosts.Hosts`, a frozen dataclass with `reached: list[str]`, `refused: list[str]`, and `more_refused: int`. Both lists are sorted and hold no repeats.
-- Produces: `Policy.refuse(run_id: str, host: str) -> None` and `Policy.hosts(run_id: str) -> Hosts`. `Policy.record(run_id, host)` keeps its signature. `Policy.reached` goes; `hosts` replaces it.
-- Produces: the control operation `{"op": "hosts", "run_id": "r_..."}` answering `{"ok": true, "result": {"reached": [...], "refused": [...], "more_refused": n}}`, and `ProxyControlClient.hosts(run_id) -> Hosts`. The `reached` operation and `ProxyControlClient.reached` go.
+- Produces: `Policy.refuse(run_id: str, host: str) -> None` and `Policy.hosts(run_id: str) -> Hosts | None`. `Policy.allow` opens the run's record, so a run that reached nothing has an empty `Hosts`. `hosts` answers `None` when the policy holds no record of the run: it was never allowed, it was evicted, or the proxy has restarted since. `Policy.record(run_id, host)` keeps its signature. `Policy.reached` goes; `hosts` replaces it.
+- Produces: the control operation `{"op": "hosts", "run_id": "r_..."}` answering `{"ok": true, "result": {"reached": [...], "refused": [...], "more_refused": n}}`, or `{"ok": true, "result": null}` when the proxy holds no record, and `ProxyControlClient.hosts(run_id) -> Hosts | None`. The `reached` operation and `ProxyControlClient.reached` go.
 
 - [ ] **Step 1: Write the failing tests.**
   - `test_proxy_policy.py`: `test_refused_names_are_kept_sorted_and_without_repeats`; `test_a_name_both_reached_and_refused_is_in_both_lists`; `test_past_32_refused_names_the_rest_are_counted` (40 distinct names, each refused twice: 32 names kept, the first 32 by arrival, and `more_refused` 16, one for each request to a name not kept); `test_hosts_survive_revoke_run`; `test_refused_names_share_the_bound_on_remembered_runs`; `test_hosts_of_a_run_with_no_record_is_empty`. Rewrite the existing `reached` tests against `hosts`.
@@ -78,7 +78,7 @@
 
 **Interfaces:**
 - Consumes: `Hosts` and `ProxyControlClient.hosts` from Task 1.
-- Produces: `ProxyControl.hosts(run_id) -> Hosts` in place of `reached`. `RunnerService.hosts(run_id: str) -> Hosts`. The runner operation `{"op": "hosts", "run_id": "r_..."}`, in `_CONTROL_OPS` so it never waits behind a `prepare`, answering the three fields. `RunnerClient.hosts(run_id) -> Hosts`.
+- Produces: `ProxyControl.hosts(run_id) -> Hosts | None` in place of `reached`. `RunnerService.hosts(run_id: str) -> Hosts | None`. The runner operation `{"op": "hosts", "run_id": "r_..."}`, in `_CONTROL_OPS` so it never waits behind a `prepare`, answering the three fields, or null when the proxy holds no record. `RunnerClient.hosts(run_id) -> Hosts | None`.
 
 - [ ] **Step 1: Write the failing tests.**
   - `test_runner_service.py`: `test_hosts_come_from_the_proxy_after_the_run_stops` (the fake proxy holds hosts for the run; `stop` and then `hosts` return them); `test_hosts_of_a_run_the_runner_stopped_itself` (a lifetime stop); `test_a_proxy_that_cannot_be_reached_is_a_runner_error`; `test_hosts_refuses_a_bad_run_id`.
@@ -99,7 +99,7 @@
 **Interfaces:**
 - Consumes: `RunnerClient.hosts` from Task 2.
 - Produces: `Run.hosts`, a nullable `JSONField` holding `{"reached": [...], "refused": [...], "more_refused": n}`. It is null until the run's hosts are collected and stays null when they could not be.
-- Produces: `Runner.hosts(run_id) -> Hosts` in the orchestrator's `Runner` protocol.
+- Produces: `Runner.hosts(run_id) -> Hosts | None` in the orchestrator's `Runner` protocol. `None` leaves `Run.hosts` null.
 
 - [ ] **Step 1: Write the failing tests.**
   - `test_orchestrator_run.py`: `test_a_finished_run_saves_its_hosts`; `test_a_failed_run_saves_its_hosts`; `test_a_cancelled_run_saves_its_hosts`; `test_hosts_are_read_after_the_runner_stops_the_run`; `test_hosts_are_read_even_when_the_stop_fails`; `test_a_failed_hosts_read_leaves_the_run_as_it_ended` (the run finishes, `hosts` stays null, and the log line names the error's class only); `test_a_name_holding_the_password_is_saved_redacted`. Update the existing assertions that `runner.ops()[-1] == "stop"` to the new order.
