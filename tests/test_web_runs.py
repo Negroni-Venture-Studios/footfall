@@ -538,6 +538,20 @@ def test_a_person_who_reads_no_repositories_sees_no_form(
     assert "No runs yet." in body
 
 
+def test_the_runs_page_says_how_long_footfall_keeps_runs(
+    client: Client, signed_in: FakeOrchestrator
+) -> None:
+    signed_in.kept = 23
+    body = client.get("/runs").content.decode()
+    assert "Footfall keeps each run for 23 days." in body
+
+
+def test_the_runs_page_says_a_day_for_one(client: Client, signed_in: FakeOrchestrator) -> None:
+    signed_in.kept = 1
+    body = client.get("/runs").content.decode()
+    assert "Footfall keeps each run for 1 day." in body
+
+
 def test_the_runs_page_is_not_cached(client: Client, signed_in: FakeOrchestrator) -> None:
     assert client.get("/runs")["Cache-Control"] == "no-store"
     started = client.post("/runs", loaded(client))

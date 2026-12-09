@@ -52,6 +52,7 @@ class FakeOrchestrator:
     audit_pages: dict[int | None, AuditPage] = field(default_factory=dict)  # by `before`
     started: Started = FIRST_IN_QUEUE  # what `start_from_github` gives
     runs: list[RunListing] = field(default_factory=list)  # what `runs_for` gives
+    kept: int = 14  # what `kept_days` gives
     pages: dict[str, RunPage] = field(default_factory=dict)  # what `run_page` gives, by run id
     screenshots: dict[tuple[str, str], bytes] = field(default_factory=dict)  # by run id and path
     taken: bool = True  # what `deliver` gives: whether the orchestrator took the delivery
@@ -144,6 +145,10 @@ class FakeOrchestrator:
     async def runs_for(self, by: int) -> list[RunListing]:
         self._call("runs_for", by=by)
         return self.runs
+
+    async def kept_days(self, by: int) -> int:
+        self._call("kept_days", by=by)
+        return self.kept
 
     async def run_page(self, by: int, run_id: str) -> RunPage:
         self._call("run_page", by=by, run_id=run_id)
