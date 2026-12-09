@@ -378,7 +378,12 @@ stage_files() {
     if ! cmp -s "$home/Caddyfile.new" "$home/Caddyfile"; then
         : >"$home/.caddy-changed"
     fi
+    # After a power cut the disk can hold a marker whose files were never
+    # written. The staged files reach the disk before the marker, and the
+    # marker before the first move.
+    sync
     : >"$home/.switching"
+    sync
 }
 
 # Moves each staged file onto its name, then removes the marker. The marker is

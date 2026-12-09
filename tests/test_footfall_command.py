@@ -1,9 +1,10 @@
 """The footfall command for the host, run as the droplet runs it.
 
 The script runs under dash when this machine has it, since Ubuntu's sh is dash. Fakes of
-`id`, `docker`, `curl`, `getent`, `git`, `install`, `chown`, `flock`, `sleep`, and `sha256sum`
-come first on PATH. Each logs its arguments and prints what the real tool prints. FOOTFALL_HOME
-and FOOTFALL_BIN point into tmp_path, so nothing here touches /opt, /usr/local, or /var/lib.
+`id`, `docker`, `curl`, `getent`, `git`, `install`, `chown`, `flock`, `sleep`, `sync`, and
+`sha256sum` come first on PATH. Each logs its arguments and prints what the real tool prints.
+FOOTFALL_HOME and FOOTFALL_BIN point into tmp_path, so nothing here touches /opt, /usr/local, or
+/var/lib.
 A release on GitHub is a folder that scripts/release_files.sh writes, which the `curl` fake
 serves.
 """
@@ -98,6 +99,7 @@ printf '/dev/vda1 62914560 1000 %s 3%% /\\n' "${FAKE_FREE_KIB:-41943040}"
 """,
     "install": "exit 0\n",
     "sleep": "exit 0\n",
+    "sync": "exit 0\n",
     "sha256sum": 'exec "$REAL_SHA256SUM" "$@"\n',
     "flock": '[ -z "${FAKE_LOCK_HELD:-}" ]\n',
     # curl without -f exits 0 on any answer and prints the status after the body. GitHub's
@@ -1702,6 +1704,36 @@ def test_the_marker_is_written_after_the_last_new_file_and_removed_after_the_mov
         ]
     )
     assert not host.path(".switching").exists()
+
+
+@pytest.mark.parametrize("path", ["release", "build"])
+def test_the_staged_files_and_the_marker_reach_the_disk_before_any_move(
+    host: Host, path: str
+) -> None:
+    """A power cut can keep a marker whose files were never written. A sync before the marker
+    and another after it mean a marker on the disk always has a whole set beside it."""
+    host.publish()
+    host.install_previous()
+    state = (
+        'if [ -e "$FOOTFALL_HOME/.switching" ]; then m=marked; else m=unmarked; fi\n'
+        'echo "$m ${0##*/} $*" >> "$FAKE_LOG"\n'
+    )
+    (host.fakes / "sync").write_text(PRELUDE + state)
+    (host.fakes / "mv").write_text(PRELUDE + state + 'exec /bin/mv "$@"\n')
+    (host.fakes / "mv").chmod(0o755)
+    if path == "build":
+        result = host.run("update", "--build", env={"FOOTFALL_REF": "main"})
+    else:
+        result = host.run("update")
+    assert result.returncode == 0, result.stderr
+    lines = host.log().splitlines()
+    syncs = [line for line in lines if line.endswith(" sync ")]
+    assert syncs == ["unmarked sync ", "marked sync "]
+    last_staged = max(
+        i for i, line in enumerate(lines) if line.startswith("chown ") and "footfall.new" in line
+    )
+    first_move = min(i for i, line in enumerate(lines) if line.startswith("marked mv "))
+    assert last_staged < lines.index("unmarked sync ") < lines.index("marked sync ") < first_move
 
 
 # Waiting for the web process (issue #96). The update says it is done only once Footfall
