@@ -76,7 +76,7 @@ When the run leaves the queue it goes through four stages. `footfall status` sho
 
 The orchestrator then writes the run's `summary.json`. The runner removes the run's containers, its network, and its folder. The orchestrator deletes the workspace and asks the runner for the proxy's record of the run's hosts. It records the run as finished, with its hosts. A run whose hosts cannot be read ends as it would have, with none recorded. A quick run starts no copy for the personas and goes from checking to finished. A run that fails at any stage ends as failed. Its reason says why. `footfall cancel` ends a run as cancelled.
 
-When the manifest has a `[login]` section, the orchestrator makes a throwaway username and password for the run. Only the seed step gets the password in its environment. Footfall signs in each browser context of the scripted checks with the account. It signs in each persona too unless the brief starts signed out. The tester gets the account in its first message.
+When the manifest has a `[login]` section, the orchestrator makes a throwaway username and password for the run. When the section has a `code_label`, it makes a throwaway authenticator secret as well. Only the seed step gets the password and the secret in its environment. Footfall signs in each browser context of the scripted checks with the account. It signs in each persona too unless the brief starts signed out. For an app that asks for a code, the orchestrator works out the code from the secret and types it after the password. The browsers see only codes. The tester gets the account in its first message. A brief cannot start signed out for such an app because a tester cannot work out the codes.
 
 The copies of the app start from the same files. No tester sees another tester's changes.
 
@@ -176,7 +176,7 @@ Inside each context a guard keeps the page on the app. The guard aborts requests
 
 ## The scripted checks
 
-The scripted checks find what a script can see without a model. They run against a copy of the app of their own before any persona starts. Footfall opens a browser context on the device of each persona in turn. It signs in when the app has its own sign-in. It then loads each page in the manifest's `test.pages`. A page has 30 seconds to load. Once a page has loaded the checks wait for it to keep still before they measure it.
+The scripted checks find what a script can see without a model. They run against a copy of the app of their own before any persona starts. Footfall opens a browser context on the device of each persona in turn. It signs in when the app has its own sign-in. An app that asks for a code takes each code once. For such an app Footfall signs in once, on the first persona's device. Every persona's context starts with that session. It then loads each page in the manifest's `test.pages`. A page has 30 seconds to load. Once a page has loaded the checks wait for it to keep still before they measure it.
 
 | Finding | Severity |
 |---|---|
@@ -189,7 +189,7 @@ The scripted checks find what a script can see without a model. They run against
 
 The checks take one screenshot of each page for each persona. They stop reading the page's console and requests before they take it. Each finding's step says which device and persona the checks used, such as `Open / on Pixel 7 as low-vision`. The checks often find the same problem for two personas on one device. Footfall merges two findings into one when their title, page, device, and description of what happened are the same. It keeps the first persona's finding and its screenshot.
 
-A sign-in that fails is a blocker finding for that persona's device. The checks for that persona stop there. The run goes on. The personas meet the same failure when they sign in.
+A sign-in that fails is a blocker finding for that persona's device. The checks for that persona stop there. The run goes on. The personas meet the same failure when they sign in. When the one sign-in for an app with codes fails, every persona's checks give the finding and load no pages.
 
 Footfall fails the run when the checks for one persona take longer than 90 seconds for each page plus 10 minutes. For the two pages of Tiny Tasks that limit is 13 minutes.
 
