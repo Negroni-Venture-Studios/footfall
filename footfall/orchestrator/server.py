@@ -19,6 +19,7 @@ and lets each ask only for its own ops.
     {"op": "cancel", "run_id": "r_..."}
     {"op": "runs"}
     {"op": "runs_for", "by": 583231}
+    {"op": "run_page", "by": 583231, "run_id": "r_..."}
     {"op": "stop", "by": 583231, "run_id": "r_..."}
     {"op": "doctor"}
     {"op": "github"}
@@ -42,9 +43,10 @@ and lets each ask only for its own ops.
 model and the cost ceiling as the command line checks them, and the manifest and the brief
 read from the workspace, all before the run's row exists. Then the run waits in the queue.
 
-`runs_for` and `stop` serve the pages of runs. Each names the person `by` who asks, and answers
-only about the runs they may see (see `footfall.orchestrator.visible`); `status`, `results`,
-`cancel` and `runs` name nobody, so only the command line may ask for them.
+`runs_for`, `run_page` and `stop` serve the pages of runs. Each names the person `by` who
+asks, and answers only about the runs they may see (see `footfall.orchestrator.visible`);
+`status`, `results`, `cancel` and `runs` name nobody, so only the command line may ask for
+them.
 
 The last five serve Settings and the audit log. Each names the person `by` who asks, and is
 refused unless they are an allowed admin, which is checked in the transaction of the work.
@@ -125,6 +127,7 @@ from footfall.orchestrator.run import (
     execute,
     log_failure,
 )
+from footfall.orchestrator.run_page import page_of
 from footfall.orchestrator.settings import Limits, load_limits
 from footfall.orchestrator.visible import (
     NO_ACCESS,
@@ -377,6 +380,7 @@ _OPS: Final[Mapping[str, Mapping[str, tuple[Callable[[object], bool], str]]]] = 
     "cancel": {"run_id": _RUN},
     "runs": {},
     "runs_for": {"by": _ID},
+    "run_page": {"by": _ID, "run_id": _RUN},
     "stop": {"by": _ID, "run_id": _RUN},
     "doctor": {},
     "github": {},
@@ -398,6 +402,7 @@ WEB_OPERATIONS: Final = frozenset(
     {
         "start_from_github",
         "runs_for",
+        "run_page",
         "stop",
         "github",
         "create_app",
@@ -417,9 +422,10 @@ WEB_OPERATIONS: Final = frozenset(
 
 def default_callers() -> dict[int, frozenset[str]]:
     """Who may ask for what: the orchestrator's own user for every operation, and the web
-    process's user for those that start runs of GitHub repositories, list and stop the runs a
-    person may see, set up the GitHub App, sign people in, add the web process's own audit
-    events, pass on GitHub's deliveries, and serve Settings and the audit log to admins."""
+    process's user for those that start runs of GitHub repositories, list, show and stop the
+    runs a person may see, set up the GitHub App, sign people in, add the web process's own
+    audit events, pass on GitHub's deliveries, and serve Settings and the audit log to
+    admins."""
     # The orchestrator's own user comes last, so that it keeps every operation even if it
     # shares the web user's id.
     return {WEB_UID: WEB_OPERATIONS, os.geteuid(): OPERATIONS}
@@ -593,6 +599,8 @@ class Orchestrator:
                 return await sync_to_async(_newest)()
             case "runs_for":
                 return await sync_to_async(_runs_for)(fields["by"])
+            case "run_page":
+                return await self.run_page(fields["by"], fields["run_id"])
             case "stop":
                 return await self.stop(fields["by"], fields["run_id"])
             case "github":
@@ -1082,6 +1090,12 @@ class Orchestrator:
                     self._cancels.pop(run_id, None)
         return {"run_id": run_id, "state": state}
 
+    async def run_page(self, by: int, run_id: str) -> dict[str, object]:
+        """What the run's page shows the person `by`, when they may see the run. Its place is
+        read from the queue first, and counts only if the run's row then says it is queued."""
+        place = self.queue.place(run_id)
+        return await sync_to_async(_run_page)(by, run_id, place)
+
     async def stop(self, by: int, run_id: str) -> dict[str, Any]:
         """Stop a run for the person `by`, as `cancel` does, when they may see it and started
         it or are an admin. A run that was queued or under way, and that the cancel took off the
@@ -1147,17 +1161,29 @@ def _viewer(by: int) -> Person:
         raise Refused(NO_ACCESS) from None
 
 
+def _visible(by: int, run_id: str) -> tuple[Person, Run]:
+    """The person `by` and the run, when they may see it, or Refused."""
+    person = _viewer(by)
+    try:
+        return person, visible_run(person, run_id)
+    except Run.DoesNotExist:
+        raise Refused(NO_SUCH_RUN.format(run_id=run_id)) from None
+
+
 def _stoppable(by: int, run_id: str) -> tuple[Person, Run]:
     """The person `by` and the run, when they may see it and may stop it, or Refused."""
     with transaction.atomic():
-        person = _viewer(by)
-        try:
-            run = visible_run(person, run_id)
-        except Run.DoesNotExist:
-            raise Refused(NO_SUCH_RUN.format(run_id=run_id)) from None
+        person, run = _visible(by, run_id)
         if not may_stop(person, run):
             raise Refused(NOT_YOURS)
     return person, run
+
+
+def _run_page(by: int, run_id: str, place: int | None) -> dict[str, object]:
+    """The run's page for the person `by`, read as one snapshot, or Refused."""
+    with transaction.atomic():
+        person, run = _visible(by, run_id)
+        return page_of(run, place=place, may_stop=may_stop(person, run))
 
 
 def _runs_for(by: int) -> list[dict[str, Any]]:

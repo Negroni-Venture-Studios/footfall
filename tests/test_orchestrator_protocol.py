@@ -37,6 +37,8 @@ from footfall.orchestrator import server
 from footfall.orchestrator.checks import Deliveries
 from footfall.orchestrator.client import (
     AuditEntry,
+    FindingView,
+    GroupView,
     KeyView,
     OrchestratorClient,
     OrchestratorError,
@@ -44,6 +46,8 @@ from footfall.orchestrator.client import (
     OrchestratorUnreachable,
     PersonSpend,
     RunListing,
+    RunPage,
+    RunSummary,
     SettingsView,
     SettingValue,
     SignIn,
@@ -81,6 +85,8 @@ from footfall.runner.service import RunnerError
 from footfall.runs.models import (
     AuditEvent,
     Charge,
+    Finding,
+    FindingGroup,
     Instance,
     InstanceSettings,
     MonthSpend,
@@ -88,6 +94,7 @@ from footfall.runs.models import (
     Readable,
     Run,
     RunPersona,
+    Step,
 )
 from footfall.spend import DaySpend
 from footfall.tester.model import DEFAULT_MODEL
@@ -943,6 +950,7 @@ def test_the_default_callers_are_the_orchestrators_own_user_and_the_web_process(
         "cancel",
         "runs",
         "runs_for",
+        "run_page",
         "stop",
         "doctor",
         "github",
@@ -961,6 +969,7 @@ def test_the_default_callers_are_the_orchestrators_own_user_and_the_web_process(
     assert {
         "start_from_github",
         "runs_for",
+        "run_page",
         "stop",
         "github",
         "create_app",
@@ -4271,3 +4280,198 @@ async def test_a_run_that_ends_on_its_own_as_it_is_stopped_is_not_audited(
     monkeypatch.setattr(people_live.orchestrator, "cancel", ends_first)
     assert await people_live.client.stop(WALKER, world.walkers) == ended
     assert not await AuditEvent.objects.aexists()
+
+
+# ---------------------------------------------------------------- A run's page
+
+
+async def test_run_page_is_no_such_run_for_a_run_the_person_cannot_see(
+    people_live: Live, world: World
+) -> None:
+    nowhere = "r_" + "a" * 26
+    for run in (world.other, world.local, nowhere):
+        reply = await request(people_live.socket, "run_page", by=WALKER, run_id=run)
+        assert reply == {"ok": False, "error": NO_SUCH_RUN.format(run_id=run)}
+    with pytest.raises(OrchestratorRefused) as refused:
+        await people_live.client.run_page(WALKER, world.local)
+    assert str(refused.value) == NO_SUCH_RUN.format(run_id=world.local)
+    for run in (world.other, world.local):
+        assert (await people_live.client.run_page(ROOT, run)).run.id == run
+
+
+async def test_run_page_for_a_person_without_access_is_refused(
+    people_live: Live, world: World
+) -> None:
+    await Person.objects.filter(github_id=WALKER).aupdate(allowed=False)
+    for by in (WALKER, 4040):
+        reply = await request(people_live.socket, "run_page", by=by, run_id=world.walkers)
+        assert reply == {"ok": False, "error": NO_ACCESS}
+
+
+async def test_may_stop_is_true_only_for_the_starter_or_an_admin_while_the_run_is_not_over(
+    people_live: Live, world: World
+) -> None:
+    async def who_may_stop() -> list[bool]:
+        return [
+            (await people_live.client.run_page(by, world.walkers)).run.may_stop
+            for by in (WALKER, ROOT, HOPPER)
+        ]
+
+    for state in ("queued", "preparing", "checking", "running", "merging"):
+        await Run.objects.filter(id=world.walkers).aupdate(state=state)
+        assert await who_may_stop() == [True, True, False]
+    for state in ("finished", "failed", "cancelled"):
+        await Run.objects.filter(id=world.walkers).aupdate(state=state)
+        assert await who_may_stop() == [False, False, False]
+
+
+async def test_a_queued_run_gives_its_place(people_live: Live, world: World) -> None:
+    queue_up(people_live, world.hoppers, world.walkers)
+
+    async def place(run: str) -> int | None:
+        return (await people_live.client.run_page(WALKER, run)).run.place
+
+    assert (await place(world.hoppers), await place(world.walkers)) == (1, 2)
+    await people_live.orchestrator.cancel(world.hoppers)
+    assert (await place(world.hoppers), await place(world.walkers)) == (None, 1)
+
+
+async def test_a_quick_run_has_no_testers(people_live: Live, world: World) -> None:
+    quick = await a_run(
+        NOW,
+        mode="quick",
+        state="finished",
+        persona_ids=["less-motion"],
+        started_by=WALKER,
+        repository=SHOP,
+        commit=SHOP_HEAD,
+    )
+    await Finding.objects.acreate(
+        run_id=quick,
+        source="scripted",
+        device="iPhone 13",
+        title="Text too small to read",
+        severity="minor",
+        page="/basket",
+        steps=["Opened /basket"],
+        expected="Text of at least 12 pixels.",
+        actual="Text of 9 pixels.",
+        screenshots=["scripted/screenshots/01.jpg"],
+        order=0,
+    )
+    page = await people_live.client.run_page(WALKER, quick)
+    assert (page.run.mode, page.testers, page.done, page.groups) == ("quick", [], 0, [])
+    assert page.ungrouped == [
+        FindingView(
+            tester="Scripted checks",
+            source="scripted",
+            title="Text too small to read",
+            severity="minor",
+            page="/basket",
+            steps=["Opened /basket"],
+            expected="Text of at least 12 pixels.",
+            actual="Text of 9 pixels.",
+            screenshots=["scripted/screenshots/01.jpg"],
+        )
+    ]
+
+
+async def test_the_client_reads_every_part_of_a_run_s_page(people_live: Live, world: World) -> None:
+    started = EARLIER + timedelta(hours=1, minutes=2)
+    await Run.objects.filter(id=world.walkers).aupdate(
+        state="running", started_at=started, persona_ids=["less-motion"]
+    )
+    tester = await RunPersona.objects.acreate(
+        run_id=world.walkers, persona="less-motion", device="iPhone 13", status="running"
+    )
+    for number in (1, 2):
+        await Step.objects.acreate(
+            persona=tester,
+            number=number,
+            tool="click",
+            input={},
+            path_before="/",
+            path_after="/checkout",
+            screenshot_before=f"less-motion/screenshots/{number:02}.jpg",
+        )
+    group = await FindingGroup.objects.acreate(
+        run_id=world.walkers, title="Pay hidden by the keyboard", kind="bug", severity="major"
+    )
+    for order, (source, grouped) in enumerate((("less-motion", group), ("scripted", None))):
+        await Finding.objects.acreate(
+            run_id=world.walkers,
+            source=source,
+            device="iPhone 13",
+            title=f"Seen by {source}",
+            severity="major",
+            page="/checkout",
+            steps=["Opened /checkout", "Pressed Pay"],
+            expected="Pay is in view.",
+            actual="Pay is under the keyboard.",
+            screenshots=[f"{source}/screenshots/0{order + 3}.jpg"],
+            group=grouped,
+            order=order,
+        )
+    await Charge.objects.acreate(
+        run_id=world.walkers,
+        spender="less-motion",
+        model=DEFAULT_MODEL,
+        usd=Decimal("0.4375"),
+        input_tokens=1000,
+        output_tokens=100,
+        cache_read_tokens=0,
+        cache_write_tokens=0,
+        at=started,
+    )
+
+    def seen(source: str, tester: str, screenshot: str) -> FindingView:
+        return FindingView(
+            tester=tester,
+            source=source,
+            title=f"Seen by {source}",
+            severity="major",
+            page="/checkout",
+            steps=["Opened /checkout", "Pressed Pay"],
+            expected="Pay is in view.",
+            actual="Pay is under the keyboard.",
+            screenshots=[f"{source}/screenshots/{screenshot}.jpg"],
+        )
+
+    assert await people_live.client.run_page(WALKER, world.walkers) == RunPage(
+        run=RunSummary(
+            id=world.walkers,
+            state="running",
+            reason="",
+            mode="full",
+            app_name="Corner Shop",
+            repository=SHOP,
+            ref="trunk",
+            commit=SHOP_HEAD,
+            started_by_login="octocat",
+            created_at=(EARLIER + timedelta(hours=1)).isoformat(),
+            started_at=started.isoformat(),
+            finished_at=None,
+            place=None,
+            cost_usd=0.4375,
+            merge_status="not run",
+            may_stop=True,
+        ),
+        # Through the module: pytest would take a name that starts with Test for a test.
+        testers=[
+            orchestrator_client.TesterLine(
+                "less-motion", "iPhone 13, French, light", "running", 2, 1
+            )
+        ],
+        done=0,
+        groups=[
+            GroupView(
+                title="Pay hidden by the keyboard",
+                kind="bug",
+                severity="major",
+                pages=["/checkout"],
+                findings=[seen("less-motion", "iPhone 13, French, light", "03")],
+            )
+        ],
+        ungrouped=[seen("scripted", "Scripted checks", "04")],
+        note=OBSERVATIONS,
+    )
