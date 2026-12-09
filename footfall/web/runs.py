@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from typing import Final
 
 from asgiref.sync import async_to_sync
+from django.contrib.sessions.backends.base import UpdateError
 from django.http import HttpRequest, HttpResponse
 from django.views.decorators.http import require_http_methods
 
@@ -160,14 +161,18 @@ def _new_token(request: HttpRequest) -> str:
 
 def _spend_token(request: HttpRequest) -> bool:
     """Whether the form sent a token the session holds. The token is taken out and the session
-    saved before anything else, so that a second request with it, one that arrives while the
-    first is still starting its run included, finds it gone."""
+    saved before the orchestrator is asked anything, so that a second request with it, one
+    that arrives while the first is still starting its run included, finds it gone. Raises
+    UpdateError when the session has ended since it was read."""
     token = request.POST.get("start_token", "")
     kept: list[str] = request.session.get(START_TOKENS, [])
     if token not in kept:
         return False
     request.session[START_TOKENS] = [one for one in kept if one != token]
     request.session.save()
+    # Saved. Saving it again as the response leaves would write this request's copy over the
+    # token of the page that a double-click's second press has shown meanwhile.
+    request.session.modified = False
     return True
 
 
@@ -198,13 +203,22 @@ def _render(
 @require_http_methods(["GET", "POST"])
 def runs_page(request: HttpRequest) -> HttpResponse:
     """Show the runs and the form, or start the run the form asks for and open its page. A
-    form whose token is spent, or that has none, starts nothing and shows the list again."""
+    form whose token is spent, or that has none, starts nothing and shows the list again. The
+    token is spent before the person is checked, so that only the session's own read and
+    write come between a press and the next."""
+    spent = False
+    if request.method == "POST":
+        try:
+            spent = _spend_token(request)
+        except UpdateError:  # every session of the person ended since this one was read
+            request.session.flush()  # its row is gone, and saving it would be an error
+            return redirect("/signin")
     person = current_person(request)
     if person is None:
         return redirect("/signin")
     if request.method == "GET":
         return _render(request, person)
-    if not _spend_token(request):
+    if not spent:
         return redirect("/runs", status=303)
     typed = {name: request.POST.get(name, "").strip() for name in _FORM}
     try:
