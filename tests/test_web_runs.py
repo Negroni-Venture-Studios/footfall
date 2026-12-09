@@ -1150,7 +1150,7 @@ LATER = "The hosts appear here when the run ends."
 NO_RECORD = "Footfall has no record of the hosts this run reached."
 NONE_ASKED = "The run's containers asked for no host outside the server."
 MISLEAD = (
-    "The code under test chooses the names it asks for, so a refused name may be made to mislead."
+    "The code under test chose every name on this list. A refused name may be written to mislead."
 )
 HOST_HEADINGS = (
     '<thead><tr><th scope="col">Host</th><th scope="col">What the proxy did</th></tr></thead>'

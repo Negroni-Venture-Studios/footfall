@@ -63,7 +63,7 @@ _NO_RECORD: Final = "Footfall has no record of the hosts this run reached."
 _NO_HOSTS: Final = "The run's containers asked for no host outside the server."
 # The note under a list that holds a refused name. The code under test chose that name.
 _MAY_MISLEAD: Final = (
-    "The code under test chooses the names it asks for, so a refused name may be made to mislead."
+    "The code under test chose every name on this list. A refused name may be written to mislead."
 )
 _SIGN_IN_AGAIN: Final = RefusalPage("footfall/signin.html", NO_ACCESS, 403)
 # The tokens of the forms the Runs page has shown, newest last, kept in the session. Each lets
