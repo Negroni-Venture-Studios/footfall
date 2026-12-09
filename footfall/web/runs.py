@@ -49,6 +49,15 @@ _MONTHS: Final = (
 )
 # A cancelled run is shown as stopped, as its page and its Stop button call it.
 _STATES: Final = {"cancelled": "Stopped"}
+# The colour of a state's label on the Runs page. A state not here has the plain label.
+_KINDS: Final = {
+    "finished": "ok",
+    "failed": "danger",
+    "preparing": "live",
+    "checking": "live",
+    "running": "live",
+    "merging": "live",
+}
 # What a run's page says of a run in a state that has nothing to add.
 _SAYS: Final = {
     "preparing": "Preparing.",
@@ -89,9 +98,17 @@ class RunId:
 
 @dataclass(frozen=True)
 class _Row:
+    """A run as a row of the Runs page. A local run's repository is its app's name, and its
+    commit and ref are empty."""
+
     id: str
-    source: str
+    repository: str
+    commit: str
+    ref: str
+    mode: str
     state: str
+    state_kind: str
+    findings: str
     by: str
     started: str
 
@@ -134,9 +151,25 @@ class _Hosts:
 
 
 def _when(at: str) -> str:
-    """An ISO 8601 time as the Runs page shows it: `9 Dec 2026, 15:02 UTC`."""
+    """An ISO 8601 time as the Runs page shows it, in UTC: `9 Dec 2026, 15:02`."""
     moment = datetime.fromisoformat(at).astimezone(UTC)
-    return f"{moment.day} {_MONTHS[moment.month - 1][:3]} {moment:%Y, %H:%M} UTC"
+    return f"{moment.day} {_MONTHS[moment.month - 1][:3]} {moment:%Y, %H:%M}"
+
+
+def _mode(mode: str, testers: int) -> str:
+    """A run's mode, and for a full run the testers it has started: `Full, 12 testers`."""
+    if mode != "full":
+        return "Quick"
+    if testers == 0:
+        return "Full"
+    return f"Full, {testers} tester{'' if testers == 1 else 's'}"
+
+
+def _findings(state: str, count: int) -> str:
+    """A run's findings as the Runs page counts them: `3` once it is over, `3 so far` before."""
+    if state in Run.OVER:
+        return str(count) if count else "None"
+    return f"{count} so far" if count else "None yet"
 
 
 def _at(at: str) -> str:
@@ -174,8 +207,13 @@ def _row(run: RunListing) -> _Row:
         by = run.started_by_login or "Someone Footfall no longer knows"
     return _Row(
         id=run.id,
-        source=_source(run.repository, run.commit, run.app_name),
+        repository=run.repository or run.app_name,
+        commit=run.commit[:7],
+        ref=run.ref,
+        mode=_mode(run.mode, run.testers),
         state=_STATES.get(run.state, run.state.capitalize()),
+        state_kind=_KINDS.get(run.state, ""),
+        findings=_findings(run.state, run.findings),
         by=by,
         started=_when(run.created_at),
     )

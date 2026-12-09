@@ -30,7 +30,7 @@ from footfall.orchestrator.client import (
 from footfall.orchestrator.run_page import NO_SUCH_SCREENSHOT
 from footfall.orchestrator.visible import NO_ACCESS, NO_SUCH_RUN, NOT_YOURS
 from footfall.tester.report import OBSERVATIONS
-from footfall.web.runs import START_TOKENS
+from footfall.web.runs import START_TOKENS, _row
 from footfall.web.sessions import SessionStore, end_sessions_of
 from tests.test_web import (
     DOMAIN,
@@ -139,39 +139,120 @@ def test_the_runs_page_lists_the_person_s_runs(client: Client, signed_in: FakeOr
     body = response.content.decode()
     assert response.status_code == 200
     assert calls(signed_in, "runs_for") == [{"by": OCTOCAT}]
-    assert "<h1>Runs</h1>" in body
-    assert "<h2>Recent runs</h2>" in body
-    for column in ("Run", "Repository", "State", "Started by", "Started"):
+    assert '<h1 class="page-title">Runs</h1>' in body
+    assert '<h2 id="recent">Recent runs</h2>' in body
+    for column in ("Run", "State", "Started by", "Started (UTC)"):
         assert f'<th scope="col">{column}</th>' in body
+    assert '<th scope="col" class="r">Findings</th>' in body
     github = row_of(body, FROM_GITHUB.id)
-    assert f"<td><code>{FROM_GITHUB.id}</code></td>" in github
     assert (
-        f'<td><a href="/runs/{FROM_GITHUB.id}">Negroni-Venture-Studios/snug at 3f2a9c1</a></td>'
-        in github
-    )
+        f'<a class="run-link" href="/runs/{FROM_GITHUB.id}">Negroni-Venture-Studios/snug '
+        '<span class="at">at <span class="mono">3f2a9c1</span> (main)</span></a>'
+    ) in github
     assert github.count("<a ") == 1
-    assert "<td>Running</td>" in github
-    assert "<td>hubot</td>" in github
-    assert "<td>9 Dec 2026, 15:02 UTC</td>" in github
+    assert '<span class="sub">Full, 12 testers</span>' in github
+    assert '<span class="label label-live">Running</span>' in github
+    assert '<td class="r" data-label="Findings">4 so far</td>' in github
+    assert '<td class="muted" data-label="By">hubot</td>' in github
+    assert '<td class="when">9 Dec 2026, 15:02</td>' in github
     local = row_of(body, FROM_A_FOLDER.id)
-    assert f"<td><code>{FROM_A_FOLDER.id}</code></td>" in local
     assert (
-        f'<td><a href="/runs/{FROM_A_FOLDER.id}">Tiny Tasks, from a local folder</a></td>' in local
-    )
+        f'<a class="run-link" href="/runs/{FROM_A_FOLDER.id}">Tiny Tasks '
+        '<span class="at">from a local folder</span></a>'
+    ) in local
     assert local.count("<a ") == 1
-    assert "<td>Finished</td>" in local
-    assert "<td>Command line</td>" in local
-    assert "<td>8 Dec 2026, 08:05 UTC</td>" in local
+    assert '<span class="sub">Quick</span>' in local
+    assert '<span class="label label-ok">Finished</span>' in local
+    assert '<td class="r" data-label="Findings">None</td>' in local
+    assert '<td class="muted" data-label="By">Command line</td>' in local
+    assert '<td class="when">8 Dec 2026, 08:05</td>' in local
     assert body.index(FROM_GITHUB.id) < body.index(FROM_A_FOLDER.id)
     assert "No runs yet." not in body
     assert "<script" not in body
     assert " style=" not in body
 
 
+def test_a_row_names_the_repository_its_commit_and_its_ref() -> None:
+    row = _row(FROM_GITHUB)
+    assert (row.id, row.repository, row.commit, row.ref) == (
+        FROM_GITHUB.id,
+        READABLE,
+        "3f2a9c1",
+        "main",
+    )
+    assert _row(replace(FROM_GITHUB, ref="")).ref == ""
+    local = _row(FROM_A_FOLDER)
+    assert (local.repository, local.commit, local.ref) == ("Tiny Tasks", "", "")
+
+
+@pytest.mark.parametrize(
+    ("mode", "testers", "shown"),
+    [
+        ("full", 12, "Full, 12 testers"),
+        ("full", 1, "Full, 1 tester"),
+        ("full", 0, "Full"),
+        ("quick", 1, "Quick"),
+    ],
+)
+def test_a_full_run_says_how_many_testers_it_has(mode: str, testers: int, shown: str) -> None:
+    assert _row(replace(FROM_GITHUB, mode=mode, testers=testers)).mode == shown
+
+
+@pytest.mark.parametrize(
+    ("state", "count", "shown"),
+    [
+        ("finished", 3, "3"),
+        ("finished", 0, "None"),
+        ("failed", 0, "None"),
+        ("running", 9, "9 so far"),
+        ("queued", 0, "None yet"),
+    ],
+)
+def test_the_findings_column(state: str, count: int, shown: str) -> None:
+    assert _row(replace(FROM_GITHUB, state=state, findings=count)).findings == shown
+
+
+@pytest.mark.parametrize(
+    ("state", "label", "kind"),
+    [
+        ("finished", "Finished", "ok"),
+        ("failed", "Failed", "danger"),
+        ("preparing", "Preparing", "live"),
+        ("checking", "Checking", "live"),
+        ("running", "Running", "live"),
+        ("merging", "Merging", "live"),
+        ("cancelled", "Stopped", ""),
+        ("queued", "Queued", ""),
+    ],
+)
+def test_a_states_label_has_its_colour(state: str, label: str, kind: str) -> None:
+    row = _row(replace(FROM_GITHUB, state=state))
+    assert (row.state, row.state_kind) == (label, kind)
+
+
+def test_the_page_puts_the_list_beside_the_form(
+    client: Client, signed_in: FakeOrchestrator
+) -> None:
+    signed_in.runs = [FROM_GITHUB]
+    body = client.get("/runs").content.decode()
+    layout = body.split('<div class="runs-layout">', 1)[1]
+    listing, start = layout.split('<aside class="panel start" aria-labelledby="start">', 1)
+    assert '<table class="data stack">' in listing
+    assert '<h2 id="start">Start a run</h2>' in start
+    assert '<form class="form" method="post" action="/runs">' in start
+
+
+def test_the_stacked_cells_name_themselves(client: Client, signed_in: FakeOrchestrator) -> None:
+    signed_in.runs = [FROM_GITHUB]
+    row = row_of(client.get("/runs").content.decode(), FROM_GITHUB.id)
+    assert 'data-label="Findings"' in row
+    assert 'data-label="By"' in row
+
+
 def test_a_cancelled_run_is_listed_as_stopped(client: Client, signed_in: FakeOrchestrator) -> None:
     signed_in.runs = [replace(FROM_GITHUB, state="cancelled")]
     body = client.get("/runs").content.decode()
-    assert "<td>Stopped</td>" in row_of(body, FROM_GITHUB.id)
+    assert '<span class="label">Stopped</span>' in row_of(body, FROM_GITHUB.id)
     assert "ancelled" not in body
 
 
@@ -196,15 +277,15 @@ def test_the_month_is_in_english_whatever_the_locale(
 ) -> None:
     signed_in.runs = [FROM_GITHUB]
     body = client.get("/runs").content.decode()
-    assert "<td>9 Dec 2026, 15:02 UTC</td>" in row_of(body, FROM_GITHUB.id)
+    assert '<td class="when">9 Dec 2026, 15:02</td>' in row_of(body, FROM_GITHUB.id)
 
 
 def test_the_form_asks_for_a_quick_run_of_the_default_brief(
     client: Client, signed_in: FakeOrchestrator
 ) -> None:
     body = unescape(client.get("/runs").content.decode())
-    assert "<h2>Start a run</h2>" in body
-    assert '<form method="post" action="/runs">' in body
+    assert '<h2 id="start">Start a run</h2>' in body
+    assert '<form class="form" method="post" action="/runs">' in body
     assert 'name="csrfmiddlewaretoken"' in body
     assert '<option value="Negroni-Venture-Studios/footfall">' in body
     assert '<option value="Negroni-Venture-Studios/snug">' in body
@@ -220,7 +301,7 @@ def test_the_form_asks_for_a_quick_run_of_the_default_brief(
     assert 'value="full" checked' not in body
     assert QUICK_HINT in body
     assert FULL_HINT in body
-    assert '<button type="submit">Start the run</button>' in body
+    assert '<button class="btn btn-primary btn-wide" type="submit">Start the run</button>' in body
 
 
 def test_starting_a_run_redirects_to_its_page(client: Client, signed_in: FakeOrchestrator) -> None:
@@ -1118,7 +1199,7 @@ def test_a_run_from_github_whose_starter_footfall_no_longer_knows_says_so(
     signed_in.runs = [replace(FROM_GITHUB, started_by_login="")]
     signed_in.pages[SNUG.id] = a_page(started_by_login="")
     row = row_of(client.get("/runs").content.decode(), FROM_GITHUB.id)
-    assert "<td>Someone Footfall no longer knows</td>" in row
+    assert '<td class="muted" data-label="By">Someone Footfall no longer knows</td>' in row
     assert "Command line" not in row
     body = client.get(run_address()).content.decode()
     said = "<p>Started by someone Footfall no longer knows at 15:02 UTC on 9 December 2026. "
