@@ -4229,3 +4229,29 @@ def test_the_refusals_say_what_the_copy_says() -> None:
     assert NO_ACCESS == "You no longer have access to Footfall. Sign in again."
     assert NO_SUCH_RUN.format(run_id="r_x") == "There is no run r_x."
     assert NOT_YOURS == "Only the person who started this run, or an admin, can stop it."
+
+
+async def test_repository_names_match_whatever_their_case(people_live: Live, world: World) -> None:
+    # GitHub's owner and repository names ignore case, and a run keeps the name as it was
+    # typed, so either side may differ from the other.
+    casual, nearby = 12, 13
+    for github_id, login in ((casual, "casual"), (nearby, "nearby")):
+        await Person.objects.acreate(github_id=github_id, login=login, allowed=True, checked_at=NOW)
+    await Readable.objects.acreate(person_id=casual, repository="negroni-venture-studios/shop")
+    await Readable.objects.acreate(person_id=casual, repository="NEGRONI-VENTURE-STUDIOS/OTHER")
+    await Readable.objects.acreate(person_id=nearby, repository="negroni-venture-studios/shopfront")
+    typed = await a_run(
+        NOW, started_by=casual, repository="Negroni-Venture-Studios/Shop", commit=SHOP_HEAD
+    )
+    queue_up(people_live, typed)
+    seen = [line.id for line in await people_live.client.runs_for(casual)]
+    assert seen == [typed, world.hoppers, world.other, world.walkers]
+    assert typed in [line.id for line in await people_live.client.runs_for(WALKER)]
+    assert await people_live.client.runs_for(nearby) == []
+    reply = await request(people_live.socket, "stop", by=nearby, run_id=typed)
+    assert reply == {"ok": False, "error": NO_SUCH_RUN.format(run_id=typed)}
+    assert (await row(typed)).state == "queued"
+    assert await people_live.client.stop(casual, typed) == "cancelled"
+    assert await audit_rows() == [
+        ("run_stopped", casual, "casual", f"Negroni-Venture-Studios/Shop at {SHOP_HEAD[:7]}")
+    ]

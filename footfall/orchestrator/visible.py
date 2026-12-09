@@ -1,9 +1,11 @@
 """Who may see and stop which run.
 
 A person may see a run when they are allowed on this instance and either are an admin or can
-read the run's repository, as the last access check found (`Readable`). Only admins see a run
-started from a local folder. A run a person may not see answers exactly as a run that does not
-exist. Only the person who started a run, or an admin, can stop it.
+read the run's repository, as the last access check found (`Readable`). The names are compared
+without regard to case, as GitHub compares them: a run keeps its repository's name as it was
+typed. Only admins see a run started from a local folder. A run a person may not see answers
+exactly as a run that does not exist. Only the person who started a run, or an admin, can stop
+it.
 
 Each function here reads the run database and is synchronous, for `sync_to_async`. The refusals'
 copy is here too, so that the web process can tell them apart by their text.
@@ -12,6 +14,7 @@ copy is here too, so that the web process can tell them apart by their text.
 from typing import Final
 
 from django.db.models import QuerySet
+from django.db.models.functions import Lower
 
 from footfall import db  # noqa: F401  # configures Django before the models import
 from footfall.runs.models import Person, Readable, Run
@@ -45,12 +48,15 @@ def viewer(by: int) -> Person:
 
 
 def visible_runs(person: Person) -> QuerySet[Run]:
-    """Every run for an admin. For anyone else, the runs of the repositories they can read;
-    a local run's repository is empty, which no repository on GitHub is."""
+    """Every run for an admin. For anyone else, the runs of the repositories they can read,
+    whatever the case of either name; a local run's repository is empty, which no repository
+    on GitHub is."""
     if person.admin:
         return Run.objects.all()
-    readable = Readable.objects.filter(person=person).values("repository")
-    return Run.objects.filter(repository__in=readable).exclude(repository="")
+    readable = Readable.objects.filter(person=person).values(name=Lower("repository"))
+    return (
+        Run.objects.alias(name=Lower("repository")).filter(name__in=readable).exclude(repository="")
+    )
 
 
 def visible_run(person: Person, run_id: str) -> Run:
