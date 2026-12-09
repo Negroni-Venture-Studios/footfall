@@ -56,6 +56,7 @@ from footfall.orchestrator.run import (
     PERSON_UNKNOWN,
     RUNC_WARNING,
     STOPPED,
+    FetchFailed,
     execute,
     new_run_id,
     wait_ready,
@@ -1816,6 +1817,93 @@ async def test_a_workspace_the_run_cannot_read_fails_it_before_the_runner_prepar
     assert list((tmp_path / "workspaces").iterdir()) == []
     (persona,) = (await personas_of(row)).values()
     assert (persona.status, persona.reason) == ("failed", run.FAILED_FIRST)
+
+
+async def github_run(tmp_path: Path, **fields: Any) -> Run:
+    """A queued quick run of a repository on GitHub, with no workspace, as `start_from_github`
+    leaves it."""
+    return await Run.objects.acreate(
+        mode="quick",
+        app_name="Two pages",
+        source="",
+        brief="default",
+        model=FINISHES,
+        persona_ids=["low-vision"],
+        cost_ceiling_usd=1.0,
+        repository="Negroni-Venture-Studios/shop",
+        ref="trunk",
+        commit="7c2e91d0a4b8365f1e0d9c7b2a4856f3e1d0c9b8",
+        started_by=7,
+        **fields,
+    )
+
+
+async def execute_with(row: Run, tmp_path: Path, runner: FakeRunner, fetch: Any) -> Run:
+    await execute(
+        row.id,
+        runner=runner,
+        day=DaySpend(100.0, 0.0),
+        cancelled=asyncio.Event(),
+        results=tmp_path / "results",
+        workspaces=tmp_path / "workspaces",
+        fetch=fetch,
+    )
+    return await Run.objects.aget(id=row.id)
+
+
+async def test_a_run_from_github_is_unpacked_before_it_prepares(tmp_path: Path) -> None:
+    folder = two_pages(tmp_path)
+    fetched: list[tuple[str, Path]] = []
+
+    async def fetch(run_id: str, workspace: Path) -> None:
+        fetched.append((run_id, workspace))
+        shutil.copytree(folder, workspace)
+
+    runner = FakeRunner(lambda copy: "127.0.0.1:9")
+    runner.fail["prepare"] = RunnerError("stopped after prepare")
+    row = await execute_with(await github_run(tmp_path), tmp_path, runner, fetch)
+    assert fetched == [(row.id, tmp_path / "workspaces" / row.id)]
+    assert "footfall.toml" in runner.workspace_files
+    assert runner.ops()[0] == "prepare"
+    assert (row.state, row.reason) == ("failed", "stopped after prepare")
+
+
+async def test_a_failed_fetch_fails_the_run_with_its_reason_and_leaves_no_workspace(
+    tmp_path: Path,
+) -> None:
+    async def fetch(run_id: str, workspace: Path) -> None:
+        workspace.mkdir(parents=True)
+        (workspace / "half.txt").write_text("not all of it")
+        raise FetchFailed("GitHub did not send the files at 7c2e91d.")
+
+    runner = FakeRunner(lambda copy: "127.0.0.1:9")
+    row = await execute_with(await github_run(tmp_path), tmp_path, runner, fetch)
+    assert (row.state, row.reason) == ("failed", "GitHub did not send the files at 7c2e91d.")
+    assert row.finished_at is not None
+    assert runner.ops() == ["stop"]
+    assert list((tmp_path / "workspaces").iterdir()) == []
+
+
+async def test_a_run_from_github_with_no_fetch_fails_loudly(tmp_path: Path) -> None:
+    runner = FakeRunner(lambda copy: "127.0.0.1:9")
+    row = await execute_with(await github_run(tmp_path), tmp_path, runner, None)
+    assert (row.state, row.reason) == ("failed", "RuntimeError")
+    assert runner.ops() == ["stop"]
+    assert not list((tmp_path / "workspaces").glob("*"))
+
+
+async def test_a_local_run_never_fetches(tmp_path: Path) -> None:
+    fetched: list[str] = []
+
+    async def fetch(run_id: str, workspace: Path) -> None:
+        fetched.append(run_id)
+
+    runner = FakeRunner(lambda copy: "127.0.0.1:9")
+    runner.fail["prepare"] = RunnerError("stopped after prepare")
+    row = await make_run(two_pages(tmp_path), tmp_path, mode="quick")
+    row = await execute_with(row, tmp_path, runner, fetch)
+    assert fetched == []
+    assert row.reason == "stopped after prepare"
 
 
 async def test_scripted_checks_that_never_end_fail_the_run_at_their_hard_limit(

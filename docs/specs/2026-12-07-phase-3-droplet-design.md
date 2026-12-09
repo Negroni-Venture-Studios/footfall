@@ -127,7 +127,7 @@ The setup code has 12 characters from an alphabet without look-alike characters.
 `/usr/local/bin/footfall` is a shell script. The `cloud-init` file installs it and each update replaces it. It has four commands of its own:
 
 - `setup`, as above.
-- `update` installs the latest release from GitHub's latest-release address and never falls back to `main`. It checks every file against the `deploy.sha256` published with the release and each image against its published digest. It refuses a release older than the one installed. It replaces the files as a set, pulls the images by digest, and restarts the stack. With `FOOTFALL_REF` set to a branch and `--build`, it fetches that branch's source and builds its images on the droplet. Pull requests 3 to 6 reach the droplet this way.
+- `update` installs the latest release from GitHub's latest-release address and never falls back to `main`. It checks every file against the `deploy.sha256` published with the release and each image against its published digest. It refuses a release older than the one installed. It replaces the files as a set, pulls the images by digest, and restarts the stack. With `FOOTFALL_REF` set to a branch and `--build`, it fetches that branch's source and builds its images on the droplet. Pull requests 3 to 7 reach the droplet this way.
 - `doctor` checks what the design lists, plus the disk limit and every service's memory limit. It asks the orchestrator to ask the runner for its test containers. They start with the settings in `runner/spec.py` like any other container.
 - `version` prints the installed release or the branch and commit. It also prints each image's digest.
 
@@ -241,7 +241,7 @@ The web process sends the request and the person's id to the orchestrator. The o
 
 GitHub serves a fork's commits through its parent repository's API. Footfall accepts a commit given by its SHA only when one of the repository's own branches or tags reaches it. It refuses `refs/pull/` refs outright. Code from a fork therefore cannot arrive through a pull request.
 
-The run's clone step comes when the run leaves the queue. The orchestrator downloads the commit's tarball with an installation token and extracts it into the run's workspace. It stops and fails the run when either the download or the extracted files pass the run's disk budget. It extracts with the `data` filter of Python's `tarfile`. The filter refuses absolute paths, links that leave the folder, and device files. The tarball holds the repository's files at that commit. It has no history, no submodules, and no Git LFS content. The manifest's documentation says so.
+The run's clone step comes when the run leaves the queue. The orchestrator downloads the commit's tarball with an installation token and extracts it into the run's workspace. It stops and fails the run when either the download or the extracted files pass the run's disk budget. It extracts with the `data` filter of Python's `tarfile`. The filter refuses absolute paths, links that leave the folder, and device files. The tarball is the one GitHub builds for that commit. It has no history and no submodules. It leaves out paths that `.gitattributes` marks `export-ignore`. It includes Git LFS content only when the repository's archive settings ask for it. The manifest's documentation says so.
 
 Each run gains its repository, its ref, its commit, and the person who started it. `Run.source` stays for runs started from the command line with a local folder.
 
@@ -314,18 +314,18 @@ The authenticator codes need only the standard library. AGENTS.md's ninth rule t
 
 ### The pull requests
 
-Phase 3 lands in eight pull requests. Each leaves the suite green, updates the documents it touches, and adds its lines to the changelog.
+Phase 3 lands in nine pull requests. Each leaves the suite green, updates the documents it touches, and adds its lines to the changelog.
 
 1. **Security.** Issues #11, #10, and #40, and the egress proxy's own user.
 2. **On the droplet.** The production compose file with Caddy and the memory limits, `cloud-init` with the disk limit, and the `footfall` command's `setup`, `doctor`, `version`, and `update --build`. The web process serves a health check and the first-run page. That page accepts the setup code. The droplet is then rebuilt from this branch.
 3. **The GitHub App and sign-in.** The manifest flow, the installation, sign-in, the hourly access checks, admins and the team, and the audit log.
 4. **Webhooks.** The App's webhook, its secret, the delivery's path from Caddy to the orchestrator, and the checks that deliveries start.
 5. **Settings.** The page, the key on the orchestrator's volume, each person's ceiling, and the audit log's page.
-6. **Runs from GitHub.** Reading the manifest and brief before the queue, the tarball, the run's new fields, the start form, the runs list, and the run's page.
+6. **Runs from GitHub,** in two pull requests. The first adds the run's new fields, resolving the ref, reading the manifest and brief before the queue, and the tarball. The second adds the start form, the runs list, and the run's page.
 7. **Authenticator codes.** The manifest fields, the seed step's secret, typing the code, the scripted checks' single sign-in, and the changes to AGENTS.md and `docs/security.md`.
 8. **The release.** The release workflow, `footfall update` for releases, `docs/deploy-digitalocean.md`, `docs/configuration.md`, and the setup section of AGENTS.md that an agent can follow.
 
-Pull requests 3 to 7 are each tried on the droplet with `footfall update --build` once they pass CI. After the eighth I cut 0.3.0.
+Pull requests 3 to 7 are each tried on the droplet with `footfall update --build` once they pass CI. The two for runs from GitHub are tried together after the second. After the last I cut 0.3.0.
 
 ### The two passes
 

@@ -1,10 +1,13 @@
 import base64
+import http.client
 import json
 import logging
 import socket
 import time
+import urllib.error
+import urllib.request
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 from urllib.parse import parse_qs
 
 import pytest
@@ -12,11 +15,13 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 from footfall.github import (
+    AnswerTooLarge,
     GitHub,
     GitHubRefused,
     GitHubUnavailable,
     Installation,
     Membership,
+    _Deadlined,
     app_token,
 )
 from tests.github_fake import FakeGitHub, client_for, github_fake, new_app, test_key
@@ -571,3 +576,360 @@ def test_fewer_pages_than_the_most_log_nothing(caplog: pytest.LogCaptureFixture)
         with caplog.at_level(logging.WARNING, logger="footfall.github"):
             client_for(fake).repositories(token)
     assert caplog.records == []
+
+
+SHA_A = "3f9a1c07b2d84e5ab6c0197de2f43a8b5c6d7e90"
+SHA_B = "b81e5d02c94f7a36e0d1582fa7c3946d0e1b2a78"
+APP = f"{ORG}/app"
+
+
+def test_commit_resolves_a_full_ref_with_slashes() -> None:
+    with github_fake() as fake:
+        token = _installation_token(fake)
+        fake.refs[(APP, "refs/heads/feature/x")] = SHA_A
+        found = client_for(fake).commit(token, APP, "refs/heads/feature/x")
+        path = fake.requests[-1].path
+    assert found == SHA_A
+    assert path == f"/repos/{APP}/commits/refs%2Fheads%2Ffeature%2Fx"
+
+
+def test_commit_is_none_for_an_unknown_ref_and_for_a_422() -> None:
+    with github_fake() as fake:
+        token = _installation_token(fake)
+        fake.refs[(APP, "main")] = SHA_A
+        fake.fail[f"/repos/{APP}/commits/nonsense"] = (422, {})
+        fake.fail[f"/repos/{APP}/commits/empty"] = (409, {})
+        client = client_for(fake)
+        assert client.commit(token, APP, "unknown") is None
+        assert client.commit(token, APP, "nonsense") is None
+        assert client.commit(token, APP, "empty") is None
+        assert client.commit(token, APP, "main") == SHA_A
+
+
+def test_default_branch_is_none_where_the_app_cannot_see_the_repository() -> None:
+    with github_fake() as fake:
+        token = _installation_token(fake)
+        fake.default_branches[APP] = "trunk"
+        client = client_for(fake)
+        assert client.default_branch(token, APP) == "trunk"
+        assert client.default_branch(token, f"{ORG}/hidden") is None
+
+
+def test_branches_and_tags_page_through_every_page() -> None:
+    with github_fake() as fake:
+        token = _installation_token(fake)
+        pairs = [(f"b{n}", f"{n:040x}") for n in range(150)]
+        fake.branch_list[APP] = pairs
+        fake.tag_list[APP] = [(f"v{n}", f"{n + 7:040x}") for n in range(150)]
+        client = client_for(fake)
+        branches = client.branches(token, APP)
+        asked = [(r.path, r.query) for r in fake.requests]
+        tags = client.tags(token, APP)
+    assert branches == pairs
+    assert asked == [
+        (f"/repos/{APP}/branches", "per_page=100&page=1"),
+        (f"/repos/{APP}/branches", "per_page=100&page=2"),
+    ]
+    assert tags == fake.tag_list[APP]
+    assert len(fake.requests) == 4
+
+
+def test_branches_and_tags_stop_at_the_pages_asked_for() -> None:
+    with github_fake() as fake:
+        token = _installation_token(fake)
+        fake.branch_list[APP] = [(f"b{n}", f"{n:040x}") for n in range(450)]
+        fake.tag_list[APP] = [(f"v{n}", f"{n + 7:040x}") for n in range(450)]
+        client = client_for(fake)
+        branches = client.branches(token, APP, most_pages=3)
+        tags = client.tags(token, APP, most_pages=2)
+        queries = [(r.path, r.query) for r in fake.requests]
+    assert branches == fake.branch_list[APP][:300]
+    assert tags == fake.tag_list[APP][:200]
+    assert [q for p, q in queries if p.endswith("/branches")][-1] == "per_page=100&page=3"
+    assert [q for p, q in queries if p.endswith("/tags")][-1] == "per_page=100&page=2"
+    assert len(queries) == 5
+
+
+def test_reaches_only_when_the_head_is_behind_or_identical(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with github_fake() as fake:
+        token = _installation_token(fake)
+        client = client_for(fake)
+        fake.reachable.add((APP, SHA_A, SHA_B))  # the head is behind the base
+        fake.reachable.add((APP, SHA_A, SHA_A))  # the same commit
+        fake.compared[(APP, SHA_B, SHA_A)] = "ahead"
+        assert client.reaches(token, APP, SHA_A, SHA_B)
+        assert fake.requests[-1].path == f"/repos/{APP}/compare/{SHA_A}...{SHA_B}"
+        assert fake.requests[-1].query == "per_page=1"
+        assert client.reaches(token, APP, SHA_A, SHA_A)
+        assert not client.reaches(token, APP, SHA_B, SHA_A)  # ahead
+        assert not client.reaches(token, APP, SHA_B, SHA_B[::-1])  # diverged
+        fake.fail[f"/repos/{APP}/compare/{SHA_A}...{SHA_A[::-1]}"] = (404, {})
+        assert not client.reaches(token, APP, SHA_A, SHA_A[::-1])
+        monkeypatch.setattr("footfall.github._MAX_ANSWER", 10)
+        assert not client.reaches(token, APP, SHA_A, SHA_B)  # an answer too large to read
+
+
+def test_reaches_quotes_each_name_as_one_path_segment() -> None:
+    with github_fake() as fake:
+        token = _installation_token(fake)
+        client_for(fake).reaches(token, APP, "feature/x", "v1.0")
+        path = fake.requests[-1].path
+    assert path == f"/repos/{APP}/compare/feature%2Fx...v1.0"
+
+
+def test_file_decodes_the_content_at_the_ref_and_quotes_the_path() -> None:
+    with github_fake() as fake:
+        token = _installation_token(fake)
+        fake.files[(APP, SHA_A, "footfall/briefs/default.md")] = b"# Brief\n" * 20
+        found = client_for(fake).file(token, APP, "footfall/briefs/default.md", SHA_A)
+        sent = fake.requests[-1]
+    assert found == b"# Brief\n" * 20
+    assert sent.path == f"/repos/{APP}/contents/footfall%2Fbriefs%2Fdefault.md"
+    assert sent.query == f"ref={SHA_A}"
+
+
+def test_file_is_none_for_a_directory_a_symlink_and_a_404() -> None:
+    with github_fake() as fake:
+        token = _installation_token(fake)
+        fake.files[(APP, SHA_A, "docs")] = "dir"
+        fake.files[(APP, SHA_A, "link")] = "symlink"
+        client = client_for(fake)
+        assert client.file(token, APP, "docs", SHA_A) is None
+        assert client.file(token, APP, "link", SHA_A) is None
+        assert client.file(token, APP, "missing.md", SHA_A) is None
+
+
+TARBALL = b"\x1f\x8b not really a tarball, but bytes " + bytes(range(256)) * 8
+
+
+def test_open_tarball_follows_one_redirect_without_the_token() -> None:
+    with github_fake() as fake:
+        token = _installation_token(fake)
+        fake.tarballs[(APP, SHA_A)] = TARBALL
+        with client_for(fake).open_tarball(token, APP, SHA_A) as stream:
+            body = stream.read()
+        api, codeload = fake.requests[-2:]
+    assert body == TARBALL
+    assert api.path == f"/repos/{APP}/tarball/{SHA_A}"
+    assert api.headers["Authorization"] == f"Bearer {token}"
+    assert codeload.path == f"/codeload/{APP}/legacy.tar.gz/{SHA_A}"
+    assert "authorization" not in {name.lower() for name in codeload.headers}
+
+
+def test_open_tarball_refuses_a_redirect_to_another_host() -> None:
+    with github_fake() as fake:
+        token = _installation_token(fake)
+        away = "https://example.com/x?token=t0pS3cretQuery"
+        fake.fail[f"/repos/{APP}/tarball/{SHA_A}"] = (302, {"Location": away})
+        with (
+            pytest.raises(GitHubRefused) as refused,
+            client_for(fake).open_tarball(token, APP, SHA_A),
+        ):
+            pytest.fail("the tarball must not open")
+        asked = [r.path for r in fake.requests]
+    assert refused.value.status == 302
+    assert asked == [f"/repos/{APP}/tarball/{SHA_A}"]
+
+
+def test_a_refused_redirect_leaves_no_trace_of_where_it_led() -> None:
+    with github_fake() as fake:
+        token = _installation_token(fake)
+        away = "https://example.com/x?token=t0pS3cretQuery"
+        fake.fail[f"/repos/{APP}/tarball/{SHA_A}"] = (302, {"Location": away})
+        with (
+            pytest.raises(GitHubRefused) as refused,
+            client_for(fake).open_tarball(token, APP, SHA_A),
+        ):
+            pytest.fail("the tarball must not open")
+    error = refused.value
+    for text in (str(error), repr(error), str(error.args)):
+        assert "example.com" not in text and "t0pS3cretQuery" not in text
+        assert token not in text
+    assert error.__context__ is None and error.__cause__ is None
+
+
+def test_open_tarball_names_a_server_error_without_the_address() -> None:
+    with github_fake() as fake:
+        token = _installation_token(fake)
+        fake.tarballs[(APP, SHA_A)] = TARBALL
+        fake.fail[f"/codeload/{APP}/legacy.tar.gz/{SHA_A}"] = (503, {})
+        with (
+            pytest.raises(GitHubUnavailable) as unavailable,
+            client_for(fake).open_tarball(token, APP, SHA_A),
+        ):
+            pytest.fail("the tarball must not open")
+    assert "127.0.0.1" not in str(unavailable.value) and token not in str(unavailable.value)
+    assert unavailable.value.__context__ is None
+
+
+def test_open_tarball_for_an_unknown_commit_is_refused() -> None:
+    with github_fake() as fake:
+        token = _installation_token(fake)
+        with (
+            pytest.raises(GitHubRefused) as refused,
+            client_for(fake).open_tarball(token, APP, SHA_B),
+        ):
+            pytest.fail("the tarball must not open")
+    assert refused.value.status == 404
+
+
+def test_a_tarball_read_after_the_deadline_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("footfall.github.TARBALL_DEADLINE", 0.2)
+    with github_fake() as fake:
+        token = _installation_token(fake)
+        fake.tarballs[(APP, SHA_A)] = b"x" * 400
+        fake.drip = 0.02
+        started = time.monotonic()
+        with (
+            pytest.raises(GitHubUnavailable),
+            client_for(fake, timeout=5.0).open_tarball(token, APP, SHA_A) as stream,
+        ):
+            while stream.read(4):
+                pass
+        assert time.monotonic() - started < 2.0
+
+
+def test_a_file_over_a_mebibyte_is_too_large_and_not_an_outage() -> None:
+    with github_fake() as fake:
+        token = _installation_token(fake)
+        fake.files[(APP, SHA_A, "footfall.toml")] = "large"
+        with pytest.raises(AnswerTooLarge):
+            client_for(fake).file(token, APP, "footfall.toml", SHA_A)
+
+
+def test_a_file_is_asked_for_with_the_object_media_type() -> None:
+    # GitHub answers 403 to a file of 1 to 100 MB unless the request asks for the object type.
+    with github_fake() as fake:
+        token = _installation_token(fake)
+        fake.files[(APP, SHA_A, "footfall.toml")] = b"name = 'x'\n"
+        assert client_for(fake).file(token, APP, "footfall.toml", SHA_A) == b"name = 'x'\n"
+        headers = {k.lower(): v for k, v in fake.requests[-1].headers.items()}
+    assert headers["accept"] == "application/vnd.github.object+json"
+
+
+def test_the_fake_refuses_a_large_file_asked_for_without_the_object_media_type() -> None:
+    with github_fake() as fake:
+        token = _installation_token(fake)
+        fake.files[(APP, SHA_A, "footfall.toml")] = "large"
+        request = urllib.request.Request(  # noqa: S310
+            f"{fake.url}/repos/{APP}/contents/footfall.toml?ref={SHA_A}",
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+        )
+        with pytest.raises(urllib.error.HTTPError) as refused:
+            urllib.request.urlopen(request, timeout=2)  # noqa: S310
+    refused.value.close()
+    assert refused.value.code == 403
+
+
+def test_a_large_read_still_stops_at_the_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("footfall.github.TARBALL_DEADLINE", 0.2)
+    with github_fake() as fake:
+        token = _installation_token(fake)
+        fake.tarballs[(APP, SHA_A)] = b"x" * 400
+        fake.drip = 0.02
+        started = time.monotonic()
+        with (
+            pytest.raises(GitHubUnavailable),
+            client_for(fake, timeout=5.0).open_tarball(token, APP, SHA_A) as stream,
+        ):
+            while stream.read(65536):
+                pass
+        assert time.monotonic() - started < 2.0
+
+
+def test_a_deadline_gone_after_the_redirect_stops_before_codeload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("footfall.github.TARBALL_DEADLINE", -1.0)
+    with github_fake() as fake:
+        token = _installation_token(fake)
+        fake.tarballs[(APP, SHA_A)] = TARBALL
+        with (
+            pytest.raises(GitHubUnavailable),
+            client_for(fake).open_tarball(token, APP, SHA_A),
+        ):
+            pytest.fail("the tarball must not open")
+        asked = [r.path for r in fake.requests]
+    assert asked == [f"/repos/{APP}/tarball/{SHA_A}"]
+
+
+def test_a_redirect_to_an_address_that_cannot_be_encoded_leaves_no_trace() -> None:
+    with github_fake() as fake:
+        token = _installation_token(fake)
+        away = f"{fake.url}/codeload/{APP}/legacy.tar.gz/\u00e9clair"
+        fake.fail[f"/repos/{APP}/tarball/{SHA_A}"] = (302, {"Location": away})
+        with (
+            pytest.raises(GitHubUnavailable) as unavailable,
+            client_for(fake).open_tarball(token, APP, SHA_A),
+        ):
+            pytest.fail("the tarball must not open")
+    error = unavailable.value
+    assert "clair" not in str(error) and "127.0.0.1" not in str(error)
+    assert error.__context__ is None and error.__cause__ is None
+
+
+class _Response:
+    """A stand-in for a tarball's answer: it gives its chunks, then raises `failure`."""
+
+    def __init__(self, chunks: list[bytes], failure: Exception) -> None:
+        self.chunks = chunks
+        self.failure = failure
+
+    def read1(self, size: int) -> bytes:
+        if self.chunks:
+            return self.chunks.pop(0)
+        raise self.failure
+
+    def close(self) -> None:
+        pass
+
+
+@pytest.mark.parametrize("sized", [True, False])
+def test_a_body_that_fails_part_way_is_unavailable_without_its_cause(sized: bool) -> None:
+    response = _Response([b"abc"], OSError("secret address"))
+    stream = _Deadlined(cast(Any, response), time.monotonic() + 60, "GET /route")
+    if sized:
+        assert stream.read(10) == b"abc"
+        with pytest.raises(GitHubUnavailable) as unavailable:
+            stream.read(10)
+    else:
+        with pytest.raises(GitHubUnavailable) as unavailable:
+            stream.read()
+    assert "secret" not in str(unavailable.value)
+    assert unavailable.value.__context__ is None
+
+
+def test_a_body_cut_short_is_unavailable_and_not_a_clean_end() -> None:
+    with github_fake() as fake:
+        token = _installation_token(fake)
+        fake.tarballs[(APP, SHA_A)] = TARBALL
+        fake.cut_short = True
+        with (
+            pytest.raises(GitHubUnavailable) as unavailable,
+            client_for(fake).open_tarball(token, APP, SHA_A) as stream,
+        ):
+            while stream.read(65536):
+                pass
+    assert "codeload" not in str(unavailable.value)
+    assert unavailable.value.__context__ is None
+
+
+def test_a_chunked_body_cut_short_is_unavailable() -> None:
+    response = _Response([b"ab"], http.client.IncompleteRead(b"ab"))
+    stream = _Deadlined(cast(Any, response), time.monotonic() + 60, "GET /route")
+    assert stream.read(10) == b"ab"
+    with pytest.raises(GitHubUnavailable):
+        stream.read(10)
+
+
+def test_a_read_with_no_size_reads_to_the_end_through_the_deadline() -> None:
+    class Ends(_Response):
+        def read1(self, size: int) -> bytes:
+            return self.chunks.pop(0) if self.chunks else b""
+
+    for size in (None, -1):
+        response = Ends([b"ab", b"cd"], OSError())
+        stream = _Deadlined(cast(Any, response), time.monotonic() + 60, "GET /route")
+        assert stream.read(size) == b"abcd"

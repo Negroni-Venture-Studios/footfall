@@ -1,9 +1,16 @@
 """Folders and git repositories that the tests of the folder copy and of a whole run build."""
 
 import os
+import random
 import shutil
 import subprocess
 from pathlib import Path
+
+
+def noise(seed: int, size: int) -> bytes:
+    """Bytes that gzip cannot shrink, the same on every run."""
+    return random.Random(seed).randbytes(size)  # noqa: S311
+
 
 MANIFEST = """\
 name = "Two pages"

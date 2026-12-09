@@ -165,6 +165,7 @@ async def serving(
     keys: Path | None = None,
     clock: Callable[[], datetime] | None = None,
     environ: Mapping[str, str] | None = None,
+    disk_budget: int | None = None,
 ) -> AsyncIterator[Live]:
     """An orchestrator on a socket of its own, at `socket` or in a temporary folder, its queue
     served unless `serve_queue` is false, so that every run it takes stays queued. `callers` is
@@ -178,6 +179,8 @@ async def serving(
     options["clock"] = clock
     # No environment unless a test gives one, so that no key of the laptop's reaches a test.
     options["environ"] = {} if environ is None else environ
+    if disk_budget is not None:
+        options["disk_budget"] = disk_budget
     orchestrator = Orchestrator(
         limits, workspaces=workspaces, execute=execute, has_key=has_key, **options
     )

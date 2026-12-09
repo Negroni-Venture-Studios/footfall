@@ -5,14 +5,16 @@ import asyncio
 import base64
 import contextlib
 import gc
+import io
 import json
 import logging
 import os
 import socket
 import stat
+import tarfile
 import tempfile
 import threading
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -50,7 +52,7 @@ from footfall.orchestrator.client import (
 from footfall.orchestrator.doctor import Check
 from footfall.orchestrator.instance_settings import NAMES
 from footfall.orchestrator.queue import RESTARTED
-from footfall.orchestrator.run import CANCELLED, FAILED_FIRST, DatabaseOpenError
+from footfall.orchestrator.run import CANCELLED, FAILED_FIRST, DatabaseOpenError, execute
 from footfall.orchestrator.server import (
     MAX_REQUEST,
     NO_KEY,
@@ -66,6 +68,7 @@ from footfall.orchestrator.server import (
 from footfall.orchestrator.settings import Limits, LimitsError, load_limits
 from footfall.peers import shared_group
 from footfall.personas import load_devices, load_personas
+from footfall.runner.service import RunnerError
 from footfall.runs.models import (
     AuditEvent,
     Charge,
@@ -79,13 +82,14 @@ from footfall.runs.models import (
 from footfall.spend import DaySpend
 from footfall.tester.model import DEFAULT_MODEL
 from footfall.tester.report import OBSERVATIONS
-from tests.folders import two_pages
-from tests.github_fake import client_for, github_fake, new_app, signature_for
+from tests.folders import noise, two_pages
+from tests.github_fake import FakeGitHub, client_for, github_fake, new_app, signature_for
 from tests.orchestrator_fakes import (
     FINISHES,
     LIMITS,
     FakeExecute,
     Live,
+    RecordingRunner,
     run_id,
     serving,
     start_fields,
@@ -906,6 +910,7 @@ def test_the_default_callers_are_the_orchestrators_own_user_and_the_web_process(
     assert default_callers() == {os.geteuid(): OPERATIONS, 10002: WEB_OPERATIONS}
     assert {
         "start",
+        "start_from_github",
         "status",
         "results",
         "cancel",
@@ -925,6 +930,7 @@ def test_the_default_callers_are_the_orchestrators_own_user_and_the_web_process(
         "audit_log",
     } == OPERATIONS
     assert {
+        "start_from_github",
         "status",
         "results",
         "cancel",
@@ -3053,3 +3059,763 @@ async def test_the_five_operations_go_through_the_client(workspaces: Path, tmp_p
         login="root",
         detail="ends in wxyz",
     )
+
+
+# ---------------------------------------------------------------- Runs from GitHub
+
+SHOP = "Negroni-Venture-Studios/shop"
+SHOP_HEAD = "7c2e91d0a4b8365f1e0d9c7b2a4856f3e1d0c9b8"
+SHOP_MANIFEST = b"""name = "Corner Shop"
+
+[app]
+runtime = "python3.13"
+start = "python3 serve.py 8080"
+port = 8080
+
+[test]
+personas = ["skims", "low-vision"]
+"""
+SHOP_BRIEF = b"Wander about the shop and buy something.\n"
+WALKER = 7
+
+
+async def on_github(
+    fake: FakeGitHub, tmp_path: Path, clock: Callable[[], datetime] = lambda: NOW
+) -> Accounts:
+    """The App created and installed on the fake, `SHOP` with a manifest and a brief at
+    `SHOP_HEAD` on its default branch `trunk`, and `octocat` (person 7) able to read it."""
+    fake.apps["c0de"] = new_app("c0de", organisation=True)
+    fake.installations[77] = {
+        "id": 77,
+        "app_id": 4242,
+        "account": {"id": 9001, "login": "Negroni-Venture-Studios"},
+    }
+    accounts = Accounts(client_for(fake), tmp_path / "keys", clock=clock)
+    await accounts.create_app("c0de")
+    await accounts.install(77)
+    fake.default_branches[SHOP] = "trunk"
+    fake.refs[(SHOP, "refs/heads/trunk")] = SHOP_HEAD
+    fake.files[(SHOP, SHOP_HEAD, "footfall.toml")] = SHOP_MANIFEST
+    fake.files[(SHOP, SHOP_HEAD, "footfall/briefs/default.md")] = SHOP_BRIEF
+    fake.permissions[(SHOP, "octocat")] = "write"
+    await Person.objects.acreate(github_id=WALKER, login="octocat", allowed=True, checked_at=NOW)
+    return accounts
+
+
+def from_github(**changes: Any) -> dict[str, Any]:
+    fields: dict[str, Any] = {
+        "by": WALKER,
+        "repository": SHOP,
+        "ref": "",
+        "mode": "full",
+        "brief": "default",
+        "focus": "the basket",
+    }
+    fields.update(changes)
+    return fields
+
+
+@contextlib.asynccontextmanager
+async def github_live(
+    workspaces: Path, tmp_path: Path, fake: FakeGitHub, **options: Any
+) -> AsyncIterator[Live]:
+    accounts = await on_github(fake, tmp_path)
+    async with serving(
+        workspaces,
+        FakeExecute(),
+        serve_queue=False,
+        accounts=accounts,
+        clock=lambda: NOW,
+        **options,
+    ) as live:
+        yield live
+
+
+async def refusal_of(live: Live, **changes: Any) -> str:
+    reply = await request(live.socket, "start_from_github", **from_github(**changes))
+    assert reply["ok"] is False
+    assert not await Run.objects.aexists()
+    assert not await AuditEvent.objects.filter(action="run_started").aexists()
+    return str(reply["error"])
+
+
+def issued(fake: FakeGitHub) -> list[str]:
+    """The installation tokens the fake has handed out, which must appear nowhere."""
+    tokens = fake.issued_tokens()
+    assert tokens
+    return tokens
+
+
+async def test_a_person_starts_a_run_from_github(
+    workspaces: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    with github_fake() as fake:
+        async with github_live(workspaces, tmp_path, fake) as live:
+            fake.refs[(SHOP, "refs/heads/feature/x")] = SHOP_HEAD[::-1]
+            fake.files[(SHOP, SHOP_HEAD[::-1], "footfall.toml")] = SHOP_MANIFEST
+            fake.files[(SHOP, SHOP_HEAD[::-1], "footfall/briefs/default.md")] = SHOP_BRIEF
+            reply = await request(
+                live.socket, "start_from_github", **from_github(ref="feature/x", focus=None)
+            )
+            assert reply["ok"] is True
+            placed = reply["result"]
+            assert placed["place"] == 1
+            run = await Run.objects.aget(id=placed["run_id"])
+            assert (run.repository, run.ref, run.commit) == (SHOP, "feature/x", SHOP_HEAD[::-1])
+            assert (run.started_by, run.app_name, run.source, run.brief) == (
+                WALKER,
+                "Corner Shop",
+                "",
+                "default",
+            )
+            assert (run.mode, run.persona_ids, run.state) == (
+                "full",
+                ["skims", "low-vision"],
+                "queued",
+            )
+            assert run.focus is None
+            assert sorted([p.persona async for p in RunPersona.objects.filter(run=run)]) == [
+                "low-vision",
+                "skims",
+            ]
+            assert not any(workspaces.iterdir())
+            started = [e async for e in AuditEvent.objects.filter(action="run_started")]
+            assert [(e.at, e.person_id, e.login, e.detail) for e in started] == [
+                (NOW, WALKER, "octocat", f"{SHOP} at {SHOP_HEAD[::-1][:7]} (feature/x)")
+            ]
+            # Nothing of any token is kept where the rows or the log reach.
+            kept = repr([r.__dict__ async for r in Run.objects.all()])
+            kept += repr([e.detail async for e in AuditEvent.objects.all()])
+            for token in issued(fake):
+                assert token not in kept
+                assert token not in caplog.text
+
+
+async def test_a_run_of_the_default_branch_has_no_ref_and_a_quick_run_no_persona_rows(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    with github_fake() as fake:
+        async with github_live(workspaces, tmp_path, fake) as live:
+            started = await live.client.start_from_github(
+                by=WALKER, repository=SHOP, ref="", mode="quick", brief="default", focus=None
+            )
+            run = await Run.objects.aget(id=started.run_id)
+            assert (run.ref, run.commit, run.mode) == ("trunk", SHOP_HEAD, "quick")
+            assert not await RunPersona.objects.aexists()
+            entry = await AuditEvent.objects.aget(action="run_started")
+            assert entry.detail == f"{SHOP} at {SHOP_HEAD[:7]} (trunk)"
+
+
+async def test_a_run_of_a_commit_has_an_empty_ref_and_no_ref_in_its_audit_detail(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    with github_fake() as fake:
+        async with github_live(workspaces, tmp_path, fake) as live:
+            fake.refs[(SHOP, SHOP_HEAD[:9])] = SHOP_HEAD
+            fake.branch_list[SHOP] = [("trunk", SHOP_HEAD)]
+            started = await live.client.start_from_github(
+                by=WALKER,
+                repository=SHOP,
+                ref=SHOP_HEAD[:9],
+                mode="full",
+                brief="default",
+                focus=None,
+            )
+            run = await Run.objects.aget(id=started.run_id)
+            assert (run.ref, run.commit) == ("", SHOP_HEAD)
+            entry = await AuditEvent.objects.aget(action="run_started")
+            assert entry.detail == f"{SHOP} at {SHOP_HEAD[:7]}"
+
+
+async def test_the_web_process_may_start_a_run_from_github() -> None:
+    assert "start_from_github" in WEB_OPERATIONS
+    assert "start_from_github" in OPERATIONS
+    assert "start" not in WEB_OPERATIONS
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"by": 0},
+        {"by": "7"},
+        {"repository": "shop"},
+        {"repository": "-x/shop"},
+        {"repository": "a/b/c"},
+        {"repository": f"{'a' * 40}/shop"},
+        {"repository": "a/" + "b" * 101},
+        {"ref": "x" * 256},
+        {"ref": None},
+        {"mode": "slow"},
+        {"brief": "Default"},
+        {"focus": 3},
+    ],
+)
+async def test_a_request_from_github_with_a_bad_field_is_refused(
+    workspaces: Path, tmp_path: Path, change: dict[str, Any]
+) -> None:
+    with github_fake() as fake:
+        async with github_live(workspaces, tmp_path, fake) as live:
+            reply = await request(live.socket, "start_from_github", **from_github(**change))
+            assert reply["ok"] is False
+            assert not await Run.objects.aexists()
+
+
+@pytest.mark.parametrize("name", [".", ".."])
+async def test_a_repository_named_dot_or_dotdot_is_a_bad_field_and_not_a_github_outage(
+    workspaces: Path, tmp_path: Path, name: str
+) -> None:
+    with github_fake() as fake:
+        async with github_live(workspaces, tmp_path, fake) as live:
+            before = len(fake.requests)
+            reply = await request(
+                live.socket, "start_from_github", **from_github(repository=f"octo/{name}")
+            )
+            assert reply["ok"] is False
+            assert "must be a repository's owner and name" in reply["error"]
+            assert len(fake.requests) == before
+
+
+async def test_a_refused_person_and_a_repository_they_cannot_read_are_refused(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    copy = f"You cannot read {SHOP} on GitHub."
+    with github_fake() as fake:
+        async with github_live(workspaces, tmp_path, fake) as live:
+            await Person.objects.acreate(github_id=8, login="gone", allowed=False, checked_at=NOW)
+            fake.permissions[(SHOP, "reader")] = "none"
+            await Person.objects.acreate(github_id=9, login="reader", allowed=True, checked_at=NOW)
+            assert await refusal_of(live, by=8) == copy  # no longer allowed
+            assert await refusal_of(live, by=10) == copy  # unknown
+            before = len(fake.requests)
+            assert await refusal_of(live, by=9) == copy  # allowed, and GitHub says none
+            asked = [r.path for r in fake.requests[before:]]
+            assert not any("/commits/" in p or "/contents/" in p for p in asked)
+
+
+async def test_a_repository_without_the_app_is_refused(workspaces: Path, tmp_path: Path) -> None:
+    with github_fake() as fake:
+        async with github_live(workspaces, tmp_path, fake) as live:
+            other = "Negroni-Venture-Studios/elsewhere"
+            fake.permissions[(other, "octocat")] = "read"
+            reply = await refusal_of(live, repository=other)
+            assert reply == f"Footfall's GitHub App is not installed on {other}."
+
+
+async def test_a_ref_refusal_reaches_the_caller(workspaces: Path, tmp_path: Path) -> None:
+    with github_fake() as fake:
+        async with github_live(workspaces, tmp_path, fake) as live:
+            fake.refs[(SHOP, "refs/pull/1/head")] = SHOP_HEAD
+            assert await refusal_of(live, ref="refs/pull/1/head") == (
+                f"Footfall does not run pull request refs. Give a branch, a tag, or a commit "
+                f"of {SHOP}."
+            )
+            assert await refusal_of(live, ref="nowhere") == (
+                f"{SHOP} has no branch, tag, or commit called nowhere."
+            )
+            assert await refusal_of(live, brief="missing") == (
+                f"{SHOP} has no brief called missing at {SHOP_HEAD[:7]}."
+            )
+            fake.files[(SHOP, SHOP_HEAD, "footfall.toml")] = b'name = "x"\n[test]\nbogus = 1\n'
+            reply = await request(live.socket, "start_from_github", **from_github())
+            assert reply["ok"] is False
+            assert "bogus" in reply["error"]
+            assert not await Run.objects.aexists()
+
+
+@pytest.mark.parametrize("status", [503, 403, 409])
+async def test_github_not_answering_is_refused(
+    workspaces: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture, status: int
+) -> None:
+    with github_fake() as fake:
+        async with github_live(workspaces, tmp_path, fake) as live:
+            fake.fail[f"/repos/{SHOP}/collaborators/octocat/permission"] = (status, {})
+            with caplog.at_level(logging.DEBUG):
+                assert await refusal_of(live) == "GitHub did not answer. Try again in a minute."
+            assert "GitHub failed for a run of a repository (GitHub" in caplog.text
+            for token in issued(fake):
+                assert token not in caplog.text
+
+
+async def test_an_app_that_is_no_longer_installed_is_refused(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    with github_fake() as fake:
+        async with github_live(workspaces, tmp_path, fake) as live:
+            fake.installations.clear()
+            fake.revoke_installation_tokens()
+            fake.fail[f"/repos/{SHOP}"] = (401, {})
+            assert await refusal_of(live) == f"Footfall's GitHub App is not installed on {SHOP}."
+
+
+async def test_a_full_run_is_refused_at_a_reached_ceiling_and_a_quick_run_is_not(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    day = DaySpend(50.0, 61.5, clock=lambda: NOW)
+    with github_fake() as fake:
+        async with github_live(workspaces, tmp_path, fake, day=day) as live:
+            await Person.objects.filter(github_id=WALKER).aupdate(day_ceiling_usd=Decimal("2.25"))
+            spent = await charged("3.10", NOW - timedelta(hours=1), by=WALKER)
+            await Run.objects.filter(id=spent.id).aupdate(state="finished")
+            reply = await request(live.socket, "start_from_github", **from_github())
+            assert reply == {
+                "ok": False,
+                "error": (
+                    "the day's spend ceiling of $50.00 had been reached before the run started"
+                ),
+            }
+            quick = await live.client.start_from_github(
+                by=WALKER, repository=SHOP, ref="", mode="quick", brief="default", focus=None
+            )
+            assert quick.place == 1
+            live.orchestrator._day = DaySpend(50.0, 0.0, clock=lambda: NOW)  # a new day's spend
+            reply = await request(live.socket, "start_from_github", **from_github())
+            assert reply == {
+                "ok": False,
+                "error": (
+                    "this person's daily ceiling of $2.25 had been reached before the run started"
+                ),
+            }
+            assert [r.id async for r in Run.objects.exclude(id=spent.id)] == [quick.run_id]
+            again = await live.client.start_from_github(
+                by=WALKER, repository=SHOP, ref="", mode="quick", brief="default", focus=None
+            )
+            assert again.place == 2
+
+
+async def test_a_full_queue_leaves_no_row(workspaces: Path, tmp_path: Path) -> None:
+    limits = Limits(12, 12, 1, 50.0, 14)
+    with github_fake() as fake:
+        async with github_live(workspaces, tmp_path, fake, limits=limits) as live:
+            first = await live.client.start_from_github(
+                by=WALKER, repository=SHOP, ref="", mode="quick", brief="default", focus=None
+            )
+            assert first.place == 1
+            assert "queue already holds 1 runs" in await refusal_of_second(live)
+            assert await Run.objects.acount() == 1
+            assert await AuditEvent.objects.filter(action="run_started").acount() == 1
+
+
+async def refusal_of_second(live: Live) -> str:
+    reply = await request(live.socket, "start_from_github", **from_github(mode="quick"))
+    assert reply["ok"] is False
+    return str(reply["error"])
+
+
+async def test_the_client_starts_a_run_from_github(workspaces: Path, tmp_path: Path) -> None:
+    with github_fake() as fake:
+        async with github_live(workspaces, tmp_path, fake) as live:
+            started = await live.client.start_from_github(
+                by=WALKER,
+                repository=SHOP,
+                ref="trunk",
+                mode="full",
+                brief="default",
+                focus="the basket",
+            )
+            assert started.place == 1
+            run = await Run.objects.aget(id=started.run_id)
+            assert (run.repository, run.ref, run.commit, run.focus) == (
+                SHOP,
+                "trunk",
+                SHOP_HEAD,
+                "the basket",
+            )
+            with pytest.raises(OrchestratorRefused, match="has no branch, tag, or commit"):
+                await live.client.start_from_github(
+                    by=WALKER,
+                    repository=SHOP,
+                    ref="nope",
+                    mode="full",
+                    brief="default",
+                    focus=None,
+                )
+
+
+def shop_tarball(files: dict[str, bytes]) -> bytes:
+    """What GitHub sends for `SHOP` at `SHOP_HEAD`: the files under one top folder."""
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+        top = tarfile.TarInfo("Negroni-Venture-Studios-shop-7c2e91d")
+        top.type, top.mode = tarfile.DIRTYPE, 0o755
+        archive.addfile(top)
+        for name, data in files.items():
+            member = tarfile.TarInfo(f"{top.name}/{name}")
+            member.size = len(data)
+            archive.addfile(member, io.BytesIO(data))
+    return buffer.getvalue()
+
+
+SHOP_FILES = {"footfall.toml": SHOP_MANIFEST, "footfall/briefs/default.md": SHOP_BRIEF}
+
+
+@contextlib.asynccontextmanager
+async def downloading(
+    workspaces: Path,
+    tmp_path: Path,
+    fake: FakeGitHub,
+    runner: RecordingRunner,
+    *,
+    clock: Callable[[], datetime] = lambda: NOW,
+    disk_budget: int | None = None,
+) -> AsyncIterator[Live]:
+    """The orchestrator on the fake GitHub, its queue not yet served, whose runs go through
+    the real `execute` with the orchestrator's own download and a runner that records."""
+    accounts = await on_github(fake, tmp_path, clock)
+    box: list[Live] = []
+
+    async def go(run_id: str, cancelled: asyncio.Event) -> None:
+        await execute(
+            run_id,
+            runner=runner,
+            day=DaySpend(100.0, 0.0),
+            cancelled=cancelled,
+            results=tmp_path / "results",
+            workspaces=workspaces,
+            fetch=box[0].orchestrator._fetch,
+        )
+
+    async with serving(
+        workspaces,
+        go,
+        serve_queue=False,
+        accounts=accounts,
+        clock=clock,
+        disk_budget=disk_budget,
+    ) as live:
+        box.append(live)
+        yield live
+
+
+async def run_queued_run(live: Live, run: str) -> Run:
+    """Serve the queue until the run is over, and return its row."""
+    task = asyncio.create_task(live.orchestrator.queue.serve())
+    try:
+
+        async def over() -> bool:
+            return (await Run.objects.aget(id=run)).state in Run.OVER
+
+        await eventually(over)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    return await Run.objects.aget(id=run)
+
+
+async def start_quick(live: Live) -> str:
+    started = await live.client.start_from_github(
+        by=WALKER, repository=SHOP, ref="", mode="quick", brief="default", focus=None
+    )
+    return started.run_id
+
+
+async def test_the_download_uses_a_token_minted_when_the_run_leaves_the_queue(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    now = [NOW]
+    runner = RecordingRunner()
+    runner.fail["prepare"] = RunnerError("stopped after prepare")
+    with github_fake() as fake:
+        fake.expires_at = "2026-12-02T10:30:00Z"
+        fake.tarballs[(SHOP, SHOP_HEAD)] = shop_tarball(SHOP_FILES)
+        async with downloading(workspaces, tmp_path, fake, runner, clock=lambda: now[0]) as live:
+            run = await start_quick(live)
+            assert len(fake.issued_tokens()) == 1
+            # An hour and a half in the queue: the first token is spent.
+            now[0] = NOW + timedelta(minutes=90)
+            fake.expires_at = "2026-12-02T12:30:00Z"
+            ended = await run_queued_run(live, run)
+            first, second = fake.issued_tokens()
+            (download,) = [r for r in fake.requests if "/tarball/" in r.path]
+            sent = {name.lower(): value for name, value in download.headers.items()}
+            assert sent["authorization"] == f"Bearer {second}"
+            assert first != second
+            assert set(runner.workspace_files) == {"footfall.toml", "footfall"}
+            assert (ended.state, ended.reason) == ("failed", "stopped after prepare")
+
+
+async def test_files_over_the_disk_budget_fail_the_run(workspaces: Path, tmp_path: Path) -> None:
+    runner = RecordingRunner()
+    big = bytes(2**20 + 1)  # zeros: a small download that unpacks to over a mebibyte
+    with github_fake() as fake:
+        fake.tarballs[(SHOP, SHOP_HEAD)] = shop_tarball({**SHOP_FILES, "assets/big.bin": big})
+        async with downloading(workspaces, tmp_path, fake, runner, disk_budget=2**20) as live:
+            ended = await run_queued_run(live, await start_quick(live))
+    assert ended.state == "failed"
+    assert ended.reason == "The files at 7c2e91d need more than the disk budget of 1 MiB."
+    assert runner.called("prepare") == []
+    assert list(workspaces.iterdir()) == []
+
+
+async def test_github_failing_mid_download_fails_the_run(workspaces: Path, tmp_path: Path) -> None:
+    runner = RecordingRunner()
+    slow = noise(43, 4096)
+    with github_fake() as fake:
+        fake.tarballs[(SHOP, SHOP_HEAD)] = shop_tarball({**SHOP_FILES, "assets/slow.bin": slow})
+        async with downloading(workspaces, tmp_path, fake, runner) as live:
+            run = await start_quick(live)
+            fake.cut_short = True  # GitHub promises the whole file, sends half, and closes
+            ended = await run_queued_run(live, run)
+    assert ended.state == "failed"
+    assert ended.reason == "GitHub did not send the files at 7c2e91d."
+    assert runner.called("prepare") == []
+    assert list(workspaces.iterdir()) == []
+
+
+@pytest.mark.parametrize("cancels", [1, 2])
+async def test_a_run_cancelled_during_the_download_leaves_no_workspace_to_reappear(
+    workspaces: Path, tmp_path: Path, cancels: int
+) -> None:
+    runner = RecordingRunner()
+    with github_fake() as fake:
+        fake.tarballs[(SHOP, SHOP_HEAD)] = shop_tarball(SHOP_FILES)
+        async with downloading(workspaces, tmp_path, fake, runner) as live:
+            run = await start_quick(live)
+            workspace = workspaces / run
+            fake.drip = 0.003  # the files come a byte at a time
+            running = asyncio.create_task(
+                execute(
+                    run,
+                    runner=runner,
+                    day=DaySpend(100.0, 0.0),
+                    cancelled=asyncio.Event(),
+                    results=tmp_path / "results",
+                    workspaces=workspaces,
+                    fetch=live.orchestrator._fetch,
+                )
+            )
+
+            async def unpacking_has_begun() -> bool:
+                # The folder is made before the first read, so the download is under way.
+                return workspace.exists()
+
+            await eventually(unpacking_has_begun)
+            for _ in range(cancels):  # a second cancel arrives while the thread is awaited
+                running.cancel()
+                await asyncio.sleep(0)
+            await asyncio.gather(running, return_exceptions=True)
+            # The thread has ended: nothing it writes later can bring the folder back.
+            for _ in range(200):
+                assert not workspace.exists()
+                await asyncio.sleep(0.01)
+    assert runner.called("prepare") == []
+    assert (await Run.objects.aget(id=run)).state == "failed"
+
+
+async def test_a_second_cancel_waits_for_the_unpacking_thread_too(
+    workspaces: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entered, release = threading.Event(), threading.Event()
+    real_read = server._Stoppable.read
+
+    def held(self: server._Stoppable, size: int = -1) -> bytes:
+        entered.set()
+        assert release.wait(10), "the test never let the thread go"
+        return real_read(self, size)
+
+    monkeypatch.setattr(server._Stoppable, "read", held)
+    runner = RecordingRunner()
+    with github_fake() as fake:
+        fake.tarballs[(SHOP, SHOP_HEAD)] = shop_tarball(SHOP_FILES)
+        async with downloading(workspaces, tmp_path, fake, runner) as live:
+            run = await start_quick(live)
+            workspace = workspaces / run
+            running = asyncio.create_task(
+                execute(
+                    run,
+                    runner=runner,
+                    day=DaySpend(100.0, 0.0),
+                    cancelled=asyncio.Event(),
+                    results=tmp_path / "results",
+                    workspaces=workspaces,
+                    fetch=live.orchestrator._fetch,
+                )
+            )
+
+            async def thread_is_held() -> bool:
+                return entered.is_set()
+
+            try:
+                await eventually(thread_is_held)
+                running.cancel()
+                await asyncio.sleep(0.05)
+                running.cancel()  # the thread is still inside its read
+                await asyncio.sleep(0.2)
+                assert not running.done()
+                assert workspace.exists()
+            finally:
+                release.set()  # a failed assertion must not leave the thread held
+            (outcome,) = await asyncio.gather(running, return_exceptions=True)
+            assert isinstance(outcome, asyncio.CancelledError)
+            assert not workspace.exists()
+    assert runner.called("prepare") == []
+
+
+async def test_a_persons_cancel_stops_a_download_and_ends_the_run_cancelled(
+    workspaces: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entered, release = threading.Event(), threading.Event()
+    reads: list[int] = []
+    real_read = server._Stoppable.read
+
+    def held(self: server._Stoppable, size: int = -1) -> bytes:
+        reads.append(size)
+        entered.set()
+        assert release.wait(10), "the test never let the thread go"
+        return real_read(self, size)
+
+    monkeypatch.setattr(server._Stoppable, "read", held)
+    runner = RecordingRunner()
+    with github_fake() as fake:
+        fake.tarballs[(SHOP, SHOP_HEAD)] = shop_tarball(SHOP_FILES)
+        async with downloading(workspaces, tmp_path, fake, runner) as live:
+            run = await start_quick(live)
+            serving_queue = asyncio.create_task(live.orchestrator.queue.serve())
+            try:
+
+                async def thread_is_held() -> bool:
+                    return entered.is_set()
+
+                await eventually(thread_is_held)
+                assert (await live.orchestrator.cancel(run))["state"] == "preparing"
+                await asyncio.sleep(0.1)
+                # The thread has to end before the workspace goes, so the run waits for it.
+                assert (await Run.objects.aget(id=run)).state == "preparing"
+                release.set()
+
+                async def over() -> bool:
+                    return (await Run.objects.aget(id=run)).state in Run.OVER
+
+                await eventually(over)
+            finally:
+                release.set()
+                serving_queue.cancel()
+                await asyncio.gather(serving_queue, return_exceptions=True)
+            ended = await Run.objects.aget(id=run)
+    assert (ended.state, ended.reason) == ("cancelled", "the run was cancelled")
+    assert len(reads) == 1  # the held read was the last: the thread was stopped, not let run on
+    assert runner.called("prepare") == []
+    assert list(workspaces.iterdir()) == []
+
+
+async def test_a_download_that_fails_after_the_cancel_is_recorded_as_cancelled(
+    workspaces: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entered, release = threading.Event(), threading.Event()
+
+    def failing(self: server._Stoppable, size: int = -1) -> bytes:
+        entered.set()
+        assert release.wait(10), "the test never let the thread go"
+        raise OSError("the disk filled up")
+
+    monkeypatch.setattr(server._Stoppable, "read", failing)
+    runner = RecordingRunner()
+    with github_fake() as fake:
+        fake.tarballs[(SHOP, SHOP_HEAD)] = shop_tarball(SHOP_FILES)
+        async with downloading(workspaces, tmp_path, fake, runner) as live:
+            run = await start_quick(live)
+            serving_queue = asyncio.create_task(live.orchestrator.queue.serve())
+            try:
+
+                async def thread_is_held() -> bool:
+                    return entered.is_set()
+
+                await eventually(thread_is_held)
+                await live.orchestrator.cancel(run)
+                release.set()
+
+                async def over() -> bool:
+                    return (await Run.objects.aget(id=run)).state in Run.OVER
+
+                await eventually(over)
+            finally:
+                release.set()
+                serving_queue.cancel()
+                await asyncio.gather(serving_queue, return_exceptions=True)
+            ended = await Run.objects.aget(id=run)
+    assert ended.state == "cancelled"
+
+
+async def test_only_two_downloads_run_at_once_and_a_cancel_reaches_one_that_waits(
+    workspaces: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert server.MOST_DOWNLOADS == 2
+    release = threading.Event()
+    held: list[int] = []
+    real_read = server._Stoppable.read
+
+    def holding(self: server._Stoppable, size: int = -1) -> bytes:
+        held.append(size)
+        assert release.wait(10), "the test never let the thread go"
+        return real_read(self, size)
+
+    monkeypatch.setattr(server._Stoppable, "read", holding)
+    runner = RecordingRunner()
+    with github_fake() as fake:
+        fake.tarballs[(SHOP, SHOP_HEAD)] = shop_tarball(SHOP_FILES)
+        async with downloading(workspaces, tmp_path, fake, runner) as live:
+            runs = [await start_quick(live) for _ in range(3)]
+            fetches = [
+                asyncio.create_task(live.orchestrator._fetch(run, workspaces / run)) for run in runs
+            ]
+
+            def tarball_requests() -> int:
+                return len([r for r in fake.requests if "/tarball/" in r.path])
+
+            try:
+
+                async def two_are_downloading() -> bool:
+                    return len(held) >= 2
+
+                await eventually(two_are_downloading)
+                await asyncio.sleep(0.2)
+                assert tarball_requests() == 2  # the third waits for a place
+                assert not fetches[2].done()
+                fetches[2].cancel()  # a cancel reaches a run that waits for a place
+                (outcome,) = await asyncio.gather(fetches[2], return_exceptions=True)
+                assert isinstance(outcome, asyncio.CancelledError)
+                assert not (workspaces / runs[2]).exists()
+            finally:
+                release.set()
+            await asyncio.gather(fetches[0], fetches[1])
+            assert tarball_requests() == 2
+            # The places are given back: the third download goes ahead.
+            await live.orchestrator._fetch(runs[2], workspaces / runs[2])
+            assert tarball_requests() == 3
+    assert (workspaces / runs[2] / "footfall.toml").exists()
+
+
+async def test_members_that_clash_on_disk_fail_the_run_as_unreadable(
+    workspaces: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    runner = RecordingRunner()
+    clashing = {**SHOP_FILES, "assets": b"a file", "assets/logo.png": b"under the file"}
+    with github_fake() as fake:
+        fake.tarballs[(SHOP, SHOP_HEAD)] = shop_tarball(clashing)
+        async with downloading(workspaces, tmp_path, fake, runner) as live:
+            with caplog.at_level(logging.DEBUG):
+                ended = await run_queued_run(live, await start_quick(live))
+            for token in fake.issued_tokens():
+                assert token not in caplog.text
+    assert ended.state == "failed"
+    assert ended.reason == "GitHub sent files at 7c2e91d that Footfall could not unpack."
+    assert runner.called("prepare") == []
+    assert list(workspaces.iterdir()) == []
+
+
+async def test_an_app_uninstalled_while_the_run_waited_fails_it_as_gone(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    runner = RecordingRunner()
+    with github_fake() as fake:
+        fake.tarballs[(SHOP, SHOP_HEAD)] = shop_tarball(SHOP_FILES)
+        async with downloading(workspaces, tmp_path, fake, runner) as live:
+            run = await start_quick(live)
+            fake.installations.clear()
+            fake.revoke_installation_tokens()
+            fake.fail[f"/repos/{SHOP}/tarball/{SHOP_HEAD}"] = (401, {})
+            ended = await run_queued_run(live, run)
+    assert ended.state == "failed"
+    assert ended.reason == f"Footfall's GitHub App is no longer installed on {SHOP}."
+    assert runner.called("prepare") == []
+    assert list(workspaces.iterdir()) == []

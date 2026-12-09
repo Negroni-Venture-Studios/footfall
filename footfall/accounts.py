@@ -315,6 +315,17 @@ class Accounts:
                 await self._drop_token(token)
             raise
 
+    @property
+    def github(self) -> GitHub:
+        """The client that this instance's calls to GitHub go through."""
+        return self._github
+
+    async def with_installation_token[T](self, ask: Callable[[str], Awaitable[T]]) -> T:
+        """`ask` with the installation's token, renewed once when GitHub refuses it as
+        unknown. Raises `InstallationGone` when the App is gone or suspended, and
+        `AccountsError` when no token can be had."""
+        return await self._with_token(ask)
+
     async def _with_token[T](self, ask: Callable[[str], Awaitable[T]]) -> T:
         """`ask` with the installation's token. A kept token that GitHub refuses as unknown
         (401) may be from before the App was uninstalled: `ask` runs once more with a new

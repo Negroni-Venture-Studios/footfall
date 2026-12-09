@@ -417,6 +417,32 @@ class OrchestratorClient:
         )
         return Started(_text(result, "run_id"), _whole(result, "place"))
 
+    async def start_from_github(
+        self,
+        *,
+        by: int,
+        repository: str,
+        ref: str,
+        mode: str,
+        brief: str,
+        focus: str | None,
+    ) -> Started:
+        """Ask for a run of `repository` at `ref` (empty for its default branch), started by
+        the person whose GitHub id is `by`, and return its place. The orchestrator checks that
+        they may read it, and downloads the files when the run leaves the queue."""
+        result = _object(
+            await self._call(
+                "start_from_github",
+                by=by,
+                repository=repository,
+                ref=ref,
+                mode=mode,
+                brief=brief,
+                focus=focus,
+            )
+        )
+        return Started(_text(result, "run_id"), _whole(result, "place"))
+
     async def status(self, run_id: str) -> RunStatus:
         result = _object(await self._call("status", run_id=run_id))
         place = result.get("place")

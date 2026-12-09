@@ -116,6 +116,7 @@ __all__ = [
     "RUNC_WARNING",
     "STOPPED",
     "DatabaseOpenError",
+    "FetchFailed",
     "NotReadyError",
     "Runner",
     "SaveError",
@@ -877,6 +878,15 @@ def _clean_tail(text: str, password: str | None) -> str:
     return text[-LOG_TAIL_CAP:]
 
 
+class FetchFailed(Exception):
+    """The files of a run from GitHub could not be downloaded. `reason` is written for the
+    person who started the run, and holds no token."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
 # Footfall's own errors, whose messages it writes. Any other error's message can quote a
 # page, the API's reply or what was typed, so a run that ends on one keeps its class alone.
 _TOLD: Final = (
@@ -888,6 +898,7 @@ _TOLD: Final = (
     BrowserConnectError,
     SignInError,
     SaveError,
+    FetchFailed,
 )
 
 
@@ -958,6 +969,7 @@ async def execute(
     budget: Budget | None = None,
     proxy_container: str = DEFAULT_PROXY_CONTAINER,
     anthropic_key: Callable[[], str | None] | None = None,
+    fetch: Callable[[str, Path], Awaitable[None]] | None = None,
 ) -> None:
     """Run the run whose row is `run_id`, from its workspace, `workspaces / run_id`, and
     record what it does in the run database.
@@ -978,7 +990,11 @@ async def execute(
     ceiling, and `proxy_container` is the egress proxy's name on the run's network.
     `anthropic_key` gives the Anthropic key, read once as a full run with a model of Claude's
     starts; the run's testers and its merge make their clients from it, and a run it finds
-    none for fails with `NO_RUN_KEY`. Raises
+    none for fails with `NO_RUN_KEY`. A run of a repository on GitHub has no workspace when
+    it leaves the queue: `fetch`, given its id and its workspace's path, downloads the files
+    there once the row is preparing, and a `FetchFailed` fails the run with its reason. A
+    cancel stops the download, and the run is recorded as cancelled. A run
+    of a local folder never calls it. Raises
     when it is cancelled itself, as the orchestrator does when it is stopped, once the run is
     stopped and recorded as failed, or as cancelled when `cancelled` was set. Raises when a
     KeyboardInterrupt or SystemExit stops it, once it is stopped and recorded as failed, and
@@ -1008,22 +1024,30 @@ async def execute(
                     raise LocalRunError(NO_RUN_KEY)
             row.state, row.started_at = Run.State.PREPARING, timezone.now()
             await row.asave(update_fields=["state", "started_at"])
-            run = _Run(
-                row,
-                _load(row, workspace),
-                saver=saver,
-                runner=runner,
-                day=day,
-                person=person,
-                connect=connect,
-                merger=merger,
-                results=results,
-                workspace=workspace,
-                budget=budget or Budget(max_actions=row.max_actions),
-                proxy_url=f"http://{proxy_container}:{PROXY_PORT}",
-                api_key=api_key,
-            )
-            state, reason = await run.go(cancelled)
+            fetched = True
+            if row.repository:
+                if fetch is None:
+                    raise RuntimeError("a run of a repository on GitHub was given no fetch")
+                fetched = await _fetch_unless_cancelled(fetch, run_id, workspace, cancelled)
+            if not fetched:
+                state, reason = Run.State.CANCELLED, CANCELLED
+            else:
+                run = _Run(
+                    row,
+                    _load(row, workspace),
+                    saver=saver,
+                    runner=runner,
+                    day=day,
+                    person=person,
+                    connect=connect,
+                    merger=merger,
+                    results=results,
+                    workspace=workspace,
+                    budget=budget or Budget(max_actions=row.max_actions),
+                    proxy_url=f"http://{proxy_container}:{PROXY_PORT}",
+                    api_key=api_key,
+                )
+                state, reason = await run.go(cancelled)
     except asyncio.CancelledError as error:
         # The orchestrator cancels `execute` itself only when it is stopped. The run then
         # fails. A run fails too when the orchestrator is killed and restarts. A run someone
@@ -1064,6 +1088,38 @@ async def execute(
     LOG.info("run %s: %s", run_id, state)
     if interrupted is not None:
         raise interrupted
+
+
+async def _fetch_unless_cancelled(
+    fetch: Callable[[str, Path], Awaitable[None]],
+    run_id: str,
+    workspace: Path,
+    cancelled: asyncio.Event,
+) -> bool:
+    """Download the run's files with `fetch`, and say whether they came. A person's cancel
+    stops the download at once, as it stops the stages: the fetch is cancelled, which stops
+    and waits for its unpacking thread, and `False` is returned; so it is for a fetch that
+    fails after the cancel. A failure of the fetch otherwise is raised."""
+    work = asyncio.ensure_future(fetch(run_id, workspace))
+    stop = asyncio.ensure_future(cancelled.wait())
+    try:
+        await asyncio.wait({work, stop}, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        # The fetch ends before anything else happens, even when this task is cancelled
+        # again meanwhile: its thread may still be writing into the workspace.
+        for task in (work, stop):
+            task.cancel()
+        while not (work.done() and stop.done()):
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait({work, stop})
+    if work.cancelled():
+        return False
+    error = work.exception()
+    if error is None:
+        return True
+    if cancelled.is_set() and isinstance(error, Exception):
+        return False
+    raise error
 
 
 async def _finish(runner: Runner, run_id: str, workspaces: Path, *, quiet: bool) -> None:

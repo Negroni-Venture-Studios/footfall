@@ -30,9 +30,11 @@ __all__ = [
     "Manifest",
     "ManifestError",
     "TestSection",
+    "brief_path",
     "is_dot_git",
     "load_brief",
     "load_manifest",
+    "parse_brief",
     "parse_manifest",
     "require_listed",
 ]
@@ -539,13 +541,11 @@ def _split_front_matter(text: str, label: str) -> tuple[dict[str, Any], str]:
     raise ManifestError([f"{label}: front matter is not closed by a +++ line"])
 
 
-def _brief_path(manifest: Manifest, name: str) -> PurePosixPath:
-    """Where the brief `name` lies in the repository, as git would list it."""
-    return PurePosixPath(manifest.test.briefs) / f"{name}.md"
+def brief_path(manifest: Manifest, name: str) -> PurePosixPath:
+    """Where the brief `name` lies in the repository, as git would list it.
 
-
-def load_brief(repo: Path, manifest: Manifest, name: str = "default") -> Brief:
-    """Read one brief from the manifest's briefs folder."""
+    A name that a brief may not have raises `ManifestError`.
+    """
     if not _BRIEF_NAME.fullmatch(name):
         raise ManifestError(
             [
@@ -553,11 +553,21 @@ def load_brief(repo: Path, manifest: Manifest, name: str = "default") -> Brief:
                 "starting with a letter or digit, at most 64 characters"
             ]
         )
-    label = f"{name}.md"
+    return PurePosixPath(manifest.test.briefs) / f"{name}.md"
+
+
+def load_brief(repo: Path, manifest: Manifest, name: str = "default") -> Brief:
+    """Read one brief from the manifest's briefs folder."""
+    path = brief_path(manifest, name)
     folder = manifest.test.briefs
-    path = _brief_path(manifest, name)
-    raw = _read_repo_file(repo, path, label, MAX_BRIEF_BYTES, f"not found in {folder}")
-    front, body = _split_front_matter(raw, label)
+    raw = _read_repo_file(repo, path, f"{name}.md", MAX_BRIEF_BYTES, f"not found in {folder}")
+    return parse_brief(raw, manifest, name)
+
+
+def parse_brief(text: str, manifest: Manifest, name: str) -> Brief:
+    """Parse the text of the brief `name`, with its optional front matter."""
+    label = f"{name}.md"
+    front, body = _split_front_matter(text, label)
 
     problems: list[str] = []
     reader = _Reader(front, "", problems)
@@ -596,7 +606,7 @@ def require_listed(manifest: Manifest, brief: Brief, listed: Collection[PurePosi
     """
     wanted = {
         MANIFEST_FILE: PurePosixPath(MANIFEST_FILE),
-        f"{brief.name}.md": _brief_path(manifest, brief.name),
+        f"{brief.name}.md": brief_path(manifest, brief.name),
     }
     problems = [
         f"{label}: is not among the files the run copies, which git tracks or, with "
