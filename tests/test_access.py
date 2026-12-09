@@ -4,7 +4,6 @@ import asyncio
 import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
 from datetime import UTC, datetime
 from urllib.error import HTTPError
 from urllib.request import urlopen
@@ -193,8 +192,12 @@ def test_the_fake_holds_answers_until_eight_are_in_flight() -> None:
 
         def ask(number: int) -> None:
             time.sleep(number * 0.15)  # slower than the delay, as a slow machine is
-            with suppress(HTTPError):
-                urlopen(f"{fake.url}/zen", timeout=5).read()  # noqa: S310  # the fake's own address
+            address = f"{fake.url}/zen"
+            try:
+                with urlopen(address, timeout=5) as answer:  # noqa: S310  # the fake's own address
+                    answer.read()
+            except HTTPError as error:  # the fake refuses a request without a token
+                error.close()  # Python 3.14 warns of an error dropped unclosed
 
         list(threads.map(ask, range(8)))
     assert fake.most_at_once == 8
