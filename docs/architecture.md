@@ -302,6 +302,8 @@ Every page extends one base template. A context processor gives it the theme, th
 
 The theme toggle is a form that posts to `/theme`. Each press moves to the next of dark, light, and the system's theme. It keeps the choice for a year in the cookie `__Host-footfall-theme`. The cookie is `Secure`, `HttpOnly`, and `SameSite=Lax`. The toggle then sends the browser back to the same page. A page shown in answer to a form leads instead to its tab's page, or to `/` under no tab. So does a page that acted on what GitHub sent. Its address holds GitHub's one-use code, which no page shows. An address that leads off Footfall leads to `/` instead.
 
+The colours come from CSS `light-dark()`, which follows the theme. Chrome and Edge have it from version 123, Firefox from 120, and Safari from 17.5. An older browser draws the pages without colours.
+
 ## Changes on GitHub
 
 The App's webhook tells Footfall about a change on GitHub. Footfall checks everyone's access 10 seconds after the delivery, or 5 minutes after its last check began if that is later. The manifest sets its address, `https://<domain>/github/webhook`, and its events. They are `repository`, and for an organisation's instance `organization`, `membership`, `member`, and `team` as well. GitHub also sends `github_app_authorization` to every App.
