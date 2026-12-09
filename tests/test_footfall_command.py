@@ -1588,6 +1588,31 @@ def test_a_release_replaces_a_builds_files_and_a_build_drops_the_pins(host: Host
     )
 
 
+def test_a_release_over_a_build_says_it_replaces_the_build(host: Host) -> None:
+    host.publish()
+    host.install_previous()
+    result = host.run("update")
+    assert result.returncode == 0, result.stderr
+    assert (
+        f"footfall update: Replacing the build of main at {OLD_COMMIT} with release 0.3.0.\n"
+        in result.stderr
+    )
+    log = result.stderr
+    assert log.index("Replacing the build") < log.index("Downloading the files")
+
+
+@pytest.mark.parametrize("installed", [VERSION, None])
+def test_a_release_over_a_release_or_nothing_says_nothing_of_a_build(
+    host: Host, installed: str | None
+) -> None:
+    host.publish()
+    if installed:
+        host.install_previous(release=installed)
+    result = host.run("update")
+    assert result.returncode == 0, result.stderr
+    assert "Replacing" not in result.stderr
+
+
 def test_a_release_downloads_into_a_folder_only_root_can_read(host: Host) -> None:
     host.publish()
     host.install_previous()
@@ -1633,6 +1658,14 @@ def said_by(command: str) -> str:
     return "setup" if command == "setup" else "update"
 
 
+# What an update that stops says once it has finished an interrupted switch: the files changed,
+# and the stack still runs the old ones.
+FINISHED = (
+    "The update that was interrupted is finished, but Footfall has not restarted with it. "
+    "Run sudo footfall setup to restart it."
+)
+
+
 def new_files(host: Host) -> list[Path]:
     return [*host.home.glob("*.new"), *host.bin.glob("*.new")]
 
@@ -1653,12 +1686,53 @@ def test_an_interrupted_switch_is_finished_first(host: Host, command: str) -> No
     assert new_files(host) == []
     if command == "build":
         assert result.returncode == 1
-        assert "The build failed. Nothing was changed." in result.stderr
+        assert result.stderr.endswith(f"footfall update: The build failed. {FINISHED}\n")
     elif command == "release":
         assert result.returncode == 1
-        assert "Could not find Footfall's latest release on GitHub." in result.stderr
+        assert result.stderr.endswith(
+            f"footfall update: Could not find Footfall's latest release on GitHub. {FINISHED}\n"
+        )
     else:
         assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("stop", ["missing file", "older", "pull"])
+def test_a_release_refused_after_finishing_a_switch_says_the_switch_finished(
+    host: Host, stop: str
+) -> None:
+    stage_interrupted_switch(host, marker=True)
+    if stop == "older":
+        host.publish("v0.2.0")
+        result = host.run("update", latest=f"{RELEASES}/tag/v0.2.0")
+        said = (
+            f"The latest release, 0.2.0, is older than the installed 0.3.0. {FINISHED} "
+            "To go back to it, build it: sudo env FOOTFALL_REF=v0.2.0 footfall update --build"
+        )
+    elif stop == "pull":
+        host.publish()
+        result = host.run("update", env={"FAKE_FAILING_PULL": "footfall-node26"})
+        said = f"Could not pull footfall-node26 for v0.3.0. {FINISHED}"
+    else:
+        (host.publish() / "Caddyfile").unlink()
+        result = host.run("update")
+        said = (
+            "Could not download Caddyfile from release v0.3.0. Its files may still be on their "
+            f"way, so try again in a few minutes. {FINISHED}"
+        )
+    assert result.returncode == 1
+    assert result.stderr.endswith(f"footfall update: {said}\n")
+    assert "Nothing was changed" not in result.stderr
+    assert host.path("compose.yaml").read_text() == "new compose\n"
+    assert "docker compose" not in host.log()
+
+
+def test_a_stop_with_no_interrupted_switch_still_says_nothing_changed(host: Host) -> None:
+    host.install_previous()
+    result = host.run("update", latest=RELEASES)
+    assert result.stderr.endswith(
+        "footfall update: Could not find Footfall's latest release on GitHub. "
+        "Nothing was changed.\n"
+    )
 
 
 def test_the_switch_is_finished_before_anything_else(host: Host) -> None:
