@@ -58,7 +58,7 @@
 
 **Interfaces:**
 - Produces: `footfall.hosts.Hosts`, a frozen dataclass with `reached: list[str]`, `refused: list[str]`, and `more_refused: int`. Both lists are sorted and hold no repeats.
-- Produces: `Policy.refuse(run_id: str, host: str) -> None` and `Policy.hosts(run_id: str) -> Hosts | None`. `Policy.allow` opens the run's record, so a run that reached nothing has an empty `Hosts`. `hosts` answers `None` when the policy holds no record of the run: it was never allowed, it was evicted, or the proxy has restarted since. `Policy.record(run_id, host)` keeps its signature. `Policy.reached` goes; `hosts` replaces it.
+- Produces: `Policy.refuse(run_id: str, host: str) -> None` and `Policy.hosts(run_id: str) -> Hosts | None`. The run's record opens when the proxy starts listening for the run, so a run that reached nothing has an empty `Hosts`. `record` and `refuse` add only to an open record. `hosts` answers `None` when the policy holds no record of the run: it was never allowed, it was evicted, or the proxy has restarted since. `Policy.record(run_id, host)` keeps its signature. `Policy.reached` goes; `hosts` replaces it.
 - Produces: the control operation `{"op": "hosts", "run_id": "r_..."}` answering `{"ok": true, "result": {"reached": [...], "refused": [...], "more_refused": n}}`, or `{"ok": true, "result": null}` when the proxy holds no record, and `ProxyControlClient.hosts(run_id) -> Hosts | None`. The `reached` operation and `ProxyControlClient.reached` go.
 
 - [ ] **Step 1: Write the failing tests.**
