@@ -15,7 +15,7 @@ import tarfile
 import tempfile
 import threading
 from collections.abc import AsyncIterator, Callable, Iterator
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -43,6 +43,7 @@ from footfall.orchestrator.client import (
     OrchestratorRefused,
     OrchestratorUnreachable,
     PersonSpend,
+    RunListing,
     SettingsView,
     SettingValue,
     SignIn,
@@ -73,6 +74,7 @@ from footfall.orchestrator.server import (
     spent_this_month,
 )
 from footfall.orchestrator.settings import Limits, LimitsError, load_limits
+from footfall.orchestrator.visible import NO_ACCESS, NO_SUCH_RUN, NOT_YOURS
 from footfall.peers import shared_group
 from footfall.personas import load_devices, load_personas
 from footfall.runner.service import RunnerError
@@ -83,6 +85,7 @@ from footfall.runs.models import (
     InstanceSettings,
     MonthSpend,
     Person,
+    Readable,
     Run,
     RunPersona,
 )
@@ -894,22 +897,39 @@ async def row_count() -> int:
     return await Run.objects.acount()
 
 
-async def test_the_web_user_may_read_runs_but_not_start_one(
-    workspaces: Path, caplog: pytest.LogCaptureFixture
+async def test_the_web_user_may_not_cancel_or_read_runs_without_a_person(
+    workspaces: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     caplog.set_level(logging.WARNING, logger=server.LOG.name)
+    await Person.objects.acreate(github_id=WALKER, login="octocat", allowed=True, checked_at=NOW)
+    run = run_id(0)
     callers = {os.getuid(): WEB_OPERATIONS}
     async with serving(workspaces, FakeExecute(), serve_queue=False, callers=callers) as live:
-        fields = start_fields(run_id(0))
-        start_reply = await request(live.socket, "start", **fields)
-        runs_reply = await request(live.socket, "runs")
-        assert live.orchestrator.running() == []
-        assert live.orchestrator.queue.place(run_id(0)) is None
+        workspace_for(workspaces, run, tmp_path)
+        start_reply = await request(live.socket, "start", **start_fields(run))
+        assert live.orchestrator.queue.place(run) is None
         assert await row_count() == 0
+        # A run the command line started, which the web user may not reach without a person.
+        await live.orchestrator.start(start_fields(run))
+        refused = {
+            op: await request(live.socket, op, **fields)
+            for op, fields in (
+                ("cancel", {"run_id": run}),
+                ("status", {"run_id": run}),
+                ("results", {"run_id": run}),
+                ("runs", {}),
+            )
+        }
+        listed = await request(live.socket, "runs_for", by=WALKER)
+        assert live.orchestrator.queue.place(run) == 1
+        assert (await row(run)).state == "queued"
     assert start_reply == {"ok": False, "error": f"user {os.getuid()} may not ask for start"}
-    assert runs_reply["ok"] is True
+    for op, reply in refused.items():
+        assert reply == {"ok": False, "error": f"user {os.getuid()} may not ask for {op}"}
+    assert listed == {"ok": True, "result": []}  # octocat reads no repository
     assert [r.getMessage() for r in caplog.records] == [
-        f"refused user {os.getuid()} the operation start"
+        f"refused user {os.getuid()} the operation {op}"
+        for op in ("start", "cancel", "status", "results", "runs")
     ]
 
 
@@ -922,6 +942,8 @@ def test_the_default_callers_are_the_orchestrators_own_user_and_the_web_process(
         "results",
         "cancel",
         "runs",
+        "runs_for",
+        "stop",
         "doctor",
         "github",
         "create_app",
@@ -938,10 +960,8 @@ def test_the_default_callers_are_the_orchestrators_own_user_and_the_web_process(
     } == OPERATIONS
     assert {
         "start_from_github",
-        "status",
-        "results",
-        "cancel",
-        "runs",
+        "runs_for",
+        "stop",
         "github",
         "create_app",
         "install",
@@ -3943,3 +3963,269 @@ async def test_an_app_uninstalled_while_the_run_waited_fails_it_as_gone(
     assert ended.reason == f"Footfall's GitHub App is no longer installed on {SHOP}."
     assert runner.called("prepare") == []
     assert list(workspaces.iterdir()) == []
+
+
+# ---------------------------------------------------------------- Runs for a person
+
+ROOT = 5150
+HOPPER = 8
+LONG_GONE = 9009  # started a run, and Footfall no longer knows them
+OTHER = "Negroni-Venture-Studios/other"
+OTHER_HEAD = "0b5e7d2f9c1a48e6b3d0f7a2c9e4b1d8a6f3c0e5"
+SNUG = "Negroni-Venture-Studios/snug"
+EARLIER = datetime(2026, 12, 1, 8, tzinfo=UTC)
+
+
+@dataclass(frozen=True)
+class World:
+    """The ids of four runs, made with their creation times out of the order they were made
+    in: `hoppers` is the newest, then `other`, `walkers`, and `local`."""
+
+    walkers: str  # of SHOP, started by WALKER
+    hoppers: str  # of SHOP, started by HOPPER
+    other: str  # of OTHER, started by LONG_GONE
+    local: str  # from the command line
+
+
+async def a_run(at: datetime, **fields: Any) -> str:
+    made: dict[str, Any] = {
+        "mode": "full",
+        "app_name": "Corner Shop",
+        "source": "",
+        "brief": "default",
+        "model": FINISHES,
+        "cost_ceiling_usd": Decimal(1),
+    }
+    run = await Run.objects.acreate(**(made | fields))
+    await Run.objects.filter(id=run.id).aupdate(created_at=at)
+    return run.id
+
+
+@pytest.fixture
+async def world(async_database: Path) -> World:
+    """ROOT, an admin; WALKER, who reads SHOP and SNUG; and HOPPER, who reads SHOP. Neither
+    of the last two is an admin."""
+    for github_id, login, admin in (
+        (ROOT, "root", True),
+        (WALKER, "octocat", False),
+        (HOPPER, "hopper", False),
+    ):
+        await Person.objects.acreate(
+            github_id=github_id, login=login, allowed=True, admin=admin, checked_at=NOW
+        )
+    for github_id, repository in ((WALKER, SHOP), (WALKER, SNUG), (HOPPER, SHOP)):
+        await Readable.objects.acreate(person_id=github_id, repository=repository)
+    walkers = await a_run(
+        EARLIER + timedelta(hours=1),
+        started_by=WALKER,
+        repository=SHOP,
+        ref="trunk",
+        commit=SHOP_HEAD,
+    )
+    hoppers = await a_run(
+        EARLIER + timedelta(hours=3), started_by=HOPPER, repository=SHOP, commit=SHOP_HEAD[::-1]
+    )
+    other = await a_run(
+        EARLIER + timedelta(hours=2),
+        started_by=LONG_GONE,
+        repository=OTHER,
+        ref="main",
+        commit=OTHER_HEAD,
+        app_name="Other Shop",
+    )
+    local = await a_run(EARLIER, app_name="Two Pages", source="/checkouts/two-pages")
+    return World(walkers=walkers, hoppers=hoppers, other=other, local=local)
+
+
+@pytest.fixture
+async def people_live(workspaces: Path, world: World) -> AsyncIterator[Live]:
+    async with serving(workspaces, FakeExecute(), serve_queue=False, clock=lambda: NOW) as value:
+        yield value
+
+
+def queue_up(live: Live, *runs: str) -> None:
+    """Put runs made straight in the database into the queue, as `start` would have."""
+    for run in runs:
+        live.orchestrator.queue.submit(run, 2)
+
+
+async def test_runs_for_lists_only_the_runs_of_repositories_the_person_reads(
+    people_live: Live, world: World
+) -> None:
+    await Run.objects.filter(id=world.hoppers).aupdate(
+        state="finished", finished_at=EARLIER + timedelta(hours=4)
+    )
+    seen = await people_live.client.runs_for(WALKER)
+    assert seen == [
+        RunListing(
+            id=world.hoppers,
+            state="finished",
+            mode="full",
+            app_name="Corner Shop",
+            repository=SHOP,
+            ref="",
+            commit=SHOP_HEAD[::-1],
+            started_by_login="hopper",
+            created_at=(EARLIER + timedelta(hours=3)).isoformat(),
+            finished_at=(EARLIER + timedelta(hours=4)).isoformat(),
+        ),
+        RunListing(
+            id=world.walkers,
+            state="queued",
+            mode="full",
+            app_name="Corner Shop",
+            repository=SHOP,
+            ref="trunk",
+            commit=SHOP_HEAD,
+            started_by_login="octocat",
+            created_at=(EARLIER + timedelta(hours=1)).isoformat(),
+            finished_at=None,
+        ),
+    ]
+    everything = await people_live.client.runs_for(ROOT)
+    assert [(line.id, line.started_by_login) for line in everything] == [
+        (world.hoppers, "hopper"),
+        (world.other, ""),  # its starter is unknown
+        (world.walkers, "octocat"),
+        (world.local, ""),  # nobody started it
+    ]
+    other = everything[1]
+    assert (other.app_name, other.repository, other.ref, other.commit) == (
+        "Other Shop",
+        OTHER,
+        "main",
+        OTHER_HEAD,
+    )
+
+
+async def test_runs_for_lists_the_50_newest_the_person_may_see(
+    people_live: Live, world: World
+) -> None:
+    newer = [
+        await a_run(NOW + timedelta(minutes=n), repository=OTHER, commit=OTHER_HEAD)
+        for n in range(51)
+    ]
+    seen = await people_live.client.runs_for(WALKER)
+    assert [line.id for line in seen] == [world.hoppers, world.walkers]
+    everything = await people_live.client.runs_for(ROOT)
+    assert [line.id for line in everything] == newer[:0:-1]
+
+
+async def test_a_local_run_is_listed_for_admins_only(people_live: Live, world: World) -> None:
+    # Nothing GitHub says gives a person an empty repository name; if a row ever held one, it
+    # would still not show them a local run.
+    await Readable.objects.acreate(person_id=HOPPER, repository="")
+    assert world.local not in [line.id for line in await people_live.client.runs_for(WALKER)]
+    assert world.local not in [line.id for line in await people_live.client.runs_for(HOPPER)]
+    assert world.local in [line.id for line in await people_live.client.runs_for(ROOT)]
+
+
+async def test_runs_for_a_person_without_access_is_refused(people_live: Live, world: World) -> None:
+    await Person.objects.filter(github_id__in=[WALKER, ROOT]).aupdate(allowed=False)
+    for by in (WALKER, ROOT, 4040):
+        reply = await request(people_live.socket, "runs_for", by=by)
+        assert reply == {"ok": False, "error": NO_ACCESS}
+    with pytest.raises(OrchestratorRefused) as refused:
+        await people_live.client.runs_for(WALKER)
+    assert str(refused.value) == NO_ACCESS
+
+
+async def test_a_stop_by_a_person_without_access_is_refused_and_stops_nothing(
+    people_live: Live, world: World
+) -> None:
+    queue_up(people_live, world.walkers)
+    await Person.objects.filter(github_id=WALKER).aupdate(allowed=False)
+    reply = await request(people_live.socket, "stop", by=WALKER, run_id=world.walkers)
+    assert reply == {"ok": False, "error": NO_ACCESS}
+    assert (await row(world.walkers)).state == "queued"
+    assert people_live.orchestrator.queue.place(world.walkers) == 1
+    assert not await AuditEvent.objects.aexists()
+
+
+async def test_the_starter_can_stop_their_run_and_it_is_audited(
+    people_live: Live, world: World
+) -> None:
+    queue_up(people_live, world.hoppers, world.walkers)
+    reply = await request(people_live.socket, "stop", by=WALKER, run_id=world.walkers)
+    assert reply == {"ok": True, "result": {"run_id": world.walkers, "state": "cancelled"}}
+    stopped = await row(world.walkers)
+    assert (stopped.state, stopped.reason) == ("cancelled", CANCELLED)
+    assert people_live.orchestrator.queue.place(world.walkers) is None
+    assert people_live.orchestrator.queue.place(world.hoppers) == 1
+    assert [
+        (e.at, e.action, e.person_id, e.login, e.detail) async for e in AuditEvent.objects.all()
+    ] == [(NOW, "run_stopped", WALKER, "octocat", f"{SHOP} at {SHOP_HEAD[:7]}")]
+
+
+async def test_an_admin_can_stop_anyone_s_run(people_live: Live, world: World) -> None:
+    queue_up(people_live, world.hoppers)
+    await Run.objects.filter(id=world.local).aupdate(state="running")
+    assert await people_live.client.stop(ROOT, world.hoppers) == "cancelled"
+    # A run under way is asked to stop, which its `execute` records.
+    assert await people_live.client.stop(ROOT, world.local) == "running"
+    assert (await row(world.hoppers)).state == "cancelled"
+    assert people_live.orchestrator.running() == [world.local]
+    assert await audit_rows() == [
+        ("run_stopped", ROOT, "root", f"{SHOP} at {SHOP_HEAD[::-1][:7]}"),
+        ("run_stopped", ROOT, "root", "Two Pages"),
+    ]
+
+
+async def test_a_reader_who_did_not_start_the_run_cannot_stop_it(
+    people_live: Live, world: World
+) -> None:
+    queue_up(people_live, world.hoppers)
+    reply = await request(people_live.socket, "stop", by=WALKER, run_id=world.hoppers)
+    assert reply == {"ok": False, "error": NOT_YOURS}
+    assert (await row(world.hoppers)).state == "queued"
+    assert people_live.orchestrator.queue.place(world.hoppers) == 1
+    assert people_live.orchestrator.running() == []
+    assert not await AuditEvent.objects.aexists()
+    with pytest.raises(OrchestratorRefused) as refused:
+        await people_live.client.stop(WALKER, world.hoppers)
+    assert str(refused.value) == NOT_YOURS
+
+
+async def test_a_run_the_person_cannot_see_is_no_such_run(people_live: Live, world: World) -> None:
+    queue_up(people_live, world.other, world.local)
+    nowhere = "r_" + "a" * 26
+    for run in (world.other, world.local, nowhere):
+        reply = await request(people_live.socket, "stop", by=WALKER, run_id=run)
+        assert reply == {"ok": False, "error": NO_SUCH_RUN.format(run_id=run)}
+    for run in (world.other, world.local):
+        assert (await row(run)).state == "queued"
+    assert people_live.orchestrator.queue.place(world.local) == 2
+    assert people_live.orchestrator.running() == []
+    assert not await AuditEvent.objects.aexists()
+
+
+async def test_stopping_a_run_that_is_over_changes_nothing_and_is_not_audited(
+    people_live: Live, world: World
+) -> None:
+    for state in ("finished", "failed", "cancelled"):
+        await Run.objects.filter(id=world.walkers).aupdate(state=state, reason="as it was")
+        assert await people_live.client.stop(WALKER, world.walkers) == state
+        ended = await row(world.walkers)
+        assert (ended.state, ended.reason) == (state, "as it was")
+    assert people_live.orchestrator.running() == []
+    assert not await AuditEvent.objects.aexists()
+
+
+async def test_a_run_swept_as_it_is_stopped_is_no_such_run(
+    people_live: Live, world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await Run.objects.filter(id=world.walkers).aupdate(state="finished")
+
+    def swept(run_id: str) -> str:
+        raise Run.DoesNotExist
+
+    monkeypatch.setattr(server, "_state_of", swept)
+    reply = await request(people_live.socket, "stop", by=WALKER, run_id=world.walkers)
+    assert reply == {"ok": False, "error": NO_SUCH_RUN.format(run_id=world.walkers)}
+    assert not await AuditEvent.objects.aexists()
+
+
+def test_the_refusals_say_what_the_copy_says() -> None:
+    assert NO_ACCESS == "You no longer have access to Footfall. Sign in again."
+    assert NO_SUCH_RUN.format(run_id="r_x") == "There is no run r_x."
+    assert NOT_YOURS == "Only the person who started this run, or an admin, can stop it."

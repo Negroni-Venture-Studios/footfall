@@ -44,6 +44,8 @@ _ACTIONS: Final = {
     "role_changed": "Role changed",
     "setting_changed": "Setting changed",
     "key_changed": "Anthropic key replaced",
+    "run_started": "Run started",
+    "run_stopped": "Run stopped",
 }
 _ADMINS_ONLY: Final = "Only an admin can see this page."
 # The inputs, in the order the page shows them: the name and whether it is a text, a whole

@@ -382,6 +382,8 @@ def test_the_audit_log_keeps_the_orchestrators_order_and_shows_readable_actions(
         ("role_changed", "Role changed"),
         ("setting_changed", "Setting changed"),
         ("key_changed", "Anthropic key replaced"),
+        ("run_started", "Run started"),
+        ("run_stopped", "Run stopped"),
     ]
     entries = [entry(60 - n, action) for n, (action, _) in enumerate(names)]
     entries[0] = AuditEntry(99, "2026-12-08T14:03:59+00:00", "setup_code_used", "", "<b>x</b> & y")

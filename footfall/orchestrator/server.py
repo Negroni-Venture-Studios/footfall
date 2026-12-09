@@ -12,10 +12,14 @@ and lets each ask only for its own ops.
 
     {"op": "start", "run_id": "r_...", "source": "...", "mode": "full", "personas": [...],
      "brief": "default", "focus": null, "model": "...", "cost_ceiling_usd": 12}
+    {"op": "start_from_github", "by": 583231, "repository": "owner/name", "ref": "",
+     "mode": "quick", "brief": "default", "focus": null}
     {"op": "status", "run_id": "r_..."}
     {"op": "results", "run_id": "r_..."}
     {"op": "cancel", "run_id": "r_..."}
     {"op": "runs"}
+    {"op": "runs_for", "by": 583231}
+    {"op": "stop", "by": 583231, "run_id": "r_..."}
     {"op": "doctor"}
     {"op": "github"}
     {"op": "create_app", "code": "..."}
@@ -37,6 +41,10 @@ and lets each ask only for its own ops.
 `workspaces / run_id`. The personas are checked against the shipped ones and the limit, the
 model and the cost ceiling as the command line checks them, and the manifest and the brief
 read from the workspace, all before the run's row exists. Then the run waits in the queue.
+
+`runs_for` and `stop` serve the pages of runs. Each names the person `by` who asks, and answers
+only about the runs they may see (see `footfall.orchestrator.visible`); `status`, `results`,
+`cancel` and `runs` name nobody, so only the command line may ask for them.
 
 The last five serve Settings and the audit log. Each names the person `by` who asks, and is
 refused unless they are an allowed admin, which is checked in the transaction of the work.
@@ -118,6 +126,16 @@ from footfall.orchestrator.run import (
     log_failure,
 )
 from footfall.orchestrator.settings import Limits, load_limits
+from footfall.orchestrator.visible import (
+    NO_ACCESS,
+    NO_SUCH_RUN,
+    NOT_YOURS,
+    NotAllowed,
+    may_stop,
+    viewer,
+    visible_run,
+    visible_runs,
+)
 from footfall.peers import WEB_UID, peer_uid
 from footfall.personas import PersonaError, load_devices, load_personas, select
 from footfall.runs.models import (
@@ -358,6 +376,8 @@ _OPS: Final[Mapping[str, Mapping[str, tuple[Callable[[object], bool], str]]]] = 
     "results": {"run_id": _RUN},
     "cancel": {"run_id": _RUN},
     "runs": {},
+    "runs_for": {"by": _ID},
+    "stop": {"by": _ID, "run_id": _RUN},
     "doctor": {},
     "github": {},
     "create_app": {"code": _CODE},
@@ -377,10 +397,8 @@ OPERATIONS: Final = frozenset(_OPS)
 WEB_OPERATIONS: Final = frozenset(
     {
         "start_from_github",
-        "status",
-        "results",
-        "cancel",
-        "runs",
+        "runs_for",
+        "stop",
         "github",
         "create_app",
         "install",
@@ -399,9 +417,9 @@ WEB_OPERATIONS: Final = frozenset(
 
 def default_callers() -> dict[int, frozenset[str]]:
     """Who may ask for what: the orchestrator's own user for every operation, and the web
-    process's user for the seventeen that start runs of GitHub repositories, read and cancel
-    runs, set up the GitHub App, sign people in, add the web process's own audit events, pass
-    on GitHub's deliveries, and serve Settings and the audit log to admins."""
+    process's user for those that start runs of GitHub repositories, list and stop the runs a
+    person may see, set up the GitHub App, sign people in, add the web process's own audit
+    events, pass on GitHub's deliveries, and serve Settings and the audit log to admins."""
     # The orchestrator's own user comes last, so that it keeps every operation even if it
     # shares the web user's id.
     return {WEB_UID: WEB_OPERATIONS, os.geteuid(): OPERATIONS}
@@ -573,6 +591,10 @@ class Orchestrator:
                 return await self.doctor()
             case "runs":
                 return await sync_to_async(_newest)()
+            case "runs_for":
+                return await sync_to_async(_runs_for)(fields["by"])
+            case "stop":
+                return await self.stop(fields["by"], fields["run_id"])
             case "github":
                 return await self._github().state()
             case "create_app":
@@ -1060,6 +1082,25 @@ class Orchestrator:
                     self._cancels.pop(run_id, None)
         return {"run_id": run_id, "state": state}
 
+    async def stop(self, by: int, run_id: str) -> dict[str, Any]:
+        """Stop a run for the person `by`, as `cancel` does, when they may see it and started
+        it or are an admin. A run that was queued or under way is recorded in the audit log;
+        one that is over is left as it is. Returns the run's state as it stands."""
+        person, run = await sync_to_async(_stoppable)(by, run_id)
+        try:
+            stopped = await self.cancel(run_id)
+        except Run.DoesNotExist:  # swept since it was read
+            raise Refused(NO_SUCH_RUN.format(run_id=run_id)) from None
+        if run.state not in Run.OVER:
+            await sync_to_async(audit.record)(
+                AuditEvent.Action.RUN_STOPPED,
+                at=self._clock(),
+                person_id=by,
+                login=person.login,
+                detail=f"{run.repository} at {run.commit[:7]}" if run.repository else run.app_name,
+            )
+        return stopped
+
     async def _start(self, run_id: str) -> None:
         """Run a run the queue has started. `execute` records its own failures; if it raises
         anyway, the run is failed with the error's class alone, and the error raised again,
@@ -1094,6 +1135,55 @@ def _admin(by: int) -> Person:
     if admin is None:
         raise Refused(NOT_AN_ADMIN)
     return admin
+
+
+def _viewer(by: int) -> Person:
+    """The allowed person `by`, or Refused."""
+    try:
+        return viewer(by)
+    except NotAllowed:
+        raise Refused(NO_ACCESS) from None
+
+
+def _stoppable(by: int, run_id: str) -> tuple[Person, Run]:
+    """The person `by` and the run, when they may see it and may stop it, or Refused."""
+    with transaction.atomic():
+        person = _viewer(by)
+        try:
+            run = visible_run(person, run_id)
+        except Run.DoesNotExist:
+            raise Refused(NO_SUCH_RUN.format(run_id=run_id)) from None
+        if not may_stop(person, run):
+            raise Refused(NOT_YOURS)
+    return person, run
+
+
+def _runs_for(by: int) -> list[dict[str, Any]]:
+    """The 50 newest runs the person `by` may see, newest first, each with the login of the
+    person who started it, or empty for a run nobody started or someone Footfall no longer
+    knows."""
+    with transaction.atomic():
+        person = _viewer(by)
+        rows = list(visible_runs(person).order_by("-created_at", "-id")[:RUNS_LISTED])
+        starters = {run.started_by for run in rows if run.started_by is not None}
+        logins = dict(
+            Person.objects.filter(github_id__in=starters).values_list("github_id", "login")
+        )
+    return [
+        {
+            "id": run.id,
+            "state": run.state,
+            "mode": run.mode,
+            "app_name": run.app_name,
+            "repository": run.repository,
+            "ref": run.ref,
+            "commit": run.commit,
+            "started_by_login": "" if run.started_by is None else logins.get(run.started_by, ""),
+            "created_at": when(run.created_at),
+            "finished_at": when(run.finished_at),
+        }
+        for run in rows
+    ]
 
 
 def _text_of(value: object) -> str:

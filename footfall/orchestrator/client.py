@@ -62,6 +62,7 @@ __all__ = [
     "PersonAccess",
     "PersonaStatus",
     "RunLine",
+    "RunListing",
     "RunStatus",
     "SignIn",
     "Started",
@@ -231,6 +232,23 @@ class RunLine:
     state: str
     mode: str
     app_name: str
+    created_at: str
+    finished_at: str | None
+
+
+@dataclass(frozen=True)
+class RunListing:
+    """A run as a person's list of runs shows it. A local run's repository, ref and commit are
+    empty, and so is the login of a run nobody started or someone Footfall no longer knows."""
+
+    id: str
+    state: str
+    mode: str
+    app_name: str
+    repository: str
+    ref: str
+    commit: str
+    started_by_login: str
     created_at: str
     finished_at: str | None
 
@@ -481,6 +499,28 @@ class OrchestratorClient:
             )
             for line in map(_object, _list(await self._call("runs")))
         ]
+
+    async def runs_for(self, by: int) -> list[RunListing]:
+        """The newest runs the person `by` may see, newest first."""
+        return [
+            RunListing(
+                id=_text(line, "id"),
+                state=_text(line, "state"),
+                mode=_text(line, "mode"),
+                app_name=_text(line, "app_name"),
+                repository=_text(line, "repository"),
+                ref=_text(line, "ref"),
+                commit=_text(line, "commit"),
+                started_by_login=_text(line, "started_by_login"),
+                created_at=_text(line, "created_at"),
+                finished_at=_optional_text(line, "finished_at"),
+            )
+            for line in map(_object, _list(await self._call("runs_for", by=by)))
+        ]
+
+    async def stop(self, by: int, run_id: str) -> str:
+        """Stop the run for the person `by`, and return its state as it stands."""
+        return _text(_object(await self._call("stop", by=by, run_id=run_id)), "state")
 
     async def github(self) -> App:
         """Where the GitHub App stands."""
