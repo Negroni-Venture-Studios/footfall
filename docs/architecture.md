@@ -298,9 +298,9 @@ The audit log in the run database records each use of the setup code and each wr
 
 The web process draws each page on the server from Django templates. The content security policy allows no script and no inline style on a page. The web process serves its own stylesheet, the Geist fonts, and the favicon. Browsers keep them for an hour. Two template tags draw the icons and the logo's tile inline from SVG files that the web process holds.
 
-Every page extends one base template. A context processor gives it the theme, the person signed in, the tab the page sits under, and Footfall's release. The view has already asked the orchestrator who the person is. The header uses that answer and asks nothing more. Once someone signs in it shows the tabs. The Runs tab is for everyone. An admin also has tabs for Settings and the audit log. Signing in leads to Runs.
+Every page extends one base template. A context processor gives it the theme, the person signed in, the tab the page sits under, and Footfall's release. The view has already asked the orchestrator who the person is. The header uses that answer and asks nothing more. Once someone signs in it shows the tabs. The Runs tab is for everyone. An admin also has tabs for Settings and the audit log. Signing in leads to Runs. An address with no page answers 404 with a page that keeps a signed-in person's header.
 
-The theme toggle is a form that posts to `/theme`. Each press moves to the next of dark, light, and the system's theme. It keeps the choice for a year in the cookie `__Host-footfall-theme`. The cookie is `Secure`, `HttpOnly`, and `SameSite=Lax`. The toggle then sends the browser back to the same page. An address that leads off Footfall leads to `/` instead.
+The theme toggle is a form that posts to `/theme`. Each press moves to the next of dark, light, and the system's theme. It keeps the choice for a year in the cookie `__Host-footfall-theme`. The cookie is `Secure`, `HttpOnly`, and `SameSite=Lax`. The toggle then sends the browser back to the same page. A page shown in answer to a form leads instead to its tab's page, or to `/` under no tab. So does a page that acted on what GitHub sent. Its address holds GitHub's one-use code, which no page shows. An address that leads off Footfall leads to `/` instead.
 
 ## Changes on GitHub
 

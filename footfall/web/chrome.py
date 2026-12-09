@@ -18,6 +18,9 @@ _NEXT: Final = {"dark": "light", "light": "system", "system": "dark"}
 _ICONS: Final = {"dark": "moon", "light": "sun", "system": "circle-half"}
 _YEAR: Final = 365 * 24 * 60 * 60
 _TABS: Final = ("runs", "settings", "audit")
+# The addresses that act on what GitHub sent once. Drawing one again would act again, and its
+# query holds GitHub's one-use code, which no page shows.
+_ONCE: Final = ("/signin/callback", "/setup/app", "/setup/installed")
 
 # Who `current_person` found for each request, for the header. The person is kept only while
 # the request is, so the header asks the orchestrator nothing more.
@@ -49,6 +52,16 @@ def tab_of(path: str) -> str:
     return first if first in _TABS else ""
 
 
+def back_to(request: HttpRequest) -> str:
+    """Where the theme toggle leads back to. A page that a GET drew is drawn again. A page that
+    a POST drew leads to its tab's page, or home under no tab, because a GET of its address
+    is refused or acts again. So does a page that acted on what GitHub sent."""
+    if request.method in ("GET", "HEAD") and request.path not in _ONCE:
+        return request.get_full_path()
+    tab = tab_of(request.path)
+    return f"/{tab}" if tab else "/"
+
+
 def chrome(request: HttpRequest) -> dict[str, object]:
     """The context processor that gives every template what the header and footer draw."""
     theme = theme_of(request)
@@ -57,6 +70,7 @@ def chrome(request: HttpRequest) -> dict[str, object]:
         "theme_icon": _ICONS[theme],
         "viewer": viewer(request),
         "tab": tab_of(request.path),
+        "back": back_to(request),
         "release": footfall.__version__,
     }
 

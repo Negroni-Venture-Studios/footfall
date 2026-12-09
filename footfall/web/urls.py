@@ -6,6 +6,8 @@ from footfall.web import admin, chrome, runs, setup, signin, views, webhook
 
 register_converter(runs.RunId, "run")
 
+handler404 = "footfall.web.views.not_found"
+
 urlpatterns = [
     path("", views.root),
     path("setup", setup.setup),

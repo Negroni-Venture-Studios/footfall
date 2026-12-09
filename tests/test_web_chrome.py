@@ -5,10 +5,12 @@ from pathlib import Path
 
 import pytest
 from django.template import Context, Template, TemplateSyntaxError
-from django.test import Client
+from django.test import Client, RequestFactory
 
 from footfall.orchestrator.client import PersonAccess
+from footfall.web import chrome
 from tests.test_web import DOMAIN, INSTALLED, OCTOCAT, orchestrator, sign_in, the_domain
+from tests.test_web_admin import view
 from tests.web_fakes import FakeOrchestrator
 
 __all__ = ["orchestrator", "the_domain"]  # the autouse fixtures of the web tests
@@ -143,6 +145,82 @@ def test_the_header_asks_the_orchestrator_for_the_person_once(
 def test_the_icon_tag_refuses_a_name_outside_its_alphabet() -> None:
     with pytest.raises(TemplateSyntaxError):
         Template("{% load footfall %}{% icon '../settings' %}").render(Context())
+
+
+def test_the_icon_tag_refuses_a_name_that_ends_in_a_new_line() -> None:
+    with pytest.raises(TemplateSyntaxError):
+        Template("{% load footfall %}{% icon name %}").render(Context({"name": "moon\n"}))
+
+
+@pytest.mark.parametrize(
+    ("method", "address", "back"),
+    [
+        ("get", "/audit?before=40", "/audit?before=40"),
+        ("post", "/settings/key", "/settings"),
+        ("post", "/settings/people/42", "/settings"),
+        ("post", "/runs/r_k7m2q4x6v3b6n5p5t2w7y4z3ab/stop", "/runs"),
+        ("post", "/setup/owner", "/"),
+        ("post", "/theme", "/"),
+        ("get", "/signin/callback?code=SECRETCODE&state=s", "/"),
+        ("get", "/setup/app?code=SECRETCODE&state=s", "/"),
+        ("get", "/setup/installed?installation_id=77&setup_action=install", "/"),
+    ],
+)
+def test_the_toggle_leads_back_to_a_page_a_get_draws_again(
+    method: str, address: str, back: str
+) -> None:
+    assert chrome.back_to(getattr(RequestFactory(), method)(address)) == back
+
+
+def test_the_toggle_on_a_page_a_post_drew_leads_to_a_page(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    sign_in(client, orchestrator)
+    orchestrator.settings_view = view()
+    orchestrator.refusals["set_key"] = "That is not an Anthropic key."
+    body = client.post("/settings/key", {"key": "k" * 40}).content.decode()
+    found = re.search(r'name="next" value="([^"]*)"', body)
+    assert found
+    location = client.post("/theme", {"next": found.group(1)})["Location"]
+    assert client.get(location).status_code == 200
+
+
+def test_a_sign_in_callback_page_never_carries_githubs_code(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    orchestrator.app = INSTALLED
+    response = client.get("/signin/callback", {"code": "SECRETCODE", "state": "wrong"})
+    assert response.status_code == 400
+    assert "SECRETCODE" not in response.content.decode()
+
+
+def test_a_page_that_is_not_found_keeps_a_signed_in_persons_header(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    sign_in(client, orchestrator)
+    orchestrator.calls.clear()
+    response = client.get("/nowhere")
+    body = response.content.decode()
+    assert (response.status_code, response["Cache-Control"]) == (404, "no-store")
+    assert '<nav class="tabs"' in body
+    assert '<div class="narrow notice">' in body
+    assert "<h1>Not found</h1>" in body
+    assert '<a href="/runs">Go to Runs</a>' in body
+    assert "All runs" not in body
+    assert [name for name, _ in orchestrator.calls].count("person") == 1
+
+
+def test_a_page_that_is_not_found_is_a_card_when_signed_out(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    orchestrator.app = INSTALLED
+    response = client.get("/nowhere")
+    body = response.content.decode()
+    assert (response.status_code, response["Cache-Control"]) == (404, "no-store")
+    assert '<body class="auth">' in body
+    assert '<div class="card">' in body
+    assert "<h1>Not found</h1>" in body
+    assert "Go to Runs" not in body
 
 
 def test_the_icon_tag_draws_the_icon_inline() -> None:
