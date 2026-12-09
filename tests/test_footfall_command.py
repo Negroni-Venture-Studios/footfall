@@ -129,6 +129,13 @@ case $url in
     ;;
   */health)
     [ -z "${FAKE_CERTIFICATE_BAD:-}" ] || { echo 'curl: (60) certificate problem' >&2; exit 60; }
+    # The web process starts after the stack: FAKE_HEALTH_LATE tries fail first.
+    tries=$(cat "$FAKE_LOG.health-tries" 2>/dev/null || echo 0)
+    echo $((tries + 1)) > "$FAKE_LOG.health-tries"
+    if [ "$tries" -lt "${FAKE_HEALTH_LATE:-0}" ]; then
+      echo 'curl: (7) Failed to connect' >&2
+      exit 7
+    fi
     printf 'ok'
     exit 0
     ;;
@@ -1691,3 +1698,76 @@ def test_the_marker_is_written_after_the_last_new_file_and_removed_after_the_mov
         ]
     )
     assert not host.path(".switching").exists()
+
+
+# Waiting for the web process (issue #96). The update says it is done only once Footfall
+# answers at /health.
+
+
+def update_by(host: Host, path: str, **env: str) -> subprocess.CompletedProcess[str]:
+    host.publish()
+    if path == "build":
+        return host.run("update", "--build", env={"FOOTFALL_REF": "main", **env})
+    return host.run("update", env=env)
+
+
+def installed(path: str) -> str:
+    return f"Footfall main at {COMMIT}" if path == "build" else "Footfall 0.3.0"
+
+
+def health_lines(host: Host) -> list[str]:
+    return [line for line in host.lines("curl") if line.endswith(f"https://{DOMAIN}/health")]
+
+
+@pytest.mark.parametrize("path", ["release", "build"])
+def test_update_says_it_is_installed_only_once_the_health_page_answers(
+    host: Host, path: str
+) -> None:
+    host.install_previous()
+    result = update_by(host, path, FAKE_HEALTH_LATE="3")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == f"{installed(path)} is installed.\n"
+    asked = health_lines(host)
+    assert len(asked) == 4
+    assert all(" --max-time 5 " in line for line in asked)
+    assert host.lines("sleep") == ["sleep 2"] * 3
+    log = host.log()
+    first = log.index(asked[0])
+    assert log.index(host.compose("up -d --remove-orphans")) < first
+    assert log.index(host.compose("up -d --force-recreate caddy")) < first
+
+
+@pytest.mark.parametrize("path", ["release", "build"])
+def test_update_gives_up_on_the_health_page_after_60_tries(host: Host, path: str) -> None:
+    host.install_previous()
+    result = update_by(host, path, FAKE_HEALTH_LATE="1000")
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr.endswith(
+        f"footfall update: {installed(path)} is installed, but https://{DOMAIN}/health did not "
+        "answer within 60 tries, 2 seconds apart. Run sudo footfall doctor to see why.\n"
+    )
+    assert len(health_lines(host)) == 60
+    assert host.lines("sleep") == ["sleep 2"] * 59
+    expected = (
+        release_env()
+        if path == "release"
+        else (f"FOOTFALL_VERSION={TAG}\nFOOTFALL_REF=main\nFOOTFALL_COMMIT={COMMIT}\n")
+    )
+    assert host.path("version.env").read_text() == expected
+
+
+@pytest.mark.parametrize("path", ["release", "build"])
+def test_the_first_update_waits_for_nothing(host: Host, path: str) -> None:
+    result = update_by(host, path)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == f"{installed(path)} is installed.\n"
+    assert health_lines(host) == []
+    assert host.lines("sleep") == []
+
+
+def test_doctor_still_gives_the_health_page_10_seconds(host: Host) -> None:
+    host.install_previous()
+    result = host.run("doctor")
+    assert result.returncode == 0, result.stderr
+    assert [" --max-time 10 " in line for line in health_lines(host)] == [True]

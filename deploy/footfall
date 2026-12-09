@@ -420,6 +420,41 @@ start_stack() {
     fi
 }
 
+# What https://$1/health answers within $2 seconds, or that it gave no answer.
+health() {
+    answer=$(curl --fail --silent --show-error --max-time "$2" "https://$1/health" 2>&1) ||
+        answer="no answer from https://$1/health"
+    printf '%s' "$answer"
+}
+
+# The web process makes and migrates its database before it answers, which can
+# take a while after an update.
+HEALTH_TRIES=60
+
+# Succeeds once https://$1/health answers ok, within HEALTH_TRIES tries.
+wait_for_health() {
+    tries=0
+    while :; do
+        tries=$((tries + 1))
+        [ "$(health "$1" 5)" != ok ] || return 0
+        [ "$tries" -lt "$HEALTH_TRIES" ] || return 1
+        sleep 2
+    done
+}
+
+# Says that $1 is installed, once Footfall answers at its domain. Before setup
+# has made footfall.env there is nothing to wait for.
+say_installed() {
+    env_file=$FOOTFALL_HOME/footfall.env
+    if [ -f "$env_file" ]; then
+        domain=$(read_var "$env_file" FOOTFALL_DOMAIN)
+        say "Waiting for Footfall to answer at https://$domain/health."
+        wait_for_health "$domain" ||
+            die 1 "$1 is installed, but https://$domain/health did not answer within $HEALTH_TRIES tries, 2 seconds apart. Run sudo footfall doctor to see why."
+    fi
+    printf '%s is installed.\n' "$1"
+}
+
 # The first update on a new droplet runs before anything exists.
 make_home() {
     if [ ! -d "$FOOTFALL_HOME" ]; then
@@ -451,7 +486,7 @@ FOOTFALL_COMMIT=$commit"
     rm -rf "$FOOTFALL_HOME/src"
     mv "$src_new" "$FOOTFALL_HOME/src"
     start_stack
-    printf 'Footfall %s at %s is installed.\n' "$ref" "$commit"
+    say_installed "Footfall $ref at $commit"
 }
 
 # A tag that matches RELEASE_PATTERN, on one line.
@@ -575,7 +610,7 @@ $(pin_variable "$name")=@$digest"
     switch_files
     rm -rf "$new" "$FOOTFALL_HOME/src"
     start_stack
-    printf 'Footfall %s is installed.\n' "$version"
+    say_installed "Footfall $version"
 }
 
 cmd_update() {
@@ -682,8 +717,7 @@ check_memory_limits() {
 
 check_certificate() {
     name='Footfall answers with a valid certificate'
-    answer=$(curl --fail --silent --show-error --max-time 10 "https://$1/health" 2>&1) ||
-        answer="no answer from https://$1/health"
+    answer=$(health "$1" 10)
     if [ "$answer" = ok ]; then
         report ok "$name" "https://$1/health answered ok"
     else
