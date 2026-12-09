@@ -90,7 +90,7 @@ The orchestrator downloads the files of a run from GitHub with the installation'
 
 ## Updates
 
-`sudo footfall update` installs the latest published release and nothing else. It never installs `main` and refuses a release older than the one installed. It checks the three files it installs against the release's `deploy.sha256`. It pulls each image by the digest the release published. A download cut short fails its check. A registry tag moved to another image fails its pull. Either way the update changes nothing. Each service and each run's containers start from the images whose digests `version.env` keeps.
+`sudo footfall update` installs the latest published release and nothing else. It never installs `main` and refuses a release older than the one installed. It checks the three files it installs against the release's `deploy.sha256`. It pulls each image by the digest the release published. A download cut short fails its check and changes nothing. Docker pulls each image by its digest and ignores the tag. A registry tag moved to another image therefore changes nothing. A release becomes the latest only once the workflow has attached all its files and checked that anyone can pull each image. Each service and each run's containers start from the images whose digests `version.env` keeps.
 
 The checks come from the release itself. Someone who can publish a release on Footfall's repository can publish files and digests that match each other. A build with `FOOTFALL_REF` and `--build` runs the code of whatever branch it names on your server.
 

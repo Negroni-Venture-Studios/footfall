@@ -21,6 +21,11 @@ name: Release
 # images without signing in. Each package must therefore be public before the
 # files are attached. Once the packages are public, run this again by hand
 # from Actions with the release's tag.
+#
+# Each release is published as a pre-release. Publishing a pre-release starts
+# this workflow too, and GitHub's latest release passes over it. The last step
+# makes it the latest release once its files are attached. Until then new
+# droplets and footfall update install the release before it.
 on:
   release:
     types: [published]
@@ -49,9 +54,21 @@ jobs:
     env:
       TAG: ${{ github.event.release.tag_name || inputs.tag }}
     steps:
+      # A tag given by hand can hold a newline. Only one line of digits, dots,
+      # and a v reaches the pattern, and nothing reaches GITHUB_ENV before it
+      # passes. The tag is never echoed.
       - name: A release's tag
         run: |
-          printf '%s\n' "$TAG" | grep -Eqx 'v(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})'
+          case $TAG in
+            '' | *[!v0-9.]*)
+              echo "::error::The tag is not of the form vX.Y.Z."
+              exit 1
+              ;;
+          esac
+          if ! printf '%s\n' "$TAG" | grep -Eqx 'v(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})'; then
+            echo "::error::The tag is not of the form vX.Y.Z."
+            exit 1
+          fi
           echo "VERSION=${TAG#v}" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -168,3 +185,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber release/*
+      # footfall update and a new droplet install GitHub's latest release. A
+      # release becomes it only now, with all its files attached and every
+      # image public. A release published again by hand after a newer one
+      # leaves the newer one as the latest.
+      - name: Make it the latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          latest=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName) || latest=
+          newest=$(printf '%s\n%s\n' "$latest" "$TAG" | sort -V | tail -n 1)
+          if [ "$newest" = "$TAG" ]; then
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease=false --latest
+          else
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease=false --latest=false
+          fi

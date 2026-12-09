@@ -6,11 +6,26 @@ and tests/test_footfall_command.py prove that the files it writes install.
 """
 
 import re
+import shutil
+import subprocess
+import textwrap
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = (ROOT / ".github" / "workflows" / "release.yml").read_text()
 COMMAND = (ROOT / "deploy" / "footfall").read_text()
+SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
+# How GitHub runs a step's script on ubuntu-24.04.
+GITHUB_SHELL = [
+    shutil.which("bash", path=SYSTEM_PATH) or "/bin/bash",
+    "--noprofile",
+    "--norc",
+    "-eo",
+    "pipefail",
+    "-c",
+]
 REGISTRY = "ghcr.io/negroni-venture-studios"
 IMAGES = {
     "footfall": ("footfall", "footfall"),
@@ -130,7 +145,7 @@ def test_it_builds_and_pushes_each_image_under_the_version() -> None:
         ) in build, name
         assert "          provenance: true\n" in build, name
         assert "          sbom: true\n" in build, name
-    assert "latest" not in WORKFLOW
+    assert ":latest" not in WORKFLOW
 
 
 def test_the_image_list_is_the_one_footfall_update_pulls() -> None:
@@ -218,7 +233,7 @@ def test_the_upload_replaces_what_an_earlier_run_attached() -> None:
     upload = step("Attach them to the release")
     assert "          GH_TOKEN: ${{ github.token }}\n" in upload
     assert 'gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber release/*' in upload
-    assert steps()[-1] == upload
+    assert steps()[-2] == upload
 
 
 def test_the_comment_says_how_to_run_it_again() -> None:
@@ -226,3 +241,130 @@ def test_the_comment_says_how_to_run_it_again() -> None:
     assert "footfall update" in comment
     assert "by hand" in comment
     assert "tag" in comment
+
+
+def script(name: str) -> str:
+    """The shell script a step runs."""
+    return textwrap.dedent(step(name).split("        run: |\n", 1)[1])
+
+
+def run_step(
+    name: str, tmp_path: Path, env: dict[str, str]
+) -> tuple[subprocess.CompletedProcess[str], Path]:
+    """Runs a step's script as GitHub runs it, with bash -eo pipefail, and a GITHUB_ENV file."""
+    github_env = tmp_path / "github_env"
+    github_env.write_text("")
+    result = subprocess.run(
+        [*GITHUB_SHELL, script(name)],
+        capture_output=True,
+        text=True,
+        env={"PATH": SYSTEM_PATH, "LC_ALL": "C", "GITHUB_ENV": str(github_env), **env},
+        check=False,
+        timeout=30,
+    )
+    return result, github_env
+
+
+def test_a_release_tag_sets_the_version(tmp_path: Path) -> None:
+    result, github_env = run_step("A release's tag", tmp_path, {"TAG": "v0.3.10"})
+    assert result.returncode == 0, result.stderr
+    assert github_env.read_text() == "VERSION=0.3.10\n"
+
+
+@pytest.mark.parametrize(
+    "tag",
+    [
+        "v0.3.0\nBASH_ENV=/tmp/x",
+        "v0.3.0\n",
+        "\nv0.3.0",
+        "v0.3.0-rc.1",
+        "v0.3",
+        "0.3.0",
+        "",
+    ],
+)
+def test_anything_but_one_release_tag_stops_before_github_env(tmp_path: Path, tag: str) -> None:
+    result, github_env = run_step("A release's tag", tmp_path, {"TAG": tag})
+    assert result.returncode != 0
+    assert github_env.read_text() == ""
+    # The tag itself is never echoed, since a second line could be a workflow command.
+    assert "BASH_ENV" not in result.stdout + result.stderr
+    assert "::error::" in result.stdout
+
+
+def test_it_makes_the_release_the_latest_only_once_everything_is_attached() -> None:
+    promote = step("Make it the latest release")
+    assert steps()[-1] == promote
+    names = [s.split("\n", 1)[0] for s in steps()]
+    assert names.index("      - name: Make it the latest release") > names.index(
+        "      - name: Attach them to the release"
+    )
+    assert names.index("      - name: Make it the latest release") > names.index(
+        "      - name: Anyone can pull each image"
+    )
+    assert "          GH_TOKEN: ${{ github.token }}\n" in promote
+    assert (
+        'gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease=false --latest\n'
+        in promote
+    )
+    assert WORKFLOW.index("gh release upload") < WORKFLOW.index("gh release edit")
+    assert WORKFLOW.index("docker buildx imagetools inspect") < WORKFLOW.index("gh release edit")
+
+
+def promote_with(tmp_path: Path, tag: str, latest: str | None) -> list[str]:
+    """Runs the last step with a fake gh, whose latest release is LATEST, or none. Returns the
+    gh release edit it ran."""
+    fakes = tmp_path / "fakes"
+    fakes.mkdir()
+    log = tmp_path / "gh.log"
+    gh = fakes / "gh"
+    gh.write_text(
+        "#!/bin/sh\n"
+        'echo "$*" >> "$FAKE_LOG"\n'
+        'if [ "$1 $2" = "release view" ]; then\n'
+        '  [ -n "$FAKE_LATEST" ] || { echo "release not found" >&2; exit 1; }\n'
+        '  echo "$FAKE_LATEST"\n'
+        "fi\n"
+    )
+    gh.chmod(0o755)
+    result = subprocess.run(
+        [*GITHUB_SHELL, script("Make it the latest release")],
+        capture_output=True,
+        text=True,
+        env={
+            "PATH": f"{fakes}:{SYSTEM_PATH}",
+            "LC_ALL": "C",
+            "TAG": tag,
+            "GITHUB_REPOSITORY": "Negroni-Venture-Studios/footfall",
+            "FAKE_LOG": str(log),
+            "FAKE_LATEST": latest or "",
+        },
+        check=False,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    return [line for line in log.read_text().splitlines() if line.startswith("release edit ")]
+
+
+@pytest.mark.parametrize(
+    ("tag", "latest"),
+    [("v0.3.0", None), ("v0.3.10", "v0.3.9"), ("v0.10.0", "v0.9.0"), ("v0.3.0", "v0.3.0")],
+)
+def test_a_release_at_least_as_new_as_the_latest_becomes_the_latest(
+    tmp_path: Path, tag: str, latest: str | None
+) -> None:
+    assert promote_with(tmp_path, tag, latest) == [
+        f"release edit {tag} --repo Negroni-Venture-Studios/footfall --prerelease=false --latest"
+    ]
+
+
+def test_an_older_release_published_again_leaves_the_latest_alone(tmp_path: Path) -> None:
+    assert promote_with(tmp_path, "v0.9.0", "v0.10.0") == [
+        "release edit v0.9.0 --repo Negroni-Venture-Studios/footfall --prerelease=false "
+        "--latest=false"
+    ]
+
+
+def test_the_comment_says_each_release_is_published_as_a_pre_release() -> None:
+    comment = WORKFLOW.split("\non:\n", 1)[0]
+    assert "pre-release" in comment

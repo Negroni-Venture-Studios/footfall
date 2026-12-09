@@ -41,7 +41,7 @@ text { font-family: Geist, sans-serif; font-size: 14px; fill: var(--text); }
 .on-action { fill: var(--on-action); font-weight: 600; }
 </style>
 <title id="t">A release, from GitHub to a droplet.</title>
-<desc id="d">Publishing a release on GitHub starts the release workflow. The workflow builds Footfall's four images and pushes each to GitHub's container registry under its version. It checks that anyone can pull each one. It attaches the release's files: compose.yaml, the Caddyfile, the footfall command, cloud-init.yaml, deploy.sha256 with their checksums, and a digest file for each image. On the droplet footfall update finds the latest release and downloads its files. It checks each file against deploy.sha256. It pulls each image by its version and its digest. It writes the version and the four digests into version.env as pins. It then starts the stack and waits for Footfall to answer at /health. Each service runs from its pinned image. The runner starts the browsers and each app's runtime by name, version, and digest.</desc>
+<desc id="d">Publishing a release on GitHub as a pre-release starts the release workflow. The workflow builds Footfall's four images and pushes each to GitHub's container registry under its version. It checks that anyone can pull each one. It attaches the release's files: compose.yaml, the Caddyfile, the footfall command, cloud-init.yaml, deploy.sha256 with their checksums, and a digest file for each image. Only then does it make the release GitHub's latest. On the droplet footfall update finds the latest release and downloads its files. It checks each file against deploy.sha256. It pulls each image by its version and its digest. It writes the version and the four digests into version.env as pins. It then starts the stack and waits for Footfall to answer at /health. Each service runs from its pinned image. The runner starts the browsers and each app's runtime by name, version, and digest.</desc>
 <defs>
   <marker id="tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="arrow"/></marker>
   <marker id="tip-accent" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="arrow-accent"/></marker>
@@ -55,15 +55,15 @@ text { font-family: Geist, sans-serif; font-size: 14px; fill: var(--text); }
 <rect class="box" x="60" y="60" width="390" height="80" rx="8"/>
 <text class="title" x="76" y="88">A release</text>
 <text class="mono" x="76" y="110">v0.3.0</text>
-<text class="label" x="76" y="128">published from the Releases page</text>
+<text class="label" x="76" y="128">published as a pre-release</text>
 
 <path class="line" d="M255,140 V176" marker-end="url(#tip)"/>
 
 <rect class="box" x="60" y="178" width="390" height="98" rx="8"/>
 <text class="title" x="76" y="206">The release workflow</text>
-<text class="label" x="76" y="228">builds the four images for linux/amd64</text>
-<text class="label" x="76" y="246">and checks that anyone can pull each one</text>
-<text class="label" x="76" y="264">before it attaches the files</text>
+<text class="label" x="76" y="228">builds the four images for linux/amd64,</text>
+<text class="label" x="76" y="246">checks that anyone can pull each one,</text>
+<text class="label" x="76" y="264">attaches the files, and makes it the latest</text>
 
 <path class="line" d="M255,276 V316" marker-end="url(#tip)"/>
 <text class="small" x="265" y="302">attaches</text>
