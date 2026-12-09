@@ -7,8 +7,9 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 ### Added
 
 - `footfall update` installs the latest release from GitHub. It checks every file against the release's `deploy.sha256`, pins each image by its published digest, and refuses a release older than the one installed.
-- Publishing a release on GitHub builds Footfall's four images, pushes them to GitHub's container registry, and attaches the deployment files, their checksums, and each image's digest to the release.
-- `deploy/cloud-init.yaml` installs the `footfall` command and the latest release.
+- The release workflow publishes each release's images to GitHub's container registry and attaches its deployment files.
+- A release becomes the latest only once all its files are attached.
+- `deploy/cloud-init.yaml` installs the latest release with that release's own `footfall` command, once the command matches the release's checksums.
 - `footfall version` prints a release's version and each image's digest.
 - `docs/deploy-digitalocean.md` sets up Footfall on a DigitalOcean droplet for an organisation or for your own account. `docs/configuration.md` describes every setting.
 - AGENTS.md has a section that an agent can follow to set Footfall up with someone.
@@ -98,6 +99,7 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 
 - `footfall update` says the new version is installed only once Footfall answers at `/health`. It fails after 60 tries, 2 seconds apart.
 - An update that stops partway is finished by the next `footfall update` or `footfall setup`.
+- `footfall update` says when it replaces a build with a release.
 - `footfall setup` gives no setup code once the GitHub App exists.
 - Caddy refuses a request body over 1 MB.
 
