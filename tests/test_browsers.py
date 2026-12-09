@@ -19,6 +19,7 @@ from footfall.browsers import (
     SignInError,
     connect_run_server,
     open_context,
+    shared_state,
     sign_in,
 )
 from footfall.manifest import LoginSection
@@ -391,6 +392,26 @@ async def test_a_code_the_app_refuses_fails_the_sign_in(
     assert CODE not in str(caught.value)
 
 
+async def test_a_code_the_app_refuses_by_going_back_to_sign_in_fails_the_sign_in(
+    loopback_browser: Browser,
+    playwright: Playwright,
+    app_server: AppServer,
+    contexts: list[BrowserContext],
+) -> None:
+    app_server.page("/", PAGE)
+    app_server.page("/login", login_page("/session"))
+    app_server.redirect("/session", "/code")
+    app_server.page("/code", code_page("/verify"))
+    app_server.redirect("/verify", "/login")
+    context = await persona_context(loopback_browser, playwright, app_server, contexts)
+    page = await context.new_page()
+    await page.goto(app_server.origin + "/")
+    with pytest.raises(SignInError) as caught:
+        await sign_in(page, CODE_LOGIN, USERNAME, PASSWORD, app_server.origin, code=Codes())
+    assert 'back on "/login" after pressing "Verify"' in str(caught.value)
+    assert CODE not in str(caught.value)
+
+
 async def test_a_wrong_password_fails_at_the_code_field(
     loopback_browser: Browser,
     playwright: Playwright,
@@ -435,6 +456,76 @@ async def test_a_code_page_off_the_app_is_never_given_a_code(
     assert "left the app" in str(caught.value)
     assert codes.calls == 0
     assert not [hit for hit in other_server.hits if "/verify" in hit.path]
+
+
+SAVE_TOKEN = """new Promise((done, failed) => {
+    const open = indexedDB.open("auth", 1);
+    open.onupgradeneeded = () => open.result.createObjectStore("tokens");
+    open.onerror = () => failed(open.error);
+    open.onsuccess = () => {
+        const saving = open.result.transaction("tokens", "readwrite");
+        saving.objectStore("tokens").put("t0k3n-Zq8", "session");
+        saving.oncomplete = () => done(null);
+        saving.onerror = () => failed(saving.error);
+    };
+})"""
+READ_TOKEN = """new Promise((done, failed) => {
+    const open = indexedDB.open("auth", 1);
+    open.onupgradeneeded = () => open.result.createObjectStore("tokens");
+    open.onerror = () => failed(open.error);
+    open.onsuccess = () => {
+        const reading = open.result.transaction("tokens").objectStore("tokens").get("session");
+        reading.onsuccess = () => done(reading.result ?? null);
+        reading.onerror = () => failed(reading.error);
+    };
+})"""
+
+
+async def test_a_shared_state_keeps_a_session_the_app_holds_in_indexed_db(
+    loopback_browser: Browser, app_server: AppServer, contexts: list[BrowserContext]
+) -> None:
+    app_server.page("/", PAGE)
+    signed_in = await loopback_browser.new_context()
+    contexts.append(signed_in)
+    page = await signed_in.new_page()
+    await page.goto(app_server.origin + "/")
+    await page.evaluate(SAVE_TOKEN)
+    state = await shared_state(signed_in)
+    other = await loopback_browser.new_context(storage_state=state)
+    contexts.append(other)
+    page = await other.new_page()
+    await page.goto(app_server.origin + "/")
+    assert await page.evaluate(READ_TOKEN) == "t0k3n-Zq8"
+
+
+@pytest.mark.parametrize("loopback_browser", ["webkit"], indirect=True)
+async def test_a_session_made_on_webkit_keeps_a_chromium_context_signed_in(
+    loopback_browser: Browser, playwright: Playwright, app_server: AppServer
+) -> None:
+    # Flask's and Express's session cookies, like this one, say nothing of SameSite.
+    app_server.reply(
+        "/session",
+        PAGE,
+        headers={"Content-Type": "text/html", "Set-Cookie": "session=s3ss-Kq4; Path=/"},
+    )
+    app_server.page("/", PAGE)
+    signed_in = await loopback_browser.new_context()
+    try:
+        page = await signed_in.new_page()
+        await page.goto(app_server.origin + "/session")
+        state = await shared_state(signed_in)
+    finally:
+        await signed_in.close()
+    chromium = await playwright.chromium.launch(
+        args=["--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"]
+    )
+    try:
+        context = await chromium.new_context(storage_state=state)
+        page = await context.new_page()
+        await page.goto(app_server.origin + "/")
+        assert "session=s3ss-Kq4" in await page.evaluate("document.cookie")
+    finally:
+        await chromium.close()
 
 
 async def test_sign_in_needs_a_code_when_the_app_asks_for_one() -> None:

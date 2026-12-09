@@ -189,7 +189,7 @@ The scripted checks find what a script can see without a model. They run against
 
 The checks take one screenshot of each page for each persona. They stop reading the page's console and requests before they take it. Each finding's step says which device and persona the checks used, such as `Open / on Pixel 7 as low-vision`. The checks often find the same problem for two personas on one device. Footfall merges two findings into one when their title, page, device, and description of what happened are the same. It keeps the first persona's finding and its screenshot.
 
-A sign-in that fails is a blocker finding for that persona's device. The checks for that persona stop there. The run goes on. The personas meet the same failure when they sign in. When the one sign-in for an app with codes fails, every persona's checks give the finding and load no pages.
+A sign-in that fails is a blocker finding for that persona's device. The checks for that persona stop there. The run goes on. The personas meet the same failure when they sign in. When the one sign-in for an app with codes fails, the checks load no pages and give one finding for the first persona's device. The shared session holds the app's cookies, local storage, and IndexedDB. Each device's checks first load a page that should be signed in. If it goes to the sign-in page, that device's checks give the finding.
 
 Footfall fails the run when the checks for one persona take longer than 90 seconds for each page plus 10 minutes. For the two pages of Tiny Tasks that limit is 13 minutes.
 

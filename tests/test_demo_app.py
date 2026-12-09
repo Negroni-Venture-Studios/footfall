@@ -274,6 +274,14 @@ def test_a_wrong_code_is_refused_on_the_code_page(coded: Demo) -> None:
     assert client.get("/").headers["location"] == "/login"
 
 
+def test_a_code_in_other_digits_is_refused_on_the_code_page(coded: Demo) -> None:
+    client = Client(coded.port)
+    client.sign_in()
+    refused = client.post("/login/code", {"code": "\u0661\u0662\u0663\u0664\u0665\u0666"})
+    assert refused.status == 401
+    assert '<label for="code">Authenticator code</label>' in refused.body
+
+
 def test_the_code_page_without_a_password_first_leads_to_sign_in(coded: Demo) -> None:
     client = Client(coded.port)
     assert client.get("/login/code").headers["location"] == "/login"

@@ -53,8 +53,9 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Final, Protocol
+from typing import Any, Final, NamedTuple, Protocol
 from urllib.parse import quote as url_quote
+from urllib.parse import urljoin, urlsplit
 
 from asgiref.sync import sync_to_async
 from django.utils import timezone
@@ -68,6 +69,7 @@ from footfall.browsers import (
     SignInError,
     connect_run_server,
     open_context,
+    shared_state,
     sign_in,
 )
 from footfall.checks import CHECKS_COPY
@@ -106,6 +108,7 @@ from footfall.tester.report import (
     PersonaReport,
     clean_text,
 )
+from footfall.tester.screen import quote
 from footfall.tester.tools import REDACTED, Executor, Redactor
 from footfall.tester.trace import Step
 from footfall.totp import fresh_code, new_secret
@@ -279,6 +282,14 @@ def _write_json(folder: Folder, name: str, data: object, redact: frozenset[str])
 
 
 # ---------------------------------------------------------------- one run
+
+
+class _Shared(NamedTuple):
+    """The session that every persona's scripted checks start from, and the name of the
+    device it was made on."""
+
+    state: StorageState
+    device: str
 
 
 @dataclass(frozen=True)
@@ -500,11 +511,15 @@ class _Run:
         their own, since two personas can share a device and its screenshots' names."""
         origin = f"http://{address}"
         found: list[Finding] = []
-        shared: StorageState | SignInError | None = None
+        shared: _Shared | None = None
         if self.can_sign_in and self.totp_secret is not None and self.personas:
             first = self.personas[0]
-            engine = self.devices[first.device].engine
-            shared = await self.shared_session(first, browsers[engine], origin)
+            device = self.devices[first.device]
+            signed = await self.shared_session(first, browsers[device.engine], origin)
+            if isinstance(signed, SignInError):
+                # No persona's checks can sign in, and the sign-in ran on one device only.
+                return [self.sign_in_failed(first, device, signed, for_every_persona=True)]
+            shared = _Shared(signed, device.name)
         folder = self.folder.make(CHECKS_COPY)
         try:
             for persona in self.personas:
@@ -524,10 +539,10 @@ class _Run:
         self, persona: Persona, browser: Browser, origin: str
     ) -> StorageState | SignInError:
         """Sign the run's account in once for every persona's scripted checks, on `persona`'s
-        device, and give the context's storage state, or the sign-in's error. An app that
-        asks for a code takes each code once, so a second sign-in on the checks' copy could
-        fail. The state holds the app's session cookie and is never logged or saved. It must
-        be had within `checks_limit()` seconds, or the run fails."""
+        device, and give the context's session as contexts on either engine can start from
+        it, or the sign-in's error. An app that asks for a code takes each code once, so a
+        second sign-in on the checks' copy could fail. The session is never logged or saved.
+        It must be had within `checks_limit()` seconds, or the run fails."""
         device = self.devices[persona.device]
         context = None
         limit = self.checks_limit()
@@ -540,7 +555,7 @@ class _Run:
                     await self.sign_in_to(page, origin)
                 except SignInError as error:
                     return error
-                return await context.storage_state()
+                return await shared_state(context)
         except TimeoutError:
             if deadline.expired():
                 raise LocalRunError(
@@ -558,25 +573,31 @@ class _Run:
         browser: Browser,
         origin: str,
         shots: Folder,
-        shared: StorageState | SignInError | None = None,
+        shared: _Shared | None = None,
     ) -> list[Finding]:
         """The scripted checks on one persona's device, in a context of their own, signed in
-        first when the app has its own sign-in. `shared` is the session the checks share,
-        when the app asks for a code, or the error that one sign-in gave: every persona's
-        checks then give the sign-in's finding and load no page. They must end within
-        `checks_limit()` seconds, or the run fails."""
+        first when the app has its own sign-in. `shared` is the session the checks share
+        when the app asks for a code. A device that does not keep it gives the sign-in's
+        finding and loads no more pages. They must end within `checks_limit()` seconds, or
+        the run fails."""
         device = self.devices[persona.device]
-        if isinstance(shared, SignInError):
-            return [self.sign_in_failed(persona, device, shared)]
         context = None
         limit = self.checks_limit()
         deadline = asyncio.timeout(limit)
         try:
             async with deadline:
                 context, _ = await self.open_guarded(
-                    persona, device, browser, origin, storage_state=shared
+                    persona,
+                    device,
+                    browser,
+                    origin,
+                    storage_state=shared.state if shared is not None else None,
                 )
-                if self.can_sign_in and shared is None:
+                if shared is not None:
+                    lost = await self.session_lost(context, origin, shared.device)
+                    if lost is not None:
+                        return [self.sign_in_failed(persona, device, lost)]
+                elif self.can_sign_in:
                     page = await context.new_page()  # the first page, which the checks use
                     try:
                         await self.sign_in_to(page, origin)
@@ -620,6 +641,34 @@ class _Run:
                 code = functools.partial(fresh_code, self.totp_secret)
             await sign_in(page, login, *self.account, origin, code=code)
 
+    async def session_lost(
+        self, context: BrowserContext, origin: str, made_on: str
+    ) -> SignInError | None:
+        """Whether `context`, which started from the session made on the device `made_on`,
+        is signed out, or None when it is not or this cannot tell. It loads the first of the
+        manifest's pages that is not the sign-in page, in the page the checks then use. An
+        app that sends that page to its sign-in page has not kept the session, as an app
+        that holds its session in session storage does not."""
+        login = self.manifest.login
+        if login is None:
+            return None
+        sign_in_path = urlsplit(urljoin(origin + "/", login.page)).path
+        pages = self.manifest.test.pages
+        first = next((p for p in pages if urlsplit(p).path != sign_in_path), None)
+        if first is None:
+            return None
+        page = context.pages[0] if context.pages else await context.new_page()
+        try:
+            await page.goto(urljoin(origin + "/", first), timeout=PAGE_TIMEOUT * 1000)
+        except PlaywrightError:
+            return None  # the checks give a page that does not load its own finding
+        if urlsplit(page.url).path != sign_in_path:
+            return None
+        return SignInError(
+            f"could not sign in: this device did not keep the session from signing in on "
+            f"{made_on}, and {quote(first, 80)} went to {quote(login.page, 80)}"
+        )
+
     async def open_guarded(
         self,
         persona: Persona,
@@ -651,13 +700,22 @@ class _Run:
             raise
         return context, guard
 
-    def sign_in_failed(self, persona: Persona, device: Device, error: SignInError) -> Finding:
+    def sign_in_failed(
+        self,
+        persona: Persona,
+        device: Device,
+        error: SignInError,
+        *,
+        for_every_persona: bool = False,
+    ) -> Finding:
         """The scripted finding for a persona's context whose sign-in failed, with its cleaned
-        reason."""
+        reason. `for_every_persona` says that it was the one sign-in the checks share."""
         login = self.manifest.login
         page = login.page if login is not None else "/"
         name = clean_text(device.name, CAPS["title"], single_line=True)
         step = f"Sign in on {device.name} as {persona.id}"
+        if for_every_persona:
+            step += " for every persona's checks"
         return Finding(
             title="Signing in failed",
             severity="blocker",

@@ -17,6 +17,7 @@ import pytest
 
 from footfall.orchestrator.run import wait_ready
 from footfall.runner.client import RunnerClient
+from footfall.totp import new_secret
 from tests.isolation.live import (
     MARK,
     PROBE,
@@ -28,6 +29,7 @@ from tests.isolation.live import (
     lines,
     local_address_towards,
     prepare,
+    throwaway_account,
 )
 
 pytestmark = pytest.mark.isolation
@@ -44,10 +46,18 @@ HOST_ADDRESSES = (os.environ.get("FOOTFALL_TEST_HOST_ADDRESSES") or "").split()
 
 @pytest.fixture(scope="module")
 def sandbox() -> dict[str, Any]:
-    """What one app container finds about itself; every test here reads the same report."""
+    """What one app container finds about itself; every test here reads the same report.
+    Its seed gets an authenticator secret as well as the account, as an app's that asks for
+    a code does, so that the copy can be seen to have neither."""
 
     async def look() -> dict[str, Any]:
-        live = await prepare(RunnerClient(RUNNER_SOCKET))
+        username, password = throwaway_account()
+        env = {
+            "FOOTFALL_USERNAME": username,
+            "FOOTFALL_PASSWORD": password,
+            "FOOTFALL_TOTP_SECRET": new_secret(),
+        }
+        live = await prepare(RunnerClient(RUNNER_SOCKET), env=env)
         try:
             return await live.probe("sandbox", "sandbox")
         finally:

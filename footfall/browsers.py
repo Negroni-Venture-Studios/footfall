@@ -44,6 +44,7 @@ __all__ = [
     "connect_run_server",
     "open_context",
     "potentially_trustworthy",
+    "shared_state",
     "sign_in",
 ]
 
@@ -285,6 +286,26 @@ def _still_on_app(page: Page, app_origin: str) -> None:
         raise _LeftTheApp
 
 
+async def shared_state(context: BrowserContext) -> StorageState:
+    """The session in `context`, for a context on either engine to start from: its cookies,
+    local storage, and IndexedDB, where an app such as one on Firebase keeps its session.
+
+    WebKit saves a cookie that says nothing of SameSite as SameSite=None, and Chromium drops
+    a SameSite=None cookie that is not Secure. Each such cookie is therefore marked Lax,
+    which is what Chromium makes of a cookie that says nothing. The checks load only the
+    app's own pages, which a Lax cookie reaches. Session storage is never part of the state.
+    """
+    state = await context.storage_state(indexed_db=True)
+    cookies = []
+    for cookie in state.get("cookies", []):
+        if cookie.get("sameSite") == "None" and not cookie.get("secure"):
+            cookie = cookie.copy()
+            cookie["sameSite"] = "Lax"
+        cookies.append(cookie)
+    state["cookies"] = cookies
+    return state
+
+
 async def sign_in(
     page: Page,
     login: LoginSection,
@@ -312,10 +333,10 @@ async def sign_in(
     `login.code_label` names its field and `code` gives the code to type. The password's
     button is then pressed without waiting for a new page, since an app can show the code's
     field in place. The code's field and button are found as the others are, on the app,
-    and only then is `code` asked for, so that a page off the app never meets one. The
-    sign-in has failed if pressing the code's button leaves the page where the code was
-    typed, as an app that refuses a code does. Raises ValueError if the app asks for a code
-    and `code` is None.
+    and only then is `code` asked for, so that a page off the app never meets one. Once the
+    code's button is pressed, the sign-in has failed if the browser is still where the code
+    was typed or is back on the sign-in page, as an app that refuses a code is. Raises
+    ValueError if the app asks for a code and `code` is None.
     """
     if login.code_label is not None and code is None:
         raise ValueError("the app asks for an authenticator code, and no code was given")
@@ -380,10 +401,11 @@ async def sign_in(
             failure = SignInError(
                 f"could not sign in: still asked for a code after pressing {quote(last, 80)}"
             )
-        elif typed_at is None and urlsplit(page.url).path == urlsplit(target).path:
+        elif urlsplit(page.url).path == urlsplit(target).path:
+            where = "still on" if typed_at is None else "back on"
             failure = SignInError(
-                f"could not sign in: still on {quote(login.page, 80)} after pressing "
-                f"{quote(login.submit, 80)}"
+                f"could not sign in: {where} {quote(login.page, 80)} after pressing "
+                f"{quote(last, 80)}"
             )
     if failure is not None:
         raise failure from None

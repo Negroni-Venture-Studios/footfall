@@ -42,7 +42,13 @@ from playwright.async_api import Browser, async_playwright
 from playwright.async_api import Error as PlaywrightError
 
 from footfall import anthropic_key, totp, workspace
-from footfall.browsers import BrowserConnectError, SignInError, open_context, sign_in
+from footfall.browsers import (
+    BrowserConnectError,
+    SignInError,
+    open_context,
+    shared_state,
+    sign_in,
+)
 from footfall.checks import CHECKS_COPY
 from footfall.checks.scripted import check_pages
 from footfall.hosts import Hosts
@@ -2926,15 +2932,10 @@ async def test_an_app_that_asks_for_a_code_gives_its_seed_a_secret(
     demo_folder: Path,
     local_runner: LocalRunner,
     connect: tuple[Connect, list[tuple[str, str]]],
-    capsys: pytest.CaptureFixture[str],
 ) -> None:
     await run_row(with_codes(demo_folder), local_runner, connect[0], tmp_path, mode="quick")
     secret = local_runner.envs[0]["FOOTFALL_TOTP_SECRET"]
     assert len(base64.b32decode(secret)) == 20
-    for folder in (tmp_path / "out", tmp_path / "results"):
-        if folder.exists():
-            assert secret.encode() not in everything_written(folder)
-    assert secret not in capsys.readouterr().out
 
 
 async def test_the_run_signs_in_with_the_code_its_secret_gives(
@@ -2967,16 +2968,61 @@ async def test_an_app_without_a_code_gives_its_seed_no_secret(
     assert "FOOTFALL_TOTP_SECRET" not in local_runner.envs[0]
 
 
-async def test_the_authenticator_secret_is_never_in_the_database(
+class QuotingTester:
+    """A scripted tester that finishes at once and reports what `said` gives, as a tester
+    that read an app's setup key off its settings page would."""
+
+    def __init__(self, said: Callable[[], str]) -> None:
+        self.said = said
+
+    async def turn(
+        self, system: str, tools: list[dict[str, Any]], messages: list[dict[str, Any]]
+    ) -> ModelTurn:
+        said = self.said()
+        finish = {
+            "summary": f"The settings page shows the key {said}.",
+            "score": 5,
+            "goal_reached": "yes",
+            "findings": [
+                {
+                    "title": f"The key {said} is on show",
+                    "severity": "minor",
+                    "page": "/settings",
+                    "steps": [f"Read {said}"],
+                    "expected": "The key hidden.",
+                    "actual": f"It shows {said}.",
+                    "screenshots": [],
+                }
+            ],
+        }
+        block = {"type": "tool_use", "id": "toolu_001", "name": "finish", "input": finish}
+        return ModelTurn([block], "tool_use", Usage(0, 0, 0, 0), "fake")
+
+
+async def test_the_authenticator_secret_is_never_in_the_database_or_the_results(
     tmp_path: Path,
     demo_folder: Path,
     local_runner: LocalRunner,
     connect: tuple[Connect, list[tuple[str, str]]],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    await run_row(with_codes(demo_folder), local_runner, connect[0], tmp_path, mode="quick")
-    secret = local_runner.envs[0]["FOOTFALL_TOTP_SECRET"]
+    def setup_key() -> str:
+        secret = local_runner.envs[0]["FOOTFALL_TOTP_SECRET"]
+        return f"{secret.lower()} (otpauth://totp/tiny?secret={secret})"
+
+    monkeypatch.setattr(run, "model_from_spec", lambda spec, api_key=None: QuotingTester(setup_key))
+    row = await run_row(with_codes(demo_folder), local_runner, connect[0], tmp_path)
+    assert row.state == "finished", row.reason
+    secret = local_runner.envs[0]["FOOTFALL_TOTP_SECRET"].lower()
+    (finding,) = [f for f in await findings_of(row) if f.source == "low-vision"]
+    assert finding.actual.startswith("It shows [password]")
     everything = await sync_to_async(every_value_in_the_database)()
-    assert secret.lower() not in strip_invisible(everything).lower()
+    assert secret not in strip_invisible(everything).lower()
+    for folder in (tmp_path / "out", tmp_path / "results"):
+        if folder.exists():
+            assert secret.encode() not in everything_written(folder).lower()
+    assert secret not in capsys.readouterr().out.lower()
 
 
 def counting_sign_ins(origins: list[str], fail_first: bool = False) -> Any:
@@ -3015,13 +3061,21 @@ async def test_the_scripted_checks_sign_in_once_when_the_app_asks_for_a_code(
     origins: list[str] = []
     checked: list[str] = []
     cookies: list[set[str]] = []
+    taken: list[Any] = []
+
+    async def taking(context: Any) -> Any:
+        taken.append(context)
+        return await shared_state(context)
+
     monkeypatch.setattr(run, "sign_in", counting_sign_ins(origins))
     monkeypatch.setattr(run, "check_pages", counting_checks(checked, cookies))
+    monkeypatch.setattr(run, "shared_state", taking)
     row = await run_row(
         with_codes(demo_folder), local_runner, connect[0], tmp_path, personas=CHROMIUM_PERSONAS
     )
     assert row.state == "finished", row.reason
     assert origins.count(origins[0]) == 1  # the checks' copy, signed in to once
+    assert len(taken) == 1  # its session taken as every engine can keep it
     assert checked == CHROMIUM_PERSONAS
     assert all("session" in names for names in cookies)  # each began signed in
     assert not [f for f in await findings_of(row) if f.title == "Signing in failed"]
@@ -3042,11 +3096,62 @@ async def test_a_shared_sign_in_that_fails_stops_every_persona_s_checks(
         with_codes(demo_folder), local_runner, connect[0], tmp_path, personas=CHROMIUM_PERSONAS
     )
     assert row.state == "finished", row.reason
-    failed = [f for f in await findings_of(row) if f.title == "Signing in failed"]
-    assert len(failed) == len(CHROMIUM_PERSONAS)
-    assert {f.actual for f in failed} == {SIGN_IN_FAILED}
+    (failed,) = [f for f in await findings_of(row) if f.title == "Signing in failed"]
+    assert failed.device == "Pixel 7"  # low-vision's, the one device it ran on
+    assert failed.steps == ["Sign in on Pixel 7 as low-vision for every persona's checks"]
+    assert failed.actual == SIGN_IN_FAILED
     assert checked == []
     assert {p.status for p in (await personas_of(row)).values()} == {"finished"}
+
+
+async def test_a_device_that_loses_the_shared_session_gives_its_checks_the_finding(
+    tmp_path: Path,
+    demo_folder: Path,
+    local_runner: LocalRunner,
+    connect: tuple[Connect, list[tuple[str, str]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    checked: list[str] = []
+
+    async def lost(context: Any) -> Any:  # as a session kept in session storage would be
+        return {"cookies": [], "origins": []}
+
+    monkeypatch.setattr(run, "shared_state", lost)
+    monkeypatch.setattr(run, "check_pages", counting_checks(checked))
+    row = await run_row(
+        with_codes(demo_folder), local_runner, connect[0], tmp_path, personas=CHROMIUM_PERSONAS
+    )
+    assert row.state == "finished", row.reason
+    failed = [f for f in await findings_of(row) if f.title == "Signing in failed"]
+    assert sorted(f.device for f in failed) == ["Pixel 5", "Pixel 7"]
+    assert {f.actual for f in failed} == {
+        "could not sign in: this device did not keep the session from signing in on Pixel 7, "
+        'and "/" went to "/login"'
+    }
+    assert checked == []
+
+
+async def test_a_shared_sign_in_that_never_ends_fails_the_run_at_its_hard_limit(
+    tmp_path: Path, app_server: AppServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    serve_two_pages(app_server)
+    connect_browser = without_a_browser(monkeypatch)
+    monkeypatch.setattr(run, "sign_in", forever)
+    monkeypatch.setattr(run, "PAGE_TIMEOUT", 0.1)
+    monkeypatch.setattr(run, "BROWSER_ALLOWANCE", 0.2)  # a hard limit of 1 * 3 * 0.1 + 0.2 s
+    runner = FakeRunner(lambda copy: f"127.0.0.1:{app_server.port}")
+    manifest = MANIFEST + (
+        '\n[login]\npage = "/"\nusername_label = "Email"\npassword_label = "Password"\n'
+        'submit = "Sign in"\ncode_label = "Code"\n'
+    )
+    async with asyncio.timeout(15):  # a bound for this test, should the sign-in keep none
+        row = await run_row(two_pages(tmp_path, manifest), runner, connect_browser, tmp_path)
+    assert row.state == "failed"
+    assert row.reason == (
+        "signing in for the scripted checks on Pixel 7 ran past its hard limit of 0.5 s, so "
+        "Footfall stopped the run"
+    )
+    assert runner.ops()[-2:] == ["stop", "hosts"]
 
 
 async def test_an_app_without_a_code_still_signs_in_each_persona_s_checks(

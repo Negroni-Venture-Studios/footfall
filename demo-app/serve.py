@@ -146,7 +146,10 @@ def asks_for_code(db: sqlite3.Connection, user_id: int) -> bool:
 def check_code(db: sqlite3.Connection, user_id: int, typed: str) -> bool:
     """Whether `typed` is the user's current code or the one before, and not used already.
     A code is taken once: the step it belongs to is kept, and no step up to it is taken
-    again."""
+    again. Only six ASCII digits are compared, since compare_digest refuses other text."""
+    typed = typed.strip()
+    if len(typed) != 6 or not typed.isascii() or not typed.isdigit():
+        return False
     row = db.execute("select secret, last_step from codes where user_id = ?", (user_id,))
     found = row.fetchone()
     if found is None:
@@ -154,7 +157,7 @@ def check_code(db: sqlite3.Connection, user_id: int, typed: str) -> bool:
     secret, last = found
     now = int(time.time()) // CODE_PERIOD
     for step in (now, now - 1):
-        if step > last and hmac.compare_digest(authenticator_code(secret, step), typed.strip()):
+        if step > last and hmac.compare_digest(authenticator_code(secret, step), typed):
             with db:
                 taken = db.execute(
                     "update codes set last_step = ? where user_id = ? and last_step < ?",
