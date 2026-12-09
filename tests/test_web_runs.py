@@ -56,6 +56,8 @@ FROM_GITHUB = RunListing(
     started_by_login="hubot",
     created_at="2026-12-09T15:02:41+00:00",
     finished_at=None,
+    findings=4,
+    testers=12,
 )
 FROM_A_FOLDER = RunListing(
     id="r_hello2world3tiny4tasks5abc",
@@ -68,6 +70,8 @@ FROM_A_FOLDER = RunListing(
     started_by_login="",
     created_at="2026-12-08T09:05:00+01:00",
     finished_at="2026-12-08T09:07:00+01:00",
+    findings=0,
+    testers=1,
 )
 STARTED = Started("r_started2run3for4octocat5xy", 3)
 NO_SUCH_REF = f"{READABLE} has no branch, tag, or commit called trunk."
@@ -546,6 +550,7 @@ SNUG = RunSummary(
     merge_status="",
     may_stop=True,
     stopping=False,
+    max_actions=25,
 )
 SNUG_PAGE = RunPage(
     run=SNUG,
@@ -585,6 +590,7 @@ TINY = RunSummary(
     merge_status="skipped",
     may_stop=False,
     stopping=False,
+    max_actions=12,
 )
 SHOT = "walker/screenshots/03.jpg"
 SHOP_03 = b"\xff\xd8\xff\xe0shop-03"

@@ -359,7 +359,13 @@ def test_the_run_says_who_started_it_and_what_it_has_cost() -> None:
         "merge_status": "failed",
         "may_stop": False,  # it is over
         "stopping": False,  # it is over
+        "max_actions": 30,
     }
+
+
+@pytest.mark.usefixtures("database")
+def test_a_runs_page_gives_its_actions() -> None:
+    assert shown(a_run(max_actions=17))["run"]["max_actions"] == 17
 
 
 @pytest.mark.usefixtures("database")

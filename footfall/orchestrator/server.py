@@ -79,6 +79,7 @@ from typing import Any, BinaryIO, Final, cast
 from asgiref.sync import sync_to_async
 from django.db import Error as DatabaseError
 from django.db import transaction
+from django.db.models import Count
 from django.utils import timezone
 
 # Importing footfall.db configures Django, which the models need before they are imported.
@@ -1281,10 +1282,15 @@ def _run_page(by: int, run_id: str, place: int | None, stopping: bool) -> dict[s
 def _runs_for(by: int) -> list[dict[str, Any]]:
     """The 50 newest runs the person `by` may see, newest first, each with the login of the
     person who started it, or empty for a run nobody started or someone Footfall no longer
-    knows."""
+    knows, and its counts of findings and testers. Both counts are distinct because the two
+    joins multiply each other's rows."""
     with transaction.atomic():
         person = _viewer(by)
-        rows = list(visible_runs(person).order_by("-created_at", "-id")[:RUNS_LISTED])
+        counted = visible_runs(person).annotate(
+            finding_count=Count("findings", distinct=True),
+            tester_count=Count("personas", distinct=True),
+        )
+        rows = list(counted.order_by("-created_at", "-id")[:RUNS_LISTED])
         starters = {run.started_by for run in rows if run.started_by is not None}
         logins = dict(
             Person.objects.filter(github_id__in=starters).values_list("github_id", "login")
@@ -1301,6 +1307,8 @@ def _runs_for(by: int) -> list[dict[str, Any]]:
             "started_by_login": "" if run.started_by is None else logins.get(run.started_by, ""),
             "created_at": when(run.created_at),
             "finished_at": when(run.finished_at),
+            "findings": run.finding_count,
+            "testers": run.tester_count,
         }
         for run in rows
     ]
