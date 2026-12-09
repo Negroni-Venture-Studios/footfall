@@ -51,6 +51,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import socket
 import stat
 import threading
@@ -83,6 +84,7 @@ from footfall.orchestrator.from_github import (
     GONE,
     NOT_INSTALLED,
     NOT_SENT,
+    SHORT_OF_DISK,
     Resolved,
     SourceRefused,
     source_for,
@@ -167,6 +169,8 @@ _READ_TIMEOUT: Final = 30.0
 # executor for up to some minutes, and that executor has few threads (eight on a 4 vCPU
 # host), which every other `to_thread` call shares.
 MOST_DOWNLOADS: Final = 2
+# Free bytes the workspaces' disk keeps beyond the room that the downloads under way may take.
+DISK_RESERVE: Final = 2 * 1024**3
 _DISCARD_LIMIT: Final = 1024 * 1024
 _MAX_ERROR: Final = 4000
 _CODE_PATTERN: Final = re.compile(r"[A-Za-z0-9_-]{1,100}")
@@ -462,6 +466,10 @@ async def _no_doctor() -> list[Check]:
     raise Refused("this orchestrator has no sandbox checks to run")
 
 
+def _free_bytes(path: Path) -> int:
+    return shutil.disk_usage(path).free
+
+
 def _key_in_environment() -> bool:
     """Whether this process's environment holds an Anthropic API key. The default of an
     Orchestrator made without the service, which knows no key folder; the service gives its
@@ -497,7 +505,8 @@ class Orchestrator:
     each `start` reads Settings over them, and gives the queue and `day`, the day's spend, the
     values it finds. `keys` is the folder of the Anthropic key, which Settings may replace, and
     `environ` is where its key is when the folder has none. `disk_budget` is the most bytes that
-    the files of a run of a repository on GitHub may come to, as downloaded and as unpacked.
+    the files of a run of a repository on GitHub may come to, as downloaded and as unpacked, and
+    `disk_free` says how many bytes are free where a folder is.
     """
 
     def __init__(
@@ -516,9 +525,12 @@ class Orchestrator:
         clock: Callable[[], datetime] | None = None,
         people: "PersonSpends | None" = None,
         disk_budget: int = 8 * 1024**3,
+        disk_free: Callable[[Path], int] = _free_bytes,
     ) -> None:
         self._base = limits
         self._disk_budget = disk_budget
+        self._disk_free = disk_free
+        self._downloading = 0
         self._keys = keys
         self._environ = os.environ if environ is None else environ
         self._clock = clock or _now
@@ -919,7 +931,16 @@ class Orchestrator:
         try:
             # A place is waited for before the token is asked for, and held to the end.
             async with self._downloads:
-                await accounts.with_installation_token(ask)
+                # Each download under way may come to `disk_budget`, this one too, and the
+                # reserve stays free beyond that. Checked before the token is asked for.
+                self._downloading += 1
+                try:
+                    free = await asyncio.to_thread(self._disk_free, self._workspaces)
+                    if free < self._downloading * self._disk_budget + DISK_RESERVE:
+                        raise FetchFailed(SHORT_OF_DISK)
+                    await accounts.with_installation_token(ask)
+                finally:
+                    self._downloading -= 1
         except TarballError as error:
             raise FetchFailed(error.reason) from None
         except InstallationGone:

@@ -50,9 +50,16 @@ from footfall.orchestrator.client import (
     wait_for,
 )
 from footfall.orchestrator.doctor import Check
+from footfall.orchestrator.from_github import SHORT_OF_DISK
 from footfall.orchestrator.instance_settings import NAMES
 from footfall.orchestrator.queue import RESTARTED
-from footfall.orchestrator.run import CANCELLED, FAILED_FIRST, DatabaseOpenError, execute
+from footfall.orchestrator.run import (
+    CANCELLED,
+    FAILED_FIRST,
+    DatabaseOpenError,
+    FetchFailed,
+    execute,
+)
 from footfall.orchestrator.server import (
     MAX_REQUEST,
     NO_KEY,
@@ -3458,6 +3465,7 @@ async def downloading(
     *,
     clock: Callable[[], datetime] = lambda: NOW,
     disk_budget: int | None = None,
+    disk_free: Callable[[Path], int] | None = None,
 ) -> AsyncIterator[Live]:
     """The orchestrator on the fake GitHub, its queue not yet served, whose runs go through
     the real `execute` with the orchestrator's own download and a runner that records."""
@@ -3482,6 +3490,7 @@ async def downloading(
         accounts=accounts,
         clock=clock,
         disk_budget=disk_budget,
+        disk_free=disk_free,
     ) as live:
         box.append(live)
         yield live
@@ -3783,6 +3792,121 @@ async def test_only_two_downloads_run_at_once_and_a_cancel_reaches_one_that_wait
             await live.orchestrator._fetch(runs[2], workspaces / runs[2])
             assert tarball_requests() == 3
     assert (workspaces / runs[2] / "footfall.toml").exists()
+
+
+DISK_BUDGET = 3 * 1024**2
+
+
+def tarball_requests(fake: FakeGitHub) -> list[Any]:
+    return [r for r in fake.requests if "/tarball/" in r.path]
+
+
+async def test_a_download_with_too_little_disk_free_fails_the_run(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    runner = RecordingRunner()
+    with github_fake() as fake:
+        fake.tarballs[(SHOP, SHOP_HEAD)] = shop_tarball(SHOP_FILES)
+        async with downloading(
+            workspaces,
+            tmp_path,
+            fake,
+            runner,
+            disk_budget=DISK_BUDGET,
+            disk_free=lambda _: DISK_BUDGET + server.DISK_RESERVE - 1,
+        ) as live:
+            run = await start_quick(live)
+            tokens = len(fake.issued_tokens())
+            ended = await run_queued_run(live, run)
+            assert len(fake.issued_tokens()) == tokens
+    assert ended.state == "failed"
+    assert ended.reason == SHORT_OF_DISK
+    assert tarball_requests(fake) == []
+    assert runner.called("prepare") == []
+    assert list(workspaces.iterdir()) == []
+
+
+async def test_a_download_with_just_enough_disk_free_goes_ahead(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    runner = RecordingRunner()
+    runner.fail["prepare"] = RunnerError("stopped after prepare")
+    with github_fake() as fake:
+        fake.tarballs[(SHOP, SHOP_HEAD)] = shop_tarball(SHOP_FILES)
+        async with downloading(
+            workspaces,
+            tmp_path,
+            fake,
+            runner,
+            disk_budget=DISK_BUDGET,
+            disk_free=lambda _: DISK_BUDGET + server.DISK_RESERVE,
+        ) as live:
+            ended = await run_queued_run(live, await start_quick(live))
+    assert ended.reason == "stopped after prepare"
+    assert set(runner.workspace_files) == {"footfall.toml", "footfall"}
+
+
+async def test_two_downloads_at_once_each_need_room_for_both(
+    workspaces: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    release = threading.Event()
+    held: list[int] = []
+    real_read = server._Stoppable.read
+
+    def holding(self: server._Stoppable, size: int = -1) -> bytes:
+        held.append(size)
+        assert release.wait(10), "the test never let the thread go"
+        return real_read(self, size)
+
+    monkeypatch.setattr(server._Stoppable, "read", holding)
+    runner = RecordingRunner()
+    with github_fake() as fake:
+        fake.tarballs[(SHOP, SHOP_HEAD)] = shop_tarball(SHOP_FILES)
+        async with downloading(
+            workspaces,
+            tmp_path,
+            fake,
+            runner,
+            disk_budget=DISK_BUDGET,
+            disk_free=lambda _: 2 * DISK_BUDGET + server.DISK_RESERVE - 1,
+        ) as live:
+            first, second = [await start_quick(live) for _ in range(2)]
+            one = asyncio.create_task(live.orchestrator._fetch(first, workspaces / first))
+            try:
+
+                async def first_is_downloading() -> bool:
+                    return len(held) >= 1
+
+                await eventually(first_is_downloading)
+                with pytest.raises(FetchFailed) as refused:
+                    await live.orchestrator._fetch(second, workspaces / second)
+                assert refused.value.reason == SHORT_OF_DISK
+                assert not (workspaces / second).exists()
+                assert len(tarball_requests(fake)) == 1
+            finally:
+                release.set()
+            await one
+    assert (workspaces / first / "footfall.toml").exists()
+
+
+async def test_the_disk_is_checked_where_the_workspaces_are(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    asked: list[Path] = []
+
+    def free(path: Path) -> int:
+        asked.append(path)
+        return DISK_BUDGET + server.DISK_RESERVE
+
+    runner = RecordingRunner()
+    runner.fail["prepare"] = RunnerError("stopped after prepare")
+    with github_fake() as fake:
+        fake.tarballs[(SHOP, SHOP_HEAD)] = shop_tarball(SHOP_FILES)
+        async with downloading(
+            workspaces, tmp_path, fake, runner, disk_budget=DISK_BUDGET, disk_free=free
+        ) as live:
+            await run_queued_run(live, await start_quick(live))
+    assert asked == [workspaces]
 
 
 async def test_members_that_clash_on_disk_fail_the_run_as_unreadable(
