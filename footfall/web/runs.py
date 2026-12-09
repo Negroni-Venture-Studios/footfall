@@ -10,6 +10,7 @@ from typing import Final
 from asgiref.sync import async_to_sync
 from django.contrib.sessions.backends.base import UpdateError
 from django.http import HttpRequest, HttpResponse
+from django.urls import reverse
 from django.views.decorators.http import require_http_methods
 
 from footfall.orchestrator.client import (
@@ -234,7 +235,7 @@ def runs_page(request: HttpRequest) -> HttpResponse:
         # The list is read again. Should that be refused with NO_ACCESS, the person sees the
         # sign-in page in place of this refusal's reason. Nothing was started either way.
         return _render(request, person, status=400, message=str(refusal), typed=typed)
-    return redirect(f"/runs/{started.run_id}")
+    return redirect(reverse("run", kwargs={"run_id": started.run_id}))
 
 
 def _count(number: int, noun: str) -> str:
@@ -340,7 +341,7 @@ def stop_view(request: HttpRequest, run_id: str) -> HttpResponse:
         if str(refusal) == NOT_YOURS:
             return _show(request, person, run_id, status=403, message=NOT_YOURS)
         return turned_away(request, refusal, _refusals(run_id))
-    return redirect(f"/runs/{run_id}")
+    return redirect(reverse("run", kwargs={"run_id": run_id}))
 
 
 @require_http_methods(["GET"])

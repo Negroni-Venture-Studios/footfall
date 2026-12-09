@@ -14,6 +14,7 @@ from asgiref.sync import sync_to_async
 from django.conf import settings
 from django.db import connections
 from django.test import Client
+from django.urls import reverse
 
 from footfall.orchestrator.client import (
     FindingView,
@@ -1140,3 +1141,14 @@ def test_a_finding_without_a_page_or_steps_says_neither(
 def test_a_run_s_page_takes_only_get(client: Client, signed_in: FakeOrchestrator) -> None:
     assert client.delete(run_address()).status_code == 405
     assert client.delete(shot_address()).status_code == 405
+
+
+def test_the_run_routes_are_named_so_that_an_address_is_built_from_the_run_s_id() -> None:
+    run_id = SNUG.id
+    assert reverse("runs") == "/runs"
+    assert reverse("run", kwargs={"run_id": run_id}) == f"/runs/{run_id}"
+    assert reverse("stop", kwargs={"run_id": run_id}) == f"/runs/{run_id}/stop"
+    assert (
+        reverse("screenshot", kwargs={"run_id": run_id, "path": "walker/03.jpg"})
+        == f"/runs/{run_id}/screenshots/walker/03.jpg"
+    )
