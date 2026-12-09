@@ -14,6 +14,7 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 - Admins change limits, the default model, and the sign-in team on a Settings page. It overrides the matching `FOOTFALL_` settings.
 - An admin pastes the Anthropic key into Settings. The orchestrator keeps it in a file on its own volume.
 - Settings holds each person's daily spending ceiling, $25 unless an admin sets another.
+- Settings links to the GitHub App's settings on GitHub. Their Advanced page lists each webhook delivery and Footfall's answer.
 - Settings shows each person's spend for today and this month. This month's figure counts the runs the sweep has deleted.
 - Admins read the audit log at `/audit`, 50 entries at a time, newest first.
 - Footfall keeps a run for at most 36500 days, set in Settings or by `FOOTFALL_RETENTION_DAYS`.
