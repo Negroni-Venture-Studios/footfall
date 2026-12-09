@@ -1,7 +1,8 @@
-{% extends "footfall/base.html" %}
+{% extends "footfall/card.html" %}
 {% block title %}Setup did not finish{% endblock %}
-{% block content %}
+{% block card_class %} wide{% endblock %}
+{% block card %}
 <h1>Setup did not finish</h1>
 <p class="error" role="alert">{{ message }}</p>
-<p><a href="/setup">Go to the setup page</a></p>
+<a class="btn btn-primary btn-wide" href="/setup">Go to the setup page</a>
 {% endblock %}

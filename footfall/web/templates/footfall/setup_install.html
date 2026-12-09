@@ -1,7 +1,9 @@
-{% extends "footfall/base.html" %}
+{% extends "footfall/card.html" %}
+{% load footfall %}
 {% block title %}Install the App{% endblock %}
-{% block content %}
+{% block card_class %} wide{% endblock %}
+{% block card %}
 <h1>Install the App</h1>
 <p>Footfall has created the App. Install it on the account or organisation that owns it. GitHub then sends you back here.</p>
-<p><a href="{{ install_url }}">Install the App on GitHub</a></p>
+<a class="btn btn-primary btn-wide" href="{{ install_url }}">{% icon "github-mark" %}Install the App on GitHub</a>
 {% endblock %}

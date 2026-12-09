@@ -3,7 +3,7 @@
 Run: python3 docs/design/build_mockups.py
 
 Each page shares one header and footer, which this script writes once. Icons are put inline
-from docs/design/icons/, as the product's template tag will put them. The data is made up.
+from footfall/web/static/icons/, as the product's template tag will put them. The data is made up.
 The two mockups for phase 5, the device wall and the report, are not built here.
 """
 
@@ -13,7 +13,7 @@ import re
 
 HERE = pathlib.Path(__file__).resolve().parent
 OUT = HERE / "mockups"
-ICONS = HERE / "icons"
+ICONS = HERE.parent.parent / "footfall" / "web" / "static" / "icons"
 
 CURRENT = ' aria-current="page"'
 
@@ -105,7 +105,8 @@ def page(name: str, title: str, body: str, signed_out: bool = False) -> None:
         '<!DOCTYPE html>\n<html lang="en-GB" data-theme="system">\n<head>\n<meta charset="utf-8">\n'
         '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
         f"<title>{html.escape(title)}</title>\n"
-        '<link rel="stylesheet" href="../footfall.css">\n</head>\n'
+        '<link rel="stylesheet" href="../../../footfall/web/static/footfall.css">\n'
+        '<link rel="stylesheet" href="mockup.css">\n</head>\n'
         f"<body{cls}>\n{switch(name)}\n{body}\n</body>\n</html>\n"
     )
     (OUT / name).write_text(text)

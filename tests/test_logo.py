@@ -6,6 +6,7 @@ one of the brand's colours, and the favicon is the footprints alone on Campari.
 
 import pathlib
 import re
+import struct
 
 import pytest
 
@@ -66,3 +67,13 @@ def test_the_mockups_draw_the_logos_glyph() -> None:
     page = (ROOT / "docs/design/mockups/runs.html").read_text()
     tile = page.split('<svg class="brand-tile"', 1)[1].split("</svg>", 1)[0]
     assert shapes(tile) == shapes(glyph())
+
+
+def test_the_apps_logo_is_a_png_of_the_campari_tile_that_github_takes() -> None:
+    """GitHub's App settings take a PNG, JPG, or GIF under 1 MB for the logo, at least 200
+    pixels square. Its manifest takes no picture, so the deployer uploads this one."""
+    png = LOGO / "footfall-icon-campari.png"
+    head = png.read_bytes()[:24]
+    assert head[:8] == b"\x89PNG\r\n\x1a\n"
+    assert struct.unpack(">II", head[16:24]) == (512, 512)
+    assert png.stat().st_size < 1024 * 1024

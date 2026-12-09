@@ -69,7 +69,16 @@ MIDDLEWARE: Final = [
     "footfall.web.middleware.OrchestratorDown",
 ]
 TEMPLATES: Final = [
-    {"BACKEND": "django.template.backends.django.DjangoTemplates", "APP_DIRS": True}
+    {
+        "BACKEND": "django.template.backends.django.DjangoTemplates",
+        "APP_DIRS": True,
+        "OPTIONS": {
+            "context_processors": [
+                "django.template.context_processors.request",
+                "footfall.web.chrome.chrome",
+            ]
+        },
+    }
 ]
 
 # Caddy ends TLS and forwards the scheme.
@@ -92,6 +101,7 @@ SECURE_CSP: Final = {
     "default-src": [CSP.NONE],
     "style-src": [CSP.SELF],
     "img-src": [CSP.SELF],
+    "font-src": [CSP.SELF],
     "form-action": [CSP.SELF],
     "base-uri": [CSP.NONE],
     "frame-ancestors": [CSP.NONE],

@@ -10,6 +10,9 @@ pages are drawn 1440 CSS pixels wide and 390 wide, the width of a phone, at one 
 pixel each, which keeps every image under the repository's limit of 500 KB. The two
 mockups for phase 5 are drawn only 1044 wide, at two. A mockup may load
 nothing from the network.
+
+It also draws the logo's Campari tile as a PNG 512 pixels square, for the GitHub App's
+settings, which take no SVG.
 """
 
 import asyncio
@@ -24,6 +27,8 @@ OUT = ROOT / "docs" / "images" / "mockups"
 PAGE_WIDTHS = (1440, 390)
 WIDTHS = {"live-run-device-wall": (1044,), "summary-report": (1044,)}
 SCALES = {1044: 2, 1440: 1, 390: 1}
+LOGO_SOURCE = ROOT / "docs" / "design" / "logo" / "footfall-icon-campari.svg"
+LOGO = LOGO_SOURCE.with_suffix(".png")
 
 
 def widths_of(stem: str) -> tuple[int, ...]:
@@ -80,9 +85,25 @@ async def render(
     return written
 
 
+async def render_logo(source: pathlib.Path, path: pathlib.Path, size: int = 512) -> pathlib.Path:
+    """Draw the SVG `source`, which fills its viewport, as a PNG `size` pixels square."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch()
+        try:
+            page = await browser.new_page(viewport={"width": size, "height": size})
+            await page.route("**/*", _local_only)
+            await page.goto(source.resolve().as_uri())
+            await page.screenshot(path=path)
+        finally:
+            await browser.close()
+    return path
+
+
 def main() -> None:
     for path in asyncio.run(render(sorted(SOURCES.glob("*.html")), OUT)):
         print(path.relative_to(ROOT))
+    print(asyncio.run(render_logo(LOGO_SOURCE, LOGO)).relative_to(ROOT))
 
 
 if __name__ == "__main__":

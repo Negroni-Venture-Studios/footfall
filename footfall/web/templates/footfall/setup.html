@@ -1,13 +1,16 @@
-{% extends "footfall/base.html" %}
+{% extends "footfall/card.html" %}
 {% block title %}Set up Footfall{% endblock %}
-{% block content %}
+{% block card_class %} wide{% endblock %}
+{% block card %}
 <h1>Set up Footfall</h1>
 <p>Type the setup code that <code>sudo footfall setup</code> printed on your server.</p>
 {% if error %}<p class="error" id="code-error" role="alert">{{ error }}</p>{% endif %}
-<form method="post" action="/setup">
+<form class="form" method="post" action="/setup">
 {% csrf_token %}
+<div class="field">
 <label for="code">Setup code</label>
-<input id="code" name="code" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="32" required{% if error %} aria-describedby="code-error" aria-invalid="true"{% endif %}>
-<button type="submit">Continue</button>
+<input id="code" class="mono-input" name="code" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="32" required{% if error %} aria-describedby="code-error" aria-invalid="true"{% endif %}>
+</div>
+<button class="btn btn-primary btn-wide" type="submit">Continue</button>
 </form>
 {% endblock %}

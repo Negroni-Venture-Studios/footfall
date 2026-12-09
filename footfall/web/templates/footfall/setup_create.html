@@ -1,10 +1,12 @@
-{% extends "footfall/base.html" %}
+{% extends "footfall/card.html" %}
+{% load footfall %}
 {% block title %}Create the App on GitHub{% endblock %}
-{% block content %}
+{% block card_class %} wide{% endblock %}
+{% block card %}
 <h1>Create the App on GitHub</h1>
 <p>GitHub shows you the App and asks you to confirm it. It then sends you back here.</p>
 <form method="post" action="{{ action }}">
 <input type="hidden" name="manifest" value="{{ manifest }}">
-<button type="submit">Create the App on GitHub</button>
+<button class="btn btn-primary btn-wide" type="submit">{% icon "github-mark" %}Create the App on GitHub</button>
 </form>
 {% endblock %}

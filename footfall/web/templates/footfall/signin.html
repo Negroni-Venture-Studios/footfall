@@ -1,7 +1,9 @@
-{% extends "footfall/base.html" %}
+{% extends "footfall/card.html" %}
+{% load footfall %}
 {% block title %}Sign in to Footfall{% endblock %}
-{% block content %}
+{% block card %}
 <h1>Sign in</h1>
 {% if message %}<p class="error" role="alert">{{ message }}</p>{% endif %}
-<p><a href="/signin/github">Sign in with GitHub</a></p>
+<p>Sign in with the GitHub account that can read your repositories.</p>
+<a class="btn btn-primary btn-wide" href="/signin/github">{% icon "github-mark" %}Sign in with GitHub</a>
 {% endblock %}

@@ -248,9 +248,10 @@ The first-run page at `/setup` creates the App and has the deployer install it.
 
 1. The deployer types the setup code that `footfall setup` printed. The web process checks it against the hash in its own database. It asks the orchestrator to record each use and each wrong try in the audit log.
 2. The deployer chooses who owns the App: an organisation they name, or their own account.
-3. The page posts the App's manifest to GitHub for that owner. The manifest sets the App's permissions and its addresses on the instance. The deployer creates the App there. GitHub sends the browser back to `/setup/app` with a code.
+3. The page posts the App's manifest to GitHub for that owner. The manifest sets the App's description, its permissions, and its addresses on the instance. The deployer creates the App there. GitHub sends the browser back to `/setup/app` with a code.
 4. The web process passes the code to the orchestrator. The orchestrator converts it through GitHub's API into the App's id, client id, private key, client secret, and webhook secret. It writes the key and the two secrets to three files in the folder `FOOTFALL_KEYS` names. It records the rest in the run database and the App's creation in the audit log.
 5. The web process sends the deployer to install the App. GitHub sends them back to `/setup/installed` with the installation's id. The orchestrator checks that the installation is of this App and on its owner's account before it records it.
+6. GitHub's manifest takes no picture. The deployer uploads `docs/design/logo/footfall-icon-campari.png` as the App's logo, under Display information on the App's settings page.
 
 GitHub creates the App before it sends the browser back to `/setup/app`. If step 4 fails, the App stays on GitHub and Footfall cannot use it. The deployer deletes it in the developer settings of its account on GitHub before starting again. The page says so when the orchestrator cannot write the key files or the setup's hour has passed.
 
@@ -292,6 +293,14 @@ The key folder has mode 0700 and each file mode 0600. Both belong to the orchest
 For the App and sign-in the orchestrator logs the App's slug, its owner's login, each person's login at sign-in, and the installation's id. GitHub sends a code and a state back in an address's query. The web process logs each request's address without its query. When a request fails, Caddy logs its address without the code and the state. Its log drops the webhook's signature. The orchestrator logs each delivery's event and id. It never logs a body or a signature. No process logs a code, a token, or a secret.
 
 The audit log in the run database records each use of the setup code and each wrong try. It records the App's creation, installation, and removal. It records each sign-in, each refusal, each loss of access, and each change of role. It records each run started from GitHub as `run_started` and each run stopped from its page as `run_stopped`, each with the run's id. It records each change in Settings as `setting_changed` and each replacement of the Anthropic key as `key_changed`. A `key_changed` entry gives the new key's last four characters and never the key. Triggers in the database refuse to change an entry or to delete one less than a year old. The orchestrator deletes the entries older than 366 days when it starts and every hour. The web process can add only the setup code's two events. Admins read the log at `/audit`, 50 entries at a time, newest first.
+
+## The pages
+
+The web process draws each page on the server from Django templates. The content security policy allows no script and no inline style on a page. The web process serves its own stylesheet, the Geist fonts, and the favicon. Browsers keep them for an hour. Two template tags draw the icons and the logo's tile inline from SVG files that the web process holds.
+
+Every page extends one base template. A context processor gives it the theme, the person signed in, the tab the page sits under, and Footfall's release. The view has already asked the orchestrator who the person is. The header uses that answer and asks nothing more. Once someone signs in it shows the tabs. The Runs tab is for everyone. An admin also has tabs for Settings and the audit log. Signing in leads to Runs. An address with no page answers 404 with a page that keeps a signed-in person's header.
+
+The theme toggle is a form that posts to `/theme`. Each press moves to the next of dark, light, and the system's theme. It keeps the choice for a year in the cookie `__Host-footfall-theme`. The cookie is `Secure`, `HttpOnly`, and `SameSite=Lax`. The toggle then sends the browser back to the same page. A page shown in answer to a form leads instead to its tab's page, or to `/` under no tab. So does a page that acted on what GitHub sent. Its address holds GitHub's one-use code, which no page shows. An address that leads off Footfall leads to `/` instead.
 
 ## Changes on GitHub
 
