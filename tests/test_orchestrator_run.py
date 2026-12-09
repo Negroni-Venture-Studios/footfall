@@ -621,10 +621,12 @@ async def test_contexts_use_the_proxy_container_and_the_device(
     real_open = open_context
     real_executor = Executor
 
-    async def recording_open(browser: Browser, persona: Any, device: Any, *rest: Any) -> Any:
+    async def recording_open(
+        browser: Browser, persona: Any, device: Any, *rest: Any, **options: Any
+    ) -> Any:
         descriptors, origin, proxy = rest
         opened.append((persona.id, origin, proxy))
-        return await real_open(browser, persona, device, descriptors, origin, proxy)
+        return await real_open(browser, persona, device, descriptors, origin, proxy, **options)
 
     def recording_executor(*args: Any, **options: Any) -> Any:
         executors.append(options["touch"])
@@ -802,9 +804,9 @@ def for_each_persona(
     `checks`, and its own, the second, with `persona`."""
     opened: dict[str, int] = {}
 
-    async def open_one(browser: Browser, who: Any, *rest: Any) -> Any:
+    async def open_one(browser: Browser, who: Any, *rest: Any, **options: Any) -> Any:
         opened[who.id] = opened.get(who.id, 0) + 1
-        return await (checks if opened[who.id] == 1 else persona)(browser, who, *rest)
+        return await (checks if opened[who.id] == 1 else persona)(browser, who, *rest, **options)
 
     return open_one
 
@@ -864,7 +866,7 @@ def without_a_browser(monkeypatch: pytest.MonkeyPatch) -> Connect:
     for."""
     stand_in = NoBrowser()
 
-    async def opened(*arguments: Any) -> NoBrowser:
+    async def opened(*arguments: Any, **options: Any) -> NoBrowser:
         return stand_in
 
     async def connect_browser(engine: str, endpoint: str) -> Any:
@@ -1043,8 +1045,8 @@ async def test_a_context_that_never_closes_closes_the_connection_to_the_browsers
     real_open = open_context
     browsers: list[Browser] = []
 
-    async def never_closes(browser: Browser, *rest: Any) -> Any:
-        context = await real_open(browser, *rest)
+    async def never_closes(browser: Browser, *rest: Any, **options: Any) -> Any:
+        context = await real_open(browser, *rest, **options)
         browsers.append(browser)
         monkeypatch.setattr(context, "close", forever)
         return context
@@ -1074,8 +1076,8 @@ async def test_a_page_that_stops_answering_ends_only_its_persona(
     closed: list[str] = []
     real_open = open_context
 
-    async def tracking_open(browser: Browser, persona: Any, *rest: Any) -> Any:
-        context = await real_open(browser, persona, *rest)
+    async def tracking_open(browser: Browser, persona: Any, *rest: Any, **options: Any) -> Any:
+        context = await real_open(browser, persona, *rest, **options)
         context.on("close", lambda _: closed.append(persona.id))
         if persona.id == "one-handed":
             # Every capture of this persona's page hangs, as a hostile page's would.
@@ -2780,6 +2782,29 @@ async def test_footfall_signs_the_persona_in_when_the_brief_starts_signed_in(
     assert password not in capsys.readouterr().out
 
 
+async def test_a_persona_signs_in_with_a_code_when_the_app_asks_for_one(
+    tmp_path: Path,
+    demo_folder: Path,
+    local_runner: LocalRunner,
+    connect: tuple[Connect, list[tuple[str, str]]],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    script = tmp_path / "look.json"
+    finish = {"summary": "Looked.", "score": 5, "goal_reached": "partly", "findings": []}
+    script.write_text(json.dumps([[{"tool": "finish", "input": finish}]]))
+    reports = await run_folder(
+        with_codes(demo_folder), local_runner, connect[0], tmp_path, model=f"fake:{script}"
+    )
+    (report,) = reports
+    assert report.status == "finished", report.reason
+    secret = local_runner.envs[0]["FOOTFALL_TOTP_SECRET"]
+    trace = (tmp_path / "out" / "low-vision" / "trace.jsonl").read_text()
+    assert json.loads(trace.splitlines()[0])["path_before"] == "/"  # signed in, on the list
+    assert secret.encode() not in everything_written(tmp_path / "out")
+    assert secret.encode() not in everything_written(tmp_path / "results")
+    assert secret not in capsys.readouterr().out
+
+
 SIGN_IN_FAILED = "could not sign in: could not press Sign in"
 
 
@@ -2952,6 +2977,90 @@ async def test_the_authenticator_secret_is_never_in_the_database(
     secret = local_runner.envs[0]["FOOTFALL_TOTP_SECRET"]
     everything = await sync_to_async(every_value_in_the_database)()
     assert secret.lower() not in strip_invisible(everything).lower()
+
+
+def counting_sign_ins(origins: list[str], fail_first: bool = False) -> Any:
+    """A `sign_in` that notes the origin of each call, and fails the first call, which is on
+    the scripted checks' copy, when asked to."""
+
+    async def counted(page: Any, *arguments: Any, **options: Any) -> None:
+        origins.append(arguments[-1])
+        if fail_first and len(origins) == 1:
+            raise SignInError(SIGN_IN_FAILED)
+        await sign_in(page, *arguments, **options)
+
+    return counted
+
+
+def counting_checks(checked: list[str], cookies: list[set[str]] | None = None) -> Any:
+    """A `check_pages` that notes each persona it checks, and the names of the cookies its
+    context starts with."""
+
+    async def counted(context: Any, **options: Any) -> Any:
+        checked.append(options["persona"])
+        if cookies is not None:
+            cookies.append({cookie["name"] for cookie in await context.cookies()})
+        return await check_pages(context, **options)
+
+    return counted
+
+
+async def test_the_scripted_checks_sign_in_once_when_the_app_asks_for_a_code(
+    tmp_path: Path,
+    demo_folder: Path,
+    local_runner: LocalRunner,
+    connect: tuple[Connect, list[tuple[str, str]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    origins: list[str] = []
+    checked: list[str] = []
+    cookies: list[set[str]] = []
+    monkeypatch.setattr(run, "sign_in", counting_sign_ins(origins))
+    monkeypatch.setattr(run, "check_pages", counting_checks(checked, cookies))
+    row = await run_row(
+        with_codes(demo_folder), local_runner, connect[0], tmp_path, personas=CHROMIUM_PERSONAS
+    )
+    assert row.state == "finished", row.reason
+    assert origins.count(origins[0]) == 1  # the checks' copy, signed in to once
+    assert checked == CHROMIUM_PERSONAS
+    assert all("session" in names for names in cookies)  # each began signed in
+    assert not [f for f in await findings_of(row) if f.title == "Signing in failed"]
+
+
+async def test_a_shared_sign_in_that_fails_stops_every_persona_s_checks(
+    tmp_path: Path,
+    demo_folder: Path,
+    local_runner: LocalRunner,
+    connect: tuple[Connect, list[tuple[str, str]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    origins: list[str] = []
+    checked: list[str] = []
+    monkeypatch.setattr(run, "sign_in", counting_sign_ins(origins, fail_first=True))
+    monkeypatch.setattr(run, "check_pages", counting_checks(checked))
+    row = await run_row(
+        with_codes(demo_folder), local_runner, connect[0], tmp_path, personas=CHROMIUM_PERSONAS
+    )
+    assert row.state == "finished", row.reason
+    failed = [f for f in await findings_of(row) if f.title == "Signing in failed"]
+    assert len(failed) == len(CHROMIUM_PERSONAS)
+    assert {f.actual for f in failed} == {SIGN_IN_FAILED}
+    assert checked == []
+    assert {p.status for p in (await personas_of(row)).values()} == {"finished"}
+
+
+async def test_an_app_without_a_code_still_signs_in_each_persona_s_checks(
+    tmp_path: Path,
+    demo_folder: Path,
+    local_runner: LocalRunner,
+    connect: tuple[Connect, list[tuple[str, str]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    origins: list[str] = []
+    monkeypatch.setattr(run, "sign_in", counting_sign_ins(origins))
+    row = await run_row(demo_folder, local_runner, connect[0], tmp_path, personas=CHROMIUM_PERSONAS)
+    assert row.state == "finished", row.reason
+    assert origins.count(origins[0]) == len(CHROMIUM_PERSONAS)
 
 
 # ---------------------------------------------------------------- which files are copied

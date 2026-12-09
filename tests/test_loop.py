@@ -23,6 +23,7 @@ from footfall.tester import loop
 from footfall.tester.guard import Guard
 from footfall.tester.loop import (
     ACCOUNT,
+    ACCOUNT_CODE,
     BEGIN,
     DECLINED,
     FINISH_NOW,
@@ -291,6 +292,26 @@ async def test_the_account_goes_in_the_first_message_not_the_system_prompt(
     assert username not in model.systems[0]
     assert password not in report.summary
     assert "[password]" in report.summary
+
+
+async def test_the_tester_is_told_when_the_app_asks_for_a_code(world: MakeWorld) -> None:
+    username, password = "tester-Qm4v", "Hk2-pZ7_wR9xL3nB"  # gitleaks:allow
+    asked = SystemsFake([finish()])
+    await run(
+        await world(redact=frozenset({password})),
+        asked,
+        account=(username, password),
+        asks_for_code=True,
+    )
+    plain = SystemsFake([finish()])
+    await run(await world(redact=frozenset({password})), plain, account=(username, password))
+
+    (first,) = asked.calls[0]
+    texts = [block["text"] for block in first["content"] if block["type"] == "text"]
+    account = ACCOUNT.format(username=username, password=password)
+    assert texts[-3:] == [account, ACCOUNT_CODE, BEGIN]
+    (first,) = plain.calls[0]
+    assert ACCOUNT_CODE not in [block.get("text") for block in first["content"]]
 
 
 async def test_history_is_append_only(world: MakeWorld) -> None:

@@ -87,6 +87,7 @@ from footfall.tester.tools import TOOLS, Executor, ToolOutcome
 
 __all__ = [
     "ACCOUNT",
+    "ACCOUNT_CODE",
     "BEGIN",
     "DECLINED",
     "FINISH_NOW",
@@ -112,6 +113,11 @@ BEGIN: Final = "That is the app as you find it. Begin your test, one action at a
 ACCOUNT: Final = (
     "Footfall made a throwaway account for this test. When the app asks you to sign in, use "
     "the username {username} and the password {password}."
+)
+ACCOUNT_CODE: Final = (
+    "After the password the app asks for a code from an authenticator app. Footfall types it "
+    "when it signs you in. You cannot get a code yourself, so once you sign out you cannot "
+    "sign in again."
 )
 NUDGE: Final = "Your budget is spent. Call finish now with what you found."
 REMINDER: Final = (
@@ -259,6 +265,7 @@ class _Run:
         clock: Callable[[], float],
         account: tuple[str, str] | None,
         spend: RunSpend | None,
+        asks_for_code: bool = False,
     ) -> None:
         self.persona = persona
         self.spend = spend
@@ -273,6 +280,7 @@ class _Run:
         self.clock = clock
         self.system = system_prompt(persona, device, brief, app_name, focus)
         self.account = account
+        self.asks_for_code = asks_for_code
         self.messages: list[dict[str, Any]] = []
         self.started = clock()
         self.actions = 0
@@ -291,6 +299,8 @@ class _Run:
         if self.account is not None:
             username, password = self.account
             details.append(_text(ACCOUNT.format(username=username, password=password)))
+            if self.asks_for_code:
+                details.append(_text(ACCOUNT_CODE))
         self.messages.append({"role": "user", "content": [*look, *details, _text(BEGIN)]})
         while True:
             if self.spend is not None and self.spend.reached():
@@ -499,6 +509,7 @@ async def run_persona(
     clock: Callable[[], float] = time.monotonic,
     account: tuple[str, str] | None = None,
     spend: RunSpend | None = None,
+    asks_for_code: bool = False,
 ) -> PersonaReport:
     """Run one persona to its report.
 
@@ -508,8 +519,10 @@ async def run_persona(
     `clock` is a monotonic clock in seconds. When the page stops answering the persona
     fails, and the caller must close its browser context. `account` is the username and
     password of the app's throwaway account, which the first message gives the tester; the
-    executor must redact that password. `spend`, shared by every persona of the run, holds
-    the run's cost ceiling, and has each model call's cost added under the persona's id.
+    executor must redact that password. `asks_for_code` says that the app asks for an
+    authenticator code after the password. The first message then tells the tester that it
+    cannot get one. `spend`, shared by every persona of the run, holds the run's cost
+    ceiling, and has each model call's cost added under the persona's id.
     """
     run = _Run(
         persona=persona,
@@ -524,6 +537,7 @@ async def run_persona(
         clock=clock,
         account=account,
         spend=spend,
+        asks_for_code=asks_for_code,
     )
     try:
         return await run.go()

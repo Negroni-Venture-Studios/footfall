@@ -16,7 +16,9 @@ When the section has a `code_label` too, the run makes a throwaway authenticator
 The password and the secret reach a container only through the seed step's environment
 (AGENTS.md rule 3), and every redaction of the password below redacts the secret too.
 Footfall signs in each browser context of the scripted checks, and each persona when the
-brief starts signed in. Either way the tester is given the account in its first message, and
+brief starts signed in. An app that asks for a code takes each code once, so the scripted
+checks then sign in once, on the first persona's device, and every persona's checks share
+that session. Either way the tester is given the account in its first message, and
 every executor redacts the password from the trace and the report wherever it appears whole,
 once characters that show nothing are taken out, and whatever whitespace stands where it has
 whitespace. The match ignores case. Otherwise it is exact: the password typed in two parts,
@@ -56,7 +58,7 @@ from urllib.parse import quote as url_quote
 
 from asgiref.sync import sync_to_async
 from django.utils import timezone
-from playwright.async_api import Browser, BrowserContext, Page, async_playwright
+from playwright.async_api import Browser, BrowserContext, Page, StorageState, async_playwright
 from playwright.async_api import Error as PlaywrightError
 
 # Importing footfall.db configures Django, which the models need before they are imported.
@@ -498,13 +500,19 @@ class _Run:
         their own, since two personas can share a device and its screenshots' names."""
         origin = f"http://{address}"
         found: list[Finding] = []
+        shared: StorageState | SignInError | None = None
+        if self.can_sign_in and self.totp_secret is not None and self.personas:
+            first = self.personas[0]
+            engine = self.devices[first.device].engine
+            shared = await self.shared_session(first, browsers[engine], origin)
         folder = self.folder.make(CHECKS_COPY)
         try:
             for persona in self.personas:
                 shots = folder.make(persona.id)
                 try:
                     device = self.devices[persona.device]
-                    findings = await self.check(persona, browsers[device.engine], origin, shots)
+                    browser = browsers[device.engine]
+                    findings = await self.check(persona, browser, origin, shots, shared)
                 finally:
                     shots.close()
                 found += _in_folder(findings, f"{CHECKS_COPY}/{persona.id}")
@@ -512,12 +520,14 @@ class _Run:
             folder.close()
         return merge_identical(found)
 
-    async def check(
-        self, persona: Persona, browser: Browser, origin: str, shots: Folder
-    ) -> list[Finding]:
-        """The scripted checks on one persona's device, in a context of their own, signed in
-        first when the app has its own sign-in. They must end within `checks_limit()`
-        seconds, or the run fails."""
+    async def shared_session(
+        self, persona: Persona, browser: Browser, origin: str
+    ) -> StorageState | SignInError:
+        """Sign the run's account in once for every persona's scripted checks, on `persona`'s
+        device, and give the context's storage state, or the sign-in's error. An app that
+        asks for a code takes each code once, so a second sign-in on the checks' copy could
+        fail. The state holds the app's session cookie and is never logged or saved. It must
+        be had within `checks_limit()` seconds, or the run fails."""
         device = self.devices[persona.device]
         context = None
         limit = self.checks_limit()
@@ -525,7 +535,48 @@ class _Run:
         try:
             async with deadline:
                 context, _ = await self.open_guarded(persona, device, browser, origin)
-                if self.can_sign_in:
+                page = await context.new_page()
+                try:
+                    await self.sign_in_to(page, origin)
+                except SignInError as error:
+                    return error
+                return await context.storage_state()
+        except TimeoutError:
+            if deadline.expired():
+                raise LocalRunError(
+                    f"signing in for the scripted checks on {device.name} ran past its hard "
+                    f"limit of {limit:g} s, so Footfall stopped the run"
+                ) from None
+            raise
+        finally:
+            if context is not None:
+                await _close(context, browser)
+
+    async def check(
+        self,
+        persona: Persona,
+        browser: Browser,
+        origin: str,
+        shots: Folder,
+        shared: StorageState | SignInError | None = None,
+    ) -> list[Finding]:
+        """The scripted checks on one persona's device, in a context of their own, signed in
+        first when the app has its own sign-in. `shared` is the session the checks share,
+        when the app asks for a code, or the error that one sign-in gave: every persona's
+        checks then give the sign-in's finding and load no page. They must end within
+        `checks_limit()` seconds, or the run fails."""
+        device = self.devices[persona.device]
+        if isinstance(shared, SignInError):
+            return [self.sign_in_failed(persona, device, shared)]
+        context = None
+        limit = self.checks_limit()
+        deadline = asyncio.timeout(limit)
+        try:
+            async with deadline:
+                context, _ = await self.open_guarded(
+                    persona, device, browser, origin, storage_state=shared
+                )
+                if self.can_sign_in and shared is None:
                     page = await context.new_page()  # the first page, which the checks use
                     try:
                         await self.sign_in_to(page, origin)
@@ -570,12 +621,25 @@ class _Run:
             await sign_in(page, login, *self.account, origin, code=code)
 
     async def open_guarded(
-        self, persona: Persona, device: Device, browser: Browser, origin: str
+        self,
+        persona: Persona,
+        device: Device,
+        browser: Browser,
+        origin: str,
+        *,
+        storage_state: StorageState | None = None,
     ) -> tuple[BrowserContext, Guard]:
         """Open the persona's context on its device, with the guard installed, which keeps it
-        on the app at `origin`. A context that cannot be guarded is closed."""
+        on the app at `origin`, and with `storage_state` when given. A context that cannot
+        be guarded is closed."""
         context = await open_context(
-            browser, persona, device, self.descriptors, origin, self.proxy_url
+            browser,
+            persona,
+            device,
+            self.descriptors,
+            origin,
+            self.proxy_url,
+            storage_state=storage_state,
         )
         try:
             guard = Guard(
@@ -684,6 +748,7 @@ class _Run:
                         budget=self.budget,
                         account=self.account,
                         spend=self.spend,
+                        asks_for_code=self.totp_secret is not None,
                     )
             except SignInError as error:
                 report = self._failed(persona, device, str(error), started)

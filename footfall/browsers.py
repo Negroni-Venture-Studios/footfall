@@ -21,7 +21,15 @@ from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, Final, Literal
 from urllib.parse import urljoin, urlsplit
 
-from playwright.async_api import Browser, BrowserContext, ElementHandle, Locator, Page, Playwright
+from playwright.async_api import (
+    Browser,
+    BrowserContext,
+    ElementHandle,
+    Locator,
+    Page,
+    Playwright,
+    StorageState,
+)
 from playwright.async_api import Error as PlaywrightError
 
 from footfall.manifest import LoginSection
@@ -161,11 +169,15 @@ async def open_context(
     descriptors: Mapping[str, Any],
     app_origin: str,
     proxy_url: str,
+    *,
+    storage_state: StorageState | None = None,
 ) -> BrowserContext:
     """A browser context set up as the persona's device and settings.
 
     `descriptors` are Playwright's device descriptors, and `app_origin` is the app's
-    `http://host:port`. Install the guard before the context opens its first page.
+    `http://host:port`. `storage_state`, when given, is another context's cookies and
+    storage, such as a session it signed in to. Install the guard before the context opens
+    its first page.
     """
     descriptor = {
         key: value
@@ -185,6 +197,8 @@ async def open_context(
     if persona.geolocation is not None:
         latitude, longitude = persona.geolocation
         options["geolocation"] = {"latitude": latitude, "longitude": longitude}
+    if storage_state is not None:
+        options["storage_state"] = storage_state
     context = await browser.new_context(**options)
     try:
         if (

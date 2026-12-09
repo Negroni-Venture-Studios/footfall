@@ -91,7 +91,7 @@ code_submit = "Verify"
 
 Footfall then makes a throwaway authenticator secret for each run as well. It is 20 random bytes in base32. Your seed step gets it as `FOOTFALL_TOTP_SECRET` and sets up the account with it. Only the seed step gets the secret. Footfall works out each code by [RFC 6238](https://datatracker.ietf.org/doc/html/rfc6238) with SHA-1, six digits, and 30 seconds. After pressing `submit` it waits for the field labelled `code_label`, types the current code, and presses `code_submit`. With fewer than 5 seconds of a code left it waits for the next one. The sign-in has failed if the browser is still where the code was typed.
 
-The scripted checks sign in for each persona before they load the pages. If a sign-in fails, Footfall records a blocker finding for that persona and its device. It skips the rest of that persona's checks and carries on with the run. The personas meet the same failure when they sign in.
+The scripted checks sign in for each persona before they load the pages. If a sign-in fails, Footfall records a blocker finding for that persona and its device. It skips the rest of that persona's checks and carries on with the run. The personas meet the same failure when they sign in. An app that asks for a code takes each code once. The scripted checks then sign in once on the first persona's device. Every persona's checks use that session. If that one sign-in fails, every persona's checks record the finding and load no pages.
 
 Each persona starts signed in unless the brief says otherwise. A persona that starts signed out gets the account in its first message and signs in itself.
 
