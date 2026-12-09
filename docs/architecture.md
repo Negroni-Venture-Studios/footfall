@@ -101,7 +101,7 @@ The orchestrator starts runs in the order they were queued. A full run takes a s
 
 When the orchestrator is stopped it fails each run under way with the reason "the orchestrator stopped". A run someone asked to cancel is cancelled. The development stack gives the orchestrator a minute to stop the runs before Docker kills it.
 
-The database holds the queue. When the orchestrator starts, it fails each run that was still under way and gives the reason "the orchestrator restarted". It also fails each of those runs' personas that had not ended. It asks the runner to stop each of those runs. It then queues the waiting runs again in the order they were made. A waiting run that the limits now refuse fails. Its reason is the refusal. Last, the orchestrator deletes every workspace but those of the runs it queued again.
+The database holds the queue. When the orchestrator starts, it fails each run that was still under way and gives the reason "the orchestrator restarted". It also fails each of those runs' personas that had not ended. Those runs keep no record of their hosts. The orchestrator asks the runner to stop each of those runs. It then queues the waiting runs again in the order they were made. A waiting run that the limits now refuse fails. Its reason is the refusal. Last, the orchestrator deletes every workspace but those of the runs it queued again.
 
 The orchestrator deletes a run and its files 14 days after the run ends. It looks for old runs when it starts and then once an hour.
 

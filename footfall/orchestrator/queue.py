@@ -277,7 +277,11 @@ async def recover(queue: Queue, runner: Runner, workspaces: Path) -> None:
     reason. A run the runner cannot stop is logged by the error's class, and the others are
     still dealt with. Then delete every workspace in `workspaces` but those of the runs
     submitted again. That takes the copies of the runs failed here, and a copy whose command
-    was killed before it started its run."""
+    was killed before it started its run.
+
+    A run failed here keeps no record of its hosts. The code under test chose every name, so a
+    name may hold the run's throwaway password. The password lived only in the orchestrator
+    that stopped, so nothing here can remove it from the names."""
     for run_id in await sync_to_async(_fail_in_progress)():
         try:
             await runner.stop(run_id)

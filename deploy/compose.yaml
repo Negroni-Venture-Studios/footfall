@@ -96,7 +96,8 @@ services:
     restart: unless-stopped
     # Docker gives the orchestrator a minute to stop before it kills it. The
     # runs under way close their browsers and the runner removes their
-    # containers in that time.
+    # containers in that time. Each run then waits up to 30 seconds for its
+    # hosts (HOSTS_WAIT in footfall/orchestrator/run.py).
     stop_grace_period: 1m
     user: "10001:10001"
     group_add:
