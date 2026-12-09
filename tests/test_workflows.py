@@ -111,3 +111,25 @@ def test_ci_shellchecks_both_shell_scripts() -> None:
     lint = ci.split("\n  lint:\n", 1)[1].split("\n  typecheck:\n", 1)[0]
     for script in ("deploy/footfall", "scripts/release_files.sh"):
         assert f"shellcheck --shell=sh {script}\n" in lint, script
+
+
+def test_every_action_is_pinned_to_a_commit_with_its_version() -> None:
+    for workflow in WORKFLOWS:
+        for line in workflow.read_text().splitlines():
+            if "uses:" in line:
+                assert re.search(r"uses: \S+@[0-9a-f]{40}  # v\d+\.\d+\.\d+$", line), (
+                    workflow.name,
+                    line,
+                )
+
+
+def test_an_action_has_one_commit_in_every_workflow() -> None:
+    """Dependabot moves an action in every workflow at once. Two commits for one action mean
+    a workflow was written by hand with another.
+    """
+    commits: dict[str, set[str]] = {}
+    for workflow in WORKFLOWS:
+        for action, commit in re.findall(r"uses: (\S+)@([0-9a-f]{40})", workflow.read_text()):
+            commits.setdefault(action, set()).add(commit)
+    assert commits
+    assert {action: found for action, found in commits.items() if len(found) > 1} == {}
