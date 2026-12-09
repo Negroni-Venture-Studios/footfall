@@ -127,7 +127,7 @@ The check runs inside `async with self._downloads`, before the installation toke
   - `groups`: `[{title, kind, severity, pages, findings}]`, most severe first in `Severity`'s order (blocker, major, minor, cosmetic), then by id. `pages` holds the findings' distinct pages in order. `findings` holds `[{tester, source, title, severity, page, steps, expected, actual, screenshots}]`.
   - `ungrouped`: the findings with no group, in the same shape and order.
   - `note`: `OBSERVATIONS`.
-- Produces in the client: frozen dataclasses `RunSummary`, `TesterLine`, `FindingView`, `GroupView`, and `RunPage(run, testers, done, groups, ungrouped, note)`, with `async def run_page(self, by: int, run_id: str) -> RunPage`.
+- Produces in the client: frozen dataclasses `RunSummary`, `PersonaLine`, `FindingView`, `GroupView`, and `RunPage(run, testers, done, groups, ungrouped, note)`, with `async def run_page(self, by: int, run_id: str) -> RunPage`.
 
 - [ ] **Step 1: Write the failing tests.**
   - In `tests/test_run_page.py`: `test_every_persona_s_locale_has_a_language_name` loads every persona and asserts `describe` never contains its locale tag. `test_describe_leaves_out_ordinary_text_size` builds a laptop persona at 1.0 in `ar-EG`, light, and expects exactly `"Laptop (Chrome), Arabic, light"`. `test_describe_gives_a_larger_text_size` builds an iPhone SE persona at 2.0 in `fr-FR`, dark, and expects `"iPhone SE, French, 200% text, dark"`.
