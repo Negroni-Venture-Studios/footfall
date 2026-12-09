@@ -145,7 +145,9 @@ LOG_TAIL_CAP: Final = 20_000
 # shorten them.
 CLOSE_TIMEOUT = 10.0  # seconds for a persona's context to close, after which it is abandoned
 # Seconds the runner may take to give a run's hosts once the run is stopped. Its client keeps
-# no timer of its own, and the end of a run must not wait on it for ever.
+# no timer of its own, and the end of a run must not wait on it for ever. It stays well inside
+# the minute deploy/compose.yaml gives the orchestrator to stop. Docker kills an orchestrator
+# that takes longer. `recover` then fails its runs because the orchestrator restarted.
 HOSTS_WAIT = 30.0
 # Seconds a persona may take beyond what its model calls may: setting up its context and
 # signing in, which take at most about two and a quarter minutes by their own timeouts, and
