@@ -57,7 +57,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePath
 from typing import Any, Final, Literal, Protocol
 
-from footfall.hosts import HostError, validate_host_name
+from footfall.hosts import HostError, Hosts, validate_host_name
 from footfall.manifest import RUNTIMES
 from footfall.runner.engine import Engine, EngineError
 from footfall.runner.spec import APP_UID, container_config, network_config
@@ -172,14 +172,15 @@ class ProxyControl(Protocol):
     ValueError, an address another run still holds. `revoke_run` revokes every list held for a
     run. `listen` has the proxy listen at its own address on a run's network, for that run,
     until `revoke_run`; it refuses, with a ValueError, an address another run listens on or one
-    it cannot listen on. `runs` names every run the proxy holds anything for. Implementations
-    raise OSError when the proxy cannot be reached.
+    it cannot listen on. `hosts` gives the hosts a run reached and the names it was refused,
+    which the proxy keeps after `revoke_run`. `runs` names every run the proxy holds anything
+    for. Implementations raise OSError when the proxy cannot be reached.
     """
 
     def allow(self, ip: str, run_id: str, hosts: Sequence[str]) -> None: ...
     def revoke(self, ip: str) -> None: ...
     def revoke_run(self, run_id: str) -> None: ...
-    def reached(self, run_id: str) -> list[str]: ...
+    def hosts(self, run_id: str) -> Hosts: ...
     def listen(self, ip: str, run_id: str) -> None: ...
     def runs(self) -> list[str]: ...
 

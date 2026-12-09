@@ -2,7 +2,8 @@
 
 The manifest check uses `validate_host_name`. The egress proxy uses `resolve_public`, so
 a sandboxed app can reach public internet addresses only: never the droplet, its
-metadata service or a private network.
+metadata service or a private network. `Hosts` is the proxy's record of the hosts a run
+reached and the names it refused, as the runner and the orchestrator pass it on.
 """
 
 import asyncio
@@ -12,9 +13,11 @@ import re
 import socket
 from collections.abc import Awaitable, Callable
 from concurrent.futures import Executor
+from dataclasses import dataclass
 
 __all__ = [
     "HostError",
+    "Hosts",
     "IPAddress",
     "Resolver",
     "is_public_address",
@@ -29,6 +32,21 @@ __all__ = [
 
 class HostError(ValueError):
     """A host name is not acceptable, or it does not lead to a public address."""
+
+
+@dataclass(frozen=True, slots=True)
+class Hosts:
+    """The hosts outside the server that a run's containers asked the egress proxy for.
+
+    `reached` holds the hosts the proxy connected to, and `refused` the names it refused,
+    each list sorted and without repeats. The proxy keeps only so many refused names, and
+    `more_refused` counts the requests it refused for any other. A refused name was chosen
+    by the code under test.
+    """
+
+    reached: list[str]
+    refused: list[str]
+    more_refused: int
 
 
 type Resolver = Callable[[str, int], Awaitable[list[str]]]

@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from footfall.hosts import Hosts
 from footfall.proxy.control import ProxyRefused
 from footfall.runner.engine import EngineError
 from footfall.runner.service import RunnerService
@@ -225,6 +226,7 @@ class FakeProxy:
         self.calls: list[tuple[Any, ...]] = []
         self.allowed: dict[str, tuple[str, tuple[str, ...]]] = {}
         self.listening: dict[str, str] = {}  # address -> run
+        self.run_hosts: dict[str, Hosts] = {}  # run -> what the proxy recorded for it
         self.failures: dict[str, BaseException] = {}
 
     def allow(self, ip: str, run_id: str, hosts: Any) -> None:
@@ -251,8 +253,8 @@ class FakeProxy:
         for ip in [ip for ip, owner in self.listening.items() if owner == run_id]:
             del self.listening[ip]
 
-    def reached(self, run_id: str) -> list[str]:
-        return []
+    def hosts(self, run_id: str) -> Hosts:
+        return self.run_hosts.get(run_id, Hosts(reached=[], refused=[], more_refused=0))
 
     def listen(self, ip: str, run_id: str) -> None:
         self.calls.append(("listen", ip, run_id))

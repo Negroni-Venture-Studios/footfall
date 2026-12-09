@@ -6,21 +6,27 @@ it must be revoked first. A list names hosts exactly: no wildcards, no subdomain
 no addresses. Only ports 80 and 443 are ever allowed. A client address with no list is refused
 everything.
 
-The policy also remembers which hosts each run reached, for the run's page. Only hosts on an
-allow list are recorded, and only the last `remembered_runs` runs are kept.
+The policy also remembers, for the run's page, the hosts each run reached and the names it was
+refused. The proxy records a host as reached once it has connected to it, and a name as refused
+when the name is not on the client's allow list, or is on it but does not resolve to public
+addresses only. A refused name is chosen by the code under test, so each run keeps only the
+first `MOST_REFUSED` names it is refused, and counts each later request for any other. A run's
+record outlives `revoke_run`, so that the runner can ask for it once the run has stopped, and
+only the last `remembered_runs` runs are kept.
 """
 
 import ipaddress
 import re
 import threading
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Final
 
-from footfall.hosts import HostError, validate_host_name
+from footfall.hosts import HostError, Hosts, validate_host_name
 
 __all__ = [
     "ALLOWED_PORTS",
+    "MOST_REFUSED",
     "NOT_ON_LIST",
     "UNKNOWN_CLIENT",
     "Decision",
@@ -34,6 +40,7 @@ UNKNOWN_CLIENT: Final = "unknown client"
 NOT_ON_LIST: Final = "is not on this client's allow list"  # the end of the reason, after the host
 ALLOWED: Final = "allowed"
 INVALID_HOST: Final = "not a valid host name"
+MOST_REFUSED: Final = 32  # distinct refused names kept for each run
 
 _RUN_ID: Final = re.compile(r"r_[a-z2-7]{26}")
 
@@ -45,6 +52,15 @@ class Decision:
     allowed: bool
     reason: str
     run_id: str | None
+
+
+@dataclass(slots=True)
+class _Record:
+    """What one run reached and was refused."""
+
+    reached: set[str] = field(default_factory=set)
+    refused: set[str] = field(default_factory=set)  # the first MOST_REFUSED names to arrive
+    more_refused: int = 0  # requests refused for a name past those
 
 
 def canonical_address(ip: str) -> str:
@@ -69,7 +85,7 @@ def check_run_id(run_id: str) -> str:
 
 
 class Policy:
-    """Allow lists by client address, and the hosts each run reached.
+    """Allow lists by client address, and the hosts each run reached and was refused.
 
     Every method is safe to call from any thread.
     """
@@ -80,7 +96,7 @@ class Policy:
         self._remembered_runs = remembered_runs
         self._lock = threading.Lock()
         self._lists: dict[str, tuple[str, frozenset[str]]] = {}
-        self._reached: dict[str, set[str]] = {}  # in the order each run first reached a host
+        self._records: dict[str, _Record] = {}  # in the order each run was first recorded
 
     def allow(self, ip: str, run_id: str, hosts: Iterable[str]) -> None:
         """Give an address its allow list, replacing any list the same run gave it; it never
@@ -161,15 +177,40 @@ class Policy:
     def record(self, run_id: str, host: str) -> None:
         """Note that a run reached a host. The caller records only allowed, checked hosts."""
         with self._lock:
-            hosts = self._reached.get(run_id)
-            if hosts is None:
-                if len(self._reached) >= self._remembered_runs:
-                    del self._reached[next(iter(self._reached))]  # forget the oldest run
-                hosts = self._reached[run_id] = set()
-            hosts.add(host)
+            self._record_of(run_id).reached.add(host)
 
-    def reached(self, run_id: str) -> list[str]:
-        """The hosts a run reached, each once, in order."""
+    def refuse(self, run_id: str, host: str) -> None:
+        """Note that a run was refused a host. The caller refuses only checked names.
+
+        Past `MOST_REFUSED` names, a request for a name not kept is counted instead.
+        """
+        with self._lock:
+            record = self._record_of(run_id)
+            if host in record.refused:
+                return
+            if len(record.refused) < MOST_REFUSED:
+                record.refused.add(host)
+            else:
+                record.more_refused += 1
+
+    def hosts(self, run_id: str) -> Hosts:
+        """The hosts a run reached and the names it was refused, each list sorted, each name
+        once. A run with no record has none."""
         check_run_id(run_id)
         with self._lock:
-            return sorted(self._reached.get(run_id, ()))
+            record = self._records.get(run_id, _Record())
+            return Hosts(
+                reached=sorted(record.reached),
+                refused=sorted(record.refused),
+                more_refused=record.more_refused,
+            )
+
+    def _record_of(self, run_id: str) -> _Record:
+        """A run's record, made if it has none, forgetting the oldest run past the bound. The
+        caller holds the lock."""
+        record = self._records.get(run_id)
+        if record is None:
+            if len(self._records) >= self._remembered_runs:
+                del self._records[next(iter(self._records))]  # forget the oldest run
+            record = self._records[run_id] = _Record()
+        return record

@@ -34,7 +34,7 @@ import footfall.commands as commands
 import footfall.settings
 from footfall.__main__ import ALL_FILES_WARNING, RUNC_WARNING, Settings, SettingsError, main
 from footfall.accounts import Accounts
-from footfall.hosts import parse_addresses
+from footfall.hosts import Hosts, parse_addresses
 from footfall.manifest import ManifestError
 from footfall.orchestrator import client as orchestrator_client
 from footfall.orchestrator.client import App, OrchestratorClient, OrchestratorRefused, RunStatus
@@ -1050,7 +1050,9 @@ async def test_the_proxy_listens_only_where_the_runner_tells_it() -> None:
             client = ProxyControlClient(control)
             run_id = "r_" + "b" * 26
             await asyncio.to_thread(client.allow, "10.89.0.7", run_id, ["example.org"])
-            assert await asyncio.to_thread(client.reached, run_id) == []
+            assert await asyncio.to_thread(client.hosts, run_id) == Hosts(
+                reached=[], refused=[], more_refused=0
+            )
             await asyncio.to_thread(client.listen, "127.0.0.1", run_id)
             reader, writer = await asyncio.open_connection("127.0.0.1", port)
             writer.write(b"CONNECT example.org:443 HTTP/1.1\r\nHost: example.org:443\r\n\r\n")

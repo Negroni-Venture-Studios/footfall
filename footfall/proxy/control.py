@@ -14,7 +14,7 @@ on a platform that cannot say, before it reads the request.
     {"op": "allow", "ip": "10.89.0.10", "run_id": "r_...", "hosts": ["api.example.com"]}
     {"op": "revoke", "ip": "10.89.0.10"}
     {"op": "revoke_run", "run_id": "r_..."}
-    {"op": "reached", "run_id": "r_..."}
+    {"op": "hosts", "run_id": "r_..."}
     {"op": "listen", "ip": "10.89.0.2", "run_id": "r_..."}
     {"op": "runs"}
     {"ok": true, "result": ...}
@@ -27,6 +27,11 @@ close every connection from the addresses they revoke, open tunnels included, an
 with neither an allow list nor a listener has its lookup pool shut down. `runs` names every run
 the proxy holds anything for, so that a runner starting afresh can revoke the runs it finds
 gone.
+
+`hosts` answers the proxy's record of a run: the hosts it reached and the names it was refused,
+each list sorted, and how many requests were refused for names past those the proxy keeps, as
+`{"reached": [...], "refused": [...], "more_refused": n}`. The record outlives `revoke_run`, so
+the runner can ask for it once the run has stopped.
 
 `ProxyControlClient` is the runner's side. It is synchronous, as the runner's `ProxyControl` is.
 It raises OSError when the proxy cannot be reached or does not answer properly, and
@@ -45,6 +50,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Final
 
+from footfall.hosts import Hosts
 from footfall.peers import peer_uid
 from footfall.proxy.server import ProxyServer
 
@@ -84,7 +90,7 @@ _OPS: Final[Mapping[str, Mapping[str, tuple[Callable[[object], bool], str]]]] = 
     "allow": {"ip": _TEXT, "run_id": _TEXT, "hosts": _TEXT_LIST},
     "revoke": {"ip": _TEXT},
     "revoke_run": {"run_id": _TEXT},
-    "reached": {"run_id": _TEXT},
+    "hosts": {"run_id": _TEXT},
     "listen": {"ip": _TEXT, "run_id": _TEXT},
     "runs": {},
 }
@@ -166,7 +172,12 @@ async def _call(proxy: ProxyServer, op: str, fields: dict[str, Any]) -> object:
         case "runs":
             return proxy.runs()
         case _:
-            return policy.reached(fields["run_id"])
+            hosts = policy.hosts(fields["run_id"])
+            return {
+                "reached": hosts.reached,
+                "refused": hosts.refused,
+                "more_refused": hosts.more_refused,
+            }
 
 
 def _failure(error: str) -> dict[str, Any]:
@@ -339,11 +350,23 @@ class ProxyControlClient:
     def listen(self, ip: str, run_id: str) -> None:
         self._call("listen", ip=ip, run_id=run_id)
 
-    def reached(self, run_id: str) -> list[str]:
-        result = self._call("reached", run_id=run_id)
-        if not isinstance(result, list) or not all(isinstance(host, str) for host in result):
-            raise ConnectionError("the proxy sent a result that is not a list of host names")
-        return result
+    def hosts(self, run_id: str) -> Hosts:
+        result = self._call("hosts", run_id=run_id)
+        if (
+            not isinstance(result, dict)
+            or result.keys() != {"reached", "refused", "more_refused"}
+            or not _is_text_list(result["reached"])
+            or not _is_text_list(result["refused"])
+            or not isinstance(result["more_refused"], int)
+            or isinstance(result["more_refused"], bool)
+            or result["more_refused"] < 0
+        ):
+            raise ConnectionError("the proxy sent a result that is not a run's hosts")
+        return Hosts(
+            reached=result["reached"],
+            refused=result["refused"],
+            more_refused=result["more_refused"],
+        )
 
     def runs(self) -> list[str]:
         result = self._call("runs")

@@ -20,7 +20,7 @@ from typing import Any
 
 import pytest
 
-from footfall.hosts import HostError, parse_addresses, resolve_public
+from footfall.hosts import HostError, Hosts, parse_addresses, resolve_public
 from footfall.proxy.policy import Policy
 from footfall.proxy.server import KINDS, MAX_HEAD, ProxyServer, _DecisionLog, _look_up
 from tests.tls_hellos import (
@@ -41,6 +41,7 @@ ALLOWED = "api.example.com"
 PRIVATE = "private.example.com"
 RESPONSE = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
 TIMEOUT = 5.0
+NONE = Hosts(reached=[], refused=[], more_refused=0)
 
 
 @dataclass
@@ -268,7 +269,7 @@ async def test_connect_allowed_relays_bytes(live: Live) -> None:
     assert live.upstream.received == [first + ping + pong]
     assert live.connects == [("127.0.0.1", 443)]
     assert live.resolved == [(ALLOWED, 443)]
-    assert live.policy.reached(RUN) == [ALLOWED]
+    assert live.policy.hosts(RUN) == Hosts(reached=[ALLOWED], refused=[], more_refused=0)
 
 
 async def test_dropping_a_client_closes_its_open_tunnels(live: Live) -> None:
@@ -315,7 +316,8 @@ async def test_private_resolution_403(live: Live) -> None:
     reply = await exchange(live.port, get(f"http://{PRIVATE}/"))
     assert status(reply) == 403
     assert live.connects == []
-    assert live.policy.reached(RUN) == []
+    # The name is on the list, but the proxy refused it for where it leads.
+    assert live.policy.hosts(RUN) == Hosts(reached=[], refused=[PRIVATE], more_refused=0)
 
 
 @contextlib.asynccontextmanager
@@ -397,6 +399,7 @@ async def test_port_8080_403(live: Live, authority: str) -> None:
     assert status(reply) in (400, 403)
     assert live.connects == []
     assert live.resolved == []
+    assert live.policy.hosts(RUN) == NONE  # a port refusal records nothing
 
 
 @pytest.mark.parametrize(
@@ -419,6 +422,7 @@ async def test_connect_to_addresses_and_bad_names_403(live: Live, authority: str
     assert status(reply) == 403
     assert b"not a valid host name" in reply
     assert live.resolved == []
+    assert live.policy.hosts(RUN) == NONE  # an invalid name records nothing
 
 
 async def test_connect_sni_mismatch_is_closed(live: Live) -> None:
@@ -428,7 +432,7 @@ async def test_connect_sni_mismatch_is_closed(live: Live) -> None:
         await t.writer.drain()
         assert await read_to_end(t.reader) == b""
     assert live.connects == []
-    assert live.policy.reached(RUN) == []
+    assert live.policy.hosts(RUN) == NONE
 
 
 async def test_connect_without_sni_is_closed(live: Live) -> None:
@@ -1070,8 +1074,8 @@ async def test_upstream_that_cannot_be_reached_is_502() -> None:
             t.writer.write(real_client_hello(ALLOWED))
             await t.writer.drain()
             assert await read_to_end(t.reader) == b""
-        # Nothing was reached, so the run's page lists nothing.
-        assert live.policy.reached(RUN) == []
+        # Nothing was reached, and nothing refused, so the run's page lists nothing.
+        assert live.policy.hosts(RUN) == NONE
 
 
 # ---------------------------------------------------------------- unknown clients (R17)
@@ -1086,6 +1090,17 @@ async def test_unknown_client_403() -> None:
         assert b"unknown client" in reply
         assert 0.3 <= waited < 2
         assert live.resolved == []
+
+
+async def test_an_unknown_client_records_nothing() -> None:
+    async with running(unknown_wait=0.05, unknown_poll=0.01) as live:
+        live.policy.allow(CLIENT, RUN, [ALLOWED])
+        live.policy.revoke(CLIENT)  # the address once held the run's list, and holds none now
+        for request in (get("evil.example.com:443", method="CONNECT"), get(f"http://{ALLOWED}/")):
+            reply = await exchange(live.port, request)
+            assert status(reply) == 403
+            assert b"unknown client" in reply
+        assert live.policy.hosts(RUN) == NONE
 
 
 async def test_client_allowed_during_the_wait_is_served() -> None:
@@ -1520,6 +1535,8 @@ async def test_an_abandoned_lookup_counts_until_its_thread_returns(lookups: Look
         assert lookups.blocked == 1
         async with connecting(CLIENT, live.port, [f"{ALLOWED}:443"]) as [(reader, _)]:
             assert (await head(reader)).startswith(b"HTTP/1.1 503")
+        # A lookup that gave up waiting, or one over its bound, refused no name.
+        assert live.policy.hosts(RUN) == NONE
         lookups.released.set()
         async with asyncio.timeout(TIMEOUT):
             while True:
@@ -1630,14 +1647,27 @@ async def test_a_lookup_queued_after_its_run_ended_does_not_resolve() -> None:
 async def test_reached_recorded(live: Live) -> None:
     live.policy.allow(CLIENT, RUN, [ALLOWED, "tiles.example.org"])
     assert status(await exchange(live.port, get("http://evil.example.com/"))) == 403
-    assert live.policy.reached(RUN) == []
+    assert live.policy.hosts(RUN) == Hosts(reached=[], refused=["evil.example.com"], more_refused=0)
     assert await exchange(live.port, get("http://tiles.example.org/a.png")) == RESPONSE
     async with tunnel(live.port, f"{ALLOWED}:443") as t:
         t.writer.write(real_client_hello(ALLOWED))
         await t.writer.drain()
         async with asyncio.timeout(TIMEOUT):
             await t.reader.readexactly(len(SERVER_HELLO))
-    assert live.policy.reached(RUN) == [ALLOWED, "tiles.example.org"]
+    assert live.policy.hosts(RUN) == Hosts(
+        reached=[ALLOWED, "tiles.example.org"], refused=["evil.example.com"], more_refused=0
+    )
+
+
+async def test_names_off_the_list_are_recorded_as_refused(live: Live) -> None:
+    reply = await exchange(live.port, get("Evil.Example.com:443", method="CONNECT"))
+    assert status(reply) == 403
+    reply = await exchange(live.port, get("http://tracker.example.net/pixel.gif"))
+    assert status(reply) == 403
+    assert live.policy.hosts(RUN) == Hosts(
+        reached=[], refused=["evil.example.com", "tracker.example.net"], more_refused=0
+    )
+    assert live.resolved == []  # a refused name is never looked up
 
 
 async def test_refusals_are_logged_once_without_request_text(

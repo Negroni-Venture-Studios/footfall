@@ -1016,9 +1016,10 @@ class ProxyServer:
             decision = await self._decide(client, request.host, request.port)
             run_id = decision.run_id
             if not decision.allowed or run_id is None:
-                routine = decision.reason == UNKNOWN_CLIENT or decision.reason.endswith(
-                    f" {NOT_ON_LIST}"
-                )
+                off_list = decision.reason.endswith(f" {NOT_ON_LIST}")
+                if off_list and run_id is not None:
+                    self._policy.refuse(run_id, request.host)
+                routine = decision.reason == UNKNOWN_CLIENT or off_list
                 raise _Refusal(403, decision.reason, routine=routine)
             address = await self._resolved(client, run_id, request.host, request.port)
         except _Refusal as refusal:
@@ -1057,6 +1058,7 @@ class ProxyServer:
                 # Shielded, so that giving up the wait leaves the lookup counted until it ends.
                 return await asyncio.shield(lookup)
         except HostError:
+            self._policy.refuse(run_id, host)
             raise _Refusal(403, f"{host} does not resolve to public addresses only") from None
         except TimeoutError:
             raise _Refusal(504, f"{host} did not resolve in time") from None
