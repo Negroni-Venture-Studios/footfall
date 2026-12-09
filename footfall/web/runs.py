@@ -6,7 +6,7 @@ it holds."""
 import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Final
+from typing import Final, get_args
 
 from asgiref.sync import async_to_sync
 from django.contrib.sessions.backends.base import UpdateError
@@ -26,6 +26,7 @@ from footfall.orchestrator.client import (
 from footfall.orchestrator.run_page import NO_SUCH_SCREENSHOT, is_screenshot_path
 from footfall.orchestrator.visible import NO_ACCESS, NO_SUCH_RUN, NOT_YOURS
 from footfall.runs.models import RUN_ID_PATTERN, Run
+from footfall.tester.report import Severity
 from footfall.web import orchestrator
 from footfall.web.pages import RefusalPage, jpeg, page, redirect, turned_away
 from footfall.web.signin import current_person
@@ -64,6 +65,11 @@ _FIGURES: Final = {"queued": "Waiting", "cancelled": "Stopped"}
 _TESTER_KINDS: Final = {"finished": "ok", "failed": "danger", "running": "live"}
 _SEVERITY_KINDS: Final = {"blocker": "danger", "major": "warn"}
 # What a run's page says of its hosts when it has no list of them to show.
+_SEVERITIES: Final = get_args(Severity)
+# The merge's outcomes that leave a run's findings ungrouped. It is "not run" until it runs.
+_LEFT_UNGROUPED: Final = ("skipped", "failed")
+# How often a run's page reloads itself until the run ends.
+REFRESH_SECONDS: Final = 10
 _HOSTS_LATER: Final = "The hosts appear here when the run ends."
 _NO_RECORD: Final = "Footfall has no record of the hosts this run reached."
 _NO_HOSTS: Final = "The egress proxy recorded no host for this run's containers."
@@ -193,9 +199,7 @@ def _mode(mode: str, testers: int) -> str:
 
 def _findings(state: str, count: int) -> str:
     """A run's findings as the Runs page counts them: `3` once it is over, `3 so far` before."""
-    if state in Run.OVER:
-        return str(count) if count else "None"
-    return f"{count} so far" if count else "None yet"
+    return str(count) if state in Run.OVER else f"{count} so far"
 
 
 def _at(at: str) -> str:
@@ -459,6 +463,19 @@ def _problem(severity: str, title: str, pages: list[str], findings: list[Finding
     )
 
 
+def _severity_rank(finding: FindingView) -> int:
+    """Where a finding comes when they are listed most severe first."""
+    severity = finding.severity
+    return _SEVERITIES.index(severity) if severity in _SEVERITIES else len(_SEVERITIES)
+
+
+def _refreshes(request: HttpRequest, over: bool) -> bool:
+    """Whether a run's page reloads itself. Only until the run ends, only unless the person
+    turned it off, and only on a page that answers a GET: a reload of the answer to a form
+    would load the form's address, which takes only POST."""
+    return not over and request.method == "GET" and request.GET.get("refresh") != "off"
+
+
 def _show(
     request: HttpRequest, person: PersonAccess, run_id: str, *, status: int = 200, message: str = ""
 ) -> HttpResponse:
@@ -469,6 +486,14 @@ def _show(
         return turned_away(request, refusal, _refusals(run_id))
     name, at = _names(run)
     over = run.run.state in Run.OVER
+    groups = [_problem(g.severity, g.title, g.pages, g.findings) for g in run.groups]
+    loose = [
+        _problem(f.severity, f.title, [f.page] if f.page else [], [f])
+        for f in sorted(run.ungrouped, key=_severity_rank)
+    ]
+    # Findings stand apart from the groups only once the merge has left them so. Until it runs,
+    # and in a quick run, which never calls it, they are simply the run's findings.
+    apart = bool(groups) or run.run.merge_status in _LEFT_UNGROUPED
     context = {
         "run": run.run,
         "heading": _heading(run),
@@ -478,13 +503,14 @@ def _show(
         "reason": _reason(run),
         "figures": _figures(run),
         "message": message,
+        "live": not over,
+        "every": REFRESH_SECONDS,
+        "refresh": REFRESH_SECONDS if _refreshes(request, over) else 0,
         "tiles": [_tile(one, run.run.max_actions) for one in run.testers],
         "findings_heading": f"Findings{'' if over else ' so far'}, most severe first",
         "no_findings": "No findings." if over else "No findings yet.",
-        "groups": [_problem(g.severity, g.title, g.pages, g.findings) for g in run.groups],
-        "ungrouped": [
-            _problem(f.severity, f.title, [f.page] if f.page else [], [f]) for f in run.ungrouped
-        ],
+        "groups": groups if apart else loose,
+        "ungrouped": loose if apart else [],
         "note": run.note,
         "hosts": _hosts(run.run.state, run.hosts),
     }

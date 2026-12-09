@@ -1,7 +1,7 @@
 <article class="problem"><div class="problem-body">
 <h3><span class="label{% if problem.kind %} label-{{ problem.kind }}{% endif %}">{{ problem.severity }}</span> {{ problem.title }}</h3>
 <p class="where">{% if problem.pages %}<span>{% for one in problem.pages %}<code>{{ one }}</code>{% if not forloop.last %}, {% endif %}{% endfor %}</span>{% endif %}<span>{{ problem.seen_by }}.</span></p>
-<p class="summary">{{ problem.summary }}</p>
+<p class="summary lines">{{ problem.summary }}</p>
 <details>
 <summary>What each tester saw</summary>
 {% for finding in problem.findings %}<div class="seen">
@@ -12,9 +12,9 @@
 {% for step in finding.steps %}<li>{{ step }}</li>
 {% endfor %}</ol></dd>
 {% endif %}<dt>Expected</dt>
-<dd>{{ finding.expected }}</dd>
+<dd class="lines">{{ finding.expected }}</dd>
 <dt>Actual</dt>
-<dd>{{ finding.actual }}</dd>
+<dd class="lines">{{ finding.actual }}</dd>
 </dl>
 </div>
 {% endfor %}</details>
