@@ -135,11 +135,17 @@ def _refusals(run_id: str) -> dict[str, RefusalPage]:
 
 
 def _row(run: RunListing) -> _Row:
+    # Only a run from the Runs page has a repository. One whose starter has no login was
+    # started by a person Footfall no longer holds.
+    if not run.repository:
+        by = "Command line"
+    else:
+        by = run.started_by_login or "Someone Footfall no longer knows"
     return _Row(
         id=run.id,
         source=_source(run.repository, run.commit, run.app_name),
         state=_STATES.get(run.state, run.state.capitalize()),
-        by=run.started_by_login or "Command line",
+        by=by,
         started=_when(run.created_at),
     )
 
@@ -231,7 +237,10 @@ def _heading(run: RunPage) -> str:
 def _top(run: RunPage) -> str:
     """Who started the run and when, where it stands, and what it has spent."""
     summary = run.run
-    who = f"by {summary.started_by_login}" if summary.started_by_login else "from the command line"
+    if not summary.repository:
+        who = "from the command line"
+    else:
+        who = f"by {summary.started_by_login or 'someone Footfall no longer knows'}"
     match summary.state:
         case _ if summary.stopping:  # asked to stop, and not yet over
             state = "Stopping."

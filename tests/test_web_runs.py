@@ -1038,6 +1038,20 @@ def test_a_queued_run_a_quick_run_and_an_ungrouped_run_render(
     assert body.count("<summary>What each tester saw</summary>") == problems
 
 
+def test_a_run_from_github_whose_starter_footfall_no_longer_knows_says_so(
+    client: Client, signed_in: FakeOrchestrator
+) -> None:
+    signed_in.runs = [replace(FROM_GITHUB, started_by_login="")]
+    signed_in.pages[SNUG.id] = a_page(started_by_login="")
+    row = row_of(client.get("/runs").content.decode(), FROM_GITHUB.id)
+    assert "<td>Someone Footfall no longer knows</td>" in row
+    assert "Command line" not in row
+    body = client.get(run_address()).content.decode()
+    said = "<p>Started by someone Footfall no longer knows at 15:02 UTC on 9 December 2026. "
+    assert said in body
+    assert "command line" not in body
+
+
 def test_a_finding_without_a_page_or_steps_says_neither(
     client: Client, signed_in: FakeOrchestrator
 ) -> None:
