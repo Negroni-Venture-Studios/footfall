@@ -1,0 +1,51 @@
+{% extends "footfall/base.html" %}
+{% block title %}Runs{% endblock %}
+{% block main %} class="wide"{% endblock %}
+{% block content %}
+<h1>Runs</h1>
+
+<h2>Start a run</h2>
+{% if message %}<p class="error" role="alert">{{ message }}</p>{% endif %}
+{% if repositories %}<form method="post" action="/runs">
+{% csrf_token %}
+<input type="hidden" name="start_token" value="{{ start_token }}">
+<label for="repository">Repository</label>
+<select id="repository" name="repository">
+{% for name in repositories %}<option value="{{ name }}"{% if name == typed.repository %} selected{% endif %}>{{ name }}</option>
+{% endfor %}</select>
+<label for="ref">Branch, tag, or commit</label>
+<input id="ref" name="ref" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="ref-hint" value="{{ typed.ref }}">
+<p class="source" id="ref-hint">Leave it empty for the default branch.</p>
+<fieldset>
+<legend>Mode</legend>
+<label class="check"><input type="radio" name="mode" value="quick"{% if typed.mode != "full" %} checked{% endif %} aria-describedby="quick-hint"> Quick</label>
+<p class="source" id="quick-hint">Footfall runs only the scripted checks and uses no model.</p>
+<label class="check"><input type="radio" name="mode" value="full"{% if typed.mode == "full" %} checked{% endif %} aria-describedby="full-hint"> Full</label>
+<p class="source" id="full-hint">The AI testers follow the scripted checks and spend money on the model.</p>
+</fieldset>
+<label for="brief">Brief</label>
+<input id="brief" name="brief" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="brief-hint" value="{{ typed.brief }}">
+<p class="source" id="brief-hint">The name of a brief in the repository's briefs folder.</p>
+<label for="focus">Focus (optional)</label>
+<textarea id="focus" name="focus" rows="3">{{ typed.focus }}</textarea>
+<button type="submit">Start the run</button>
+</form>
+{% else %}<p>Footfall's GitHub App cannot read any of your repositories yet.</p>
+{% endif %}
+
+<h2>Recent runs</h2>
+{% if rows %}<table>
+<thead><tr><th scope="col">Run</th><th scope="col">Repository</th><th scope="col">State</th><th scope="col">Started by</th><th scope="col">Started</th></tr></thead>
+<tbody>
+{% for run in rows %}<tr>
+<td><code>{{ run.id }}</code></td>
+<td><a href="/runs/{{ run.id }}">{{ run.source }}</a></td>
+<td>{{ run.state }}</td>
+<td>{{ run.by }}</td>
+<td>{{ run.started }}</td>
+</tr>
+{% endfor %}</tbody>
+</table>
+{% else %}<p>No runs yet.</p>
+{% endif %}
+{% endblock %}

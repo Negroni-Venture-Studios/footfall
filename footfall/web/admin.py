@@ -8,7 +8,6 @@ from typing import Final
 
 from asgiref.sync import async_to_sync
 from django.http import HttpRequest, HttpResponse
-from django.shortcuts import render
 from django.views.decorators.http import require_http_methods
 
 from footfall.orchestrator.client import (
@@ -25,7 +24,7 @@ from footfall.orchestrator.instance_settings import (
     PERSON_DAY_CEILING_USD,
 )
 from footfall.web import orchestrator
-from footfall.web.pages import page, plain, redirect
+from footfall.web.pages import RefusalPage, page, plain, redirect, turned_away
 from footfall.web.signin import current_person
 
 _SAVED: Final = "/settings?saved=1"
@@ -44,8 +43,14 @@ _ACTIONS: Final = {
     "role_changed": "Role changed",
     "setting_changed": "Setting changed",
     "key_changed": "Anthropic key replaced",
+    "run_started": "Run started",
+    "run_stopped": "Run stopped",
 }
 _ADMINS_ONLY: Final = "Only an admin can see this page."
+# A read refused because the person is no longer an admin, which the orchestrator checks again.
+_NO_LONGER_AN_ADMIN: Final = {
+    NOT_AN_ADMIN: RefusalPage("footfall/admins_only.html", _ADMINS_ONLY, 403)
+}
 # The inputs, in the order the page shows them: the name and whether it is a text, a whole
 # number or an amount, which only chooses the keyboard a phone offers. `LABELS` names each.
 _RUNS: Final = (
@@ -89,22 +94,11 @@ def admin_or_refusal(request: HttpRequest) -> PersonAccess | HttpResponse:
     return person
 
 
-def _turned_away(request: HttpRequest, refusal: OrchestratorRefused) -> HttpResponse:
-    """The page for a read the orchestrator refused. It says an admin may not see the page when
-    the person is no longer one, which the orchestrator checks again. Any other refusal is not
-    the person's to read, so it gets the page of an orchestrator that cannot answer."""
-    if str(refusal) == NOT_AN_ADMIN:
-        return page(request, "footfall/admins_only.html", {"message": _ADMINS_ONLY}, status=403)
-    response = render(request, "footfall/unavailable.html", status=503)
-    response["Cache-Control"] = "no-store"
-    return response
-
-
 def _read_settings(request: HttpRequest, person: PersonAccess) -> SettingsView | HttpResponse:
     try:
         return async_to_sync(orchestrator.connect().settings)(person.id)
     except OrchestratorRefused as refusal:
-        return _turned_away(request, refusal)
+        return turned_away(request, refusal, _NO_LONGER_AN_ADMIN)
 
 
 def _fields(
@@ -244,7 +238,7 @@ def audit_page(request: HttpRequest) -> HttpResponse:
     try:
         log: AuditPage = async_to_sync(orchestrator.connect().audit_log)(person.id, before)
     except OrchestratorRefused as refusal:
-        return _turned_away(request, refusal)
+        return turned_away(request, refusal, _NO_LONGER_AN_ADMIN)
     context = {
         "rows": [_row(one) for one in log.entries],
         "older": log.entries[-1].id if log.more and log.entries else None,

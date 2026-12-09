@@ -23,7 +23,7 @@ ORCHESTRATOR_SOCKET_DEFAULT: Final = "/run/footfall-orchestrator/orchestrator.so
 ORCHESTRATOR_UID: Final = 10001
 WEB_UID: Final = 10002
 # The group that only the orchestrator and the web process are in. It owns the orchestrator's
-# socket and the results.
+# socket. On the host it also owns the results folder, which only the orchestrator mounts.
 SHARED_GID: Final = 10003
 
 # What the kernel reports of a Unix socket's peer: struct ucred on Linux (pid, uid, gid), and

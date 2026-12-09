@@ -108,9 +108,9 @@ def test_each_service_mounts_exactly_what_it_needs() -> None:
         "/var/lib/footfall-caddy/data:/data",
         "/var/lib/footfall-caddy/config:/config",
     ]
+    # The web process asks the orchestrator for a screenshot, and mounts no results.
     assert listed(BLOCKS["web"], "volumes") == [
         "/var/lib/footfall/web:/var/lib/footfall/web",
-        "/var/lib/footfall/results:/var/lib/footfall/results:ro",
         "orchestrator-socket:/run/footfall-orchestrator",
     ]
     assert listed(BLOCKS["orchestrator"], "volumes") == [

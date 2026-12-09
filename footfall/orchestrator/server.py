@@ -12,10 +12,16 @@ and lets each ask only for its own ops.
 
     {"op": "start", "run_id": "r_...", "source": "...", "mode": "full", "personas": [...],
      "brief": "default", "focus": null, "model": "...", "cost_ceiling_usd": 12}
+    {"op": "start_from_github", "by": 583231, "repository": "owner/name", "ref": "",
+     "mode": "quick", "brief": "default", "focus": null}
     {"op": "status", "run_id": "r_..."}
     {"op": "results", "run_id": "r_..."}
     {"op": "cancel", "run_id": "r_..."}
     {"op": "runs"}
+    {"op": "runs_for", "by": 583231}
+    {"op": "run_page", "by": 583231, "run_id": "r_..."}
+    {"op": "stop", "by": 583231, "run_id": "r_..."}
+    {"op": "screenshot", "by": 583231, "run_id": "r_...", "path": "walker/screenshots/03.jpg"}
     {"op": "doctor"}
     {"op": "github"}
     {"op": "create_app", "code": "..."}
@@ -38,6 +44,12 @@ and lets each ask only for its own ops.
 model and the cost ceiling as the command line checks them, and the manifest and the brief
 read from the workspace, all before the run's row exists. Then the run waits in the queue.
 
+`runs_for`, `run_page`, `stop` and `screenshot` serve the pages of runs. Each names the person
+`by` who asks, and answers only about the runs they may see (see `footfall.orchestrator.visible`);
+`status`, `results`, `cancel` and `runs` name nobody, so only the command line may ask for
+them. `screenshot` sends one of a run's findings' screenshots in base64, as `{"jpeg": "..."}`,
+since the web process cannot open a run's folder of results.
+
 The last five serve Settings and the audit log. Each names the person `by` who asks, and is
 refused unless they are an allowed admin, which is checked in the transaction of the work.
 """
@@ -51,6 +63,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import socket
 import stat
 import threading
@@ -83,6 +96,7 @@ from footfall.orchestrator.from_github import (
     GONE,
     NOT_INSTALLED,
     NOT_SENT,
+    SHORT_OF_DISK,
     Resolved,
     SourceRefused,
     source_for,
@@ -109,13 +123,33 @@ from footfall.orchestrator.records import end_persona_rows, results_of, when
 from footfall.orchestrator.run import (
     CANCELLED,
     FAILED_FIRST,
+    RESULTS,
     DatabaseOpenError,
     FetchFailed,
     Runner,
     execute,
     log_failure,
 )
+from footfall.orchestrator.run_page import (
+    NO_SUCH_SCREENSHOT,
+    SCREENSHOT_PATH_MOST,
+    NoSuchScreenshot,
+    check_listed,
+    is_screenshot_path,
+    page_of,
+    read_screenshot,
+)
 from footfall.orchestrator.settings import Limits, load_limits
+from footfall.orchestrator.visible import (
+    NO_ACCESS,
+    NO_SUCH_RUN,
+    NOT_YOURS,
+    NotAllowed,
+    may_stop,
+    viewer,
+    visible_run,
+    visible_runs,
+)
 from footfall.peers import WEB_UID, peer_uid
 from footfall.personas import PersonaError, load_devices, load_personas, select
 from footfall.runs.models import (
@@ -167,6 +201,8 @@ _READ_TIMEOUT: Final = 30.0
 # executor for up to some minutes, and that executor has few threads (eight on a 4 vCPU
 # host), which every other `to_thread` call shares.
 MOST_DOWNLOADS: Final = 2
+# Free bytes the workspaces' disk keeps beyond the room that the downloads under way may take.
+DISK_RESERVE: Final = 2 * 1024**3
 _DISCARD_LIMIT: Final = 1024 * 1024
 _MAX_ERROR: Final = 4000
 _CODE_PATTERN: Final = re.compile(r"[A-Za-z0-9_-]{1,100}")
@@ -324,6 +360,11 @@ _REPOSITORY = (_is_repository, "must be a repository's owner and name, as owner/
 _BRIEF = (_is_brief_name, "must be lower-case letters, digits and -, up to 64 of them")
 _REF = (_is_ref, f"must be a string of at most {_REF_MOST} characters")
 _WEB_ACTION = (_is_web_action, f"must be one of {', '.join(sorted(WEB_ACTIONS))}")
+_SCREENSHOT = (
+    is_screenshot_path,
+    "must be a path to a .jpg in the run's folder, of letters, digits, - . _ and /, "
+    f"up to {SCREENSHOT_PATH_MOST} of them",
+)
 
 _OPTIONAL_CEILING = (
     _is_optional_cost_ceiling,
@@ -354,6 +395,10 @@ _OPS: Final[Mapping[str, Mapping[str, tuple[Callable[[object], bool], str]]]] = 
     "results": {"run_id": _RUN},
     "cancel": {"run_id": _RUN},
     "runs": {},
+    "runs_for": {"by": _ID},
+    "run_page": {"by": _ID, "run_id": _RUN},
+    "stop": {"by": _ID, "run_id": _RUN},
+    "screenshot": {"by": _ID, "run_id": _RUN, "path": _SCREENSHOT},
     "doctor": {},
     "github": {},
     "create_app": {"code": _CODE},
@@ -373,10 +418,10 @@ OPERATIONS: Final = frozenset(_OPS)
 WEB_OPERATIONS: Final = frozenset(
     {
         "start_from_github",
-        "status",
-        "results",
-        "cancel",
-        "runs",
+        "runs_for",
+        "run_page",
+        "stop",
+        "screenshot",
         "github",
         "create_app",
         "install",
@@ -395,9 +440,10 @@ WEB_OPERATIONS: Final = frozenset(
 
 def default_callers() -> dict[int, frozenset[str]]:
     """Who may ask for what: the orchestrator's own user for every operation, and the web
-    process's user for the seventeen that start runs of GitHub repositories, read and cancel
-    runs, set up the GitHub App, sign people in, add the web process's own audit events, pass
-    on GitHub's deliveries, and serve Settings and the audit log to admins."""
+    process's user for those that start runs of GitHub repositories, list, show and stop the
+    runs a person may see and send their screenshots, set up the GitHub App, sign people in,
+    add the web process's own audit events, pass on GitHub's deliveries, and serve Settings
+    and the audit log to admins."""
     # The orchestrator's own user comes last, so that it keeps every operation even if it
     # shares the web user's id.
     return {WEB_UID: WEB_OPERATIONS, os.geteuid(): OPERATIONS}
@@ -462,6 +508,10 @@ async def _no_doctor() -> list[Check]:
     raise Refused("this orchestrator has no sandbox checks to run")
 
 
+def _free_bytes(path: Path) -> int:
+    return shutil.disk_usage(path).free
+
+
 def _key_in_environment() -> bool:
     """Whether this process's environment holds an Anthropic API key. The default of an
     Orchestrator made without the service, which knows no key folder; the service gives its
@@ -497,7 +547,9 @@ class Orchestrator:
     each `start` reads Settings over them, and gives the queue and `day`, the day's spend, the
     values it finds. `keys` is the folder of the Anthropic key, which Settings may replace, and
     `environ` is where its key is when the folder has none. `disk_budget` is the most bytes that
-    the files of a run of a repository on GitHub may come to, as downloaded and as unpacked.
+    the files of a run of a repository on GitHub may come to, as downloaded and as unpacked, and
+    `disk_free` says how many bytes are free where a folder is. `results` is the folder of the
+    runs' results, which `execute` writes into and `screenshot` reads from.
     """
 
     def __init__(
@@ -516,9 +568,14 @@ class Orchestrator:
         clock: Callable[[], datetime] | None = None,
         people: "PersonSpends | None" = None,
         disk_budget: int = 8 * 1024**3,
+        disk_free: Callable[[Path], int] = _free_bytes,
+        results: Path = RESULTS,
     ) -> None:
         self._base = limits
+        self._results = results
         self._disk_budget = disk_budget
+        self._disk_free = disk_free
+        self._downloading = 0
         self._keys = keys
         self._environ = os.environ if environ is None else environ
         self._clock = clock or _now
@@ -561,6 +618,14 @@ class Orchestrator:
                 return await self.doctor()
             case "runs":
                 return await sync_to_async(_newest)()
+            case "runs_for":
+                return await sync_to_async(_runs_for)(fields["by"])
+            case "run_page":
+                return await self.run_page(fields["by"], fields["run_id"])
+            case "stop":
+                return await self.stop(fields["by"], fields["run_id"])
+            case "screenshot":
+                return await self.screenshot(fields["by"], fields["run_id"], fields["path"])
             case "github":
                 return await self._github().state()
             case "create_app":
@@ -831,15 +896,15 @@ class Orchestrator:
             await sync_to_async(_unmake)(run_id)
             self._cancels.pop(run_id, None)
             raise Refused(str(refusal)) from None
-        detail = f"{repository} at {resolved.commit[:7]}"
+        source = f"{repository} at {resolved.commit[:7]}"
         if resolved.ref:
-            detail += f" ({resolved.ref})"
+            source += f" ({resolved.ref})"
         await sync_to_async(audit.record)(
             AuditEvent.Action.RUN_STARTED,
             at=self._clock(),
             person_id=by,
             login=person.login,
-            detail=detail,
+            detail=_run_detail(source, run_id),
         )
         LOG.info("run %s of %s is queued at place %d", run_id, repository, place)
         return {"run_id": run_id, "place": place}
@@ -919,7 +984,18 @@ class Orchestrator:
         try:
             # A place is waited for before the token is asked for, and held to the end.
             async with self._downloads:
-                await accounts.with_installation_token(ask)
+                # Each download under way may come to `disk_budget`, this one too, and the
+                # reserve stays free beyond that. Checked before the token is asked for. The
+                # count includes a download still in its own check, which errs towards refusing,
+                # and leaves out one that has finished, whose files `disk_free` already sees.
+                self._downloading += 1
+                try:
+                    free = await asyncio.to_thread(self._disk_free, self._workspaces)
+                    if free < self._downloading * self._disk_budget + DISK_RESERVE:
+                        raise FetchFailed(SHORT_OF_DISK)
+                    await accounts.with_installation_token(ask)
+                finally:
+                    self._downloading -= 1
         except TarballError as error:
             raise FetchFailed(error.reason) from None
         except InstallationGone:
@@ -1013,17 +1089,27 @@ class Orchestrator:
         """Take a queued run off the queue and mark it cancelled, or ask a started one to
         stop, which `execute` records. A run that is over is left as it is. Returns the run's
         state as it stands."""
+        cancelled, _ = await self._cancel(run_id)
+        return cancelled
+
+    async def _cancel(self, run_id: str) -> tuple[dict[str, Any], bool]:
+        """`cancel`, and whether this call is the one that stopped the run: it took the run
+        off the queue, or asked it to stop when nothing had asked before and before it ended."""
         if self.queue.cancel(run_id):
             await sync_to_async(_cancel_queued)(run_id)
             await asyncio.to_thread(remove_workspace, self._workspaces, run_id)
             LOG.info("run %s was cancelled while it was queued", run_id)
-            return {"run_id": run_id, "state": Run.State.CANCELLED}
+            return {"run_id": run_id, "state": Run.State.CANCELLED}, True
         state = await sync_to_async(_state_of)(run_id)
+        asked = False
         if state not in Run.OVER:
             # Started, or taken from the queue a moment ago and about to start, when the
-            # event set here is the one the run is given.
+            # event set here is the one the run is given. Nothing is awaited between reading
+            # the event and setting it, so of calls at the same moment only one asks.
             made = run_id not in self._cancels
-            self._cancels.setdefault(run_id, asyncio.Event()).set()
+            event = self._cancels.setdefault(run_id, asyncio.Event())
+            asked = not event.is_set()
+            event.set()
             LOG.info("run %s was asked to stop", run_id)
             if made:
                 # The state read may be older than the event: a run that started and ended in
@@ -1032,10 +1118,55 @@ class Orchestrator:
                     state = await sync_to_async(_state_of)(run_id)
                 except Run.DoesNotExist:  # a refused start took its row away
                     state = Run.State.QUEUED
+                    asked = False
                     self._cancels.pop(run_id, None)
                 if state in Run.OVER:
+                    asked = False
                     self._cancels.pop(run_id, None)
-        return {"run_id": run_id, "state": state}
+        return {"run_id": run_id, "state": state}, asked
+
+    def _stopping(self, run_id: str) -> bool:
+        """Whether something has asked the run to stop and it has not yet ended."""
+        event = self._cancels.get(run_id)
+        return event is not None and event.is_set()
+
+    async def run_page(self, by: int, run_id: str) -> dict[str, object]:
+        """What the run's page shows the person `by`, when they may see the run. Its place in
+        the queue, and whether it is stopping, are read first, and count only if the run's row
+        then says it is queued, or not over."""
+        place = self.queue.place(run_id)
+        stopping = self._stopping(run_id)
+        return await sync_to_async(_run_page)(by, run_id, place, stopping)
+
+    async def stop(self, by: int, run_id: str) -> dict[str, Any]:
+        """Stop a run for the person `by`, as `cancel` does, when they may see it and started
+        it or are an admin. The stop is recorded in the audit log when this call took the run
+        off the queue or was the first to ask it to stop. One that is over, that ended on its
+        own meanwhile, or that something had already asked to stop, records nothing. Returns
+        the run's state as it stands."""
+        person, run = await sync_to_async(_stoppable)(by, run_id)
+        try:
+            stopped, asked = await self._cancel(run_id)
+        except Run.DoesNotExist:  # swept since it was read
+            raise Refused(NO_SUCH_RUN.format(run_id=run_id)) from None
+        if asked:
+            source = f"{run.repository} at {run.commit[:7]}" if run.repository else run.app_name
+            await sync_to_async(audit.record)(
+                AuditEvent.Action.RUN_STOPPED,
+                at=self._clock(),
+                person_id=by,
+                login=person.login,
+                detail=_run_detail(source, run_id),
+            )
+        return stopped
+
+    async def screenshot(self, by: int, run_id: str, path: str) -> dict[str, str]:
+        """The screenshot at `path` of the run, in base64, for the person `by`, or Refused.
+        Whether they may see the run and whether a finding lists the path are read on the
+        thread every database call shares. The file, up to 4 MiB, is read and encoded in a
+        thread of its own, so that it never holds up a run's saves."""
+        run = await sync_to_async(_listed_screenshot)(by, run_id, path)
+        return await asyncio.to_thread(_encoded_screenshot, self._results / run.id, run_id, path)
 
     async def _start(self, run_id: str) -> None:
         """Run a run the queue has started. `execute` records its own failures; if it raises
@@ -1064,6 +1195,17 @@ class Orchestrator:
         await asyncio.to_thread(remove_workspace, self._workspaces, run_id)
 
 
+def _run_detail(source: str, run_id: str) -> str:
+    """An audit entry's detail for a run: where its files came from, then its id, so that two
+    runs of one commit can be told apart. The id is never what the log's limit cuts: a source
+    too long to fit with it is cut with an ellipsis."""
+    named = f", run {run_id}"
+    room = audit.DETAIL_MOST - len(named)
+    if len(source) > room:
+        source = source[: room - 3] + "..."
+    return source + named
+
+
 def _admin(by: int) -> Person:
     """The allowed admin `by`, or Refused. Called inside the transaction of the work, so that
     an admin who loses their access meanwhile cannot finish it."""
@@ -1071,6 +1213,97 @@ def _admin(by: int) -> Person:
     if admin is None:
         raise Refused(NOT_AN_ADMIN)
     return admin
+
+
+def _viewer(by: int) -> Person:
+    """The allowed person `by`, or Refused."""
+    try:
+        return viewer(by)
+    except NotAllowed:
+        raise Refused(NO_ACCESS) from None
+
+
+def _visible(by: int, run_id: str) -> tuple[Person, Run]:
+    """The person `by` and the run, when they may see it, or Refused."""
+    person = _viewer(by)
+    try:
+        return person, visible_run(person, run_id)
+    except Run.DoesNotExist:
+        raise Refused(NO_SUCH_RUN.format(run_id=run_id)) from None
+
+
+def _stoppable(by: int, run_id: str) -> tuple[Person, Run]:
+    """The person `by` and the run, when they may see it and may stop it, or Refused."""
+    with transaction.atomic():
+        person, run = _visible(by, run_id)
+        if not may_stop(person, run):
+            raise Refused(NOT_YOURS)
+    return person, run
+
+
+def _listed_screenshot(by: int, run_id: str, path: str) -> Run:
+    """The run, when the person `by` may see it and one of its findings lists `path`, or
+    Refused. The findings are read after the transaction that finds the run."""
+    with transaction.atomic():
+        _, run = _visible(by, run_id)
+    try:
+        check_listed(run, path)
+    except NoSuchScreenshot:
+        raise Refused(NO_SUCH_SCREENSHOT.format(run_id=run_id)) from None
+    return run
+
+
+def _encoded_screenshot(folder: Path, run_id: str, path: str) -> dict[str, str]:
+    """The screenshot at `path` in the run's folder, in base64, or Refused. It reads only the
+    disk, for `asyncio.to_thread`."""
+    try:
+        data = read_screenshot(folder, path)
+    except NoSuchScreenshot:
+        raise Refused(NO_SUCH_SCREENSHOT.format(run_id=run_id)) from None
+    return {"jpeg": base64.b64encode(data).decode("ascii")}
+
+
+def _run_page(by: int, run_id: str, place: int | None, stopping: bool) -> dict[str, object]:
+    """The run's page for the person `by`, read as one snapshot, or Refused. The personas'
+    files are read before the snapshot is opened."""
+    personas = load_personas(load_devices())
+    with transaction.atomic():
+        person, run = _visible(by, run_id)
+        return page_of(
+            run,
+            place=place,
+            may_stop=may_stop(person, run),
+            stopping=stopping,
+            personas=personas,
+        )
+
+
+def _runs_for(by: int) -> list[dict[str, Any]]:
+    """The 50 newest runs the person `by` may see, newest first, each with the login of the
+    person who started it, or empty for a run nobody started or someone Footfall no longer
+    knows."""
+    with transaction.atomic():
+        person = _viewer(by)
+        rows = list(visible_runs(person).order_by("-created_at", "-id")[:RUNS_LISTED])
+        starters = {run.started_by for run in rows if run.started_by is not None}
+        logins = dict(
+            Person.objects.filter(github_id__in=starters).values_list("github_id", "login")
+        )
+    return [
+        {
+            "id": run.id,
+            "state": run.state,
+            "mode": run.mode,
+            "app_name": run.app_name,
+            "repository": run.repository,
+            "ref": run.ref,
+            "commit": run.commit,
+            "started_by_login": "" if run.started_by is None else logins.get(run.started_by, ""),
+            "created_at": when(run.created_at),
+            "finished_at": when(run.finished_at),
+        }
+        for run in rows
+    ]
 
 
 def _text_of(value: object) -> str:
@@ -1631,6 +1864,7 @@ async def run_service(
         clock=clock,
         people=people,
         disk_budget=disk_budget,
+        results=results,
     )
     # As Settings has them now, not only the environment's.
     orchestrator.queue.limits = effective_limits

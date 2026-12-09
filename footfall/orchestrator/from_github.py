@@ -48,6 +48,10 @@ MOST_LISTED_PAGES = 10
 
 NOT_INSTALLED = "Footfall's GitHub App is not installed on {repository}."
 NOT_SENT = "GitHub did not send the files at {sha7}."
+SHORT_OF_DISK = (
+    "The server has too little disk space free for this run's files. "
+    "Try again when other runs have finished."
+)
 GONE = "Footfall's GitHub App is no longer installed on {repository}."
 CANNOT_READ = "You cannot read {repository} on GitHub."
 _PULL_REF = (

@@ -55,14 +55,20 @@ from footfall.workspace import (
 __all__ = [
     "OVER",
     "App",
+    "FindingView",
+    "GroupView",
     "OrchestratorClient",
     "OrchestratorError",
     "OrchestratorRefused",
     "OrchestratorUnreachable",
     "PersonAccess",
+    "PersonaLine",
     "PersonaStatus",
     "RunLine",
+    "RunListing",
+    "RunPage",
     "RunStatus",
+    "RunSummary",
     "SignIn",
     "Started",
     "checks_line",
@@ -235,6 +241,104 @@ class RunLine:
     finished_at: str | None
 
 
+@dataclass(frozen=True)
+class RunListing:
+    """A run as a person's list of runs shows it. A local run's repository, ref and commit are
+    empty, and so is the login of a run nobody started or someone Footfall no longer knows."""
+
+    id: str
+    state: str
+    mode: str
+    app_name: str
+    repository: str
+    ref: str
+    commit: str
+    started_by_login: str
+    created_at: str
+    finished_at: str | None
+
+
+@dataclass(frozen=True)
+class RunSummary:
+    """The top of a run's page. A local run's repository, ref and commit are empty, and so is
+    the login of a run nobody started or someone Footfall no longer knows. `place` is the
+    run's place in the queue while it waits there. `may_stop` is whether the person who asked
+    may stop the run now: they started it or are an admin, and it is neither over nor already
+    stopping. `stopping` is whether someone has asked the run to stop and it has not yet
+    ended."""
+
+    id: str
+    state: str
+    reason: str
+    mode: str
+    app_name: str
+    repository: str
+    ref: str
+    commit: str
+    started_by_login: str
+    created_at: str
+    started_at: str | None
+    finished_at: str | None
+    place: int | None
+    cost_usd: float
+    merge_status: str
+    may_stop: bool
+    stopping: bool
+
+
+@dataclass(frozen=True)
+class PersonaLine:
+    """One tester of a run: its persona's id, how its device and browser are set, its status,
+    the last step it saved, and how many findings it has made."""
+
+    persona: str
+    description: str
+    status: str
+    step: int
+    findings: int
+
+
+@dataclass(frozen=True)
+class FindingView:
+    """One finding as a tester, or the scripted checks, reported it. Its text is the tester's
+    observation. Each screenshot is a path in the run's folder of results."""
+
+    tester: str
+    source: str
+    title: str
+    severity: str
+    page: str
+    steps: list[str]
+    expected: str
+    actual: str
+    screenshots: list[str]
+
+
+@dataclass(frozen=True)
+class GroupView:
+    """Findings the merge took to be one problem, and the pages they were seen on."""
+
+    title: str
+    kind: str
+    severity: str
+    pages: list[str]
+    findings: list[FindingView]
+
+
+@dataclass(frozen=True)
+class RunPage:
+    """What a run's page shows: the run, its testers and how many of them are done, its
+    groups of findings most severe first, the findings no group holds, and the note that the
+    findings are the testers' observations."""
+
+    run: RunSummary
+    testers: list[PersonaLine]
+    done: int
+    groups: list[GroupView]
+    ungrouped: list[FindingView]
+    note: str
+
+
 def _object(value: object) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise OrchestratorError(_GARBLED)
@@ -319,6 +423,43 @@ def _audit_entry(value: object) -> AuditEntry:
         action=_text(data, "action"),
         login=_text(data, "login"),
         detail=_text(data, "detail"),
+    )
+
+
+def _persona_line(value: object) -> PersonaLine:
+    data = _object(value)
+    return PersonaLine(
+        persona=_text(data, "persona"),
+        description=_text(data, "description"),
+        status=_text(data, "status"),
+        step=_whole(data, "step"),
+        findings=_whole(data, "findings"),
+    )
+
+
+def _finding_view(value: object) -> FindingView:
+    data = _object(value)
+    return FindingView(
+        tester=_text(data, "tester"),
+        source=_text(data, "source"),
+        title=_text(data, "title"),
+        severity=_text(data, "severity"),
+        page=_text(data, "page"),
+        steps=_texts(data.get("steps")),
+        expected=_text(data, "expected"),
+        actual=_text(data, "actual"),
+        screenshots=_texts(data.get("screenshots")),
+    )
+
+
+def _group_view(value: object) -> GroupView:
+    data = _object(value)
+    return GroupView(
+        title=_text(data, "title"),
+        kind=_text(data, "kind"),
+        severity=_text(data, "severity"),
+        pages=_texts(data.get("pages")),
+        findings=[_finding_view(one) for one in _list(data.get("findings"))],
     )
 
 
@@ -481,6 +622,69 @@ class OrchestratorClient:
             )
             for line in map(_object, _list(await self._call("runs")))
         ]
+
+    async def runs_for(self, by: int) -> list[RunListing]:
+        """The newest runs the person `by` may see, newest first."""
+        return [
+            RunListing(
+                id=_text(line, "id"),
+                state=_text(line, "state"),
+                mode=_text(line, "mode"),
+                app_name=_text(line, "app_name"),
+                repository=_text(line, "repository"),
+                ref=_text(line, "ref"),
+                commit=_text(line, "commit"),
+                started_by_login=_text(line, "started_by_login"),
+                created_at=_text(line, "created_at"),
+                finished_at=_optional_text(line, "finished_at"),
+            )
+            for line in map(_object, _list(await self._call("runs_for", by=by)))
+        ]
+
+    async def run_page(self, by: int, run_id: str) -> RunPage:
+        """What the run's page shows the person `by`."""
+        data = _object(await self._call("run_page", by=by, run_id=run_id))
+        run = _object(data.get("run"))
+        place = run.get("place")
+        return RunPage(
+            run=RunSummary(
+                id=_text(run, "id"),
+                state=_text(run, "state"),
+                reason=_text(run, "reason"),
+                mode=_text(run, "mode"),
+                app_name=_text(run, "app_name"),
+                repository=_text(run, "repository"),
+                ref=_text(run, "ref"),
+                commit=_text(run, "commit"),
+                started_by_login=_text(run, "started_by_login"),
+                created_at=_text(run, "created_at"),
+                started_at=_optional_text(run, "started_at"),
+                finished_at=_optional_text(run, "finished_at"),
+                place=None if place is None else _whole(run, "place"),
+                cost_usd=_number(run, "cost_usd"),
+                merge_status=_text(run, "merge_status"),
+                may_stop=_bool(run, "may_stop"),
+                stopping=_bool(run, "stopping"),
+            ),
+            testers=[_persona_line(one) for one in _list(data.get("testers"))],
+            done=_whole(data, "done"),
+            groups=[_group_view(one) for one in _list(data.get("groups"))],
+            ungrouped=[_finding_view(one) for one in _list(data.get("ungrouped"))],
+            note=_text(data, "note"),
+        )
+
+    async def stop(self, by: int, run_id: str) -> str:
+        """Stop the run for the person `by`, and return its state as it stands."""
+        return _text(_object(await self._call("stop", by=by, run_id=run_id)), "state")
+
+    async def screenshot(self, by: int, run_id: str, path: str) -> bytes:
+        """The JPEG at `path` in the run's folder, one of its findings' screenshots, for the
+        person `by`."""
+        data = _object(await self._call("screenshot", by=by, run_id=run_id, path=path))
+        try:
+            return base64.b64decode(_text(data, "jpeg"), validate=True)
+        except ValueError as error:  # binascii.Error is one
+            raise OrchestratorError(_GARBLED) from error
 
     async def github(self) -> App:
         """Where the GitHub App stands."""

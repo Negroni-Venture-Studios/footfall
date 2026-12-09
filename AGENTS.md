@@ -7,7 +7,7 @@ Instructions for AI coding agents working in this repository. People will find t
 Footfall is a self-hosted service that tests web apps the way strangers would use them. Negroni Venture Studios publishes it as MIT-licensed open source. A coding agent asks Footfall to test a change. Footfall runs the app in a sandbox and sends AI testers at it. Each plays a different person on a different emulated device. Footfall returns what they found as structured findings.
 
 - **[docs/design.md](docs/design.md) is the source of truth.**
-- The repository is at phase 3: the droplet. Its first five pull requests are merged: the security fixes, the droplet behind Caddy, the GitHub App with sign-in, the App's webhook, and Settings with the audit log's page. The orchestrator's half of runs from GitHub is merged too. Later phases are in the design's build order. Deferred work becomes a GitHub issue rather than a note in docs/design.md.
+- The repository is at phase 3: the droplet. Its first five pull requests are merged: the security fixes, the droplet behind Caddy, the GitHub App with sign-in, the App's webhook, and Settings with the audit log's page. Two of the three pull requests for runs from GitHub are merged too: the orchestrator's half, and the pages that start, list, show, and stop runs. Later phases are in the design's build order. Deferred work becomes a GitHub issue rather than a note in docs/design.md.
 - If something you need is missing from docs/design.md or contradicts it, **ask rather than deciding silently.**
 
 ## Commands

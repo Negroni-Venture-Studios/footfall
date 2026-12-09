@@ -7,6 +7,9 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 ### Added
 
 - The orchestrator starts a run of a repository on GitHub at a branch, a tag, or a commit, and downloads the commit's files when the run leaves the queue.
+- The Runs page lists the newest runs of the repositories you can read and has a form to start a run of one of them. An admin sees every run.
+- Each run has a page with where it stands, a line for each tester, and its findings with their screenshots. The person who started the run, or an admin, can stop it there. Starting a run and stopping one each add an entry to the audit log, with the run's id.
+- Before it downloads a run's files the orchestrator checks that the server has the disk space for them. A run without room fails with a reason that says so.
 - Admins change limits, the default model, and the sign-in team on a Settings page. It overrides the matching `FOOTFALL_` settings.
 - An admin pastes the Anthropic key into Settings. The orchestrator keeps it in a file on its own volume.
 - Settings holds each person's daily spending ceiling, $25 unless an admin sets another.
@@ -86,7 +89,7 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 
 ### Security
 
-- Group 10003 owns the orchestrator's socket and the results. Only the orchestrator and the web process are in it.
+- Group 10003 owns the orchestrator's socket. Only the orchestrator and the web process are in it. The web process does not mount the results. It asks the orchestrator for a screenshot.
 - Only the orchestrator can open the run database. The web process keeps the setup code and the sessions in a database of its own.
 - Each app and its browsers run in their own containers under gVisor. A container has no capabilities, a read-only root, limits on memory, processes, and disk, and a network of its own.
 - Nothing secret goes into a container except a password Footfall makes up for each run. The step that sets up the app's data creates an account with it. The testers use it to sign in.

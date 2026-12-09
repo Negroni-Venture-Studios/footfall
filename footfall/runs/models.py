@@ -264,6 +264,7 @@ class AuditEvent(models.Model):
         SETTING_CHANGED = "setting_changed"
         KEY_CHANGED = "key_changed"
         RUN_STARTED = "run_started"
+        RUN_STOPPED = "run_stopped"
 
     at = models.DateTimeField(db_index=True)
     action = models.CharField(max_length=32, choices=Action)

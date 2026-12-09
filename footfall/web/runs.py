@@ -1,0 +1,361 @@
+"""The Runs page: the runs a person may see, and the form that starts a run of a repository on
+GitHub. A run's page, its Stop button, and its findings' screenshots. The orchestrator checks
+the person again on every call, because the pages are only a view of what it holds."""
+
+import secrets
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Final
+
+from asgiref.sync import async_to_sync
+from django.contrib.sessions.backends.base import UpdateError
+from django.http import HttpRequest, HttpResponse
+from django.urls import reverse
+from django.views.decorators.http import require_http_methods
+
+from footfall.orchestrator.client import (
+    FindingView,
+    OrchestratorRefused,
+    PersonAccess,
+    PersonaLine,
+    RunListing,
+    RunPage,
+)
+from footfall.orchestrator.run_page import NO_SUCH_SCREENSHOT, is_screenshot_path
+from footfall.orchestrator.visible import NO_ACCESS, NO_SUCH_RUN, NOT_YOURS
+from footfall.runs.models import RUN_ID_PATTERN, Run
+from footfall.web import orchestrator
+from footfall.web.pages import RefusalPage, jpeg, page, redirect, turned_away
+from footfall.web.signin import current_person
+
+_FORM: Final = ("repository", "ref", "mode", "brief", "focus")
+_BLANK: Final = {"repository": "", "ref": "", "mode": "quick", "brief": "default", "focus": ""}
+# In English whatever the locale, which `%B` and `%b` would follow.
+_MONTHS: Final = (
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+)
+# A cancelled run is shown as stopped, as its page and its Stop button call it.
+_STATES: Final = {"cancelled": "Stopped"}
+# What a run's page says of a run in a state that has nothing to add.
+_SAYS: Final = {
+    "preparing": "Preparing.",
+    "checking": "Running the scripted checks.",
+    "merging": "Merging the findings.",
+    "finished": "Finished.",
+    "cancelled": "Stopped.",
+}
+_SIGN_IN_AGAIN: Final = RefusalPage("footfall/signin.html", NO_ACCESS, 403)
+# The tokens of the forms the Runs page has shown, newest last, kept in the session. Each lets
+# its form start one run, so that a double-click on Start, which a page without JavaScript
+# cannot stop, starts one run and not two. The token is no secret: the CSRF token guards the
+# form.
+START_TOKENS: Final = "start_tokens"
+_TOKENS_KEPT: Final = 10
+
+
+class RunId:
+    """A run's id in an address, as `new_run_id` makes them. Any other is not found, and the
+    orchestrator is never asked about it."""
+
+    regex = RUN_ID_PATTERN.pattern
+
+    def to_python(self, value: str) -> str:
+        return value
+
+    def to_url(self, value: str) -> str:
+        return value
+
+
+@dataclass(frozen=True)
+class _Row:
+    id: str
+    source: str
+    state: str
+    by: str
+    started: str
+
+
+@dataclass(frozen=True)
+class _Shot:
+    path: str
+    tester: str
+
+
+@dataclass(frozen=True)
+class _Problem:
+    """A group of findings, or a finding no group holds, as a run's page shows it."""
+
+    severity: str
+    title: str
+    pages: list[str]
+    seen_by: str
+    shots: list[_Shot]
+    findings: list[FindingView]
+
+
+def _when(at: str) -> str:
+    """An ISO 8601 time as the Runs page shows it: `9 Dec 2026, 15:02 UTC`."""
+    moment = datetime.fromisoformat(at).astimezone(UTC)
+    return f"{moment.day} {_MONTHS[moment.month - 1][:3]} {moment:%Y, %H:%M} UTC"
+
+
+def _at(at: str) -> str:
+    """An ISO 8601 time as a run's page says it: `15:02 UTC on 9 December 2026`."""
+    moment = datetime.fromisoformat(at).astimezone(UTC)
+    return f"{moment:%H:%M} UTC on {moment.day} {_MONTHS[moment.month - 1]} {moment.year}"
+
+
+def _source(repository: str, commit: str, app_name: str) -> str:
+    """Where a run's files came from: a commit of a repository, or a local folder."""
+    if repository:
+        return f"{repository} at {commit[:7]}"
+    return f"{app_name}, from a local folder"
+
+
+def _refusals(run_id: str) -> dict[str, RefusalPage]:
+    """The refusals of a request about a run that are the person's to read: a person the
+    orchestrator no longer lets in is asked to sign in again, and a run they may not see, or
+    a screenshot it does not have, is not found."""
+    gone = NO_SUCH_RUN.format(run_id=run_id)
+    missing = NO_SUCH_SCREENSHOT.format(run_id=run_id)
+    return {
+        NO_ACCESS: _SIGN_IN_AGAIN,
+        gone: RefusalPage("footfall/no_such_run.html", gone, 404),
+        missing: RefusalPage("footfall/no_such_run.html", missing, 404),
+    }
+
+
+def _row(run: RunListing) -> _Row:
+    # Only a run from the Runs page has a repository. One whose starter has no login was
+    # started by a person Footfall no longer holds.
+    if not run.repository:
+        by = "Command line"
+    else:
+        by = run.started_by_login or "Someone Footfall no longer knows"
+    return _Row(
+        id=run.id,
+        source=_source(run.repository, run.commit, run.app_name),
+        state=_STATES.get(run.state, run.state.capitalize()),
+        by=by,
+        started=_when(run.created_at),
+    )
+
+
+def _new_token(request: HttpRequest) -> str:
+    """A token for a form the page shows, kept in the session with the newest before it."""
+    token = secrets.token_urlsafe(16)
+    kept: list[str] = request.session.get(START_TOKENS, [])
+    request.session[START_TOKENS] = [*kept, token][-_TOKENS_KEPT:]
+    return token
+
+
+def _spend_token(request: HttpRequest) -> bool:
+    """Whether the form sent a token the session holds. The token is taken out and the session
+    saved before the orchestrator is asked anything, so that a second request with it, one
+    that arrives while the first is still starting its run included, finds it gone. Raises
+    UpdateError when the session has ended since it was read."""
+    token = request.POST.get("start_token", "")
+    kept: list[str] = request.session.get(START_TOKENS, [])
+    if token not in kept:
+        return False
+    request.session[START_TOKENS] = [one for one in kept if one != token]
+    request.session.save()
+    # Saved. Saving it again as the response leaves would write this request's copy over the
+    # token of the page that a double-click's second press has shown meanwhile.
+    request.session.modified = False
+    return True
+
+
+def _render(
+    request: HttpRequest,
+    person: PersonAccess,
+    *,
+    status: int = 200,
+    message: str = "",
+    typed: dict[str, str] | None = None,
+) -> HttpResponse:
+    """The list and the form, with a new token. After a refusal `typed` is what the person
+    sent, so that nothing is lost."""
+    try:
+        runs = async_to_sync(orchestrator.connect().runs_for)(person.id)
+    except OrchestratorRefused as refusal:
+        return turned_away(request, refusal, {NO_ACCESS: _SIGN_IN_AGAIN})
+    context = {
+        "repositories": person.repositories,
+        "start_token": _new_token(request) if person.repositories else "",
+        "typed": typed or _BLANK,
+        "message": message,
+        "rows": [_row(one) for one in runs],
+    }
+    return page(request, "footfall/runs.html", context, status=status)
+
+
+@require_http_methods(["GET", "POST"])
+def runs_page(request: HttpRequest) -> HttpResponse:
+    """Show the runs and the form, or start the run the form asks for and open its page. A
+    form whose token is spent, or that has none, starts nothing and shows the list again. The
+    token is spent before the person is checked, so that only the session's own read and
+    write come between a press and the next."""
+    spent = False
+    if request.method == "POST":
+        try:
+            spent = _spend_token(request)
+        except UpdateError:  # every session of the person ended since this one was read
+            request.session.flush()  # its row is gone, and saving it would be an error
+            return redirect("/signin")
+    person = current_person(request)
+    if person is None:
+        return redirect("/signin")
+    if request.method == "GET":
+        return _render(request, person)
+    if not spent:
+        return redirect("/runs", status=303)
+    typed = {name: request.POST.get(name, "").strip() for name in _FORM}
+    try:
+        started = async_to_sync(orchestrator.connect().start_from_github)(
+            by=person.id,
+            repository=typed["repository"],
+            ref=typed["ref"],
+            mode=typed["mode"],
+            brief=typed["brief"],
+            focus=typed["focus"] or None,
+        )
+    except OrchestratorRefused as refusal:
+        # The list is read again. Should that be refused with NO_ACCESS, the person sees the
+        # sign-in page in place of this refusal's reason. Nothing was started either way.
+        return _render(request, person, status=400, message=str(refusal), typed=typed)
+    return redirect(reverse("run", kwargs={"run_id": started.run_id}))
+
+
+def _count(number: int, noun: str) -> str:
+    return f"{number} {noun}" if number == 1 else f"{number} {noun}s"
+
+
+def _heading(run: RunPage) -> str:
+    """Where the run's files came from, with the branch or tag that named its commit."""
+    summary = run.run
+    source = _source(summary.repository, summary.commit, summary.app_name)
+    return f"{source} ({summary.ref})" if summary.repository and summary.ref else source
+
+
+def _top(run: RunPage) -> str:
+    """Who started the run and when, where it stands, and what it has spent."""
+    summary = run.run
+    if not summary.repository:
+        who = "from the command line"
+    else:
+        who = f"by {summary.started_by_login or 'someone Footfall no longer knows'}"
+    match summary.state:
+        case _ if summary.stopping:  # asked to stop, and not yet over
+            state = "Stopping."
+        case "queued" if summary.place is not None:
+            state = f"Waiting in the queue, number {summary.place}."
+        case "queued":  # the queue let it go a moment before its row said so
+            state = "Waiting in the queue."
+        case "running":
+            state = f"Running, {run.done} of {len(run.testers)} testers done."
+        case "failed" if summary.reason:
+            # Most reasons have no full stop of their own. A few end a sentence already.
+            ended = summary.reason.endswith((".", "?", "!"))
+            state = f"Failed: {summary.reason}" + ("" if ended else ".")
+        case "failed":
+            state = "Failed."
+        case _:
+            state = _SAYS.get(summary.state, f"{summary.state.capitalize()}.")
+    spent = "spent" if summary.state in Run.OVER else "so far"
+    return f"Started {who} at {_at(summary.created_at)}. {state} ${summary.cost_usd:.2f} {spent}."
+
+
+def _tester(line: PersonaLine) -> str:
+    said = f"{line.description}: {line.status}"
+    if line.status == "running":
+        said += f", step {line.step}"
+    if line.findings:
+        said += f", {_count(line.findings, 'finding')}"
+    return said
+
+
+def _problem(severity: str, title: str, pages: list[str], findings: list[FindingView]) -> _Problem:
+    return _Problem(
+        severity=severity.capitalize(),
+        title=title,
+        pages=pages,
+        seen_by=f"Seen by {_count(len({one.source for one in findings}), 'tester')}",
+        shots=[_Shot(path, one.tester) for one in findings for path in one.screenshots],
+        findings=findings,
+    )
+
+
+def _show(
+    request: HttpRequest, person: PersonAccess, run_id: str, *, status: int = 200, message: str = ""
+) -> HttpResponse:
+    """The run's page as the orchestrator shows it to the person now."""
+    try:
+        run = async_to_sync(orchestrator.connect().run_page)(person.id, run_id)
+    except OrchestratorRefused as refusal:
+        return turned_away(request, refusal, _refusals(run_id))
+    context = {
+        "run": run.run,
+        "heading": _heading(run),
+        "top": _top(run),
+        "message": message,
+        "testers": [_tester(one) for one in run.testers],
+        "groups": [_problem(g.severity, g.title, g.pages, g.findings) for g in run.groups],
+        "ungrouped": [
+            _problem(f.severity, f.title, [f.page] if f.page else [], [f]) for f in run.ungrouped
+        ],
+        "note": run.note,
+    }
+    return page(request, "footfall/run.html", context, status=status)
+
+
+@require_http_methods(["GET"])
+def run_view(request: HttpRequest, run_id: str) -> HttpResponse:
+    """A run's page: where it stands, its testers, and its findings."""
+    person = current_person(request)
+    if person is None:
+        return redirect("/signin")
+    return _show(request, person, run_id)
+
+
+@require_http_methods(["POST"])
+def stop_view(request: HttpRequest, run_id: str) -> HttpResponse:
+    """Stop the run, and come back to its page."""
+    person = current_person(request)
+    if person is None:
+        return redirect("/signin")
+    try:
+        async_to_sync(orchestrator.connect().stop)(person.id, run_id)
+    except OrchestratorRefused as refusal:
+        if str(refusal) == NOT_YOURS:
+            return _show(request, person, run_id, status=403, message=NOT_YOURS)
+        return turned_away(request, refusal, _refusals(run_id))
+    return redirect(reverse("run", kwargs={"run_id": run_id}))
+
+
+@require_http_methods(["GET"])
+def screenshot_view(request: HttpRequest, run_id: str, path: str) -> HttpResponse:
+    """One of the run's findings' screenshots. A path of a form the orchestrator refuses is not
+    found, and the orchestrator is not asked."""
+    if not is_screenshot_path(path):
+        missing = NO_SUCH_SCREENSHOT.format(run_id=run_id)
+        return page(request, "footfall/no_such_run.html", {"message": missing}, status=404)
+    person = current_person(request)
+    if person is None:
+        return redirect("/signin")
+    try:
+        data = async_to_sync(orchestrator.connect().screenshot)(person.id, run_id, path)
+    except OrchestratorRefused as refusal:
+        return turned_away(request, refusal, _refusals(run_id))
+    return jpeg(data)
