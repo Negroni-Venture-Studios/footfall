@@ -2094,6 +2094,8 @@ def test_an_image_that_is_not_a_reference_is_refused(name: str, value: str) -> N
         "a" * 255,
         "a" * 255 + ":v",
         "img:_x@sha256:" + "0" * 64,
+        # A release's reference, which the production compose file gives the runner.
+        "ghcr.io/negroni-venture-studios/footfall-browsers:0.3.0@sha256:" + "b" * 64,
     ],
 )
 def test_a_docker_image_reference_is_accepted(value: str) -> None:

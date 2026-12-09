@@ -68,3 +68,39 @@ def test_the_browser_install_fetches_from_archive_ubuntu_com() -> None:
     assert "http://archive.ubuntu.com/ubuntu/" in step
     assert "if grep -q 'mirror+file' \"$sources\"; then" in step
     assert "exit 1" in step
+
+
+def _step(job: str, name: str) -> str:
+    """The text of the step called NAME in JOB, up to the next step or the end of the job."""
+    return job.split(f"- name: {name}\n", 1)[1].split("\n      - ", 1)[0]
+
+
+def test_ci_checks_the_compose_file_with_a_releases_pins() -> None:
+    """A release's version.env pins each image by digest. Compose must then give each service
+    and the runner's three settings the version followed by the pin, with no space or slash
+    between them, as Docker reads a reference.
+    """
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+    job = ci.split("\n  images:\n", 1)[1]
+    names = re.findall(r"^      - name: (.+)$", job, re.MULTILINE)
+    check = "Check the production compose file"
+    pinned = "Check the production compose file with a release's pins"
+    assert names.index(pinned) == names.index(check) + 1
+    step = _step(job, pinned)
+    assert 'echo "FOOTFALL_VERSION=0.3.0"' in step
+    digests = {}
+    for pin, letter in (("IMAGE", "a"), ("BROWSERS", "b"), ("PYTHON", "c"), ("NODE", "d")):
+        found = re.findall(rf"^ +{pin.lower()}=sha256:(.+)$", step, re.MULTILINE)
+        assert found == [f"$(printf '%064d' 0 | tr 0 {letter})"], pin
+        assert f'echo "FOOTFALL_{pin}_PIN=@${pin.lower()}"' in step
+        digests[pin] = letter
+    assert len(set(digests.values())) == 4
+    assert "config >" in step
+    registry = "ghcr.io/negroni-venture-studios"
+    for line in (
+        f"image: {registry}/footfall:0.3.0@$image",
+        f"FOOTFALL_BROWSERS_IMAGE: {registry}/footfall-browsers:0.3.0@$browsers",
+        f"FOOTFALL_PYTHON_IMAGE: {registry}/footfall-python3.13:0.3.0@$python",
+        f"FOOTFALL_NODE_IMAGE: {registry}/footfall-node26:0.3.0@$node",
+    ):
+        assert f'grep -F "{line}" ' in step, line

@@ -1,7 +1,10 @@
 # Footfall on one server: Caddy, the web process, the orchestrator, the runner,
 # and the egress proxy. The host script runs this file from /opt/footfall with
 # the settings in footfall.env and version.env beside it, and each service is
-# passed only the settings it needs. Only Caddy listens on the host's ports.
+# passed only the settings it needs. Each Footfall image is named by its version.
+# For a release, version.env also pins each one by the digest the release
+# published, so Docker runs that image and no other. A build has no pins.
+# Only Caddy listens on the host's ports.
 # Only the runner holds the Docker socket. Every service has a memory limit,
 # and its swap limit equals it, so that the server's swap does not stretch it.
 # The development stack is in dev/compose.yaml.
@@ -54,7 +57,7 @@ services:
     logging: *logging
 
   web:
-    image: ghcr.io/negroni-venture-studios/footfall:${FOOTFALL_VERSION:?}
+    image: ghcr.io/negroni-venture-studios/footfall:${FOOTFALL_VERSION:?}${FOOTFALL_IMAGE_PIN:-}
     container_name: footfall-web
     command: ["web"]
     restart: unless-stopped
@@ -90,7 +93,7 @@ services:
     logging: *logging
 
   orchestrator:
-    image: ghcr.io/negroni-venture-studios/footfall:${FOOTFALL_VERSION:?}
+    image: ghcr.io/negroni-venture-studios/footfall:${FOOTFALL_VERSION:?}${FOOTFALL_IMAGE_PIN:-}
     container_name: footfall-orchestrator
     command: ["orchestrator"]
     restart: unless-stopped
@@ -132,7 +135,7 @@ services:
     logging: *logging
 
   runner:
-    image: ghcr.io/negroni-venture-studios/footfall:${FOOTFALL_VERSION:?}
+    image: ghcr.io/negroni-venture-studios/footfall:${FOOTFALL_VERSION:?}${FOOTFALL_IMAGE_PIN:-}
     container_name: footfall-runner
     command: ["runner"]
     restart: unless-stopped
@@ -145,9 +148,9 @@ services:
       FOOTFALL_PROXY_CONTAINER: footfall-proxy
       FOOTFALL_ORCHESTRATOR_CONTAINER: footfall-orchestrator
       FOOTFALL_RUNS: /var/lib/footfall-runs
-      FOOTFALL_BROWSERS_IMAGE: ghcr.io/negroni-venture-studios/footfall-browsers:${FOOTFALL_VERSION:?}
-      FOOTFALL_PYTHON_IMAGE: ghcr.io/negroni-venture-studios/footfall-python3.13:${FOOTFALL_VERSION:?}
-      FOOTFALL_NODE_IMAGE: ghcr.io/negroni-venture-studios/footfall-node26:${FOOTFALL_VERSION:?}
+      FOOTFALL_BROWSERS_IMAGE: ghcr.io/negroni-venture-studios/footfall-browsers:${FOOTFALL_VERSION:?}${FOOTFALL_BROWSERS_PIN:-}
+      FOOTFALL_PYTHON_IMAGE: ghcr.io/negroni-venture-studios/footfall-python3.13:${FOOTFALL_VERSION:?}${FOOTFALL_PYTHON_PIN:-}
+      FOOTFALL_NODE_IMAGE: ghcr.io/negroni-venture-studios/footfall-node26:${FOOTFALL_VERSION:?}${FOOTFALL_NODE_PIN:-}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       # Docker reads a container's bind sources on the host, so the runs
@@ -175,7 +178,7 @@ services:
     logging: *logging
 
   proxy:
-    image: ghcr.io/negroni-venture-studios/footfall:${FOOTFALL_VERSION:?}
+    image: ghcr.io/negroni-venture-studios/footfall:${FOOTFALL_VERSION:?}${FOOTFALL_IMAGE_PIN:-}
     container_name: footfall-proxy
     command: ["proxy"]
     restart: unless-stopped
