@@ -79,6 +79,9 @@ async def test_render_names_each_width_when_a_page_has_two(tmp_path: pathlib.Pat
     }
 
 
-@pytest.mark.parametrize("image", sorted((ROOT / "docs/images/mockups").glob("*.png")), ids=lambda p: p.name)
+IMAGES = sorted((ROOT / "docs/images/mockups").glob("*.png"))
+
+
+@pytest.mark.parametrize("image", IMAGES, ids=lambda p: p.name)
 def test_each_image_is_under_the_repositorys_500_kb_limit(image: pathlib.Path) -> None:
     assert image.stat().st_size <= 500 * 1024
