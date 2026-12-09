@@ -18,7 +18,7 @@ Each page built on the current layout would have to be built again later. Authen
 - Pages up to 1440 pixels wide. Tables use the whole width. Forms and prose stay narrow enough to read easily.
 - Each page laid out so that what it is for comes first. Each Save button saves only the fields beside it.
 - Snug's look: its palette, Geist type, Phosphor icons, chrome, and header. The two products then read as one family.
-- A logo and a favicon for Footfall, drawn the way Snug's were.
+- A logo and a favicon for Footfall, in the family of Snug's.
 - Light, dark, and system themes, dark by default.
 
 ## Non-goals
@@ -80,11 +80,11 @@ Footfall takes the admin look from [section 3 of Snug's design](https://github.c
 
 ### The logo
 
-- **Construction.** The logo is drawn as Snug's was, in the manner of the Negroni glyph. It sits on a 200 by 200 grid in round-ended strokes 13 units wide, with the four-pointed Negroni sparkle at the top left. Any cut-out is an SVG mask. The glyph then works on any background. The glyph takes `currentColor`.
+- **The glyph** is two footprints walking up the tile from left to right, with the four-pointed Negroni sparkle at the top left. I chose it from the mockups on 9 December 2026. It sits on a 200 by 200 grid. Each footprint is a sole and a heel, drawn as filled ellipses. The glyph takes `currentColor` and works on any background.
 - **Colourways.** The primary is a Campari tile with a cream (Vermouth 100) glyph. Vermouth 500 with a Campari glyph is for dark backgrounds. Citrus 300 with a Vermouth glyph is for bright backgrounds. The tile is square, as Snug's is.
-- **Its subject** comes from Footfall's name and from hallway testing. It might be footsteps, or people finding their way through an app. A concept sheet shows six to eight concepts. Each appears in the three colourways, at 32 and 16 pixels, and in the header's lockup. I choose one from it.
-- **The favicon** is a simpler drawing of the chosen glyph for 16 and 32 pixels. Its strokes are heavier. It has no sparkle. It is SVG, served at `/favicon.svg`, and linked from every page.
-- **Files.** `docs/design/logo/` holds the glyph (`footfall-glyph.svg`), the three tiles (`footfall-icon-campari.svg`, `footfall-icon-vermouth.svg`, and `footfall-icon-citrus.svg`), and `favicon.svg`. Its `index.html` shows them as a browser loads them. `build_concepts.py` builds the concept sheet, `concepts.html`. The README shows the Campari icon beside its title.
+- **The favicon** is the two footprints on the Campari tile without the sparkle, drawn larger so that they read at 16 and 32 pixels. It is SVG, served at `/favicon.svg`, and linked from every page.
+- **Files.** `docs/design/logo/` holds the glyph (`footfall-glyph.svg`), the three tiles (`footfall-icon-campari.svg`, `footfall-icon-vermouth.svg`, and `footfall-icon-citrus.svg`), and `favicon.svg`. Its `index.html` shows each colourway at 32 and 16 pixels and in the header's lockup. The README shows the Campari icon beside its title.
+- **TRADEMARKS.md** asks a fork to take another name and another icon, as Snug's does. The code stays MIT-licensed.
 
 ### The pages
 
@@ -93,14 +93,16 @@ Footfall takes the admin look from [section 3 of Snug's design](https://github.c
 **A run's page.**
 - The title is the repository at its commit and ref, as now. Under it are who started the run and when. The run's id follows in Geist Mono. Stop the run sits at the right of the title.
 - A row of four figures follows, as on Snug's document page: the state, the testers done as "7 of 12", the findings, and the spend.
-- Testers is a table with each tester's description, status, step, and findings.
-- Findings, most severe first, start with the note that labels them as the testers' observations. Each problem is a panel with its severity, title, pages in Geist Mono, and who saw it. Its thumbnails are 160 pixels wide and open the full screenshots. Its `details` element still opens to each tester's steps and the expected and actual results.
+- Testers is a grid of tiles, four across at 1440 pixels and one across on a phone. Each tile has the persona, its status, its device, language, text size and theme, a bar for the steps taken out of the run's actions, and its findings.
+- Findings, most severe first, start with the note that labels them as the testers' observations. Each problem is a panel with its severity, title, pages in Geist Mono, who saw it, and one line on what went wrong. Its thumbnails sit at the right of the panel, or under the text on a phone. They are 160 pixels wide and open the full screenshots. Its `details` element still opens to each tester's steps and the expected and actual results.
 - Hosts keeps its table and its note.
 
 **Settings.**
-- On a wide screen a list of the sections runs down the left. Each entry links to its section. The sections run down the right. Below 860 pixels the list goes.
-- The sections are the Anthropic key, Runs, Spending, People, Access and records, and the GitHub App. Each is its own form with its own Save button. People keeps a form on each row, under the heading "Each person's daily ceiling".
+- Each section is a row. Its heading and a line about it sit on the left, 17rem wide. Its fields sit on the right, at most 46rem wide. A rule separates the rows. Below 860 pixels the heading sits above the fields.
+- The sections are the Anthropic key, Runs, Spending, People, Access and records, and the GitHub App. Each is its own form with its own Save button. People keeps a form on each row of its table. The table shows what each person spent today and this month.
 - Each section's form names its section in a hidden field. The web process sends the orchestrator only that section's fields. A Save then never clears a field in another section. After a save the page opens at the saved section, which shows "Saved.".
+
+**Tables on a phone.** Below 640 pixels the runs, People, and the audit log become stacked rows. The first cell takes a line of its own and the rest follow it. A cell whose number would not say what it is gets a name before it.
 
 **Audit log.** One table across the frame: when, in UTC with tabular figures on one line, who, what, and the detail. The link to older entries sits under it.
 
@@ -110,15 +112,15 @@ Footfall takes the admin look from [section 3 of Snug's design](https://github.c
 
 ### The mockups
 
-- Five mockups go in `docs/design/mockups/`: `runs.html`, `run.html`, `settings.html`, `audit.html`, and `signin.html`. They share one stylesheet and use made-up data. They load nothing from the network.
+- Six mockups go in `docs/design/mockups/`: `runs.html`, `run.html` for a run still going, `run-finished.html`, `settings.html`, `audit.html`, and `signin.html`. `docs/design/build_mockups.py` writes them with one header and footer. They share `docs/design/footfall.css`, which becomes the product's stylesheet. They use the fonts and icons copied into `docs/design/`. They use made-up data and load nothing from the network. Each follows the browser's light or dark setting. `render.py` then draws both.
 - `docs/design/render.py` draws each at 1440 and at 390 pixels wide, in light and dark, into `docs/images/mockups/`. The two mockups for phase 5 stay as they are, drawn at their current width.
-- I approve the mockups before the shell and the pages are built.
+- I approved the mockups on 9 December 2026.
 
 ### The pull requests
 
 The UI pass lands in three pull requests after runs from GitHub and before authenticator codes. Each leaves the suite green, updates the documents it touches, and adds its lines to the changelog.
 
-1. **The logo and the mockups.** Design files only: the concept sheet, the chosen logo's files, and the mockups with their images. I choose the logo and approve the mockups from a preview before it opens.
+1. **The logo and the mockups.** Design files only: the logo's files, TRADEMARKS.md, and the mockups with their images.
 2. **The shell.** The fonts, the icons, the colours, the chrome, the header with its tabs, the footer, the theme toggle, the favicon, and the width. `/` goes to Runs. The home page goes. Sign-in, the first-run pages, and the notices take their new layout.
 3. **The pages.** Runs, a run's page, Settings, and the audit log, laid out to their mockups. Each section of Settings saves alone. The list of runs shows each run's findings.
 
@@ -140,7 +142,6 @@ The second and third are tried together on the droplet with `footfall update --b
 - How the web process learns the release it is running, for the footer.
 - How the fonts, icons, and favicon are served and cached, as long as a new release's files reach browsers within an hour.
 - The mockups' made-up data.
-- The concepts on the logo's sheet.
 
 ## Calls made in this design
 
@@ -148,6 +149,7 @@ The second and third are tried together on the droplet with `footfall update --b
 - Pages run to 1440 pixels. Forms and prose stop at 40rem.
 - The server sets the theme from a cookie. The pages have no JavaScript.
 - A person lands on Runs. The home page goes.
+- The logo is the two footprints from the mockups. No concept sheet.
 - Each section of Settings saves alone.
 - The list of runs shows each run's number of findings.
 - The fonts and icons come from Snug's repository at the versions Snug pins.
