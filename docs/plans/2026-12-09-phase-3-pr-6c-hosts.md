@@ -58,7 +58,7 @@
 
 **Interfaces:**
 - Produces: `footfall.hosts.Hosts`, a frozen dataclass with `reached: list[str]`, `refused: list[str]`, and `more_refused: int`. Both lists are sorted and hold no repeats.
-- Produces: `Policy.refuse(run_id: str, host: str) -> None` and `Policy.hosts(run_id: str) -> Hosts | None`. The run's record opens when the proxy starts listening for the run, so a run that reached nothing has an empty `Hosts`. `record` and `refuse` add only to an open record. `hosts` answers `None` when the policy holds no record of the run: it was never allowed, it was evicted, or the proxy has restarted since. `Policy.record(run_id, host)` keeps its signature. `Policy.reached` goes; `hosts` replaces it.
+- Produces: `Policy.refuse(run_id: str, host: str) -> None` and `Policy.hosts(run_id: str) -> Hosts | None`. The run's record opens when the proxy starts listening for the run, so a run that reached nothing has an empty `Hosts`. `record` and `refuse` add only to an open record. `hosts` answers `None` when the policy holds no record of the run: the proxy never listened for it, it was evicted, or the proxy has restarted since. `Policy.record(run_id, host)` keeps its signature. `Policy.reached` goes; `hosts` replaces it.
 - Produces: the control operation `{"op": "hosts", "run_id": "r_..."}` answering `{"ok": true, "result": {"reached": [...], "refused": [...], "more_refused": n}}`, or `{"ok": true, "result": null}` when the proxy holds no record, and `ProxyControlClient.hosts(run_id) -> Hosts | None`. The `reached` operation and `ProxyControlClient.reached` go.
 
 - [ ] **Step 1: Write the failing tests.**
@@ -66,7 +66,7 @@
   - `test_proxy_server.py`: a CONNECT and a plain HTTP request for a name not on the list both appear in `hosts(RUN).refused`; a listed name that resolves to a private address appears in `refused`; a request from an unknown client records nothing; an invalid name records nothing; `test_reached_recorded` asserts `hosts(RUN) == Hosts(reached=[...], refused=[...], more_refused=0)`.
   - `test_proxy_control.py`: the round trip through `ProxyControlClient.hosts`; the bad-input table refuses `hosts` with a short run id; a reply whose lists hold a non-string, or whose count is negative or not an integer, raises `ConnectionError`.
 - [ ] **Step 2: Run them and see them fail.**
-- [ ] **Step 3: Implement.** In `Policy`, keep one record per run holding the reached set, the refused names in arrival order up to `MOST_REFUSED`, and the count. The record is evicted with its run under `remembered_runs` as now. In `ProxyServer._serve`, call `policy.refuse(decision.run_id, request.host)` when the policy refuses a request whose run is known, and when `_resolved` refuses a listed name. A port refusal and an invalid name record nothing. Update the module docstrings of `policy.py` and `control.py`.
+- [ ] **Step 3: Implement.** In `Policy`, keep one record per run holding the reached set, the refused names in arrival order up to `MOST_REFUSED`, and the count. The record is evicted with its run under `remembered_runs` as now. In `ProxyServer._serve`, call `policy.refuse(decision.run_id, request.host)` when the policy refuses a request whose run is known, and when `_resolved` refuses a listed name. A port refusal records the name when the policy knows the client's run. An invalid name records nothing. Update the module docstrings of `policy.py` and `control.py`.
 - [ ] **Step 4: Run** `uv run pytest -q -p no:cacheprovider tests/test_proxy_policy.py tests/test_proxy_server.py tests/test_proxy_control.py`, then `uv run mypy`.
 - [ ] **Step 5: Commit** "Keep the names the proxy refused each run".
 
@@ -130,7 +130,7 @@
 - [ ] **Step 4: Docs.**
   - `docs/architecture.md`: the `run_page` row adds the hosts, the runner's and the proxy's operation lists gain `hosts` in place of `reached`, and the end of a run says the orchestrator reads the hosts after the stop.
   - `docs/security.md`: a refused name is chosen by code under test, is shown as text, and is never looked up.
-  - `docs/design.md`: "Footfall lists every host a run's containers reached on the run's page" becomes "Footfall lists on the run's page every host a run's containers reached and every name the proxy refused them, up to 32".
+  - `docs/design.md`: "Footfall lists every host a run's containers reached on the run's page" becomes "Footfall lists on the run's page every host a run's containers reached and up to 32 host names the proxy refused them".
   - The spec's line on where the hosts come from says the orchestrator asks the runner when the run ends.
   - `CHANGELOG.md` gets a line under `[Unreleased]`. `AGENTS.md` line 10 and `README.md` line 33 say where phase 3 stands.
 - [ ] **Step 5: Run** `uv run pytest -q -p no:cacheprovider tests/test_run_page.py tests/test_orchestrator_protocol.py tests/test_web_runs.py tests/test_web.py tests/test_doc_links.py`, then `uv run mypy` and `uv run ruff check . && uv run ruff format --check .`.
