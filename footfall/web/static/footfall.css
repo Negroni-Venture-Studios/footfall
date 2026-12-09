@@ -110,6 +110,7 @@ h1.page-title .at { color: var(--text-2); }
 .page-meta { margin-top: 0.5rem; display: flex; gap: 0.4rem 1.25rem; flex-wrap: wrap; color: var(--text-2); font-size: 0.875rem; }
 .page-meta .mono { color: var(--text-3); }
 .narrow { max-width: var(--measure); }
+.notice p { color: var(--text-2); margin-top: 0.75rem; }
 .section { margin-bottom: 3rem; }
 .section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 0.5rem 1rem; flex-wrap: wrap; margin-bottom: 0.9rem; }
 .section-head h2, h2.section-title { font-size: 1.1rem; font-weight: 500; letter-spacing: -0.01em; }
@@ -239,6 +240,7 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--focus); out
 .auth .site-head .header-row { margin-bottom: 0; padding-bottom: 1.25rem; }
 .auth main { flex: 1; display: flex; align-items: flex-start; justify-content: center; padding-top: 12vh; }
 .card { width: 100%; max-width: 24rem; }
+.card.wide { max-width: 32rem; }
 .card h1 { font-size: 2.1rem; font-weight: 300; letter-spacing: -0.025em; margin-bottom: 0.6rem; }
 .card p { color: var(--text-2); margin-bottom: 1.5rem; }
 .card .small { font-size: 0.85rem; color: var(--text-3); margin-top: 1.25rem; margin-bottom: 0; }

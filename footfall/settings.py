@@ -69,7 +69,16 @@ MIDDLEWARE: Final = [
     "footfall.web.middleware.OrchestratorDown",
 ]
 TEMPLATES: Final = [
-    {"BACKEND": "django.template.backends.django.DjangoTemplates", "APP_DIRS": True}
+    {
+        "BACKEND": "django.template.backends.django.DjangoTemplates",
+        "APP_DIRS": True,
+        "OPTIONS": {
+            "context_processors": [
+                "django.template.context_processors.request",
+                "footfall.web.chrome.chrome",
+            ]
+        },
+    }
 ]
 
 # Caddy ends TLS and forwards the scheme.

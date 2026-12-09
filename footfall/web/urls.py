@@ -2,7 +2,7 @@
 
 from django.urls import path, register_converter
 
-from footfall.web import admin, runs, setup, signin, views, webhook
+from footfall.web import admin, chrome, runs, setup, signin, views, webhook
 
 register_converter(runs.RunId, "run")
 
@@ -26,6 +26,7 @@ urlpatterns = [
     path("runs/<run:run_id>/screenshots/<path:path>", runs.screenshot_view, name="screenshot"),
     path("static/<path:name>", views.asset),
     path("favicon.svg", views.favicon),
+    path("theme", chrome.theme),
     path("github/webhook", webhook.receive),
     path("health", views.health),
 ]

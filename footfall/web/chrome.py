@@ -1,0 +1,81 @@
+"""What the header and footer of every page need: the theme, the person signed in, the tab,
+and the release. The theme is a cookie, so that pages need no JavaScript to draw it."""
+
+from typing import Final
+from weakref import WeakKeyDictionary
+
+from django.http import HttpRequest, HttpResponse
+from django.utils.http import url_has_allowed_host_and_scheme
+from django.views.decorators.http import require_http_methods
+
+import footfall
+from footfall.orchestrator.client import PersonAccess
+from footfall.web.pages import redirect
+
+THEMES: Final = ("dark", "light", "system")
+THEME_COOKIE: Final = "__Host-footfall-theme"
+_NEXT: Final = {"dark": "light", "light": "system", "system": "dark"}
+_ICONS: Final = {"dark": "moon", "light": "sun", "system": "circle-half"}
+_YEAR: Final = 365 * 24 * 60 * 60
+_TABS: Final = ("runs", "settings", "audit")
+
+# Who `current_person` found for each request, for the header. The person is kept only while
+# the request is, so the header asks the orchestrator nothing more.
+_viewers: WeakKeyDictionary[HttpRequest, PersonAccess] = WeakKeyDictionary()
+
+
+def theme_of(request: HttpRequest) -> str:
+    """The theme the cookie holds, or dark for a cookie that holds anything else."""
+    theme = request.COOKIES.get(THEME_COOKIE, "")
+    return theme if theme in THEMES else "dark"
+
+
+def next_theme(theme: str) -> str:
+    """The theme the toggle moves to: dark, then light, then the system's, then dark."""
+    return _NEXT[theme]
+
+
+def remember(request: HttpRequest, person: PersonAccess) -> None:
+    _viewers[request] = person
+
+
+def viewer(request: HttpRequest) -> PersonAccess | None:
+    return _viewers.get(request)
+
+
+def tab_of(path: str) -> str:
+    """The tab a page sits under, or nothing for a page under none."""
+    first = path.strip("/").split("/", 1)[0]
+    return first if first in _TABS else ""
+
+
+def chrome(request: HttpRequest) -> dict[str, object]:
+    """The context processor that gives every template what the header and footer draw."""
+    theme = theme_of(request)
+    return {
+        "theme": theme,
+        "theme_icon": _ICONS[theme],
+        "viewer": viewer(request),
+        "tab": tab_of(request.path),
+        "release": footfall.__version__,
+    }
+
+
+@require_http_methods(["POST"])
+def theme(request: HttpRequest) -> HttpResponse:
+    """Move to the next theme and go back to the page the toggle was on. A `next` that leads
+    off Footfall leads home."""
+    back = request.POST.get("next", "")
+    if not (back.startswith("/") and url_has_allowed_host_and_scheme(back, allowed_hosts=set())):
+        back = "/"
+    response = redirect(back, status=303)
+    response.set_cookie(
+        THEME_COOKIE,
+        next_theme(theme_of(request)),
+        max_age=_YEAR,
+        path="/",
+        secure=True,
+        httponly=True,
+        samesite="Lax",
+    )
+    return response

@@ -1,15 +1,32 @@
-<!DOCTYPE html>
-<html lang="en-GB">
+{% load footfall %}<!DOCTYPE html>
+<html lang="en-GB" data-theme="{{ theme }}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{% block title %}Footfall{% endblock %}</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/static/footfall.css">
 </head>
-<body>
-<header class="bar">Footfall</header>
-<main{% block main %}{% endblock %}>
+<body{% block body_class %}{% endblock %}>
+<a class="skip" href="#main">Skip to the content</a><div class="chrome"></div>
+<header class="site-head frame">
+<div class="header-row">
+<a class="brand" href="/">{% logo_tile %}<span class="name">Footfall</span></a>
+<div class="header-tools">
+{% if viewer %}<span class="who-am-i">{{ viewer.login }}</span>{% endif %}
+<form method="post" action="/theme">{% csrf_token %}<input type="hidden" name="next" value="{{ request.get_full_path }}"><button class="theme-toggle" type="submit">{% icon theme_icon theme_icon %}<span class="visually-hidden">Theme: {{ theme }}. Change it</span></button></form>
+{% if viewer %}<form method="post" action="/signout">{% csrf_token %}<button class="btn btn-quiet" type="submit">{% icon "sign-out" %}Sign out</button></form>{% endif %}
+</div>
+</div>
+{% if viewer %}<nav class="tabs" aria-label="Footfall">
+<a href="/runs"{% if tab == "runs" %} aria-current="page"{% endif %}>Runs</a>
+{% if viewer.admin %}<a href="/settings"{% if tab == "settings" %} aria-current="page"{% endif %}>Settings</a>
+<a href="/audit"{% if tab == "audit" %} aria-current="page"{% endif %}>Audit log</a>{% endif %}
+</nav>{% endif %}
+</header>
+<main id="main" class="frame">
 {% block content %}{% endblock %}
 </main>
+<footer class="site-foot frame"><div class="rule"></div><div class="row"><span>Footfall {{ release }}</span><a href="https://github.com/Negroni-Venture-Studios/footfall">{% icon "github-mark" %}Footfall on GitHub</a></div></footer>
 </body>
 </html>

@@ -791,8 +791,10 @@ def test_an_orchestrator_that_is_down_answers_every_setup_address(
 
 
 def create_page(body: str) -> tuple[str, dict[str, object]]:
-    """The create page's form action and the manifest in its hidden field."""
-    action = unescape(body.split('<form method="post" action="', 1)[1].split('"', 1)[0])
+    """The create page's form action and the manifest in its hidden field. The header's
+    forms, which post to Footfall, come first."""
+    main = body.split('<main id="main"', 1)[1]
+    action = unescape(main.split('<form method="post" action="', 1)[1].split('"', 1)[0])
     raw = unescape(body.split('name="manifest" value="', 1)[1].split('"', 1)[0])
     parsed: dict[str, object] = json.loads(raw)
     return action, parsed
