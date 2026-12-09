@@ -638,10 +638,23 @@ cmd_version() {
     require_root
     file=$FOOTFALL_HOME/version.env
     [ -f "$file" ] || die 1 "Footfall is not installed."
-    tag=$(read_var "$file" FOOTFALL_VERSION)
+    version=$(read_var "$file" FOOTFALL_VERSION)
+    # A release prints its version and each image's pin. A build prints its
+    # branch and commit, and each image's id.
+    if printf '%s\n' "$version" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+'; then
+        printf 'Footfall %s\n' "$version"
+        for name in $IMAGES; do
+            pin=$(read_var "$file" "$(pin_variable "$name")")
+            shown=${pin#@}
+            docker image inspect --format '{{.Id}}' "$REGISTRY/$name:$version$pin" >/dev/null ||
+                shown=missing
+            printf '%s  %s\n' "$name" "$shown"
+        done
+        return 0
+    fi
     printf 'Footfall %s at %s\n' "$(read_var "$file" FOOTFALL_REF)" "$(read_var "$file" FOOTFALL_COMMIT)"
-    for name in footfall footfall-browsers footfall-python3.13 footfall-node26; do
-        id=$(docker image inspect --format '{{.Id}}' "$REGISTRY/$name:$tag") || id=missing
+    for name in $IMAGES; do
+        id=$(docker image inspect --format '{{.Id}}' "$REGISTRY/$name:$version") || id=missing
         printf '%s  %s\n' "$name" "$id"
     done
 }

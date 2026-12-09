@@ -213,6 +213,9 @@ case $1 in
   image)
     for ref; do :; done
     case $ref in
+      */"$FAKE_MISSING_IMAGE":*) [ -z "$FAKE_MISSING_IMAGE" ] || exit 1 ;;
+    esac
+    case $ref in
       */footfall:*) id 1 ;;
       */footfall-browsers:*) id 2 ;;
       */footfall-python3.13:*) id 3 ;;
@@ -405,6 +408,7 @@ class Host:
             "FAKE_LATEST": latest,
             "FAKE_RELEASES": str(self.tmp / "releases"),
             "FAKE_FAILING_PULL": "",
+            "FAKE_MISSING_IMAGE": "",
             "REAL_SHA256SUM": REAL_SHA256SUM,
             **(env or {}),
         }
@@ -1771,3 +1775,44 @@ def test_doctor_still_gives_the_health_page_10_seconds(host: Host) -> None:
     result = host.run("doctor")
     assert result.returncode == 0, result.stderr
     assert [" --max-time 10 " in line for line in health_lines(host)] == [True]
+
+
+# footfall version for a release: the version and each image's pin.
+
+
+def test_version_prints_the_release_and_each_pinned_digest(host: Host) -> None:
+    host.publish()
+    host.install_previous()
+    assert host.run("update").returncode == 0
+    result = host.run("version")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        "Footfall 0.3.0",
+        *(f"{name}  {DIGESTS[name]}" for name in IMAGES),
+    ]
+    inspected = [line for line in host.lines("docker") if " image inspect " in line]
+    assert inspected[-4:] == [
+        f"docker image inspect --format {{{{.Id}}}} {REGISTRY}/{name}:0.3.0@{DIGESTS[name]}"
+        for name in IMAGES
+    ]
+
+
+def test_version_says_missing_for_a_pinned_image_docker_lacks(host: Host) -> None:
+    host.install_previous(release=VERSION)
+    result = host.run("version", env={"FAKE_MISSING_IMAGE": "footfall-browsers"})
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        "Footfall 0.3.0",
+        f"footfall  {DIGESTS['footfall']}",
+        "footfall-browsers  missing",
+        f"footfall-python3.13  {DIGESTS['footfall-python3.13']}",
+        f"footfall-node26  {DIGESTS['footfall-node26']}",
+    ]
+
+
+def test_version_of_a_build_says_missing_for_an_image_docker_lacks(host: Host) -> None:
+    host.install_previous()
+    result = host.run("version", env={"FAKE_MISSING_IMAGE": "footfall-node26"})
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[0] == f"Footfall main at {OLD_COMMIT}"
+    assert result.stdout.splitlines()[-1] == "footfall-node26  missing"
