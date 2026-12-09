@@ -58,14 +58,11 @@ _KINDS: Final = {
     "running": "live",
     "merging": "live",
 }
-# What a run's page says of a run in a state that has nothing to add.
-_SAYS: Final = {
-    "preparing": "Preparing.",
-    "checking": "Running the scripted checks.",
-    "merging": "Merging the findings.",
-    "finished": "Finished.",
-    "cancelled": "Stopped.",
-}
+# A run's state as the first figure on its page says it. A state not here is capitalised.
+_FIGURES: Final = {"queued": "Waiting", "cancelled": "Stopped"}
+# The colour of a tester's label on a run's page, and of a severity's. Others are plain.
+_TESTER_KINDS: Final = {"finished": "ok", "failed": "danger", "running": "live"}
+_SEVERITY_KINDS: Final = {"blocker": "danger", "major": "warn"}
 # What a run's page says of its hosts when it has no list of them to show.
 _HOSTS_LATER: Final = "The hosts appear here when the run ends."
 _NO_RECORD: Final = "Footfall has no record of the hosts this run reached."
@@ -121,14 +118,43 @@ class _Shot:
 
 @dataclass(frozen=True)
 class _Problem:
-    """A group of findings, or a finding no group holds, as a run's page shows it."""
+    """A group of findings, or a finding no group holds, as a run's page shows it. `summary`
+    is what the first of its findings saw, and `kind` colours its severity's label."""
 
     severity: str
+    kind: str
     title: str
     pages: list[str]
     seen_by: str
+    summary: str
     shots: list[_Shot]
     findings: list[FindingView]
+
+
+@dataclass(frozen=True)
+class _Figure:
+    """One of the four figures at the top of a run's page: its value, a smaller part after
+    the value, and the caption under it."""
+
+    value: str
+    small: str
+    caption: str
+
+
+@dataclass(frozen=True)
+class _Tile:
+    """A tester as a tile on a run's page. `step` is the last step it saved, at most the
+    `actions` each tester may take, and `live` is whether it is running now."""
+
+    persona: str
+    description: str
+    status: str
+    kind: str
+    step: int
+    actions: int
+    steps: str
+    findings: str
+    live: bool
 
 
 @dataclass(frozen=True)
@@ -316,41 +342,81 @@ def _heading(run: RunPage) -> str:
     return f"{source} ({summary.ref})" if summary.repository and summary.ref else source
 
 
-def _top(run: RunPage) -> str:
-    """Who started the run and when, where it stands, and what it has spent."""
+def _names(run: RunPage) -> tuple[str, str]:
+    """A run's heading in two parts: its repository, or a local run's app, and where in it the
+    run's files came from."""
+    summary = run.run
+    if not summary.repository:
+        return summary.app_name, "from a local folder"
+    at = f"at {summary.commit[:7]}"
+    return summary.repository, f"{at} ({summary.ref})" if summary.ref else at
+
+
+def _meta(run: RunPage) -> str:
+    """Who started the run and when, then when it ended once it has. The end gives its date
+    only when that is not the day the run started."""
     summary = run.run
     if not summary.repository:
         who = "from the command line"
     else:
         who = f"by {summary.started_by_login or 'someone Footfall no longer knows'}"
-    match summary.state:
-        case _ if summary.stopping:  # asked to stop, and not yet over
-            state = "Stopping."
-        case "queued" if summary.place is not None:
-            state = f"Waiting in the queue, number {summary.place}."
-        case "queued":  # the queue let it go a moment before its row said so
-            state = "Waiting in the queue."
-        case "running":
-            state = f"Running, {run.done} of {len(run.testers)} testers done."
-        case "failed" if summary.reason:
-            # Most reasons have no full stop of their own. A few end a sentence already.
-            ended = summary.reason.endswith((".", "?", "!"))
-            state = f"Failed: {summary.reason}" + ("" if ended else ".")
-        case "failed":
-            state = "Failed."
-        case _:
-            state = _SAYS.get(summary.state, f"{summary.state.capitalize()}.")
-    spent = "spent" if summary.state in Run.OVER else "so far"
-    return f"Started {who} at {_at(summary.created_at)}. {state} ${summary.cost_usd:.2f} {spent}."
+    started = f"Started {who} at {_at(summary.created_at)}."
+    if summary.finished_at is None:
+        return started
+    ended = "Finished" if summary.state == "finished" else "Ended"
+    began = datetime.fromisoformat(summary.created_at).astimezone(UTC)
+    end = datetime.fromisoformat(summary.finished_at).astimezone(UTC)
+    when = f"{end:%H:%M}" if end.date() == began.date() else _at(summary.finished_at)
+    return f"{started} {ended} at {when}."
 
 
-def _tester(line: PersonaLine) -> str:
-    said = f"{line.description}: {line.status}"
-    if line.status == "running":
-        said += f", step {line.step}"
-    if line.findings:
-        said += f", {_count(line.findings, 'finding')}"
-    return said
+def _figures(run: RunPage) -> list[_Figure]:
+    """The four figures at the top of a run's page: its state, its testers or its mode, its
+    findings, and what it has spent."""
+    summary = run.run
+    over = summary.state in Run.OVER
+    if summary.stopping:  # asked to stop, and not yet over
+        state = _Figure("Stopping", "", "State")
+    elif summary.state == "queued" and summary.place is not None:
+        state = _Figure("Waiting", "", f"Number {summary.place} in the queue")
+    else:
+        state = _Figure(_FIGURES.get(summary.state, summary.state.capitalize()), "", "State")
+    if run.testers:
+        testers = _Figure(str(run.done), f"of {len(run.testers)}", "Testers done")
+    else:
+        testers = _Figure(summary.mode.capitalize(), "", "Mode")
+    found = sum(len(group.findings) for group in run.groups) + len(run.ungrouped)
+    return [
+        state,
+        testers,
+        _Figure(str(found), "", "Findings" if over else "Findings so far"),
+        _Figure(f"${summary.cost_usd:.2f}", "", "Spent" if over else "Spent so far"),
+    ]
+
+
+def _reason(run: RunPage) -> str:
+    """Why a failed run failed, or nothing for a run that did not fail or gave no reason."""
+    summary = run.run
+    if summary.state != "failed" or not summary.reason:
+        return ""
+    # Most reasons have no full stop of their own. A few end a sentence already.
+    ended = summary.reason.endswith((".", "?", "!"))
+    return f"Failed: {summary.reason}" + ("" if ended else ".")
+
+
+def _tile(line: PersonaLine, actions: int) -> _Tile:
+    step = min(line.step, actions)
+    return _Tile(
+        persona=line.persona,
+        description=line.description,
+        status=line.status.capitalize(),
+        kind=_TESTER_KINDS.get(line.status, ""),
+        step=step,
+        actions=actions,
+        steps="Not started" if line.status == "waiting" else f"{step} of {actions} steps",
+        findings=_count(line.findings, "finding") if line.findings else "No findings",
+        live=line.status == "running",
+    )
 
 
 def _hosts(state: str, hosts: HostsView | None) -> _Hosts:
@@ -383,9 +449,11 @@ def _hosts(state: str, hosts: HostsView | None) -> _Hosts:
 def _problem(severity: str, title: str, pages: list[str], findings: list[FindingView]) -> _Problem:
     return _Problem(
         severity=severity.capitalize(),
+        kind=_SEVERITY_KINDS.get(severity, ""),
         title=title,
         pages=pages,
         seen_by=f"Seen by {_count(len({one.source for one in findings}), 'tester')}",
+        summary=findings[0].actual if findings else "",
         shots=[_Shot(path, one.tester) for one in findings for path in one.screenshots],
         findings=findings,
     )
@@ -399,12 +467,20 @@ def _show(
         run = async_to_sync(orchestrator.connect().run_page)(person.id, run_id)
     except OrchestratorRefused as refusal:
         return turned_away(request, refusal, _refusals(run_id))
+    name, at = _names(run)
+    over = run.run.state in Run.OVER
     context = {
         "run": run.run,
         "heading": _heading(run),
-        "top": _top(run),
+        "name": name,
+        "at": at,
+        "meta": _meta(run),
+        "reason": _reason(run),
+        "figures": _figures(run),
         "message": message,
-        "testers": [_tester(one) for one in run.testers],
+        "tiles": [_tile(one, run.run.max_actions) for one in run.testers],
+        "findings_heading": f"Findings{'' if over else ' so far'}, most severe first",
+        "no_findings": "No findings." if over else "No findings yet.",
         "groups": [_problem(g.severity, g.title, g.pages, g.findings) for g in run.groups],
         "ungrouped": [
             _problem(f.severity, f.title, [f.page] if f.page else [], [f]) for f in run.ungrouped
