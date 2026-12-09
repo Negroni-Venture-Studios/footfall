@@ -12,6 +12,7 @@ Footfall container needs and what a local run should not use.
 """
 
 import argparse
+import base64
 import hashlib
 import hmac
 import html
@@ -21,6 +22,7 @@ import secrets
 import signal
 import sqlite3
 import string
+import struct
 import sys
 import time
 from collections.abc import Mapping
@@ -41,6 +43,10 @@ STATIC = {
 }
 SESSION_COOKIE = "session"
 SESSION_SECONDS = 7 * 24 * 3600
+PENDING_COOKIE = "tt_pending"  # a right password, waiting for its code
+PENDING_SECONDS = 5 * 60
+CODE_PERIOD = 30  # seconds for which each authenticator code holds
+CODE_ERROR = '<p class="error" role="alert">That code did not work. Try the newest one.</p>'
 MAX_BODY = 16 * 1024
 MAX_TASK_TEXT = 500
 SCRYPT = {"n": 2**14, "r": 8, "p": 1, "dklen": 64}
@@ -70,6 +76,16 @@ create table if not exists tasks (
     done integer not null default 0
 );
 create table if not exists sessions (
+    token_hash text primary key,
+    user_id integer not null references users (id) on delete cascade,
+    expires integer not null
+);
+create table if not exists codes (
+    user_id integer primary key references users (id) on delete cascade,
+    secret text not null,
+    last_step integer not null default 0
+);
+create table if not exists pending (
     token_hash text primary key,
     user_id integer not null references users (id) on delete cascade,
     expires integer not null
@@ -112,6 +128,40 @@ def check_login(db: sqlite3.Connection, username: str, password: str) -> int | N
         user_id: int = row[0]
         return user_id
     return None
+
+
+def authenticator_code(secret: str, step: int) -> str:
+    """The six-digit code for the 30-second `step`, by RFC 6238 with SHA-1."""
+    key = base64.b32decode(secret.upper() + "=" * (-len(secret) % 8))
+    digest = hmac.new(key, struct.pack(">Q", step), hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    number = int.from_bytes(digest[offset : offset + 4], "big") & 0x7FFFFFFF
+    return f"{number % 10**6:06d}"
+
+
+def asks_for_code(db: sqlite3.Connection, user_id: int) -> bool:
+    return db.execute("select 1 from codes where user_id = ?", (user_id,)).fetchone() is not None
+
+
+def check_code(db: sqlite3.Connection, user_id: int, typed: str) -> bool:
+    """Whether `typed` is the user's current code or the one before, and not used already.
+    A code is taken once: the step it belongs to is kept, and no step up to it is taken
+    again."""
+    row = db.execute("select secret, last_step from codes where user_id = ?", (user_id,))
+    found = row.fetchone()
+    if found is None:
+        return False
+    secret, last = found
+    now = int(time.time()) // CODE_PERIOD
+    for step in (now, now - 1):
+        if step > last and hmac.compare_digest(authenticator_code(secret, step), typed.strip()):
+            with db:
+                taken = db.execute(
+                    "update codes set last_step = ? where user_id = ? and last_step < ?",
+                    (step, user_id, step),
+                )
+            return taken.rowcount == 1
+    return False
 
 
 # ----------------------------------------------------------------------- rendering
@@ -245,6 +295,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._text(HTTPStatus.OK, "ok")
         if path.startswith("/static/"):
             return self._static(path.removeprefix("/static/"))
+        if path == "/login/code":
+            with closing(connect()) as db:
+                if self._pending_user(db) is None:
+                    return self._redirect("/login")
+            return self._send(HTTPStatus.OK, page("Sign in", render("code.html", error=Safe(""))))
         if path in ("/login", "/", "/settings"):
             with closing(connect()) as db:
                 who = self._session_user(db)
@@ -264,7 +319,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         path = urlsplit(self.path).path
         change = TASK_ROUTE.fullmatch(path)
-        known = path in ("/login", "/logout", "/tasks") or change
+        known = path in ("/login", "/login/code", "/logout", "/tasks") or change
         if not known:
             if path in ("/", "/settings", "/healthz"):
                 return self._text(HTTPStatus.METHOD_NOT_ALLOWED, "Use GET", {"Allow": "GET"})
@@ -277,6 +332,8 @@ class Handler(BaseHTTPRequestHandler):
         with closing(connect()) as db:
             if path == "/login":
                 return self._login(db, form)
+            if path == "/login/code":
+                return self._code(db, form)
             who = self._session_user(db)
             if who is None:
                 return self._redirect("/login")
@@ -301,6 +358,54 @@ class Handler(BaseHTTPRequestHandler):
             # Planted bug 1: every failure says the same unhelpful thing.
             body = page("Sign in", render("login.html", error=Safe(render("error.html"))))
             return self._send(HTTPStatus.UNAUTHORIZED, body)
+        if asks_for_code(db, user_id):
+            return self._ask_for_code(db, user_id)
+        return self._start_session(db, user_id)
+
+    def _ask_for_code(self, db: sqlite3.Connection, user_id: int) -> None:
+        token = secrets.token_urlsafe(32)
+        with db:
+            db.execute("delete from pending where expires <= ?", (int(time.time()),))
+            db.execute(
+                "insert into pending (token_hash, user_id, expires) values (?, ?, ?)",
+                (token_hash(token), user_id, int(time.time()) + PENDING_SECONDS),
+            )
+        cookie = (
+            f"{PENDING_COOKIE}={token}; Path=/login/code; HttpOnly; SameSite=Lax; "
+            f"Max-Age={PENDING_SECONDS}"
+        )
+        return self._redirect("/login/code", cookie)
+
+    def _pending_user(self, db: sqlite3.Connection) -> tuple[int, str] | None:
+        """The user whose right password is waiting for a code, and its token's hash."""
+        jar: SimpleCookie = SimpleCookie()
+        try:
+            jar.load(self.headers.get("Cookie", ""))
+        except Exception:  # noqa: BLE001  http.cookies raises its own error for bad input
+            return None
+        morsel = jar.get(PENDING_COOKIE)
+        if morsel is None:
+            return None
+        hashed = token_hash(morsel.value)
+        row = db.execute(
+            "select user_id from pending where token_hash = ? and expires > ?",
+            (hashed, int(time.time())),
+        ).fetchone()
+        return (row[0], hashed) if row else None
+
+    def _code(self, db: sqlite3.Connection, form: dict[str, str]) -> None:
+        pending = self._pending_user(db)
+        if pending is None:
+            return self._redirect("/login")
+        user_id, hashed = pending
+        if not check_code(db, user_id, form.get("code", "")):
+            body = page("Sign in", render("code.html", error=Safe(CODE_ERROR)))
+            return self._send(HTTPStatus.UNAUTHORIZED, body)
+        with db:
+            db.execute("delete from pending where token_hash = ?", (hashed,))
+        return self._start_session(db, user_id)
+
+    def _start_session(self, db: sqlite3.Connection, user_id: int) -> None:
         token = secrets.token_urlsafe(32)
         with db:
             db.execute("delete from sessions where expires <= ?", (int(time.time()),))
