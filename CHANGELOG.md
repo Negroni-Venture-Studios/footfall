@@ -6,6 +6,12 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 
 ### Added
 
+- `footfall update` installs the latest release from GitHub. It checks every file against the release's `deploy.sha256`, pins each image by its published digest, and refuses a release older than the one installed.
+- Publishing a release on GitHub builds Footfall's four images, pushes them to GitHub's container registry, and attaches the deployment files, their checksums, and each image's digest to the release.
+- `deploy/cloud-init.yaml` installs the `footfall` command and the latest release.
+- `footfall version` prints a release's version and each image's digest.
+- `docs/deploy-digitalocean.md` sets up Footfall on a DigitalOcean droplet for an organisation or for your own account. `docs/configuration.md` describes every setting.
+- AGENTS.md has a section that an agent can follow to set Footfall up with someone.
 - Footfall signs in to an app that asks for a code from an authenticator app after the password. The manifest's `[login]` section takes `code_label` and `code_submit`.
 - Footfall has a logo, two footprints on a Campari tile. A modified version you distribute as your own product needs a different icon as well as a different name.
 - The pages have a header with tabs, a theme toggle, and room to 1440 pixels wide. Signing in leads to Runs.
@@ -32,7 +38,7 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 - `footfall doctor` says whether the orchestrator has the webhook secret.
 - `footfall setup` lists the App's addresses on your domain, the webhook's among them, once the App exists.
 - `footfall doctor` checks the disk and memory limits, the certificate, and the sandbox, through a test run that starts like any other. Each line names its check and gives what it found, such as the disk limit's size and the space left.
-- The `footfall` command on the host runs `setup`, `update --build`, and `version`. It passes `setup-code` to the web process and every other command to the orchestrator.
+- The `footfall` command on the host runs `setup`, `update`, and `version`. It passes `setup-code` to the web process and every other command to the orchestrator.
 - `deploy/cloud-init.yaml` prepares an Ubuntu 24.04 droplet, with a 32 GiB disk limit for runs.
 - `deploy/compose.yaml` runs Caddy, the web process, the orchestrator, the runner, and the egress proxy, each with a memory limit.
 - The first-run page creates the instance's GitHub App and has you install it.
@@ -90,6 +96,8 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 
 ### Changed
 
+- `footfall update` says the new version is installed only once Footfall answers at `/health`. It fails after 60 tries, 2 seconds apart.
+- An update that stops partway is finished by the next `footfall update` or `footfall setup`.
 - `footfall setup` gives no setup code once the GitHub App exists.
 - Caddy refuses a request body over 1 MB.
 

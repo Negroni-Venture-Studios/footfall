@@ -88,6 +88,12 @@ The orchestrator logs a refused delivery as one line per reason a minute, with a
 
 The orchestrator downloads the files of a run from GitHub with the installation's token. GitHub answers with one redirect to codeload.github.com. Footfall follows it once and sends the token to no host but GitHub's API. Any other redirect fails the run. Extraction uses the `data` filter of Python's `tarfile`, which refuses a path that would land outside the workspace, a link that leads out, and a device. The download and the unpacked files each stay within the disk budget. Before a download starts the orchestrator checks the workspaces' disk. It needs room for 2 GiB more than the disk budgets of the new download and of each one under way. Otherwise the run fails before anything is downloaded. A commit given by its SHA runs only when one of the repository's own branches or tags reaches it.
 
+## Updates
+
+`sudo footfall update` installs the latest published release and nothing else. It never installs `main` and refuses a release older than the one installed. It checks the three files it installs against the release's `deploy.sha256`. It pulls each image by the digest the release published. A download cut short fails its check. A registry tag moved to another image fails its pull. Either way the update changes nothing. Each service and each run's containers start from the images whose digests `version.env` keeps.
+
+The checks come from the release itself. Someone who can publish a release on Footfall's repository can publish files and digests that match each other. A build with `FOOTFALL_REF` and `--build` runs the code of whatever branch it names on your server.
+
 ## Who sees a run
 
 A person sees a run when Footfall lets them in and they are an admin or can read the run's repository, as the last check of their access found. Only admins see a run started from a local folder. A run a person may not see answers exactly as a run that does not exist. Only the person who started a run, or an admin, can stop it. The orchestrator checks the person again on every request. The web process names that person. The orchestrator trusts the name. A web process an attacker controls could name anyone who has signed in, an admin included. It could then read every run and stop any run.

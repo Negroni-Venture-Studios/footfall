@@ -1,0 +1,131 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 660" width="1000" height="660" role="img" aria-labelledby="t d">
+<style id="preview">svg { --bg: #fdfbf9; --surface: #ffffff; --tint: #f7efe8; --border: #ece3db; --border-strong: #d8cabe; --text: #1A0B00; --text-2: #6a5141; --text-3: #7a6253; --link: #B24400; --action: #FF6200; --on-action: #1A0B00; --ok: #127D47; --warn: #8a5a00; --danger: #a8322b; }
+svg { background: var(--bg); }
+text { font-family: Geist, sans-serif; font-size: 14px; fill: var(--text); }
+.bg { fill: var(--bg); }
+.box { fill: var(--surface); stroke: var(--border-strong); stroke-width: 1.25; }
+.zone { fill: var(--tint); stroke: var(--border); stroke-width: 1; }
+.zone-dashed {
+  fill: none; stroke: var(--border-strong); stroke-width: 1.25; stroke-dasharray: 6 5;
+}
+.box-dashed {
+  fill: var(--surface); stroke: var(--border-strong); stroke-width: 1.25; stroke-dasharray: 6 5;
+}
+.key { fill: var(--surface); stroke: var(--link); stroke-width: 1.75; }
+.solid-action { fill: var(--action); }
+.solid-ok { fill: var(--ok); }
+.solid-warn { fill: var(--warn); }
+.solid-danger { fill: var(--danger); }
+.line { fill: none; stroke: var(--text-3); stroke-width: 1.5; }
+.line-accent { fill: none; stroke: var(--link); stroke-width: 1.75; }
+.line-ok { fill: none; stroke: var(--ok); stroke-width: 1.5; }
+.line-danger { fill: none; stroke: var(--danger); stroke-width: 1.5; }
+.line-dashed { fill: none; stroke: var(--text-3); stroke-width: 1.25; stroke-dasharray: 4 4; }
+.arrow { fill: var(--text-3); }
+.arrow-accent { fill: var(--link); }
+.arrow-ok { fill: var(--ok); }
+.arrow-danger { fill: var(--danger); }
+.title { font-size: 15px; font-weight: 600; }
+.label { font-size: 13px; fill: var(--text-2); }
+.small { font-size: 12px; fill: var(--text-3); }
+.heading { font-size: 12px; font-weight: 600; letter-spacing: 0.06em; fill: var(--text-3); }
+.mono {
+  font-family: "Geist Mono", monospace; font-size: 12.5px; fill: var(--text-2);
+  font-variant-ligatures: none;
+}
+.accent { fill: var(--link); }
+.ok { fill: var(--ok); }
+.warn { fill: var(--warn); }
+.danger { fill: var(--danger); }
+.on-action { fill: var(--on-action); font-weight: 600; }
+</style>
+<title id="t">A release, from GitHub to a droplet.</title>
+<desc id="d">Publishing a release on GitHub starts the release workflow. The workflow builds Footfall's four images and pushes each to GitHub's container registry under its version. It checks that anyone can pull each one. It attaches the release's files: compose.yaml, the Caddyfile, the footfall command, cloud-init.yaml, deploy.sha256 with their checksums, and a digest file for each image. On the droplet footfall update finds the latest release and downloads its files. It checks each file against deploy.sha256. It pulls each image by its version and its digest. It writes the version and the four digests into version.env as pins. It then starts the stack and waits for Footfall to answer at /health. Each service runs from its pinned image. The runner starts the browsers and each app's runtime by name, version, and digest.</desc>
+<defs>
+  <marker id="tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="arrow"/></marker>
+  <marker id="tip-accent" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="arrow-accent"/></marker>
+</defs>
+<rect class="bg" width="1000" height="660"/>
+
+<!-- GitHub -->
+<rect class="zone" x="20" y="20" width="450" height="600" rx="10"/>
+<text class="heading" x="36" y="44">GITHUB</text>
+
+<rect class="box" x="60" y="60" width="390" height="80" rx="8"/>
+<text class="title" x="76" y="88">A release</text>
+<text class="mono" x="76" y="110">v0.3.0</text>
+<text class="label" x="76" y="128">published from the Releases page</text>
+
+<path class="line" d="M255,140 V176" marker-end="url(#tip)"/>
+
+<rect class="box" x="60" y="178" width="390" height="98" rx="8"/>
+<text class="title" x="76" y="206">The release workflow</text>
+<text class="label" x="76" y="228">builds the four images for linux/amd64</text>
+<text class="label" x="76" y="246">and checks that anyone can pull each one</text>
+<text class="label" x="76" y="264">before it attaches the files</text>
+
+<path class="line" d="M255,276 V316" marker-end="url(#tip)"/>
+<text class="small" x="265" y="302">attaches</text>
+
+<rect class="box" x="60" y="318" width="390" height="126" rx="8"/>
+<text class="title" x="76" y="346">The release's files</text>
+<text class="mono" x="76" y="370">compose.yaml  Caddyfile  footfall</text>
+<text class="mono" x="76" y="388">cloud-init.yaml</text>
+<text class="mono" x="76" y="406">deploy.sha256, their checksums</text>
+<text class="mono" x="76" y="424">a .digest file for each image</text>
+
+<path class="line" d="M60,227 H40 V529 H58" marker-end="url(#tip)"/>
+<text class="small" x="76" y="466">pushes each image under its version</text>
+
+<rect class="box" x="60" y="480" width="390" height="104" rx="8"/>
+<text class="title" x="76" y="508">GitHub's container registry</text>
+<text class="mono" x="76" y="532">footfall:0.3.0</text>
+<text class="mono" x="76" y="550">footfall-browsers:0.3.0</text>
+<text class="mono" x="76" y="568">footfall-python3.13:0.3.0</text>
+<text class="mono" x="256" y="532">footfall-node26:0.3.0</text>
+
+<!-- The droplet -->
+<rect class="zone" x="530" y="20" width="450" height="600" rx="10"/>
+<text class="heading" x="546" y="44">YOUR DROPLET</text>
+
+<rect class="key" x="570" y="60" width="390" height="214" rx="8"/>
+<text class="title" x="586" y="88">sudo footfall update</text>
+<text class="label" x="586" y="114">1. finds the latest release</text>
+<text class="label" x="586" y="138">2. downloads its files</text>
+<text class="label" x="586" y="162">3. checks each against deploy.sha256</text>
+<text class="label" x="586" y="186">4. pulls each image by its digest</text>
+<text class="label" x="586" y="210">5. writes the pins into version.env</text>
+<text class="label" x="586" y="234">6. starts the stack and waits</text>
+<text class="label" x="604" y="254">for Footfall to answer at /health</text>
+
+<path class="line-accent" d="M450,100 H568" marker-end="url(#tip-accent)"/>
+<text class="small accent" x="478" y="92">latest</text>
+<path class="line-accent" d="M450,381 H495 V140 H568" marker-end="url(#tip-accent)"/>
+<text class="small accent" x="456" y="373">files</text>
+<path class="line-accent" d="M450,532 H510 V190 H568" marker-end="url(#tip-accent)"/>
+<text class="small accent" x="454" y="524">pulls</text>
+
+<path class="line" d="M765,274 V310" marker-end="url(#tip)"/>
+
+<rect class="box" x="570" y="312" width="390" height="92" rx="8"/>
+<text class="title" x="586" y="340">version.env</text>
+<text class="mono" x="586" y="364">FOOTFALL_VERSION=0.3.0</text>
+<text class="mono" x="586" y="382">FOOTFALL_BROWSERS_PIN=@sha256:&lt;digest&gt;</text>
+<text class="small" x="586" y="398">and the other three pins</text>
+
+<path class="line" d="M765,404 V440" marker-end="url(#tip)"/>
+
+<rect class="box" x="570" y="442" width="390" height="158" rx="8"/>
+<text class="title" x="586" y="470">The stack</text>
+<text class="label" x="586" y="494">Caddy, the web process, the orchestrator,</text>
+<text class="label" x="586" y="512">the runner, and the egress proxy</text>
+<text class="mono" x="586" y="536">footfall:0.3.0@sha256:&lt;digest&gt;</text>
+<text class="label" x="586" y="562">The runner starts the browsers and each</text>
+<text class="label" x="586" y="580">app's runtime by name, version, and digest</text>
+
+<!-- Key -->
+<rect class="key" x="20" y="634" width="22" height="14" rx="3"/>
+<text class="small" x="52" y="646">checks what it installs</text>
+<path class="line-accent" d="M220,641 H250"/>
+<text class="small" x="260" y="646">read from the release</text>
+</svg>

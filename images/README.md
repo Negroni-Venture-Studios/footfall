@@ -1,6 +1,6 @@
 # Container images
 
-Footfall builds four images. They are tagged `dev` when built locally. The base images are pinned by digest. Dependabot opens a pull request when a newer one is published.
+Footfall builds four images. They are tagged `dev` when built locally. The release workflow pushes each one to GitHub's container registry as `ghcr.io/negroni-venture-studios/<name>:<version>`. `footfall update` on a server pulls each by the digest the release published. The base images are pinned by digest. Dependabot opens a pull request when a newer one is published.
 
 ## footfall
 
