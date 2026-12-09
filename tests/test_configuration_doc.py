@@ -8,7 +8,17 @@ import ast
 import re
 from pathlib import Path
 
-from footfall.orchestrator.instance_settings import ENVIRONMENT, LABELS
+from footfall.orchestrator.instance_settings import (
+    DEFAULT_ACTIONS,
+    ENVIRONMENT,
+    LABELS,
+    MOST_ACTIONS,
+    PERSON_DAY_CEILING_USD,
+)
+from footfall.orchestrator.settings import load_limits
+from footfall.runner.spec import MAX_PERSONAS
+from footfall.spend import MOST_DOLLARS
+from footfall.tester.model import DEFAULT_MODEL
 
 ROOT = Path(__file__).resolve().parent.parent
 DOCUMENT = (ROOT / "docs" / "configuration.md").read_text()
@@ -80,3 +90,32 @@ def test_it_links_what_footfall_never_logs_and_the_seed_steps_settings() -> None
 def test_the_document_has_no_dashes_for_prose() -> None:
     assert chr(0x2014) not in DOCUMENT
     assert chr(0x2013) not in DOCUMENT
+
+
+def settings_defaults() -> dict[str, str]:
+    """The Default column of the table under Settings, by its label."""
+    section = DOCUMENT.split("\n## Settings\n", 1)[1].split("\n## ", 1)[0]
+    rows = {}
+    for line in section.splitlines():
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if len(cells) == 3 and cells[0] in LABELS.values():
+            rows[cells[0]] = cells[1]
+    return rows
+
+
+def test_the_settings_defaults_are_the_codes() -> None:
+    limits = load_limits({})
+    defaults = settings_defaults()
+    assert defaults[LABELS["model"]] == f"`{DEFAULT_MODEL}`"
+    assert defaults[LABELS["personas_per_run"]] == (
+        f"{limits.personas_per_run}, at most {MAX_PERSONAS}"
+    )
+    assert defaults[LABELS["personas_at_once"]] == str(limits.personas_at_once)
+    assert defaults[LABELS["queued_runs"]] == str(limits.queued_runs)
+    assert defaults[LABELS["max_actions"]] == f"{DEFAULT_ACTIONS}, at most {MOST_ACTIONS}"
+    assert defaults[LABELS["run_ceiling_usd"]] == (
+        f"${limits.run_ceiling_usd:.0f}, from $0.01 to ${MOST_DOLLARS:,.0f}"
+    )
+    assert defaults[LABELS["day_ceiling_usd"]] == f"${limits.day_ceiling_usd:.0f}"
+    assert defaults[LABELS["retention_days"]] == str(limits.retention_days)
+    assert f"Each person also has a daily ceiling of ${PERSON_DAY_CEILING_USD}." in DOCUMENT

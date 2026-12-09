@@ -52,6 +52,13 @@ DIGESTS = {
     "footfall-python3.13": "sha256:" + "c" * 64,
     "footfall-node26": "sha256:" + "d" * 64,
 }
+# What a later release publishes, so that a test can tell its pins from the installed ones.
+NEWER_DIGESTS = {
+    "footfall": "sha256:" + "e" * 64,
+    "footfall-browsers": "sha256:" + "f" * 64,
+    "footfall-python3.13": "sha256:" + "1" * 64,
+    "footfall-node26": "sha256:" + "2" * 64,
+}
 PINS = {
     "footfall": "FOOTFALL_IMAGE_PIN",
     "footfall-browsers": "FOOTFALL_BROWSERS_PIN",
@@ -103,8 +110,10 @@ printf '/dev/vda1 62914560 1000 %s 3%% /\\n' "${FAKE_FREE_KIB:-41943040}"
     "sha256sum": 'exec "$REAL_SHA256SUM" "$@"\n',
     "flock": '[ -z "${FAKE_LOCK_HELD:-}" ]\n',
     # curl without -f exits 0 on any answer and prints the status after the body. GitHub's
-    # latest release is wherever FAKE_LATEST says it redirects. A release's files are in
-    # FAKE_RELEASES/<tag>/, and a file that is not there is a 404.
+    # latest release is wherever FAKE_LATEST says it redirects. Only a curl that follows the
+    # redirect and writes out the address it ended at learns it. Any other gets back the address
+    # it asked for. A release's files are in FAKE_RELEASES/<tag>/, and a file that is not there
+    # is a 404.
     "curl": """\
 out=
 prev=
@@ -115,7 +124,10 @@ done
 case $url in
   */releases/latest)
     [ -z "${FAKE_LATEST_FAILS:-}" ] || { echo 'curl: (6) Could not resolve host' >&2; exit 6; }
-    printf '%s' "$FAKE_LATEST"
+    ended=$url
+    case " $* " in *" --location "*) ended=$FAKE_LATEST ;; esac
+    case " $* " in *" --write-out %{url_effective} "*) ;; *) ended=$url ;; esac
+    printf '%s' "$ended"
     exit 0
     ;;
   */releases/download/*/*)
@@ -1332,6 +1344,8 @@ def test_update_installs_the_latest_release(host: Host) -> None:
     ]
     first = host.lines("curl")[0]
     assert " --head " in first
+    assert " --location " in first
+    assert " --write-out %{url_effective} " in first
     assert first.endswith(" https://github.com/Negroni-Venture-Studios/footfall/releases/latest")
     fetched = downloads(host)
     assert len(fetched) == len(ASSETS)
@@ -1429,7 +1443,7 @@ def test_a_tag_is_shown_cut_short_and_without_escapes(host: Host) -> None:
 def test_update_compares_versions_as_numbers(
     host: Host, installed: str | None, latest: str, installs: bool
 ) -> None:
-    host.publish(f"v{latest}")
+    host.publish(f"v{latest}", NEWER_DIGESTS)
     if installed == "build":
         host.install_previous()
     elif installed is not None:
@@ -1439,7 +1453,11 @@ def test_update_compares_versions_as_numbers(
     if installs:
         assert result.returncode == 0, result.stderr
         assert result.stdout == f"Footfall {latest} is installed.\n"
-        assert host.path("version.env").read_text() == release_env(latest)
+        assert host.path("version.env").read_text() == release_env(latest, NEWER_DIGESTS)
+        assert pulls(host) == [
+            f"docker pull --quiet {REGISTRY}/{name}:{latest}@{NEWER_DIGESTS[name]}"
+            for name in IMAGES
+        ]
         return
     assert result.returncode == 1
     assert result.stderr.endswith(
@@ -1602,29 +1620,43 @@ def stage_interrupted_switch(host: Host, marker: bool) -> None:
 
 
 def run_after_interruption(host: Host, command: str) -> subprocess.CompletedProcess[str]:
+    """Runs COMMAND, which stops after it has dealt with the interrupted switch: a build whose
+    clone fails, or a plain update that finds no release."""
     if command == "setup":
         return host.run("setup", stdin=DOMAIN + "\n")
+    if command == "release":
+        return host.run("update", latest=RELEASES)
     return host.run("update", "--build", env={"FOOTFALL_REF": "main"}, clone_fails=True)
+
+
+def said_by(command: str) -> str:
+    return "setup" if command == "setup" else "update"
 
 
 def new_files(host: Host) -> list[Path]:
     return [*host.home.glob("*.new"), *host.bin.glob("*.new")]
 
 
-@pytest.mark.parametrize("command", ["update", "setup"])
+@pytest.mark.parametrize("command", ["build", "release", "setup"])
 def test_an_interrupted_switch_is_finished_first(host: Host, command: str) -> None:
     stage_interrupted_switch(host, marker=True)
     result = run_after_interruption(host, command)
-    assert f"footfall {command}: Finishing the update that was interrupted.\n" in result.stderr
+    assert (
+        f"footfall {said_by(command)}: Finishing the update that was interrupted.\n"
+        in result.stderr
+    )
     assert host.path("compose.yaml").read_text() == "new compose\n"
     assert (host.bin / "footfall").read_text() == "#!/bin/sh\necho new\n"
     assert host.path("version.env").read_text() == release_env()
     assert host.path("Caddyfile").read_text() == "old caddyfile\n"
     assert not host.path(".switching").exists()
     assert new_files(host) == []
-    if command == "update":
+    if command == "build":
         assert result.returncode == 1
         assert "The build failed. Nothing was changed." in result.stderr
+    elif command == "release":
+        assert result.returncode == 1
+        assert "Could not find Footfall's latest release on GitHub." in result.stderr
     else:
         assert result.returncode == 0, result.stderr
 
@@ -1639,7 +1671,7 @@ def test_the_switch_is_finished_before_anything_else(host: Host) -> None:
     assert new_files(host) == []
 
 
-@pytest.mark.parametrize("command", ["update", "setup"])
+@pytest.mark.parametrize("command", ["build", "release", "setup"])
 def test_staged_files_without_the_marker_are_thrown_away(host: Host, command: str) -> None:
     stage_interrupted_switch(host, marker=False)
     host.path("release.new").mkdir()
