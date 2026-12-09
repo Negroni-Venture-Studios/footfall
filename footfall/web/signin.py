@@ -13,7 +13,7 @@ from django.utils import timezone
 from django.views.decorators.http import require_http_methods
 
 from footfall.orchestrator.client import OrchestratorRefused, PersonAccess
-from footfall.web import orchestrator
+from footfall.web import chrome, orchestrator
 from footfall.web.app import authorize_url, callback_url, challenge, is_code
 from footfall.web.pages import page, redirect
 from footfall.web.sessions import PERSON, end_expired_sessions, end_sessions_of
@@ -43,6 +43,7 @@ def current_person(request: HttpRequest) -> PersonAccess | None:
         end_sessions_of(person_id)
         request.session.flush()
         return None
+    chrome.remember(request, access)
     return access
 
 

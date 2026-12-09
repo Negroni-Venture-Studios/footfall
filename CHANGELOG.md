@@ -6,6 +6,12 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 
 ### Added
 
+- Footfall has a logo, two footprints on a Campari tile. A modified version you distribute as your own product needs a different icon as well as a different name.
+- The pages have a header with tabs, a theme toggle, and room to 1440 pixels wide. Signing in leads to Runs.
+- The list of runs shows each run's findings, beside the form to start a run.
+- A run's page opens with four figures, its state, testers, findings, and spend, and shows each tester as a tile with its steps.
+- Each section of Settings has its own Save button. Saving one leaves the others as they are.
+- The GitHub App that the first-run page creates has a description of Footfall. `docs/design/logo/footfall-icon-campari.png` is the logo to upload on the App's settings page.
 - The orchestrator starts a run of a repository on GitHub at a branch, a tag, or a commit, and downloads the commit's files when the run leaves the queue.
 - The Runs page lists the newest runs of the repositories you can read and has a form to start a run of one of them. An admin sees every run.
 - Each run has a page with where it stands, a line for each tester, and its findings with their screenshots. The person who started the run, or an admin, can stop it there. Starting a run and stopping one each add an entry to the audit log, with the run's id.

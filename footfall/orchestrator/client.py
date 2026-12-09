@@ -245,7 +245,8 @@ class RunLine:
 @dataclass(frozen=True)
 class RunListing:
     """A run as a person's list of runs shows it. A local run's repository, ref and commit are
-    empty, and so is the login of a run nobody started or someone Footfall no longer knows."""
+    empty, and so is the login of a run nobody started or someone Footfall no longer knows.
+    `findings` and `testers` count the run's findings and the testers it has started."""
 
     id: str
     state: str
@@ -257,6 +258,8 @@ class RunListing:
     started_by_login: str
     created_at: str
     finished_at: str | None
+    findings: int
+    testers: int
 
 
 @dataclass(frozen=True)
@@ -266,7 +269,7 @@ class RunSummary:
     run's place in the queue while it waits there. `may_stop` is whether the person who asked
     may stop the run now: they started it or are an admin, and it is neither over nor already
     stopping. `stopping` is whether someone has asked the run to stop and it has not yet
-    ended."""
+    ended. `max_actions` is how many actions each tester may take."""
 
     id: str
     state: str
@@ -285,6 +288,7 @@ class RunSummary:
     merge_status: str
     may_stop: bool
     stopping: bool
+    max_actions: int
 
 
 @dataclass(frozen=True)
@@ -669,6 +673,8 @@ class OrchestratorClient:
                 started_by_login=_text(line, "started_by_login"),
                 created_at=_text(line, "created_at"),
                 finished_at=_optional_text(line, "finished_at"),
+                findings=_whole(line, "findings"),
+                testers=_whole(line, "testers"),
             )
             for line in map(_object, _list(await self._call("runs_for", by=by)))
         ]
@@ -697,6 +703,7 @@ class OrchestratorClient:
                 merge_status=_text(run, "merge_status"),
                 may_stop=_bool(run, "may_stop"),
                 stopping=_bool(run, "stopping"),
+                max_actions=_whole(run, "max_actions"),
             ),
             testers=[_persona_line(one) for one in _list(data.get("testers"))],
             done=_whole(data, "done"),

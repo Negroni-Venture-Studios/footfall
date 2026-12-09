@@ -24,6 +24,13 @@ def suggested_name(domain: str) -> str:
 WEBHOOK_PATH: Final = "/github/webhook"
 ORGANISATION_EVENTS: Final = ("member", "membership", "organization", "repository", "team")
 PERSONAL_EVENTS: Final = ("repository",)
+# What GitHub shows people about the App. GitHub's manifest takes no logo: the deployer
+# uploads docs/design/logo/footfall-icon-campari.png on the App's settings.
+DESCRIPTION: Final = (
+    "Footfall tests web apps the way strangers would use them. People sign in to Footfall"
+    " with this App. Footfall tests the apps in the repositories you choose when you install"
+    " the App."
+)
 
 
 def webhook_url(domain: str) -> str:
@@ -40,6 +47,7 @@ def manifest(domain: str, *, organisation: bool) -> dict[str, Any]:
     return {
         "name": suggested_name(domain),
         "url": f"https://{domain}",
+        "description": DESCRIPTION,
         "redirect_url": f"https://{domain}/setup/app",
         "callback_urls": [f"https://{domain}/signin/callback"],
         "setup_url": f"https://{domain}/setup/installed",

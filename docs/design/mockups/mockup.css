@@ -1,0 +1,14 @@
+/* The mockups' own rules, on top of footfall/web/static/footfall.css: the strip that moves
+   between the mockups, and the Dark and Light links that stand in for the theme cookie. */
+
+.mock-switch {
+    display: flex; gap: 0.35rem 1rem; flex-wrap: wrap; align-items: center; padding: 0.5rem 1rem;
+    background: light-dark(#efe9e3, #120800); border-bottom: 1px dashed var(--border-strong); font-size: 0.8rem; color: var(--text-2);
+}
+.mock-switch .spacer { flex: 1; }
+.mock-switch a[aria-current="page"] { color: var(--text); font-weight: 600; text-decoration: none; }
+:root:has(#light:target) { color-scheme: light; }
+:root:has(#dark:target) { color-scheme: dark; }
+.theme-toggle .moon, .theme-toggle .sun { display: none; }
+:root:has(#light:target) .theme-toggle .half, :root:has(#dark:target) .theme-toggle .half { display: none; }
+:root:has(#light:target) .theme-toggle .sun, :root:has(#dark:target) .theme-toggle .moon { display: block; }

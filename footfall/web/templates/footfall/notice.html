@@ -1,0 +1,6 @@
+{% extends "footfall/base.html" %}
+{% block body_class %}{% if not viewer %} class="auth"{% endif %}{% endblock %}
+{% block content %}<div class="{% if viewer %}narrow notice{% else %}card{% endif %}">
+{% block notice %}{% endblock %}
+{% if viewer %}<p><a href="/runs">Go to Runs</a></p>{% endif %}
+</div>{% endblock %}

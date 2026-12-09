@@ -24,6 +24,7 @@ from typing import Any
 import pytest
 from asgiref.sync import sync_to_async
 from django.db import OperationalError, connection
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
 from footfall import anthropic_key
@@ -4089,6 +4090,64 @@ async def people_live(workspaces: Path, results: Path, world: World) -> AsyncIte
         yield value
 
 
+async def findings_and_testers(run_id: str, findings: int, testers: int) -> None:
+    """Give a run `findings` findings and `testers` testers."""
+    for order in range(findings):
+        await Finding.objects.acreate(
+            run_id=run_id,
+            source="scripted",
+            device="iPhone 13",
+            title=f"Finding {order}",
+            severity="minor",
+            page="/",
+            steps=[],
+            expected="",
+            actual="",
+            screenshots=[],
+            order=order,
+        )
+    for number in range(testers):
+        await RunPersona.objects.acreate(
+            run_id=run_id, persona=f"tester-{number}", device="iPhone 13", status="running"
+        )
+
+
+async def test_the_list_counts_each_runs_findings_and_testers(
+    people_live: Live, world: World
+) -> None:
+    await findings_and_testers(world.walkers, findings=3, testers=2)
+    seen = await people_live.client.runs_for(WALKER)
+    assert {line.id: (line.findings, line.testers) for line in seen} == {
+        world.walkers: (3, 2),
+        world.hoppers: (0, 0),
+    }
+
+
+async def test_the_list_counts_only_the_runs_it_lists(people_live: Live, world: World) -> None:
+    """The query for the list carries no count, which would join every run the person may
+    see before the limit. Each count asks only about the runs listed."""
+    await findings_and_testers(world.walkers, findings=3, testers=2)
+
+    def asked() -> list[str]:
+        with CaptureQueriesContext(connection) as queries:
+            server._runs_for(WALKER)
+        return [query["sql"].upper() for query in queries.captured_queries]
+
+    sql = await sync_to_async(asked)()
+    listing = [query for query in sql if f"LIMIT {server.RUNS_LISTED}" in query]
+    counts = [query for query in sql if "COUNT(" in query]
+    assert len(listing) == 1
+    assert "COUNT(" not in listing[0]
+    assert len(counts) == 2
+    assert all(" IN (" in query for query in counts)
+
+
+async def test_counting_testers_does_not_multiply_findings(people_live: Live, world: World) -> None:
+    await findings_and_testers(world.hoppers, findings=3, testers=4)
+    seen = await people_live.client.runs_for(WALKER)
+    assert {line.id: (line.findings, line.testers) for line in seen}[world.hoppers] == (3, 4)
+
+
 def queue_up(live: Live, *runs: str) -> None:
     """Put runs made straight in the database into the queue, as `start` would have."""
     for run in runs:
@@ -4114,6 +4173,8 @@ async def test_runs_for_lists_only_the_runs_of_repositories_the_person_reads(
             started_by_login="hopper",
             created_at=(EARLIER + timedelta(hours=3)).isoformat(),
             finished_at=(EARLIER + timedelta(hours=4)).isoformat(),
+            findings=0,
+            testers=0,
         ),
         RunListing(
             id=world.walkers,
@@ -4126,6 +4187,8 @@ async def test_runs_for_lists_only_the_runs_of_repositories_the_person_reads(
             started_by_login="octocat",
             created_at=(EARLIER + timedelta(hours=1)).isoformat(),
             finished_at=None,
+            findings=0,
+            testers=0,
         ),
     ]
     everything = await people_live.client.runs_for(ROOT)
@@ -4512,7 +4575,7 @@ async def test_a_quick_run_has_no_testers(people_live: Live, world: World) -> No
 async def test_the_client_reads_every_part_of_a_run_s_page(people_live: Live, world: World) -> None:
     started = EARLIER + timedelta(hours=1, minutes=2)
     await Run.objects.filter(id=world.walkers).aupdate(
-        state="running", started_at=started, persona_ids=["less-motion"]
+        state="running", started_at=started, persona_ids=["less-motion"], max_actions=17
     )
     tester = await RunPersona.objects.acreate(
         run_id=world.walkers, persona="less-motion", device="iPhone 13", status="running"
@@ -4589,6 +4652,7 @@ async def test_the_client_reads_every_part_of_a_run_s_page(people_live: Live, wo
             merge_status="not run",
             may_stop=True,
             stopping=False,
+            max_actions=17,
         ),
         testers=[PersonaLine("less-motion", "iPhone 13, French, light", "running", 2, 1)],
         done=0,

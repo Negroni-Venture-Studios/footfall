@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200">
+  <!-- Footfall favicon: the footprints alone, larger, for 16 and 32 px. -->
+  <rect width="200" height="200" fill="#FF6200"/>
+  <g fill="#FFE2CE" transform="translate(100 100) scale(1.25) translate(-104 -113)">
+    <ellipse cx="82" cy="120" rx="16" ry="23"/>
+    <ellipse cx="84" cy="161" rx="12" ry="12"/>
+    <ellipse cx="124" cy="76" rx="16" ry="23"/>
+    <ellipse cx="126" cy="117" rx="12" ry="12"/>
+  </g>
+</svg>

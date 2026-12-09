@@ -41,7 +41,7 @@ text { font-family: Geist, sans-serif; font-size: 14px; fill: var(--text); }
 .on-action { fill: var(--on-action); font-weight: 600; }
 </style>
 <title id="t">The build order. The sandbox and the tester come first because the security model depends on them. Then come runs, the droplet, agents, and the device wall and report.</title>
-<desc id="d">Phase 1 builds the sandbox and the tester. That is the runner, the gVisor containers, the egress proxy, the browsers, the tester's tools and loop, and the demo app. It is done when every isolation test passes. Phase 2 builds runs: the queue, limits, scripted checks, findings, merging and spend. It is done when a run produces a merged report. Phase 3 closes five security issues and puts Footfall on a droplet with compose, Caddy, cloud-init, the GitHub App, sign-in, settings, runs from GitHub, and the release of 0.3.0. It is done when a fresh droplet can be set up from the docs. Phase 4 builds the MCP endpoint, the OAuth server, agent tokens, the Tasks extension, the spend allowance, and the skills served over MCP and as a plugin. It is done when a cloud session fixes something Footfall found. Phase 5 builds the live device wall and the report. It is done when the mockups' layouts are live. Later work is tracked as GitHub issues. That includes replaying a finding to check a fix, comparing versions, an MCP App and iOS on a Mac.</desc>
+<desc id="d">Phase 1 builds the sandbox and the tester. That is the runner, the gVisor containers, the egress proxy, the browsers, the tester's tools and loop, and the demo app. It is done when every isolation test passes. Phase 2 builds runs: the queue, limits, scripted checks, findings, merging and spend. It is done when a run produces a merged report. Phase 3 closes five security issues and puts Footfall on a droplet with compose, Caddy, cloud-init, the GitHub App, the UI, sign-in, settings, runs from GitHub, and the release of 0.3.0. It is done when a fresh droplet can be set up from the docs. Phase 4 builds the MCP endpoint, the OAuth server, agent tokens, the Tasks extension, the spend allowance, and the skills served over MCP and as a plugin. It is done when a cloud session fixes something Footfall found. Phase 5 builds the live device wall and the report. It is done when the mockups' layouts are live. Later work is tracked as GitHub issues. That includes replaying a finding to check a fix, comparing versions, an MCP App and iOS on a Mac.</desc>
 <defs>
   <marker id="tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="arrow"/></marker>
 </defs>
@@ -79,7 +79,7 @@ text { font-family: Geist, sans-serif; font-size: 14px; fill: var(--text); }
 <text class="label" x="366" y="112">security fixes</text>
 <text class="label" x="366" y="130">compose, Caddy</text>
 <text class="label" x="366" y="148">cloud-init, setup</text>
-<text class="label" x="366" y="166">GitHub App</text>
+<text class="label" x="366" y="166">GitHub App, the UI</text>
 <text class="label" x="366" y="184">sign-in, settings</text>
 <text class="label" x="366" y="202">runs from GitHub</text>
 <text class="label" x="366" y="220">release 0.3.0</text>

@@ -258,6 +258,8 @@ Apart from the first-run page, the web pages are all behind GitHub sign-in:
 - **Settings**, for admins.
 - **First run.** The page a new instance shows until setup is finished.
 
+Every page has a header with the logo and the theme toggle. Once a person signs in the header also has tabs. The Runs tab is for everyone. An admin also has tabs for Settings and the audit log. Signing in leads to Runs. The mockups of these pages are in [the design for the pages](specs/2026-12-09-phase-3-ui-design.md).
+
 Two mockups fix the layout and content of the device wall and the report. The styling follows the branding below instead. Their figures and findings are illustrative.
 
 <picture>
@@ -352,15 +354,18 @@ The repository's `AGENTS.md` has a section an agent can follow to set Footfall u
 2. point a DNS name at it;
 3. run `sudo footfall setup` in DigitalOcean's console. It writes the domain, the server's public addresses, and the secret key and prints a one-time setup code;
 4. open the address, type the setup code, and follow the first-run page. It creates the GitHub App and has the person install it on their repositories;
-5. paste the Anthropic key into Settings;
-6. make a token and add Footfall to the agent's MCP configuration;
-7. write a manifest and a brief for one of the person's own repositories and start a run.
+5. upload Footfall's logo on the App's settings page on GitHub;
+6. paste the Anthropic key into Settings;
+7. make a token and add Footfall to the agent's MCP configuration;
+8. write a manifest and a brief for one of the person's own repositories and start a run.
 
 ### Front end and branding
 
 Footfall is a Negroni Venture Studios project. It uses the Negroni brand with its own mark:
 
-- the Negroni palette in CSS `light-dark()` tokens. Dark is the default and a toggle switches between light, dark, and system;
+- the Negroni palette in CSS `light-dark()` tokens. Dark is the default. A toggle in the header moves between light, dark, and the system's theme and keeps the choice in a cookie;
+- a logo of two footprints on a Campari tile. The favicon is the same tile;
+- pages up to 1440 pixels wide. Forms, prose, and notices are at most 40rem wide;
 - Geist and Geist Mono (SIL Open Font Licence). They replace the brand's commercial fonts because those cannot ship in an MIT repository;
 - Phosphor icons, server-rendered pages, and a strict content security policy with no inline scripts. Pages work without JavaScript except for the live updates on the device wall;
 - contrast measured by a test.
@@ -402,12 +407,12 @@ The repository has:
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/diagrams/build-order-dark.svg">
-  <img alt="Phase 1 builds the sandbox and the tester. That is the runner, the gVisor containers, the egress proxy, the browsers, the tester's tools and loop, and the demo app. It is done when every isolation test passes. Phase 2 builds runs: the queue, limits, scripted checks, findings, merging and spend. It is done when a run produces a merged report. Phase 3 closes five security issues and puts Footfall on a droplet with compose, Caddy, cloud-init, the GitHub App, sign-in, settings, runs from GitHub, and the release of 0.3.0. It is done when a fresh droplet can be set up from the docs. Phase 4 builds the MCP endpoint, the OAuth server, agent tokens, the Tasks extension, the spend allowance, and the skills served over MCP and as a plugin. It is done when a cloud session fixes something Footfall found. Phase 5 builds the live device wall and the report. It is done when the mockups' layouts are live. Later work is tracked as GitHub issues. That includes replaying a finding to check a fix, comparing versions, an MCP App and iOS on a Mac." src="images/diagrams/build-order-light.svg">
+  <img alt="Phase 1 builds the sandbox and the tester. That is the runner, the gVisor containers, the egress proxy, the browsers, the tester's tools and loop, and the demo app. It is done when every isolation test passes. Phase 2 builds runs: the queue, limits, scripted checks, findings, merging and spend. It is done when a run produces a merged report. Phase 3 closes five security issues and puts Footfall on a droplet with compose, Caddy, cloud-init, the GitHub App, the UI, sign-in, settings, runs from GitHub, and the release of 0.3.0. It is done when a fresh droplet can be set up from the docs. Phase 4 builds the MCP endpoint, the OAuth server, agent tokens, the Tasks extension, the spend allowance, and the skills served over MCP and as a plugin. It is done when a cloud session fixes something Footfall found. Phase 5 builds the live device wall and the report. It is done when the mockups' layouts are live. Later work is tracked as GitHub issues. That includes replaying a finding to check a fix, comparing versions, an MCP App and iOS on a Mac." src="images/diagrams/build-order-light.svg">
 </picture>
 
 1. **The sandbox and the tester.** The runner, the base images, the app container under gVisor, the egress proxy, the browser container, the six tools, the tester loop, and the demo app with its planted bugs. For development a command runs the testers against a local folder. A fake model replays scripted replies so that CI can test the loop with no API key. Tests show that a container cannot reach the internet, the metadata address, or the Docker socket and that a tester cannot leave the app. Phase 1 also confirms that Chromium and WebKit run under gVisor. If Chromium's own sandbox cannot run there, gVisor and the container are the browsers' only wall. That is already assumed in the threat table. Memory is measured per persona. The phase is done when every isolation test passes in CI and on a droplet and the testers find most of the demo app's planted bugs.
 2. **Runs.** The orchestrator, the queue and limits, scripted checks, findings, the merge, spend, the database schema, and a command to start a run and read its results. It is done when a run of the demo app gives a merged report with its costs within its limits.
-3. **The droplet.** The five security issues that close before Footfall faces the internet (#4, #10, #11, #13, and #40), the Django web process, the compose stack, Caddy, `cloud-init`, the `footfall` command, the first-run page and the GitHub App, sign-in, Settings and the audit log, runs of a repository from GitHub with a plain run page, authenticator codes, and the release path. Phase 3 cuts release 0.3.0. I then follow the deployment guide twice on a fresh droplet, first for a personal account and then for an organisation. It is done when I have followed the guide on both passes with nothing from outside it and a run on each instance has finished with its findings. The details are in the [design for phase 3](specs/2026-12-07-phase-3-droplet-design.md).
+3. **The droplet.** The five security issues that close before Footfall faces the internet (#4, #10, #11, #13, and #40), the Django web process, the compose stack, Caddy, `cloud-init`, the `footfall` command, the first-run page and the GitHub App, sign-in, Settings and the audit log, runs of a repository from GitHub with a plain run page, a header with tabs and a theme toggle on every page, authenticator codes, and the release path. Phase 3 cuts release 0.3.0. I then follow the deployment guide twice on a fresh droplet, first for a personal account and then for an organisation. It is done when I have followed the guide on both passes with nothing from outside it and a run on each instance has finished with its findings. The details are in the [design for phase 3](specs/2026-12-07-phase-3-droplet-design.md) and the [design for its pages](specs/2026-12-09-phase-3-ui-design.md).
 4. **Agents.** The MCP endpoint on the 2026-07-28 protocol, with start and poll and the Tasks extension; the OAuth authorisation server; agent tokens and token checking; the allowance and approval for costly runs; the shape of the results; the skills served over MCP and as a plugin; and the documentation for connecting agents. It is done when a Claude Code cloud session with Footfall as a connector and a local session have both tested a change to a real app and fixed something Footfall found.
 5. **The device wall and the report.** The live page, the report page with its replay and charts, and generated screenshots for the documentation. It is done when the mockups' layouts are live in Footfall's own styling.
 6. **Later.** Replaying a finding's recorded steps to check a fix; comparing two versions; building an app's own Dockerfile; iOS on a Mac worker. Later work is tracked as [GitHub issues labelled enhancement](https://github.com/Negroni-Venture-Studios/footfall/issues?q=label%3Aenhancement). Showing the live wall in Claude as an MCP App is issue [#2](https://github.com/Negroni-Venture-Studios/footfall/issues/2).

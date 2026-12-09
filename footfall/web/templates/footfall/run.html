@@ -1,36 +1,48 @@
 {% extends "footfall/base.html" %}
 {% block title %}{{ heading }}{% endblock %}
-{% block main %} class="wide"{% endblock %}
 {% block content %}
-<h1>{{ heading }}</h1>
-{% if message %}<p class="error" role="alert">{{ message }}</p>{% endif %}
-<p>{{ top }}</p>
+<div class="title-row">
+<div><h1 class="page-title">{{ name }} <span class="at">{{ at }}</span></h1>
+<p class="page-meta"><span>{{ meta }}</span><span class="mono">{{ run.id }}</span></p></div>
 {% if run.may_stop %}<form method="post" action="/runs/{{ run.id }}/stop">
 {% csrf_token %}
-<button type="submit">Stop the run</button>
+<button class="btn btn-danger" type="submit">Stop the run</button>
 </form>
-{% endif %}
-{% if testers %}<h2>Testers</h2>
-<ul>
-{% for line in testers %}<li>{{ line }}</li>
+{% endif %}</div>
+{% if message %}<p class="error" role="alert">{{ message }}</p>
+{% endif %}{% if reason %}<p class="error">{{ reason }}</p>
+{% endif %}<div class="stats">
+{% for figure in figures %}<div class="stat"><div class="value">{{ figure.value }}{% if figure.small %}<small>{{ figure.small }}</small>{% endif %}</div><div class="caption">{{ figure.caption }}</div></div>
+{% endfor %}</div>
+{% if tiles %}<section class="section" aria-labelledby="testers">
+<div class="section-head"><h2 id="testers">Testers</h2></div>
+<ul class="testers">
+{% for tile in tiles %}<li class="tester{% if tile.live %} live{% endif %}"><div class="tester-head"><span class="mono">{{ tile.persona }}</span><span class="label{% if tile.kind %} label-{{ tile.kind }}{% endif %}">{{ tile.status }}</span></div><p class="device">{{ tile.description }}</p><progress max="{{ tile.actions }}" value="{{ tile.step }}" aria-label="{{ tile.steps }}"></progress><p class="progress"><span>{{ tile.steps }}</span><span>{{ tile.findings }}</span></p></li>
 {% endfor %}</ul>
-{% endif %}
-{% if groups or not ungrouped %}<h2>Findings, most severe first</h2>
-<p class="source">{{ note }}</p>
-{% for problem in groups %}{% include "footfall/run_problem.html" %}{% empty %}<p>No findings yet.</p>
-{% endfor %}{% endif %}
-{% if ungrouped %}<h2>Findings not grouped</h2>
-{% if not groups %}<p class="source">{{ note }}</p>
-{% endif %}{% for problem in ungrouped %}{% include "footfall/run_problem.html" %}{% endfor %}{% endif %}
-<h2>Hosts</h2>
-{% if hosts.says %}<p>{{ hosts.says }}</p>
-{% else %}{% if hosts.rows %}<table>
+</section>
+{% endif %}{% if groups or not ungrouped %}<section class="section" aria-labelledby="findings">
+<div class="section-head"><h2 id="findings">{{ findings_heading }}</h2></div>
+<p class="observations">{{ note }}</p>
+{% if groups %}<div class="problems">
+{% for problem in groups %}{% include "footfall/run_problem.html" %}{% endfor %}</div>
+{% else %}<p>{{ no_findings }}</p>
+{% endif %}</section>
+{% endif %}{% if ungrouped %}<section class="section" aria-labelledby="ungrouped">
+<div class="section-head"><h2 id="ungrouped">Findings not grouped</h2></div>
+{% if not groups %}<p class="observations">{{ note }}</p>
+{% endif %}<div class="problems">
+{% for problem in ungrouped %}{% include "footfall/run_problem.html" %}{% endfor %}</div>
+</section>
+{% endif %}<section class="section" aria-labelledby="hosts">
+<div class="section-head"><h2 id="hosts">Hosts</h2></div>
+{% if hosts.says %}<p class="lede">{{ hosts.says }}</p>
+{% else %}{% if hosts.rows %}<div class="table-wrap narrow"><table class="data">
 <thead><tr><th scope="col">Host</th><th scope="col">What the proxy did</th></tr></thead>
 <tbody>
 {% for host in hosts.rows %}<tr><td><code>{{ host.name }}</code></td><td>{{ host.outcome }}</td></tr>
 {% endfor %}</tbody>
-</table>
+</table></div>
 {% endif %}{% if hosts.more %}<p>{{ hosts.more }}</p>
 {% endif %}{% if hosts.note %}<p class="source">{{ hosts.note }}</p>
-{% endif %}{% endif %}<p><a href="/runs">All runs</a></p>
+{% endif %}{% endif %}</section>
 {% endblock %}

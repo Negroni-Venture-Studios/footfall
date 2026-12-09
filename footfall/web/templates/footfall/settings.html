@@ -1,52 +1,94 @@
 {% extends "footfall/base.html" %}
+{% load footfall %}
 {% block title %}Settings{% endblock %}
 {% block content %}
-<h1>Settings</h1>
-{% if saved %}<p role="status">Saved.</p>{% endif %}
-{% if message %}<p class="error" role="alert">{{ message }}</p>{% endif %}
-
-<h2>Anthropic key</h2>
-{% if key %}<p>Ends in {{ key.last4 }}.</p>{% else %}<p>None yet. Footfall refuses full runs until you add one.</p>{% endif %}
-<form method="post" action="/settings/key">
+<div class="title-row"><h1 class="page-title">Settings</h1></div>
+{% if message %}<p class="error" role="alert">{{ message }}</p>
+{% endif %}
+<section class="settings-section" id="key" aria-labelledby="key-h">
+<div class="section-about"><h2 id="key-h">Anthropic key</h2><p class="lede">Full runs use this key.</p></div>
+<div class="section-body">
+{% if key %}<p class="key-now">{% icon "check" %}<span>Ends in <span class="mono">{{ key.last4 }}</span>.</span></p>
+{% else %}<p class="key-now">{% icon "warning-circle" %}<span>None yet. Footfall refuses full runs until you add one.</span></p>
+{% endif %}<form class="form" method="post" action="/settings/key">
 {% csrf_token %}
-<label for="key">Anthropic key</label>
-<input id="key" name="key" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" required>
-<button type="submit">{% if key %}Replace the key{% else %}Add the key{% endif %}</button>
+<div class="field"><label for="key-new">New key</label><input class="mono-input" id="key-new" name="key" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" required></div>
+<div class="form-foot">{% if saved == "key" %}{% include "footfall/settings_saved.html" %}{% endif %}<button class="btn btn-primary" type="submit">{% if key %}Replace the key{% else %}Add the key{% endif %}</button></div>
 </form>
+</div>
+</section>
 
-<form method="post" action="/settings">
+<section class="settings-section" id="runs" aria-labelledby="runs-h">
+<div class="section-about"><h2 id="runs-h">Runs</h2></div>
+<div class="section-body">
+<form class="form" method="post" action="/settings">
 {% csrf_token %}
-<h2>Runs</h2>
-{% for field in runs %}{% include "footfall/settings_field.html" %}{% endfor %}
-<fieldset aria-describedby="default_personas-source">
+<input type="hidden" name="section" value="runs">
+{% include "footfall/settings_field.html" with field=model %}
+<div class="field-row">
+{% for field in runs %}{% include "footfall/settings_field.html" %}{% endfor %}</div>
+<fieldset class="field" aria-describedby="default_personas-source">
 <legend>Default personas</legend>
-{% for name, ticked in personas %}<label class="check"><input type="checkbox" name="default_personas" value="{{ name }}"{% if ticked %} checked{% endif %}> {{ name }}</label>
-{% endfor %}<p class="source" id="default_personas-source">None ticked means every persona. {{ personas_source }}</p>
+<div class="choices cols">
+{% for name, ticked in personas %}<label class="check"><input type="checkbox" name="default_personas" value="{{ name }}"{% if ticked %} checked{% endif %}><span class="mono">{{ name }}</span></label>
+{% endfor %}</div>
+<p class="source" id="default_personas-source">None ticked means every persona. {{ personas_source }}</p>
 </fieldset>
-<h2>Spending</h2>
-{% for field in spending %}{% include "footfall/settings_field.html" %}{% endfor %}
-<h2>Access and records</h2>
-{% for field in access %}{% include "footfall/settings_field.html" %}{% endfor %}
-<button type="submit">Save</button>
+<div class="form-foot">{% if saved == "runs" %}{% include "footfall/settings_saved.html" %}{% endif %}<button class="btn btn-primary" type="submit">Save</button></div>
 </form>
+</div>
+</section>
 
-<h2>People</h2>
-<table>
-<thead><tr><th scope="col">Person</th><th scope="col">Spent today</th><th scope="col">Spent this month</th><th scope="col">Daily ceiling</th></tr></thead>
+<section class="settings-section" id="spending" aria-labelledby="spending-h">
+<div class="section-about"><h2 id="spending-h">Spending</h2><p class="lede">Ceilings for the whole instance. Each person's own daily ceiling is under People.</p></div>
+<div class="section-body">
+<form class="form" method="post" action="/settings">
+{% csrf_token %}
+<input type="hidden" name="section" value="spending">
+<div class="field-row">
+{% for field in spending %}{% include "footfall/settings_field.html" %}{% endfor %}</div>
+<div class="form-foot">{% if saved == "spending" %}{% include "footfall/settings_saved.html" %}{% endif %}<button class="btn btn-primary" type="submit">Save</button></div>
+</form>
+</div>
+</section>
+
+<section class="settings-section" id="people" aria-labelledby="people-h">
+<div class="section-about"><h2 id="people-h">People</h2><p class="lede">What each person has spent, and their own daily ceiling. A blank ceiling means the default of {{ person_default }}.</p></div>
+<div class="section-body">
+<div class="table-wrap"><table class="data stack">
+<thead><tr><th scope="col">Person</th><th scope="col" class="r">Spent today</th><th scope="col" class="r">Spent this month</th><th scope="col">Daily ceiling, in dollars</th></tr></thead>
 <tbody>
 {% for one, typed in people %}<tr>
-<th scope="row">{{ one.login }}</th>
-<td>${{ one.today_usd }}</td>
-<td>${{ one.month_usd }}</td>
-<td><form method="post" action="/settings/people/{{ one.id }}">
+<th scope="row" class="full">{{ one.login }}</th>
+<td class="r" data-label="Today">${{ one.today_usd }}</td>
+<td class="r" data-label="This month">${{ one.month_usd }}</td>
+<td class="full"><form class="inline-form" method="post" action="/settings/people/{{ one.id }}">
 {% csrf_token %}
 <input name="ceiling" type="text" inputmode="decimal" autocomplete="off" aria-label="Daily ceiling for {{ one.login }}, in dollars" value="{{ typed }}" placeholder="{{ one.ceiling_usd }}">
-<button type="submit">Save</button>
+<button class="btn" type="submit">Save</button>
 </form></td>
 </tr>
 {% endfor %}</tbody>
-</table>
-<p>A blank ceiling means the default of {{ person_default }}.</p>
-{% if app_settings %}<h2>GitHub App</h2>
-<p><a href="{{ app_settings }}">Open the App's settings on GitHub</a>. Its Advanced page lists each webhook delivery and Footfall's answer. GitHub shows them only to the people who manage the App.</p>
+</table></div>
+{% if saved == "people" %}<div class="form-foot">{% include "footfall/settings_saved.html" %}</div>
+{% endif %}</div>
+</section>
+
+<section class="settings-section" id="records" aria-labelledby="records-h">
+<div class="section-about"><h2 id="records-h">Access and records</h2></div>
+<div class="section-body">
+<form class="form" method="post" action="/settings">
+{% csrf_token %}
+<input type="hidden" name="section" value="records">
+<div class="field-row">
+{% for field in records %}{% include "footfall/settings_field.html" %}{% endfor %}</div>
+<div class="form-foot">{% if saved == "records" %}{% include "footfall/settings_saved.html" %}{% endif %}<button class="btn btn-primary" type="submit">Save</button></div>
+</form>
+</div>
+</section>
+{% if app_settings %}
+<section class="settings-section" id="app" aria-labelledby="app-h">
+<div class="section-about"><h2 id="app-h">GitHub App</h2></div>
+<div class="section-body"><p class="lede"><a href="{{ app_settings }}">Open the App's settings on GitHub</a>. Its Advanced page lists each webhook delivery and Footfall's answer. GitHub shows them only to the people who manage the App.</p></div>
+</section>
 {% endif %}{% endblock %}

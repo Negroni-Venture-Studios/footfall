@@ -79,6 +79,7 @@ from typing import Any, BinaryIO, Final, cast
 from asgiref.sync import sync_to_async
 from django.db import Error as DatabaseError
 from django.db import transaction
+from django.db.models import Count
 from django.utils import timezone
 
 # Importing footfall.db configures Django, which the models need before they are imported.
@@ -156,6 +157,7 @@ from footfall.runs.models import (
     RUN_ID_PATTERN,
     AuditEvent,
     Charge,
+    Finding,
     Instance,
     MonthSpend,
     Person,
@@ -1278,13 +1280,24 @@ def _run_page(by: int, run_id: str, place: int | None, stopping: bool) -> dict[s
         )
 
 
+def _counts(model: type[Finding] | type[RunPersona], runs: list[str]) -> dict[str, int]:
+    """How many rows of `model` each of `runs` has, by the run's id. A run with none is
+    left out."""
+    counted = model.objects.filter(run_id__in=runs).order_by().values("run_id")
+    return dict(counted.annotate(rows=Count("id")).values_list("run_id", "rows"))
+
+
 def _runs_for(by: int) -> list[dict[str, Any]]:
     """The 50 newest runs the person `by` may see, newest first, each with the login of the
     person who started it, or empty for a run nobody started or someone Footfall no longer
-    knows."""
+    knows, and its counts of findings and testers. The counts ask about only the runs listed,
+    so the list costs the same however many runs the person may see."""
     with transaction.atomic():
         person = _viewer(by)
         rows = list(visible_runs(person).order_by("-created_at", "-id")[:RUNS_LISTED])
+        listed = [run.id for run in rows]
+        findings = _counts(Finding, listed)
+        testers = _counts(RunPersona, listed)
         starters = {run.started_by for run in rows if run.started_by is not None}
         logins = dict(
             Person.objects.filter(github_id__in=starters).values_list("github_id", "login")
@@ -1301,6 +1314,8 @@ def _runs_for(by: int) -> list[dict[str, Any]]:
             "started_by_login": "" if run.started_by is None else logins.get(run.started_by, ""),
             "created_at": when(run.created_at),
             "finished_at": when(run.finished_at),
+            "findings": findings.get(run.id, 0),
+            "testers": testers.get(run.id, 0),
         }
         for run in rows
     ]

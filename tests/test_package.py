@@ -2,6 +2,7 @@ import re
 import shutil
 import socket
 import subprocess
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -13,6 +14,14 @@ def test_version_is_set() -> None:
     import footfall
 
     assert footfall.__version__ == "0.1.0"
+
+
+def test_the_package_and_the_project_have_one_version() -> None:
+    """The footer shows the package's version, so a release changes both or the test fails."""
+    import footfall
+
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
+    assert footfall.__version__ == project["version"]
 
 
 def test_network_is_blocked() -> None:

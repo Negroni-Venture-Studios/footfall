@@ -2,9 +2,11 @@
 
 from django.urls import path, register_converter
 
-from footfall.web import admin, runs, setup, signin, views, webhook
+from footfall.web import admin, chrome, runs, setup, signin, views, webhook
 
 register_converter(runs.RunId, "run")
+
+handler404 = "footfall.web.views.not_found"
 
 urlpatterns = [
     path("", views.root),
@@ -24,7 +26,9 @@ urlpatterns = [
     path("runs/<run:run_id>", runs.run_view, name="run"),
     path("runs/<run:run_id>/stop", runs.stop_view, name="stop"),
     path("runs/<run:run_id>/screenshots/<path:path>", runs.screenshot_view, name="screenshot"),
-    path("static/footfall.css", views.stylesheet),
+    path("static/<path:name>", views.asset),
+    path("favicon.svg", views.favicon),
+    path("theme", chrome.theme),
     path("github/webhook", webhook.receive),
     path("health", views.health),
 ]
