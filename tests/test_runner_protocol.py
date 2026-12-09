@@ -18,6 +18,7 @@ from typing import Any
 
 import pytest
 
+from footfall.hosts import Hosts
 from footfall.runner import server as runner_server
 from footfall.runner.client import RunnerClient
 from footfall.runner.server import MAX_REQUEST, serve
@@ -25,7 +26,9 @@ from footfall.runner.service import DISK_REASON, RunnerError
 from tests.runner_fakes import Harness, make_harness
 
 RUN = "r_abcdefghijklmnopqrstuvwxyz"
+OTHER = "r_" + "q" * 26
 PASSWORD = "pw-7f3k2m9q4x8z"  # gitleaks:allow
+HOSTS = Hosts(["api.example.com", "fonts.gstatic.com"], ["tracker.example.net"], 2)
 
 
 @dataclass
@@ -131,6 +134,28 @@ async def test_error_round_trip(live: Live) -> None:
     assert refused.value.log_tail == ""
 
 
+def request_hosts(run_id: str) -> bytes:
+    return json.dumps({"op": "hosts", "run_id": run_id}).encode() + b"\n"
+
+
+async def test_round_trip_hosts(live: Live) -> None:
+    live.harness.proxy.run_hosts[RUN] = HOSTS
+    assert await live.client.hosts(RUN) == HOSTS
+    assert await live.client.hosts(OTHER) is None  # a run the proxy holds no record of
+    assert await exchange(live.socket, request_hosts(RUN)) == {
+        "ok": True,
+        "result": {
+            "reached": ["api.example.com", "fonts.gstatic.com"],
+            "refused": ["tracker.example.net"],
+            "more_refused": 2,
+        },
+    }
+    assert await exchange(live.socket, request_hosts(OTHER)) == {"ok": True, "result": None}
+    with pytest.raises(RunnerError, match="run id"):
+        await live.client.hosts("../../etc")
+    assert live.harness.proxy.calls == [("hosts", run) for run in (RUN, OTHER, RUN, OTHER)]
+
+
 async def test_oversized_request_refused(live: Live) -> None:
     big = json.dumps({"op": "status", "run_id": "r_" + "a" * MAX_REQUEST}).encode() + b"\n"
     reply = await exchange(live.socket, big)
@@ -183,6 +208,12 @@ async def test_unknown_op_refused(live: Live) -> None:
         (
             b'{"op": "start_browsers", "run_id": "r_abcdefghijklmnopqrstuvwxyz", "assets": []}\n',
             "missing field: personas",
+        ),
+        (b'{"op": "hosts"}\n', "missing field: run_id"),
+        (b'{"op": "hosts", "run_id": ["r_abcdefghijklmnopqrstuvwxyz"]}\n', "run_id must be"),
+        (
+            b'{"op": "hosts", "run_id": "r_abcdefghijklmnopqrstuvwxyz", "ip": "10.89.0.10"}\n',
+            "unexpected field: ip",
         ),
     ],
 )
@@ -319,11 +350,10 @@ async def test_client_reports_an_unreachable_runner(tmp_path: Path) -> None:
         await client.status(RUN)
 
 
-@pytest.mark.parametrize(
-    "data",
-    [b"nonsense\n", b'{"ok": "yes"}\n', b'{"ok": true, "result": 5}\n', b"[]\n", b""],
-)
-async def test_client_refuses_a_garbled_reply(data: bytes) -> None:
+@contextlib.asynccontextmanager
+async def answering(data: bytes) -> AsyncIterator[RunnerClient]:
+    """A client of a fake runner that answers every request with `data`."""
+
     async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         await reader.readline()
         writer.write(data)
@@ -335,27 +365,101 @@ async def test_client_refuses_a_garbled_reply(data: bytes) -> None:
         path = Path(directory) / "g.sock"
         server = await asyncio.start_unix_server(handle, path=str(path))
         try:
-            with pytest.raises(RunnerError, match="runner"):
-                await RunnerClient(path).start_app(RUN, "anna", "python3 serve.py", 8000, [])
+            yield RunnerClient(path)
         finally:
             server.close()
             await server.wait_closed()
 
 
-async def test_stop_and_status_do_not_queue_behind_prepare(tmp_path: Path) -> None:
-    # One worker in the default pool, held by a prepare whose install step never finishes.
+@pytest.mark.parametrize(
+    "data",
+    [b"nonsense\n", b'{"ok": "yes"}\n', b'{"ok": true, "result": 5}\n', b"[]\n", b""],
+)
+async def test_client_refuses_a_garbled_reply(data: bytes) -> None:
+    async with answering(data) as client:
+        with pytest.raises(RunnerError, match="runner"):
+            await client.start_app(RUN, "anna", "python3 serve.py", 8000, [])
+
+
+@pytest.mark.parametrize("op", ["status", "stop", "hosts"])
+async def test_client_refuses_an_ok_reply_with_no_result(op: str) -> None:
+    async with answering(b'{"ok": true}\n') as client:
+        with pytest.raises(RunnerError, match="the runner sent a reply with no result"):
+            await getattr(client, op)(RUN)
+
+
+def answer(result: object) -> bytes:
+    return json.dumps({"ok": True, "result": result}).encode() + b"\n"
+
+
+ANSWER = {"reached": ["api.example.com"], "refused": ["tracker.example.net"], "more_refused": 2}
+MOST = [f"n{number:02}.example.com" for number in range(32)]
+
+
+@pytest.mark.parametrize(
+    ("result", "hosts"),
+    [
+        (ANSWER, Hosts(["api.example.com"], ["tracker.example.net"], 2)),
+        ({**ANSWER, "refused": MOST}, Hosts(["api.example.com"], MOST, 2)),
+        ({"reached": [], "refused": [], "more_refused": 0}, Hosts([], [], 0)),
+        (None, None),
+    ],
+)
+async def test_client_takes_a_runs_hosts(result: object, hosts: Hosts | None) -> None:
+    async with answering(answer(result)) as client:
+        assert await client.hosts(RUN) == hosts
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        pytest.param([], id="a list"),
+        pytest.param(False, id="false"),
+        pytest.param(0, id="zero"),
+        pytest.param("", id="empty text"),
+        pytest.param({"reached": [], "refused": []}, id="a missing key"),
+        pytest.param({**ANSWER, "extra": 1}, id="an extra key"),
+        pytest.param({**ANSWER, "reached": "api.example.com"}, id="text for a list"),
+        pytest.param({**ANSWER, "reached": [7]}, id="a number for a name"),
+        pytest.param({**ANSWER, "refused": ["Tracker.example.net"]}, id="upper case"),
+        pytest.param({**ANSWER, "refused": ["10.0.0.1"]}, id="an address"),
+        pytest.param({**ANSWER, "reached": ["b.example.com", "a.example.com"]}, id="unsorted"),
+        pytest.param({**ANSWER, "reached": ["a.example.com", "a.example.com"]}, id="a repeat"),
+        pytest.param({**ANSWER, "refused": [*MOST, "n32.example.com"]}, id="33 refused"),
+        pytest.param({**ANSWER, "more_refused": -1}, id="a negative count"),
+        pytest.param({**ANSWER, "more_refused": 1.5}, id="a fractional count"),
+        pytest.param({**ANSWER, "more_refused": "2"}, id="a count in text"),
+        pytest.param({**ANSWER, "more_refused": True}, id="a boolean count"),
+        pytest.param({**ANSWER, "more_refused": None}, id="a null count"),
+    ],
+)
+async def test_client_refuses_garbled_hosts(result: object) -> None:
+    async with answering(answer(result)) as client:
+        with pytest.raises(RunnerError, match="the runner sent a result that is not a run's hosts"):
+            await client.hosts(RUN)
+
+
+async def held_prepare(live: Live, release: threading.Event) -> asyncio.Task[str | None]:
+    """Start a prepare whose install step waits for `release`, holding the only worker of the
+    default pool, and return it once the step waits."""
     asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=1))
+    h = live.harness
+    h.engine.during_wait["install"] = lambda _: release.wait(10)
+    preparing = asyncio.create_task(
+        live.client.prepare(RUN, h.workspace(), "python3.13", "pip install x", None, [], {})
+    )
+    for _ in range(500):
+        if any(call[0] == "wait" for call in h.engine.calls):
+            break
+        await asyncio.sleep(0.01)
+    return preparing
+
+
+async def test_stop_and_status_do_not_queue_behind_prepare(tmp_path: Path) -> None:
     release = threading.Event()
     async with running(tmp_path) as live:
         h = live.harness
-        h.engine.during_wait["install"] = lambda _: release.wait(10)
-        preparing = asyncio.create_task(
-            live.client.prepare(RUN, h.workspace(), "python3.13", "pip install x", None, [], {})
-        )
-        for _ in range(500):
-            if any(call[0] == "wait" for call in h.engine.calls):
-                break
-            await asyncio.sleep(0.01)
+        preparing = await held_prepare(live, release)
         try:
             async with asyncio.timeout(3):
                 assert await live.client.status(RUN) is None
@@ -366,6 +470,19 @@ async def test_stop_and_status_do_not_queue_behind_prepare(tmp_path: Path) -> No
             await preparing
         assert h.engine.live == {}
         assert h.engine.networks == {}
+
+
+async def test_hosts_does_not_queue_behind_prepare(tmp_path: Path) -> None:
+    release = threading.Event()
+    async with running(tmp_path) as live:
+        live.harness.proxy.run_hosts[RUN] = HOSTS
+        preparing = await held_prepare(live, release)
+        try:
+            async with asyncio.timeout(3):
+                assert await live.client.hosts(RUN) == HOSTS
+        finally:
+            release.set()
+        assert await preparing == "runsc"
 
 
 async def test_connections_are_capped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

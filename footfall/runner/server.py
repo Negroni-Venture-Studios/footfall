@@ -5,13 +5,16 @@ at most 64 KiB and names an op and exactly that op's fields, each of the right t
 else is refused before the service sees it. The service's methods block, so each request runs
 in a thread of its own. The socket's mode is 0660, so only the runner's user and group can
 connect, and the runner answers only one user, the orchestrator's, whoever else may connect.
-At most `MAX_CONNECTIONS` connections are served at once, every request alike, and `stop` and
-`status` run in a small pool of threads of their own, so that once read they never wait for a
-thread behind long preparations.
+At most `MAX_CONNECTIONS` connections are served at once, every request alike, and `stop`,
+`status` and `hosts` run in a small pool of threads of their own, so that once read they never
+wait for a thread behind long preparations.
 
     {"op": "prepare", "run_id": "...", ...}
     {"ok": true, "result": ...}
     {"ok": false, "error": "...", "log_tail": "..."}
+
+`hosts` answers what the egress proxy recorded of a run, as
+`{"reached": [...], "refused": [...], "more_refused": n}`, or null when it holds no record.
 """
 
 import asyncio
@@ -37,7 +40,7 @@ logger = logging.getLogger(__name__)
 
 MAX_REQUEST: Final = 64 * 1024
 MAX_CONNECTIONS = 64
-_CONTROL_OPS: Final = frozenset({"stop", "status"})
+_CONTROL_OPS: Final = frozenset({"stop", "status", "hosts"})
 _CONTROL_THREADS: Final = 4
 _READ_TIMEOUT: Final = 30.0
 _DISCARD_LIMIT: Final = 1024 * 1024
@@ -104,6 +107,7 @@ _OPS: Final[Mapping[str, Mapping[str, tuple[Callable[[object], bool], str]]]] = 
     "logs": {"run_id": _TEXT, "copy": _TEXT},
     "stop": {"run_id": _TEXT},
     "status": {"run_id": _TEXT},
+    "hosts": {"run_id": _TEXT},
 }
 
 
@@ -164,6 +168,15 @@ def _call(service: RunnerService, op: str, fields: dict[str, Any]) -> object:
         case "stop":
             service.stop(run_id)
             return None
+        case "hosts":
+            hosts = service.hosts(run_id)
+            if hosts is None:
+                return None
+            return {
+                "reached": hosts.reached,
+                "refused": hosts.refused,
+                "more_refused": hosts.more_refused,
+            }
         case _:
             return service.status(run_id)
 

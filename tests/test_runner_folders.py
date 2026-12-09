@@ -16,6 +16,7 @@ from typing import Any
 
 import pytest
 
+from footfall.hosts import Hosts
 from footfall.runner.service import (
     DISK_REASON,
     LIFETIME_REASON,
@@ -443,6 +444,20 @@ def test_a_run_only_the_proxy_still_holds_is_revoked_by_the_sweep(
     assert ("revoke_run", THIRD) in h.proxy.calls
     assert h.proxy.allowed == {}
     assert any(THIRD in record.getMessage() for record in caplog.records)
+
+
+def test_a_run_swept_after_a_restart_still_has_its_hosts(h: Harness) -> None:
+    """The proxy keeps a run's hosts after `revoke_run`, and the runner asks for them with no
+    record of its own, so a run that an earlier runner left still has its hosts."""
+    h.workspace()
+    h.service.prepare(RUN, h.workspaces / "app", "python3.13", None, None, [], {})
+    h.service.start_app(RUN, "anna", "python3 serve.py", 8000, ["api.example.com"])
+    hosts = Hosts(["api.example.com"], ["tracker.example.net"], 1)
+    h.proxy.run_hosts[RUN] = hosts
+    later = restarted(h)
+    assert later.sweep() == [RUN]
+    assert later.status(RUN) == SWEPT_REASON
+    assert later.hosts(RUN) == hosts
 
 
 def test_a_sweep_that_cannot_ask_the_proxy_says_so_and_goes_on(

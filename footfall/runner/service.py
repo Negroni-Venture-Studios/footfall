@@ -1149,6 +1149,17 @@ class RunnerService:
         note = "could not finish stopping the run: " + "; ".join(problems)
         return f"{reason}; {note}" if reason else note
 
+    def hosts(self, run_id: str) -> Hosts | None:
+        """The hosts a run reached and the names it was refused, as the egress proxy recorded
+        them, or None if the proxy holds no record of the run.
+
+        It asks the proxy alone, which keeps a run's record after the run stops, so it takes no
+        run's lock and answers for a run this runner has stopped, or has no record of.
+        """
+        with _as_runner_error():
+            _check_run_id(run_id)
+            return self._proxy.hosts(run_id)
+
     def check_runs(self) -> None:
         """Stop every live run past its lifetime, over its disk budget or that cannot be
         measured, and try again to finish every stop that could not, waiting longer after each

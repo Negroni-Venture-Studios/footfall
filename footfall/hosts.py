@@ -20,6 +20,7 @@ __all__ = [
     "Hosts",
     "IPAddress",
     "Resolver",
+    "is_host_list",
     "is_public_address",
     "own_addresses",
     "parse_addresses",
@@ -95,6 +96,18 @@ def validate_host_name(name: str) -> str:
     ):
         raise HostError(f"{name!r} is not a valid host name")
     return ascii_name
+
+
+def is_host_list(value: object) -> bool:
+    """Whether a value is a list of host names as a run's `Hosts` holds them: each in the
+    form `validate_host_name` gives, sorted and without repeats."""
+    if not isinstance(value, list) or not all(isinstance(name, str) for name in value):
+        return False
+    try:
+        checked = [validate_host_name(name) for name in value]
+    except HostError:
+        return False
+    return value == checked and checked == sorted(set(checked))
 
 
 # IPv6 ranges that carry an IPv4 address inside, which `is_global` can pass while the

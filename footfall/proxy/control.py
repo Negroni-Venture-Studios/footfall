@@ -52,7 +52,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Final
 
-from footfall.hosts import HostError, Hosts, validate_host_name
+from footfall.hosts import Hosts, is_host_list
 from footfall.peers import peer_uid
 from footfall.proxy.policy import MOST_REFUSED
 from footfall.proxy.server import ProxyServer
@@ -312,18 +312,6 @@ def _decode(reply: bytes) -> object:
     return message["result"]
 
 
-def _is_host_list(value: object) -> bool:
-    """Whether a value is a list of host names, each as the proxy checks it, sorted and
-    without repeats."""
-    if not isinstance(value, list) or not all(isinstance(name, str) for name in value):
-        return False
-    try:
-        checked = [validate_host_name(name) for name in value]
-    except HostError:
-        return False
-    return value == checked and checked == sorted(set(checked))
-
-
 class ProxyControlClient:
     """Asks the egress proxy, over its control socket, to allow and revoke client addresses,
     and where to listen.
@@ -377,8 +365,8 @@ class ProxyControlClient:
         if (
             not isinstance(result, dict)
             or result.keys() != {"reached", "refused", "more_refused"}
-            or not _is_host_list(result["reached"])
-            or not _is_host_list(result["refused"])
+            or not is_host_list(result["reached"])
+            or not is_host_list(result["refused"])
             or len(result["refused"]) > MOST_REFUSED
             or not isinstance(result["more_refused"], int)
             or isinstance(result["more_refused"], bool)

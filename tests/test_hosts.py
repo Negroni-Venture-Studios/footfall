@@ -11,6 +11,7 @@ import pytest
 from footfall.hosts import (
     HostError,
     Resolver,
+    is_host_list,
     is_public_address,
     own_addresses,
     parse_addresses,
@@ -72,6 +73,33 @@ def test_valid_names(name: str) -> None:
 def test_invalid_names(name: str) -> None:
     with pytest.raises(HostError):
         validate_host_name(name)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [[], ["api.example.com"], ["a.example.com", "b.example.com"], ["xn--bcher-kva.example"]],
+)
+def test_host_lists(value: list[str]) -> None:
+    assert is_host_list(value)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "api.example.com",
+        None,
+        {"api.example.com": 1},
+        [7],
+        ["Api.example.com"],
+        ["bücher.example"],
+        ["10.0.0.1"],
+        ["localhost"],
+        ["b.example.com", "a.example.com"],
+        ["a.example.com", "a.example.com"],
+    ],
+)
+def test_values_that_are_not_host_lists(value: object) -> None:
+    assert not is_host_list(value)
 
 
 @pytest.mark.parametrize(
