@@ -164,7 +164,7 @@ When the runner revokes a list, the proxy closes every connection and tunnel fro
 
 The proxy logs each decision with the client's address, the run, the host, the port, and the outcome. Past a budget for each client it counts its lines by host and outcome and writes one summary line for each. The proxy never logs a path, a query, a header, or a body.
 
-The proxy also keeps a record of each run's hosts. It holds every host it reached for the run's containers and the first 32 names it refused them. It counts the requests for any other refused name. The record outlives the run's allow lists. When the run ends, the orchestrator asks the runner for it with a `hosts` operation. The runner asks the proxy with one of its own. A proxy that has restarted since holds no record of the run.
+The proxy also keeps a record of each run's hosts. It holds every host it reached for the run's containers and the first 32 names it refused them. It counts the requests for any other refused name. The record outlives the run's allow lists. The proxy keeps the records of the last 1024 runs. When the run ends, the orchestrator asks the runner for it with a `hosts` operation. The runner asks the proxy with one of its own. A proxy that has restarted since holds no record of the run.
 
 ## The browsers
 

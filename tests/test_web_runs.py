@@ -1254,6 +1254,15 @@ def test_more_refused_requests_are_counted(client: Client, signed_in: FakeOrches
     assert "1 request" not in section
 
 
+def test_a_count_of_refused_requests_with_no_name_listed_has_no_table(
+    client: Client, signed_in: FakeOrchestrator
+) -> None:
+    signed_in.pages[SNUG.id] = ended(HostsView(reached=[], refused=[], more_refused=3))
+    section = hosts_of(client)
+    assert section == "<p>The proxy also refused 3 requests for other hosts.</p>\n"
+    assert "<table" not in section
+
+
 def test_a_refused_name_is_escaped(client: Client, signed_in: FakeOrchestrator) -> None:
     script = "<script>alert(1)</script>.example"
     signed_in.pages[SNUG.id] = ended(replace(HOSTS, refused=[script]))

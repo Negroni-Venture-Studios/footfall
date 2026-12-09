@@ -125,7 +125,7 @@ class _Hosts:
     """What a run's page shows of its hosts. `says` is a sentence in place of a list.
     Otherwise `rows` are the list's rows, `more` is the line on the requests the proxy
     refused for names past those it kept, and `note` is the note on refused names. A line the
-    page does not show is empty."""
+    page does not show is empty. The page shows the list only when it has a row."""
 
     says: str = ""
     rows: tuple[_Host, ...] = ()
