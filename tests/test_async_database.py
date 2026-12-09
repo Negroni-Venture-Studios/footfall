@@ -56,7 +56,7 @@ def test_the_run_database_keeps_its_group_in_the_shared_group(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A process in group 10003 leaves the file's group as it was: the group is for the
-    socket and the results, not the database."""
+    socket, not the database."""
     group = os.getegid()
     monkeypatch.setattr(os, "getgroups", lambda: [group, SHARED_GID])
     database = tmp_path / "footfall.sqlite3"

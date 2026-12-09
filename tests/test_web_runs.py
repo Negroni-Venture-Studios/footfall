@@ -371,6 +371,7 @@ SNUG = RunSummary(
     cost_usd=12.5,
     merge_status="",
     may_stop=True,
+    stopping=False,
 )
 SNUG_PAGE = RunPage(
     run=SNUG,
@@ -409,6 +410,7 @@ TINY = RunSummary(
     cost_usd=0.0,
     merge_status="skipped",
     may_stop=False,
+    stopping=False,
 )
 SHOT = "walker/screenshots/03.jpg"
 SHOP_03 = b"\xff\xd8\xff\xe0shop-03"
@@ -564,6 +566,18 @@ def test_the_stop_button_shows_only_when_the_person_may_stop(
     assert "Stop the run" not in body
 
 
+def test_a_run_being_stopped_says_so_and_has_no_stop_button(
+    client: Client, signed_in: FakeOrchestrator
+) -> None:
+    # The orchestrator says the person may not stop a run already asked to stop.
+    signed_in.pages[SNUG.id] = a_page(stopping=True, may_stop=False)
+    body = client.get(run_address()).content.decode()
+    assert "on 9 December 2026. Stopping. $12.50 so far.</p>" in body
+    assert "Running, 1 of 3" not in body
+    assert "/stop" not in body
+    assert "Stop the run" not in body
+
+
 def test_stopping_posts_to_the_orchestrator_and_comes_back(
     client: Client, signed_in: FakeOrchestrator
 ) -> None:
@@ -646,6 +660,20 @@ def test_a_bad_run_id_is_a_404_without_asking_the_orchestrator(
     before = len(signed_in.calls)
     assert getattr(client, method)(address).status_code == 404
     assert len(signed_in.calls) == before
+
+
+@pytest.mark.parametrize("address", ["/runs/R_UPPER", "/runs/R_UPPER/stop", "/nowhere"])
+def test_an_address_with_no_page_has_footfall_s_own_404(client: Client, address: str) -> None:
+    assert settings.DEBUG is False  # Django shows its own page in debug mode instead
+    response = client.get(address)
+    assert response.status_code == 404
+    body = response.content.decode()
+    assert "<title>Not found</title>" in body
+    assert '<link rel="stylesheet" href="/static/footfall.css">' in body
+    assert "<h1>Not found</h1>" in body
+    assert "<p>There is no page at this address.</p>" in body
+    assert '<p><a href="/runs">All runs</a></p>' in body
+    assert "requested resource" not in body
 
 
 @pytest.mark.parametrize(
@@ -759,8 +787,25 @@ def test_a_run_refused_for_another_reason_is_unavailable(
             {"state": "failed", "reason": "The server has too little disk space free."},
             "Failed: The server has too little disk space free. $12.50 spent.",
         ),
+        (
+            {"state": "failed", "reason": "The app stopped answering..."},
+            "Failed: The app stopped answering... $12.50 spent.",
+        ),
+        (
+            {"state": "failed", "reason": "Did the seed step finish?"},
+            "Failed: Did the seed step finish? $12.50 spent.",
+        ),
+        (
+            {"state": "failed", "reason": "The app crashed!"},
+            "Failed: The app crashed! $12.50 spent.",
+        ),
         ({"state": "failed", "reason": ""}, "Failed. $12.50 spent."),
         ({"state": "cancelled", "cost_usd": 1.0}, "Stopped. $1.00 spent."),
+        ({"state": "running", "stopping": True, "may_stop": False}, "Stopping. $12.50 so far."),
+        (
+            {"state": "queued", "place": 2, "stopping": True, "may_stop": False, "cost_usd": 0.0},
+            "Stopping.",
+        ),
     ],
     ids=[
         "queued",
@@ -772,8 +817,13 @@ def test_a_run_refused_for_another_reason_is_unavailable(
         "finished",
         "failed",
         "failed-with-a-full-stop",
+        "failed-with-an-ellipsis",
+        "failed-with-a-question",
+        "failed-with-an-exclamation",
         "failed-without-a-reason",
         "cancelled",
+        "stopping",
+        "stopping-before-it-starts",
     ],
 )
 def test_each_state_has_its_sentence(

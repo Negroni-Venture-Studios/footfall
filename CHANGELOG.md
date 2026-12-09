@@ -89,7 +89,7 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 
 ### Security
 
-- Group 10003 owns the orchestrator's socket and the results. Only the orchestrator and the web process are in it.
+- Group 10003 owns the orchestrator's socket. Only the orchestrator and the web process are in it. The web process does not mount the results. It asks the orchestrator for a screenshot.
 - Only the orchestrator can open the run database. The web process keeps the setup code and the sessions in a database of its own.
 - Each app and its browsers run in their own containers under gVisor. A container has no capabilities, a read-only root, limits on memory, processes, and disk, and a network of its own.
 - Nothing secret goes into a container except a password Footfall makes up for each run. The step that sets up the app's data creates an account with it. The testers use it to sign in.

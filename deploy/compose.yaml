@@ -59,8 +59,7 @@ services:
     command: ["web"]
     restart: unless-stopped
     # A user of its own, in the shared group 10003 for the orchestrator's
-    # socket and the results. A numeric user drops the image's groups, so
-    # group_add names it.
+    # socket. A numeric user drops the image's groups, so group_add names it.
     user: "10002:10002"
     group_add:
       - "10003"
@@ -70,10 +69,10 @@ services:
       - FOOTFALL_WEB_DATABASE=/var/lib/footfall/web/footfall-web.sqlite3
     # Its own database's folder, which no other service mounts. The run
     # database is the orchestrator's alone, and reached only through its
-    # socket.
+    # socket. So are the results: the web process asks the orchestrator for
+    # a screenshot.
     volumes:
       - /var/lib/footfall/web:/var/lib/footfall/web
-      - /var/lib/footfall/results:/var/lib/footfall/results:ro
       - orchestrator-socket:/run/footfall-orchestrator
     # The internal network reaches Caddy and nothing else.
     networks:

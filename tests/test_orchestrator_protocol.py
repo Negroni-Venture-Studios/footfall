@@ -4285,15 +4285,62 @@ async def test_a_run_that_ends_on_its_own_as_it_is_stopped_is_not_audited(
     people_live: Live, world: World, monkeypatch: pytest.MonkeyPatch, ended: str
 ) -> None:
     await Run.objects.filter(id=world.walkers).aupdate(state="running")
+    read = server._stoppable
 
-    async def ends_first(run_id: str) -> dict[str, Any]:
+    def then_ends(by: int, run_id: str) -> tuple[Person, Run]:
         # The run ends after `stop` read it as running and before the cancel reached it.
-        await Run.objects.filter(id=run_id).aupdate(state=ended)
-        return {"run_id": run_id, "state": ended}
+        found = read(by, run_id)
+        Run.objects.filter(id=run_id).update(state=ended)
+        return found
 
-    monkeypatch.setattr(people_live.orchestrator, "cancel", ends_first)
+    monkeypatch.setattr(server, "_stoppable", then_ends)
     assert await people_live.client.stop(WALKER, world.walkers) == ended
+    assert people_live.orchestrator.running() == []
     assert not await AuditEvent.objects.aexists()
+
+
+@pytest.mark.parametrize("ended", ["finished", "failed"])
+async def test_a_run_that_ends_as_the_cancel_asks_it_to_stop_is_not_audited(
+    people_live: Live, world: World, monkeypatch: pytest.MonkeyPatch, ended: str
+) -> None:
+    await Run.objects.filter(id=world.walkers).aupdate(state="running")
+    read = server._state_of
+    reads: list[str] = []
+
+    def then_ends(run_id: str) -> str:
+        # The cancel reads the run as running, and it ends before the cancel reads it again.
+        state = read(run_id)
+        if not reads:
+            Run.objects.filter(id=run_id).update(state=ended)
+        reads.append(state)
+        return state
+
+    monkeypatch.setattr(server, "_state_of", then_ends)
+    assert await people_live.client.stop(WALKER, world.walkers) == ended
+    assert reads == ["running", ended]
+    assert people_live.orchestrator.running() == []
+    assert not await AuditEvent.objects.aexists()
+
+
+async def test_only_the_stop_that_asks_a_run_to_stop_is_audited(
+    people_live: Live, world: World
+) -> None:
+    queue_up(people_live, world.hoppers)
+    await Run.objects.filter(id__in=[world.walkers, world.local]).aupdate(state="running")
+    assert await people_live.client.stop(ROOT, world.hoppers) == "cancelled"
+    assert await people_live.client.stop(ROOT, world.hoppers) == "cancelled"
+    assert await people_live.client.stop(WALKER, world.walkers) == "running"
+    assert await people_live.client.stop(WALKER, world.walkers) == "running"
+    assert await people_live.client.stop(ROOT, world.walkers) == "running"
+    # Presses at the same moment ask once between them.
+    pressed = await asyncio.gather(*(people_live.client.stop(ROOT, world.local) for _ in range(3)))
+    assert pressed == ["running", "running", "running"]
+    assert sorted(people_live.orchestrator.running()) == sorted([world.walkers, world.local])
+    assert await audit_rows() == [
+        ("run_stopped", ROOT, "root", f"{SHOP} at {SHOP_HEAD[::-1][:7]}"),
+        ("run_stopped", WALKER, "octocat", f"{SHOP} at {SHOP_HEAD[:7]}"),
+        ("run_stopped", ROOT, "root", "Two Pages"),
+    ]
 
 
 # ---------------------------------------------------------------- A run's page
@@ -4337,6 +4384,36 @@ async def test_may_stop_is_true_only_for_the_starter_or_an_admin_while_the_run_i
     for state in ("finished", "failed", "cancelled"):
         await Run.objects.filter(id=world.walkers).aupdate(state=state)
         assert await who_may_stop() == [False, False, False]
+
+
+async def test_a_run_asked_to_stop_is_stopping_until_it_ends(
+    people_live: Live, world: World
+) -> None:
+    await Run.objects.filter(id=world.walkers).aupdate(state="running")
+    before = (await people_live.client.run_page(WALKER, world.walkers)).run
+    assert (before.stopping, before.may_stop) == (False, True)
+    assert await people_live.client.stop(WALKER, world.walkers) == "running"
+    for by in (WALKER, ROOT, HOPPER):
+        after = (await people_live.client.run_page(by, world.walkers)).run
+        assert (after.state, after.stopping, after.may_stop) == ("running", True, False)
+    reply = await request(people_live.socket, "run_page", by=WALKER, run_id=world.walkers)
+    assert reply["result"]["run"]["stopping"] is True
+    # Another run under way is not stopping.
+    await Run.objects.filter(id=world.hoppers).aupdate(state="running")
+    other = (await people_live.client.run_page(ROOT, world.hoppers)).run
+    assert (other.stopping, other.may_stop) == (False, True)
+    await Run.objects.filter(id=world.walkers).aupdate(state="cancelled")
+    ended = (await people_live.client.run_page(WALKER, world.walkers)).run
+    assert (ended.stopping, ended.may_stop) == (False, False)
+
+
+async def test_a_queued_run_is_never_stopping(people_live: Live, world: World) -> None:
+    queue_up(people_live, world.walkers)
+    queued = (await people_live.client.run_page(WALKER, world.walkers)).run
+    assert (queued.state, queued.stopping, queued.may_stop) == ("queued", False, True)
+    assert await people_live.client.stop(WALKER, world.walkers) == "cancelled"
+    cancelled = (await people_live.client.run_page(WALKER, world.walkers)).run
+    assert (cancelled.state, cancelled.stopping, cancelled.may_stop) == ("cancelled", False, False)
 
 
 async def test_a_queued_run_gives_its_place(people_live: Live, world: World) -> None:
@@ -4469,6 +4546,7 @@ async def test_the_client_reads_every_part_of_a_run_s_page(people_live: Live, wo
             cost_usd=0.4375,
             merge_status="not run",
             may_stop=True,
+            stopping=False,
         ),
         testers=[PersonaLine("less-motion", "iPhone 13, French, light", "running", 2, 1)],
         done=0,

@@ -1090,17 +1090,27 @@ class Orchestrator:
         """Take a queued run off the queue and mark it cancelled, or ask a started one to
         stop, which `execute` records. A run that is over is left as it is. Returns the run's
         state as it stands."""
+        cancelled, _ = await self._cancel(run_id)
+        return cancelled
+
+    async def _cancel(self, run_id: str) -> tuple[dict[str, Any], bool]:
+        """`cancel`, and whether this call is the one that stopped the run: it took the run
+        off the queue, or asked it to stop when nothing had asked before and before it ended."""
         if self.queue.cancel(run_id):
             await sync_to_async(_cancel_queued)(run_id)
             await asyncio.to_thread(remove_workspace, self._workspaces, run_id)
             LOG.info("run %s was cancelled while it was queued", run_id)
-            return {"run_id": run_id, "state": Run.State.CANCELLED}
+            return {"run_id": run_id, "state": Run.State.CANCELLED}, True
         state = await sync_to_async(_state_of)(run_id)
+        asked = False
         if state not in Run.OVER:
             # Started, or taken from the queue a moment ago and about to start, when the
-            # event set here is the one the run is given.
+            # event set here is the one the run is given. Nothing is awaited between reading
+            # the event and setting it, so of calls at the same moment only one asks.
             made = run_id not in self._cancels
-            self._cancels.setdefault(run_id, asyncio.Event()).set()
+            event = self._cancels.setdefault(run_id, asyncio.Event())
+            asked = not event.is_set()
+            event.set()
             LOG.info("run %s was asked to stop", run_id)
             if made:
                 # The state read may be older than the event: a run that started and ended in
@@ -1109,29 +1119,38 @@ class Orchestrator:
                     state = await sync_to_async(_state_of)(run_id)
                 except Run.DoesNotExist:  # a refused start took its row away
                     state = Run.State.QUEUED
+                    asked = False
                     self._cancels.pop(run_id, None)
                 if state in Run.OVER:
+                    asked = False
                     self._cancels.pop(run_id, None)
-        return {"run_id": run_id, "state": state}
+        return {"run_id": run_id, "state": state}, asked
+
+    def _stopping(self, run_id: str) -> bool:
+        """Whether something has asked the run to stop and it has not yet ended."""
+        event = self._cancels.get(run_id)
+        return event is not None and event.is_set()
 
     async def run_page(self, by: int, run_id: str) -> dict[str, object]:
-        """What the run's page shows the person `by`, when they may see the run. Its place is
-        read from the queue first, and counts only if the run's row then says it is queued."""
+        """What the run's page shows the person `by`, when they may see the run. Its place in
+        the queue, and whether it is stopping, are read first, and count only if the run's row
+        then says it is queued, or not over."""
         place = self.queue.place(run_id)
-        return await sync_to_async(_run_page)(by, run_id, place)
+        stopping = self._stopping(run_id)
+        return await sync_to_async(_run_page)(by, run_id, place, stopping)
 
     async def stop(self, by: int, run_id: str) -> dict[str, Any]:
         """Stop a run for the person `by`, as `cancel` does, when they may see it and started
-        it or are an admin. A run that was queued or under way, and that the cancel took off the
-        queue or asked to stop, is recorded in the audit log; one that is over, or that ended on
-        its own meanwhile, is left as it is. Returns the run's state as it stands."""
+        it or are an admin. The stop is recorded in the audit log when this call took the run
+        off the queue or was the first to ask it to stop. One that is over, that ended on its
+        own meanwhile, or that something had already asked to stop, records nothing. Returns
+        the run's state as it stands."""
         person, run = await sync_to_async(_stoppable)(by, run_id)
         try:
-            stopped = await self.cancel(run_id)
+            stopped, asked = await self._cancel(run_id)
         except Run.DoesNotExist:  # swept since it was read
             raise Refused(NO_SUCH_RUN.format(run_id=run_id)) from None
-        state = stopped["state"]
-        if run.state not in Run.OVER and (state == Run.State.CANCELLED or state not in Run.OVER):
+        if asked:
             await sync_to_async(audit.record)(
                 AuditEvent.Action.RUN_STOPPED,
                 at=self._clock(),
@@ -1215,13 +1234,19 @@ def _screenshot(by: int, run_id: str, path: str, results: Path) -> dict[str, str
     return {"jpeg": base64.b64encode(data).decode("ascii")}
 
 
-def _run_page(by: int, run_id: str, place: int | None) -> dict[str, object]:
+def _run_page(by: int, run_id: str, place: int | None, stopping: bool) -> dict[str, object]:
     """The run's page for the person `by`, read as one snapshot, or Refused. The personas'
     files are read before the snapshot is opened."""
     personas = load_personas(load_devices())
     with transaction.atomic():
         person, run = _visible(by, run_id)
-        return page_of(run, place=place, may_stop=may_stop(person, run), personas=personas)
+        return page_of(
+            run,
+            place=place,
+            may_stop=may_stop(person, run),
+            stopping=stopping,
+            personas=personas,
+        )
 
 
 def _runs_for(by: int) -> list[dict[str, Any]]:

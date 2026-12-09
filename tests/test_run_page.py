@@ -47,8 +47,16 @@ ARABIC_LAPTOP = Persona(
 )
 
 
-def shown(run: Run, *, place: int | None = None, may_stop: bool = False) -> dict[str, Any]:
-    return page_of(run, place=place, may_stop=may_stop, personas=load_personas(load_devices()))
+def shown(
+    run: Run, *, place: int | None = None, may_stop: bool = False, stopping: bool = False
+) -> dict[str, Any]:
+    return page_of(
+        run,
+        place=place,
+        may_stop=may_stop,
+        stopping=stopping,
+        personas=load_personas(load_devices()),
+    )
 
 
 def a_run(**fields: Any) -> Run:
@@ -330,7 +338,7 @@ def test_the_run_says_who_started_it_and_what_it_has_cost() -> None:
             cache_write_tokens=0,
             at=CREATED,
         )
-    assert shown(run, place=4, may_stop=True)["run"] == {
+    assert shown(run, place=4, may_stop=True, stopping=True)["run"] == {
         "id": run.id,
         "state": "failed",
         "reason": "The app did not answer.",
@@ -347,6 +355,7 @@ def test_the_run_says_who_started_it_and_what_it_has_cost() -> None:
         "cost_usd": 0.6254,
         "merge_status": "failed",
         "may_stop": False,  # it is over
+        "stopping": False,  # it is over
     }
 
 
@@ -363,6 +372,21 @@ def test_a_run_nobody_known_started_has_no_login() -> None:
 @pytest.mark.parametrize("state", ["finished", "failed", "cancelled"])
 def test_a_run_that_is_over_cannot_be_stopped(state: str) -> None:
     assert shown(a_run(state=state), may_stop=True)["run"]["may_stop"] is False
+
+
+@pytest.mark.usefixtures("database")
+@pytest.mark.parametrize("state", ["queued", "preparing", "checking", "running", "merging"])
+def test_a_run_asked_to_stop_is_stopping_and_cannot_be_stopped_again(state: str) -> None:
+    run = a_run(state=state)
+    assert shown(run, may_stop=True)["run"]["stopping"] is False
+    asked = shown(run, may_stop=True, stopping=True)["run"]
+    assert (asked["stopping"], asked["may_stop"]) == (True, False)
+
+
+@pytest.mark.usefixtures("database")
+@pytest.mark.parametrize("state", ["finished", "failed", "cancelled"])
+def test_a_run_that_is_over_is_not_stopping(state: str) -> None:
+    assert shown(a_run(state=state), stopping=True)["run"]["stopping"] is False
 
 
 @pytest.mark.usefixtures("database")

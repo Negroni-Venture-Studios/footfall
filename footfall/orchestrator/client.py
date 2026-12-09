@@ -263,7 +263,9 @@ class RunSummary:
     """The top of a run's page. A local run's repository, ref and commit are empty, and so is
     the login of a run nobody started or someone Footfall no longer knows. `place` is the
     run's place in the queue while it waits there. `may_stop` is whether the person who asked
-    may stop the run now: they started it or are an admin, and it is not over."""
+    may stop the run now: they started it or are an admin, and it is neither over nor already
+    stopping. `stopping` is whether someone has asked the run to stop and it has not yet
+    ended."""
 
     id: str
     state: str
@@ -281,6 +283,7 @@ class RunSummary:
     cost_usd: float
     merge_status: str
     may_stop: bool
+    stopping: bool
 
 
 @dataclass(frozen=True)
@@ -661,6 +664,7 @@ class OrchestratorClient:
                 cost_usd=_number(run, "cost_usd"),
                 merge_status=_text(run, "merge_status"),
                 may_stop=_bool(run, "may_stop"),
+                stopping=_bool(run, "stopping"),
             ),
             testers=[_persona_line(one) for one in _list(data.get("testers"))],
             done=_whole(data, "done"),

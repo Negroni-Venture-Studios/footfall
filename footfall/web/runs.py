@@ -201,16 +201,20 @@ def _top(run: RunPage) -> str:
     summary = run.run
     who = f"by {summary.started_by_login}" if summary.started_by_login else "from the command line"
     match summary.state:
+        case _ if summary.stopping:  # asked to stop, and not yet over
+            state = "Stopping."
         case "queued" if summary.place is not None:
             state = f"Waiting in the queue, number {summary.place}."
         case "queued":  # the queue let it go a moment before its row said so
             state = "Waiting in the queue."
         case "running":
             state = f"Running, {run.done} of {len(run.testers)} testers done."
+        case "failed" if summary.reason:
+            # Most reasons have no full stop of their own. A few end a sentence already.
+            ended = summary.reason.endswith((".", "?", "!"))
+            state = f"Failed: {summary.reason}" + ("" if ended else ".")
         case "failed":
-            # Most reasons have no full stop of their own. A few do.
-            reason = summary.reason.rstrip(".")
-            state = f"Failed: {reason}." if reason else "Failed."
+            state = "Failed."
         case _:
             state = _SAYS.get(summary.state, f"{summary.state.capitalize()}.")
     spent = "spent" if summary.state in Run.OVER else "so far"

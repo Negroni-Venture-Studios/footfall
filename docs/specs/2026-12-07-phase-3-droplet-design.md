@@ -88,12 +88,12 @@ The compose file runs five services. Caddy and the web process are new. The orch
 | Service | Runs as | Holds | Reaches |
 |---|---|---|---|
 | Caddy | Caddy's own user | The certificates | The internet on ports 80 and 443, and the web process |
-| Web | 10002, a user of its own | Django's secret key | Its own database, the results read-only, and the orchestrator's socket |
+| Web | 10002, a user of its own | Django's secret key | Its own database, and the orchestrator's socket, which also brings it the screenshots |
 | Orchestrator | 10001 | The Anthropic key, and the App's private key and client secret | The run database, the results, the runner's socket, GitHub, and Anthropic's API |
 | Runner | root, in group 10001 | Docker's socket | Docker and the egress proxy's control socket |
 | Egress proxy | 10004, a user of its own | The allow lists | Public addresses on ports 80 and 443 |
 
-Only the orchestrator runs as 10001. Only the orchestrator and the runner are in group 10001. Group 10003 owns the results and the orchestrator's socket. The orchestrator and the web process are both in it. Only the orchestrator opens the run database. The web process keeps a database of its own and reaches the orchestrator's data only through the orchestrator's socket. The web process and the egress proxy face hostile input. Neither is in group 10001. Neither could open the runner's socket even with it mounted in their container.
+Only the orchestrator runs as 10001. Only the orchestrator and the runner are in group 10001. Group 10003 owns the orchestrator's socket. The orchestrator and the web process are both in it. The web process does not mount the results. It asks the orchestrator for a screenshot. Only the orchestrator opens the run database. The web process keeps a database of its own and reaches the orchestrator's data only through the orchestrator's socket. The web process and the egress proxy face hostile input. Neither is in group 10001. Neither could open the runner's socket even with it mounted in their container.
 
 The Anthropic key, the App's private key, and its client secret live on a volume that only the orchestrator mounts. `/opt/footfall/footfall.env` holds the domain, the server's public addresses, and Django's secret key. It belongs to root with mode 0600. Compose passes each service only what it needs from that file. The web process gets the domain and the secret key. The egress proxy gets the domain and the addresses. Caddy gets the domain.
 
@@ -363,7 +363,7 @@ Phase 3 is done when I have followed the guide on both passes with nothing from 
 
 ## Calls made in this design
 
-- The web process runs as its own user, 10002, with a database of its own. Group 10003 shares the results and the orchestrator's socket. Only the orchestrator opens the run database.
+- The web process runs as its own user, 10002, with a database of its own. Group 10003 shares the orchestrator's socket. The web process gets the screenshots through it. Only the orchestrator opens the run database.
 - The egress proxy runs as its own user, 10004, outside group 10001.
 - The keys live on volumes that only their owner mounts.
 - The setup code has 12 characters and works once within 24 hours, with 10 tries.

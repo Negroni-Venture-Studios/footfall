@@ -88,11 +88,11 @@ The orchestrator downloads the files of a run from GitHub with the installation'
 
 ## Who sees a run
 
-A person sees a run when Footfall lets them in and they are an admin or can read the run's repository, as the last check of their access found. Only admins see a run started from a local folder. A run a person may not see answers exactly as a run that does not exist. Only the person who started a run, or an admin, can stop it. The orchestrator checks the person again on every request.
+A person sees a run when Footfall lets them in and they are an admin or can read the run's repository, as the last check of their access found. Only admins see a run started from a local folder. A run a person may not see answers exactly as a run that does not exist. Only the person who started a run, or an admin, can stop it. The orchestrator checks the person again on every request. The web process names that person. The orchestrator trusts the name. A web process an attacker controls could name anyone who has signed in, an admin included. It could then read every run and stop any run.
 
 A run's page shows the testers' text as plain text. The page labels the findings as the testers' observations. It has no JavaScript. Its Stop button is a form with Django's CSRF token.
 
-The web process cannot open a run's folder in the results. Each run's folder and its files belong to the orchestrator's user. The folder has mode 0700 and the files 0600. A run's page gets each screenshot from the orchestrator with `screenshot`. The orchestrator sends a screenshot only when one of the run's findings lists its path. The path must lead into the run's own folder, through no link, `.`, or `..`, to a regular file of at most 4 MiB. The web process answers a path of any other form as not found and does not ask. It serves each screenshot with `Cache-Control: private, no-store`.
+The web process does not mount the results. Each run's folder and its files belong to the orchestrator's user. The folder has mode 0700 and the files 0600. A run's page gets each screenshot from the orchestrator with `screenshot`. The orchestrator sends a screenshot only when one of the run's findings lists its path. The path must lead into the run's own folder, through no link, `.`, or `..`, to a regular file of at most 4 MiB. The web process answers a path of any other form as not found and does not ask. It serves each screenshot with `Cache-Control: private, no-store`.
 
 ## Your API key and your spend
 
@@ -115,7 +115,7 @@ Caddy, the web process, the runner, the orchestrator, and the egress proxy run o
 | Container | Holds | Can reach |
 |---|---|---|
 | Caddy | Your domain's certificate and its key. It runs as a user of its own | The internet, on ports 80 and 443, and the web process |
-| Web process | Django's secret key, and the sessions and the setup code's hash in a database of its own. It holds no GitHub secret. The results folder is mounted read-only, and it cannot open a run's folder in it | Caddy, and the orchestrator's socket. It has no route to the internet |
+| Web process | Django's secret key, and the sessions and the setup code's hash in a database of its own. It holds no GitHub secret. It does not mount the results, and asks the orchestrator for a screenshot | Caddy, and the orchestrator's socket. It has no route to the internet |
 | Runner | Docker's socket, as root, and every run's files | Docker and the proxy's control socket. It has no network |
 | Orchestrator | On a server, the run database, the results, the workspaces in `/var/lib/footfall/workspaces`, and each run's throwaway account. Only it opens the run database. It holds the GitHub App's private key, client secret, and webhook secret in files of mode 0600 in the folder `FOOTFALL_KEYS` names. It holds your Anthropic key in the file `anthropic-key` in the same folder, mode 0600. In the development stack it also holds the repository it tests, and `ANTHROPIC_API_KEY` serves when Settings holds no key | The internet and your server, directly; each run's network; the runner's socket |
 | Egress proxy | The allow lists. It runs as a user of its own, which cannot reach the runner's socket | Public addresses on ports 80 and 443. It listens only on runs' networks |

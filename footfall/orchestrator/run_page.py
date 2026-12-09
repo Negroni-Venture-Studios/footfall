@@ -110,12 +110,19 @@ def describe(persona: Persona) -> str:
 
 
 def page_of(
-    run: Run, *, place: int | None, may_stop: bool, personas: Mapping[str, Persona]
+    run: Run,
+    *,
+    place: int | None,
+    may_stop: bool,
+    stopping: bool,
+    personas: Mapping[str, Persona],
 ) -> dict[str, object]:
     """What the run's page shows, as plain JSON values. `place` is the run's place in the
     queue, which counts only while the run's row says it is queued: the queue may have let
-    it go since. `may_stop` is whether the person who asks started the run or is an admin;
-    nobody may stop a run that is over. `personas` are the personas there are, by id.
+    it go since. `may_stop` is whether the person who asks started the run or is an admin.
+    `stopping` is whether someone has asked the run to stop, which counts only until it is
+    over. Nobody may stop a run that is over or already stopping. `personas` are the personas
+    there are, by id.
 
     The testers come in the run's order of personas. A quick run has none. A persona since
     removed from the personas file is named by its id. The groups come most severe first,
@@ -187,7 +194,8 @@ def page_of(
             "place": place if run.state == Run.State.QUEUED else None,
             "cost_usd": float(spent),
             "merge_status": run.merge_status,
-            "may_stop": may_stop and run.state not in Run.OVER,
+            "may_stop": may_stop and not stopping and run.state not in Run.OVER,
+            "stopping": stopping and run.state not in Run.OVER,
         },
         "testers": [
             {

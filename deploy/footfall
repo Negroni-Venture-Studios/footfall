@@ -71,8 +71,8 @@ read_var() {
 
 # The folders the stack keeps its files in. The run database's folder is the
 # orchestrator's alone and the web database's the web process's alone. The
-# results folder is setgid in the shared group 10003, which the web process
-# reads it through.
+# results folder is setgid in the shared group 10003. Only the orchestrator
+# mounts it.
 make_folder() {
     install -d -o "$1" -g "$2" -m "$3" "$4"
 }

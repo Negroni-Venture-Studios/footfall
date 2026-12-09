@@ -7,7 +7,7 @@ Footfall runs on one Linux machine as five services: Caddy, the web process, the
 Docker Compose starts the development stack from [`deploy/dev/compose.yaml`](../deploy/dev/compose.yaml). It has three services, the runner, the egress proxy, and the orchestrator, from the `footfall:dev` image. [images/README.md](../images/README.md) says how to build it. A server runs all five from [`deploy/compose.yaml`](../deploy/compose.yaml), with the images of one version. `footfall update --build` builds them on the server from a branch and tags them `build-` and the first 12 characters of the commit.
 
 - **Caddy** is the only service with ports on the host: 80 and 443. It gets the certificate for your domain, serves HTTPS, and passes every request to the web process. It refuses a request body over 1 MB with 413. It answers no other host name and has no admin endpoint. It runs as a user of its own.
-- **The web process** runs `footfall web`, which serves the pages. It keeps the setup code and the sessions in a database of its own. It makes and migrates that database when it starts. It has the results folder mounted read-only. Each run's folder there belongs to the orchestrator's user with mode 0700. The web process cannot open it. It reaches the orchestrator's data only over the orchestrator's Unix socket. It is on an internal network with Caddy and nothing else. It reaches no address outside the stack. It asks the orchestrator for everything about GitHub. It holds Django's secret key and no GitHub secret.
+- **The web process** runs `footfall web`, which serves the pages. It keeps the setup code and the sessions in a database of its own. It makes and migrates that database when it starts. It does not mount the results folder. It reaches the orchestrator's data, the screenshots included, only over the orchestrator's Unix socket. It is on an internal network with Caddy and nothing else. It reaches no address outside the stack. It asks the orchestrator for everything about GitHub. It holds Django's secret key and no GitHub secret.
 - **The orchestrator** runs `footfall orchestrator`, the service that keeps the queue and the run database. Only the orchestrator opens the run database. It makes every call to GitHub. It keeps the GitHub App's private key, client secret, and webhook secret in files in the folder `FOOTFALL_KEYS` names. It keeps the Anthropic key there too, in the file `anthropic-key`. It reaches the Anthropic API and GitHub over Docker's default bridge. The runner connects it to each run's network so that it can drive the browsers. It listens on no port.
 - **The runner** is the only part of Footfall that talks to Docker. It runs as root because it holds the Docker socket and gives each run's files to the containers' user. It has no network. The orchestrator asks it to start and stop things over a Unix socket.
 - **The egress proxy** is the only route from a run to the internet. It runs as a user of its own, outside the runner's group, so it cannot reach the runner's socket. It sits on Docker's default bridge. The runner also connects it to each run's network. It refuses your server's own addresses.
@@ -52,7 +52,7 @@ On the server, `/usr/local/bin/footfall` is a shell script that wraps those comm
 | `footfall setup-code` | Runs in the web process's container and prints a new setup code |
 | anything else | Runs in the orchestrator's container, for example `footfall runs` |
 
-The stack keeps its files in these folders. The data folder holds the run database and is the orchestrator's alone. The web folder holds the web process's database and is the web process's alone. The web process reads the results folder as a member of the shared group.
+The stack keeps its files in these folders. The data folder holds the run database and is the orchestrator's alone. The web folder holds the web process's database and is the web process's alone. Only the orchestrator mounts the results folder.
 
 | Folder | Owner | Mode |
 |---|---|---|
@@ -117,7 +117,7 @@ The Runs page also lists the 50 newest runs the person may see, newest first. A 
 
 Each run has a page at `/runs/<run>`. Its top line gives the repository, the commit, and the ref, who started the run and when, where the run stands, and what it has spent. A line for each tester gives its device, language, text size when it is not 100%, theme, status, step while it runs, and number of findings. The findings come in the merge's groups, most severe first. Any that the merge left ungrouped follow. Each group shows its severity, title, pages, how many testers saw it, and thumbnails that open its screenshots. A `details` element opens to each tester's steps and the expected and actual results. The page labels the findings as the testers' observations. It shows the run as it stood when the page loaded and has no JavaScript.
 
-The person who started a run, or an admin, can stop it with the button on its page. The orchestrator cancels the run. It records the stop in the audit log when the run was still under way. The web process cannot open a run's folder of results. It asks the orchestrator for each screenshot. The orchestrator sends one only when one of the run's findings lists its path and it is a file of at most 4 MiB in the run's own folder. The web process answers a path of any other form as not found without asking.
+The person who started a run, or an admin, can stop it with the button on its page. The orchestrator cancels the run. It records the stop in the audit log when the run had not ended and nothing had asked it to stop already. Until a run under way ends, its page says it is stopping and has no Stop button. A second press, from a page loaded before the first, records nothing. The web process does not mount the results. It asks the orchestrator for each screenshot. The orchestrator sends one only when one of the run's findings lists its path and it is a file of at most 4 MiB in the run's own folder. The web process answers a path of any other form as not found without asking.
 
 Each of these operations takes the signed-in person's id. The orchestrator checks the person again on every request.
 
@@ -125,7 +125,7 @@ Each of these operations takes the signed-in person's id. The orchestrator check
 |---|---|
 | `start_from_github` | Checks a run of a repository on GitHub as above, queues it for the person, and answers its id and place in the queue |
 | `runs_for` | Answers the 50 newest runs the person may see, newest first, each with the login of the person who started it |
-| `run_page` | Answers what a run's page shows: the run, its testers, its groups of findings, the findings no group holds, and the note that they are the testers' observations |
+| `run_page` | Answers what a run's page shows: the run and whether it is stopping, its testers, its groups of findings, the findings no group holds, and the note that they are the testers' observations |
 | `stop` | Stops a run the person started, or any run for an admin, and answers its state |
 | `screenshot` | Answers one of a run's findings' screenshots, in base64 |
 
