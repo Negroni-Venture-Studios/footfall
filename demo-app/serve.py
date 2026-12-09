@@ -146,7 +146,9 @@ def asks_for_code(db: sqlite3.Connection, user_id: int) -> bool:
 def check_code(db: sqlite3.Connection, user_id: int, typed: str) -> bool:
     """Whether `typed` is the user's current code or the one before, and not used already.
     A code is taken once: the step it belongs to is kept, and no step up to it is taken
-    again. Only six ASCII digits are compared, since compare_digest refuses other text."""
+    again. Only six ASCII digits are compared, since compare_digest refuses other text. There
+    is no limit on wrong codes, as there is none on wrong passwords. A real app should limit
+    both."""
     typed = typed.strip()
     if len(typed) != 6 or not typed.isascii() or not typed.isdigit():
         return False
