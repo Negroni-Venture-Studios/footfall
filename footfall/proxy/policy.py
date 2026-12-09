@@ -7,12 +7,14 @@ no addresses. Only ports 80 and 443 are ever allowed. A client address with no l
 everything.
 
 The policy also remembers, for the run's page, the hosts each run reached and the names it was
-refused. The proxy records a host as reached once it has connected to it, and a name as refused
-when the name is not on the client's allow list, or is on it but does not resolve to public
-addresses only. A refused name is chosen by the code under test, so each run keeps only the
-first `MOST_REFUSED` names it is refused, and counts each later request for any other. A run's
-record outlives `revoke_run`, so that the runner can ask for it once the run has stopped, and
-only the last `remembered_runs` runs are kept.
+refused. A run's record opens with its first allow list, so that a run which asked for nothing
+has an empty record while a run the policy never saw has none. The proxy records a host as
+reached once it has connected to it, and a name as refused when the name is not on the client's
+allow list, or is on it but does not resolve to public addresses only. A refused name is chosen
+by the code under test, so each run keeps only the first `MOST_REFUSED` names it is refused, and
+counts each later request for any other. A run's record outlives `revoke_run`, so that the
+runner can ask for it once the run has stopped, and only the last `remembered_runs` runs are
+kept.
 """
 
 import ipaddress
@@ -47,11 +49,15 @@ _RUN_ID: Final = re.compile(r"r_[a-z2-7]{26}")
 
 @dataclass(frozen=True, slots=True)
 class Decision:
-    """Whether a client may reach a host and port; `run_id` is None for an unknown client."""
+    """Whether a client may reach a host and port; `run_id` is None for an unknown client.
+
+    `off_list` is set only when the host is a valid name that is not on the client's list.
+    """
 
     allowed: bool
     reason: str
     run_id: str | None
+    off_list: bool = False
 
 
 @dataclass(slots=True)
@@ -115,6 +121,7 @@ class Policy:
             if current is not None and current[0] != run_id:
                 raise ValueError(f"{key} already has an allow list for another run")
             self._lists[key] = (run_id, names)
+            self._record_of(run_id)
 
     def revoke(self, ip: str) -> str | None:
         """Take away an address's allow list, and return the run it belonged to. Revoking one
@@ -171,7 +178,7 @@ class Policy:
         except HostError:
             return Decision(False, INVALID_HOST, run_id)
         if name not in names:
-            return Decision(False, f"{name} {NOT_ON_LIST}", run_id)
+            return Decision(False, f"{name} {NOT_ON_LIST}", run_id, off_list=True)
         return Decision(True, ALLOWED, run_id)
 
     def record(self, run_id: str, host: str) -> None:
@@ -193,12 +200,15 @@ class Policy:
             else:
                 record.more_refused += 1
 
-    def hosts(self, run_id: str) -> Hosts:
+    def hosts(self, run_id: str) -> Hosts | None:
         """The hosts a run reached and the names it was refused, each list sorted, each name
-        once. A run with no record has none."""
+        once; or None if the policy holds no record of the run, as when it was never allowed,
+        was forgotten past `remembered_runs`, or was allowed before the proxy restarted."""
         check_run_id(run_id)
         with self._lock:
-            record = self._records.get(run_id, _Record())
+            record = self._records.get(run_id)
+            if record is None:
+                return None
             return Hosts(
                 reached=sorted(record.reached),
                 refused=sorted(record.refused),

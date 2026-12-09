@@ -132,6 +132,7 @@ def test_the_client_is_a_proxy_control() -> None:
 
 async def test_allow_revoke_and_hosts_round_trip(live: Live) -> None:
     policy, client = live.policy, live.client
+    assert await call(client.hosts, RUN) is None  # the proxy has never seen the run
     await call(client.allow, APP, RUN, ["api.example.com", "Tiles.Example.org"])
     assert policy.decide(APP, "api.example.com", 443).allowed
     assert policy.decide(APP, "tiles.example.org", 80).allowed
@@ -142,15 +143,27 @@ async def test_allow_revoke_and_hosts_round_trip(live: Live) -> None:
     refused = [f"n{index:02}.example.net" for index in range(33)]
     for name in ["evil.example.com", *refused]:
         policy.refuse(RUN, name)
-    assert await call(client.hosts, RUN) == Hosts(
+    hosts = Hosts(
         reached=["api.example.com", "tiles.example.org"],
         refused=["evil.example.com", *refused[:31]],
         more_refused=2,
     )
+    assert await call(client.hosts, RUN) == hosts
+    await call(client.revoke_run, RUN)
+    assert await call(client.hosts, RUN) == hosts  # the record outlives the run's lists
 
     await call(client.revoke, APP)
     assert policy.decide(APP, "api.example.com", 443).run_id is None
     await call(client.revoke, APP)  # twice is harmless
+
+
+async def test_hosts_of_a_run_the_proxy_never_saw_is_null(live: Live) -> None:
+    request = json.dumps({"op": "hosts", "run_id": RUN}).encode() + b"\n"
+    assert await exchange(live.socket, request) == {"ok": True, "result": None}
+    await call(live.client.allow, APP, RUN, ["api.example.com"])
+    reply = await exchange(live.socket, request)
+    assert reply == {"ok": True, "result": {"reached": [], "refused": [], "more_refused": 0}}
+    assert await call(live.client.hosts, RUN) == NONE
 
 
 async def test_allow_replaces_the_earlier_list_of_the_same_run(live: Live) -> None:
@@ -552,7 +565,7 @@ async def test_serve_replaces_a_stale_socket_but_not_a_file() -> None:
             client = ProxyControlClient(path)
             for _ in range(500):
                 with contextlib.suppress(OSError):
-                    assert await call(client.hosts, RUN) == NONE
+                    assert await call(client.hosts, RUN) is None
                     break
                 await asyncio.sleep(0.01)
             else:
@@ -618,6 +631,9 @@ def test_bad_replies_raise_os_error(reply: bytes) -> None:
     "result",
     [
         ["api.example.com"],
+        False,
+        0,
+        "",
         {"reached": [], "refused": []},
         {"reached": [], "refused": [], "more_refused": 0, "extra": []},
         {"reached": "api.example.com", "refused": [], "more_refused": 0},
@@ -628,9 +644,20 @@ def test_bad_replies_raise_os_error(reply: bytes) -> None:
         {"reached": [], "refused": [], "more_refused": "3"},
         {"reached": [], "refused": [], "more_refused": True},
         {"reached": [], "refused": [], "more_refused": None},
+        {"reached": [], "refused": [f"n{n:02}.example.com" for n in range(33)], "more_refused": 0},
+        {"reached": ["169.254.169.254"], "refused": [], "more_refused": 0},
+        {"reached": [], "refused": ["bad name.example.com"], "more_refused": 0},
+        {"reached": ["API.example.com"], "refused": [], "more_refused": 0},
+        {"reached": ["tiles.example.org", "api.example.com"], "refused": [], "more_refused": 0},
+        {"reached": [], "refused": ["zeta.example.net", "evil.example.com"], "more_refused": 0},
+        {"reached": ["api.example.com", "api.example.com"], "refused": [], "more_refused": 0},
+        {"reached": [], "refused": ["evil.example.com", "evil.example.com"], "more_refused": 0},
     ],
     ids=[
         "list",
+        "false",
+        "zero",
+        "empty-text",
         "missing",
         "extra",
         "text",
@@ -641,6 +668,14 @@ def test_bad_replies_raise_os_error(reply: bytes) -> None:
         "count-text",
         "boolean",
         "null-count",
+        "too-many-refused",
+        "address",
+        "invalid-name",
+        "upper-case",
+        "unsorted-reached",
+        "unsorted-refused",
+        "repeated-reached",
+        "repeated-refused",
     ],
 )
 def test_bad_hosts_replies_raise_connection_error(result: object) -> None:
@@ -648,6 +683,14 @@ def test_bad_hosts_replies_raise_connection_error(result: object) -> None:
     with short_directory() as directory:
         path = directory / "p.sock"
         with fake_proxy(path, reply), pytest.raises(ConnectionError, match="hosts"):
+            ProxyControlClient(path).hosts(RUN)
+
+
+def test_a_hosts_reply_without_a_result_is_refused() -> None:
+    # A missing result must not read as the null of a run the proxy never saw.
+    with short_directory() as directory:
+        path = directory / "p.sock"
+        with fake_proxy(path, b'{"ok": true}\n'), pytest.raises(ConnectionError, match="no result"):
             ProxyControlClient(path).hosts(RUN)
 
 

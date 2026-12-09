@@ -253,8 +253,8 @@ class FakeProxy:
         for ip in [ip for ip, owner in self.listening.items() if owner == run_id]:
             del self.listening[ip]
 
-    def hosts(self, run_id: str) -> Hosts:
-        return self.run_hosts.get(run_id, Hosts(reached=[], refused=[], more_refused=0))
+    def hosts(self, run_id: str) -> Hosts | None:
+        return self.run_hosts.get(run_id)
 
     def listen(self, ip: str, run_id: str) -> None:
         self.calls.append(("listen", ip, run_id))

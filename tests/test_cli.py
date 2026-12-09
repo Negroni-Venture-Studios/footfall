@@ -1049,6 +1049,7 @@ async def test_the_proxy_listens_only_where_the_runner_tells_it() -> None:
             assert await refused(port)
             client = ProxyControlClient(control)
             run_id = "r_" + "b" * 26
+            assert await asyncio.to_thread(client.hosts, run_id) is None
             await asyncio.to_thread(client.allow, "10.89.0.7", run_id, ["example.org"])
             assert await asyncio.to_thread(client.hosts, run_id) == Hosts(
                 reached=[], refused=[], more_refused=0

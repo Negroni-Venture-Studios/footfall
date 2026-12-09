@@ -74,7 +74,6 @@ from typing import Final, Literal
 from footfall.hosts import HostError, IPAddress, pooled_resolver, resolve_public, validate_host_name
 from footfall.proxy.policy import (
     INVALID_HOST,
-    NOT_ON_LIST,
     UNKNOWN_CLIENT,
     Decision,
     Policy,
@@ -687,8 +686,11 @@ async def _look_up(
     try:
         return await resolve_public(host, port, resolver=pooled_resolver(pool), own=own)
     except RuntimeError:
-        # The pool was shut down, as its run was revoked, before this lookup was queued.
-        raise HostError(f"{host} was not looked up, as its run has ended") from None
+        # The pool was shut down, as its run was revoked, before this lookup was queued. The
+        # name was never looked up, so this is no refusal of the name.
+        raise _Refusal(
+            403, f"{host} was not looked up, as its run has ended", routine=True
+        ) from None
 
 
 def _add[K](counts: dict[K, int], key: K, change: int) -> None:
@@ -1016,10 +1018,9 @@ class ProxyServer:
             decision = await self._decide(client, request.host, request.port)
             run_id = decision.run_id
             if not decision.allowed or run_id is None:
-                off_list = decision.reason.endswith(f" {NOT_ON_LIST}")
-                if off_list and run_id is not None:
+                if decision.off_list and run_id is not None:
                     self._policy.refuse(run_id, request.host)
-                routine = decision.reason == UNKNOWN_CLIENT or off_list
+                routine = decision.reason == UNKNOWN_CLIENT or decision.off_list
                 raise _Refusal(403, decision.reason, routine=routine)
             address = await self._resolved(client, run_id, request.host, request.port)
         except _Refusal as refusal:

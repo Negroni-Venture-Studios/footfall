@@ -30,8 +30,10 @@ gone.
 
 `hosts` answers the proxy's record of a run: the hosts it reached and the names it was refused,
 each list sorted, and how many requests were refused for names past those the proxy keeps, as
-`{"reached": [...], "refused": [...], "more_refused": n}`. The record outlives `revoke_run`, so
-the runner can ask for it once the run has stopped.
+`{"reached": [...], "refused": [...], "more_refused": n}`. The record opens with the run's first
+`allow` and outlives `revoke_run`, so the runner can ask for it once the run has stopped. For a
+run the proxy holds no record of, never allowed, forgotten, or allowed before the proxy
+restarted, the result is null rather than empty lists.
 
 `ProxyControlClient` is the runner's side. It is synchronous, as the runner's `ProxyControl` is.
 It raises OSError when the proxy cannot be reached or does not answer properly, and
@@ -50,8 +52,9 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Final
 
-from footfall.hosts import Hosts
+from footfall.hosts import HostError, Hosts, validate_host_name
 from footfall.peers import peer_uid
+from footfall.proxy.policy import MOST_REFUSED
 from footfall.proxy.server import ProxyServer
 
 __all__ = ["MAX_REQUEST", "ProxyControlClient", "ProxyRefused", "serve_control"]
@@ -173,6 +176,8 @@ async def _call(proxy: ProxyServer, op: str, fields: dict[str, Any]) -> object:
             return proxy.runs()
         case _:
             hosts = policy.hosts(fields["run_id"])
+            if hosts is None:
+                return None
             return {
                 "reached": hosts.reached,
                 "refused": hosts.refused,
@@ -302,7 +307,21 @@ def _decode(reply: bytes) -> object:
         raise ConnectionError("the proxy sent a reply this client does not understand")
     if not message["ok"]:
         raise ProxyRefused(str(message.get("error")))
-    return message.get("result")
+    if "result" not in message:
+        raise ConnectionError("the proxy sent a reply with no result")
+    return message["result"]
+
+
+def _is_host_list(value: object) -> bool:
+    """Whether a value is a list of host names, each as the proxy checks it, sorted and
+    without repeats."""
+    if not isinstance(value, list) or not all(isinstance(name, str) for name in value):
+        return False
+    try:
+        checked = [validate_host_name(name) for name in value]
+    except HostError:
+        return False
+    return value == checked and checked == sorted(set(checked))
 
 
 class ProxyControlClient:
@@ -350,13 +369,17 @@ class ProxyControlClient:
     def listen(self, ip: str, run_id: str) -> None:
         self._call("listen", ip=ip, run_id=run_id)
 
-    def hosts(self, run_id: str) -> Hosts:
+    def hosts(self, run_id: str) -> Hosts | None:
+        """The proxy's record of a run, or None if it holds none."""
         result = self._call("hosts", run_id=run_id)
+        if result is None:
+            return None
         if (
             not isinstance(result, dict)
             or result.keys() != {"reached", "refused", "more_refused"}
-            or not _is_text_list(result["reached"])
-            or not _is_text_list(result["refused"])
+            or not _is_host_list(result["reached"])
+            or not _is_host_list(result["refused"])
+            or len(result["refused"]) > MOST_REFUSED
             or not isinstance(result["more_refused"], int)
             or isinstance(result["more_refused"], bool)
             or result["more_refused"] < 0

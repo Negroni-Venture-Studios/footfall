@@ -15,14 +15,21 @@ import time
 from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import pytest
 
 from footfall.hosts import HostError, Hosts, parse_addresses, resolve_public
-from footfall.proxy.policy import Policy
-from footfall.proxy.server import KINDS, MAX_HEAD, ProxyServer, _DecisionLog, _look_up
+from footfall.proxy.policy import Decision, Policy
+from footfall.proxy.server import (
+    KINDS,
+    MAX_HEAD,
+    ProxyServer,
+    _DecisionLog,
+    _look_up,
+    _Refusal,
+)
 from tests.tls_hellos import (
     CHANGE_CIPHER_SPEC,
     HELLO_RETRY,
@@ -1624,8 +1631,6 @@ async def test_a_lookup_for_a_run_the_proxy_no_longer_serves_makes_no_pool(
 ) -> None:
     """A request decided before its run was revoked, whose lookup comes after, is refused
     rather than given a new pool that nothing would ever shut down."""
-    from footfall.proxy.server import _Refusal
-
     async with running(real_resolve=True) as live:
         with pytest.raises(_Refusal, match="no longer"):
             live.proxy._lookup(CLIENT, RUN, ALLOWED, 443)
@@ -1637,8 +1642,21 @@ async def test_a_lookup_queued_after_its_run_ended_does_not_resolve() -> None:
     # A revoke can shut a run's pool down between a lookup being made and its being queued.
     pool = ThreadPoolExecutor(1)
     pool.shutdown()
-    with pytest.raises(HostError, match="its run has ended"):
+    with pytest.raises(_Refusal, match="its run has ended") as caught:
         await _look_up(pool, ALLOWED, 443)
+    assert caught.value.status == 403
+    assert caught.value.routine
+
+
+async def test_a_lookup_its_run_ended_refuses_no_name(lookups: Lookups) -> None:
+    """The name was never looked up, so the run's page must not say the proxy refused it."""
+    async with running(real_resolve=True) as live:
+        live.policy.allow(CLIENT, RUN, [ALLOWED])
+        live.proxy._lookup_pool(RUN).shutdown()  # as a revoke between decision and lookup does
+        with pytest.raises(_Refusal, match="its run has ended"):
+            await live.proxy._resolved(CLIENT, RUN, ALLOWED, 443)
+        assert live.policy.hosts(RUN) == NONE
+        assert lookups.calls[ALLOWED] == 0
 
 
 # ---------------------------------------------------------------- what was reached
@@ -1657,6 +1675,33 @@ async def test_reached_recorded(live: Live) -> None:
     assert live.policy.hosts(RUN) == Hosts(
         reached=[ALLOWED, "tiles.example.org"], refused=["evil.example.com"], more_refused=0
     )
+
+
+async def test_an_off_list_refusal_is_known_by_its_decision_not_its_wording(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger="footfall.proxy.server")
+    async with running(routine_refusal_lines=1, refusal_window=60.0) as live:
+        live.policy.allow(CLIENT, RUN, [ALLOWED])
+        decide = live.policy.decide
+
+        def reworded(ip: str, host: str, port: int) -> Decision:
+            decision = decide(ip, host, port)
+            return (
+                replace(decision, reason="refused in other words")
+                if decision.off_list
+                else decision
+            )
+
+        monkeypatch.setattr(live.policy, "decide", reworded)
+        for _ in range(2):
+            reply = await exchange(live.port, get("http://evil.example.com/"))
+            assert b"refused in other words" in reply
+        assert live.policy.hosts(RUN) == Hosts(
+            reached=[], refused=["evil.example.com"], more_refused=0
+        )
+        # Logged as a routine refusal: past its budget of one line, the second is summarised.
+        assert len(proxy_lines(caplog)) == 1
 
 
 async def test_names_off_the_list_are_recorded_as_refused(live: Live) -> None:

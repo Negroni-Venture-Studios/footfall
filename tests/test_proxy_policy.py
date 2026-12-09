@@ -39,6 +39,7 @@ def test_exact_names_only(policy: Policy) -> None:
         decision = policy.decide(APP, host, 443)
         assert not decision.allowed, host
         assert decision.run_id == RUN
+        assert decision.off_list, host
         assert "not on" in decision.reason
 
 
@@ -186,6 +187,7 @@ def test_past_32_refused_names_the_rest_are_counted(policy: Policy) -> None:
         for name in names:
             policy.refuse(RUN, name)
     hosts = policy.hosts(RUN)
+    assert hosts is not None
     assert hosts.refused == sorted(names[:32])
     assert hosts.refused[0] == "n08.example.com"
     assert hosts.more_refused == 16  # 8 names not kept, each refused twice
@@ -203,10 +205,38 @@ def test_hosts_survive_revoke_run(policy: Policy) -> None:
     assert policy.hosts(RUN) == before
 
 
-def test_hosts_of_a_run_with_no_record_is_empty(policy: Policy) -> None:
+def test_hosts_of_a_run_with_no_record_is_none(policy: Policy) -> None:
     policy.record(OTHER, "fonts.gstatic.com")
     policy.refuse(OTHER, "evil.example.com")
+    assert policy.hosts("r_" + "z" * 26) is None  # never allowed, so the policy never saw it
+
+
+def test_an_allowed_run_that_reached_nothing_has_empty_hosts(policy: Policy) -> None:
+    assert policy.hosts(RUN) == NONE  # the fixture allowed it, and it asked for nothing
+    policy.revoke(APP)
     assert policy.hosts(RUN) == NONE
+    policy.allow(BROWSERS, OTHER, ["fonts.gstatic.com"])
+    policy.revoke_run(OTHER)
+    assert policy.hosts(OTHER) == NONE  # revoking the run keeps its record
+
+
+def test_an_allow_refused_opens_no_record(policy: Policy) -> None:
+    with pytest.raises(ValueError, match="another run"):
+        policy.allow(APP, OTHER, ["fonts.gstatic.com"])
+    with pytest.raises(ValueError, match="host name"):
+        policy.allow(BROWSERS, OTHER, ["169.254.169.254"])
+    assert policy.hosts(OTHER) is None
+
+
+def test_allow_opens_records_under_the_same_bound() -> None:
+    policy = Policy(remembered_runs=2)
+    first, second, third = ["r_" + letter * 26 for letter in "abc"]
+    policy.allow(APP, first, ["api.example.com"])
+    policy.refuse(second, "evil.example.com")
+    policy.allow(BROWSERS, third, ["api.example.com"])  # forgets the first, which is still allowed
+    assert policy.hosts(first) is None
+    assert policy.hosts(second) == Hosts(reached=[], refused=["evil.example.com"], more_refused=0)
+    assert policy.hosts(third) == NONE
 
 
 def test_reached_remembers_a_bounded_number_of_runs() -> None:
@@ -214,7 +244,7 @@ def test_reached_remembers_a_bounded_number_of_runs() -> None:
     runs = ["r_" + letter * 26 for letter in "abc"]
     for run_id in runs:
         policy.record(run_id, "api.example.com")
-    assert policy.hosts(runs[0]) == NONE
+    assert policy.hosts(runs[0]) is None
     assert policy.hosts(runs[1]) == Hosts(reached=["api.example.com"], refused=[], more_refused=0)
     assert policy.hosts(runs[2]) == Hosts(reached=["api.example.com"], refused=[], more_refused=0)
     with pytest.raises(ValueError, match="remembered_runs"):
@@ -228,7 +258,7 @@ def test_refused_names_share_the_bound_on_remembered_runs() -> None:
     policy.refuse(second, "evil.example.com")
     policy.record(second, "api.example.com")
     policy.refuse(third, "evil.example.com")  # a third run forgets the first, reached and all
-    assert policy.hosts(first) == NONE
+    assert policy.hosts(first) is None
     assert policy.hosts(second) == Hosts(
         reached=["api.example.com"], refused=["evil.example.com"], more_refused=0
     )
