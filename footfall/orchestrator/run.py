@@ -1141,22 +1141,23 @@ async def _hosts(
     runner: Runner, run_id: str, redactor: Callable[[str], str]
 ) -> dict[str, object] | None:
     """The run's hosts as its row keeps them, with each name redacted, or None when the proxy
-    holds no record of the run. A read that fails or takes longer than `HOSTS_WAIT` is logged
-    and gives None too: recording hosts never fails a run."""
+    holds no record of the run. A read that fails or takes longer than `HOSTS_WAIT`, or an
+    answer that cannot be redacted, is logged and gives None too: recording hosts never fails
+    a run, whichever runner answers."""
     try:
         async with asyncio.timeout(HOSTS_WAIT):
             hosts = await runner.hosts(run_id)
+        if hosts is None:
+            return None
+        return {
+            "reached": [redactor(name) for name in hosts.reached],
+            "refused": [redactor(name) for name in hosts.refused],
+            "more_refused": hosts.more_refused,
+        }
     except Exception as error:  # noqa: BLE001  # a run is never failed for its hosts
         # The class alone, as for a stop that fails.
         LOG.error("could not read the hosts of run %s (%s)", run_id, type(error).__name__)
         return None
-    if hosts is None:
-        return None
-    return {
-        "reached": [redactor(name) for name in hosts.reached],
-        "refused": [redactor(name) for name in hosts.refused],
-        "more_refused": hosts.more_refused,
-    }
 
 
 async def _finish(runner: Runner, run_id: str, workspaces: Path, *, quiet: bool) -> None:

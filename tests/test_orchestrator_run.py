@@ -15,6 +15,7 @@ test's own process that runs `execute`.
 
 import asyncio
 import contextlib
+import dataclasses
 import hashlib
 import json
 import os
@@ -3305,6 +3306,35 @@ FOUND_SAVED = {
     "refused": ["tracker.example.org"],
     "more_refused": 3,
 }
+# A throwaway password in mixed case, known in advance, for a run of `signed_in_folder`.
+FIXED_PASSWORD = "Kq7vRm2xTb9wLp4zNc8hJd3sFg6yHa5e"
+
+
+class NeverAnswers(FakeRunner):
+    """A runner that is asked for a run's hosts and never answers."""
+
+    async def hosts(self, run_id: str) -> Hosts | None:
+        self.calls.append(("hosts", run_id))
+        await asyncio.Event().wait()
+        return FOUND
+
+
+def signed_in_folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Two pages with a sign-in and a brief that starts signed out. A run of it makes its
+    account as ever, with `FIXED_PASSWORD` for the random password."""
+    real_load = run._load
+
+    def load(row: Run, workspace: Path) -> Any:
+        app = real_load(row, workspace)
+        assert app.account is not None
+        return dataclasses.replace(app, account=(app.account[0], FIXED_PASSWORD))
+
+    monkeypatch.setattr(run, "_load", load)
+    folder = two_pages(tmp_path, LOGIN_MANIFEST)
+    (folder / "footfall" / "briefs" / "default.md").write_text(
+        '+++\nstart = "signed-out"\n+++\nLook around.\n'
+    )
+    return folder
 
 
 async def quick_finished_run(
@@ -3413,13 +3443,6 @@ async def test_a_hosts_read_that_never_answers_is_given_up(
     """The runner's client keeps no timer of its own, so the read is bounded here, and a read
     that runs out of time has failed."""
     monkeypatch.setattr(run, "HOSTS_WAIT", 0.1)
-
-    class NeverAnswers(FakeRunner):
-        async def hosts(self, run_id: str) -> Hosts | None:
-            self.calls.append(("hosts", run_id))
-            await asyncio.Event().wait()
-            return FOUND
-
     runner = NeverAnswers(lambda copy: "127.0.0.1:9")
     runner.fail["start_app"] = RunnerError("start went wrong")
     async with asyncio.timeout(15):  # a bound for this test, should the read keep none
@@ -3428,6 +3451,41 @@ async def test_a_hosts_read_that_never_answers_is_given_up(
     assert runner.ops()[-1] == "hosts"
     assert row.hosts is None
     assert f"could not read the hosts of run {row.id} (TimeoutError)" in caplog.messages
+
+
+async def test_a_hosts_read_that_never_answers_as_the_orchestrator_stops_is_given_up(
+    tmp_path: Path,
+    app_server: AppServer,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The orchestrator's own shutdown cancels `execute` itself, and the read is bounded in
+    that task all the same: the run is recorded as stopped, with no hosts."""
+    monkeypatch.setattr(run, "HOSTS_WAIT", 0.1)
+    runner = NeverAnswers(lambda copy: f"127.0.0.1:{app_server.port}")
+    row = await cancelled_from_outside(tmp_path, app_server, monkeypatch, runner, asked=False)
+    assert (row.state, row.reason) == ("failed", STOPPED)
+    assert row.finished_at is not None
+    assert runner.ops()[-2:] == ["stop", "hosts"]
+    assert row.hosts is None
+    assert f"could not read the hosts of run {row.id} (TimeoutError)" in caplog.messages
+
+
+async def test_a_hosts_answer_that_cannot_be_redacted_leaves_the_run_as_it_ended(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """`RunnerClient` checks the answer it passes on, but a runner need not be that one. An
+    answer whose names cannot be redacted is a failed read too."""
+    runner = FakeRunner(lambda copy: "127.0.0.1:9")
+    runner.fail["start_app"] = RunnerError("start went wrong")
+    runner.hosts_answer = Hosts(reached=["api.example.com"], refused=[7], more_refused=0)  # type: ignore[list-item]
+    row = await run_row(signed_in_folder(tmp_path, monkeypatch), runner, None, tmp_path)
+    assert (row.state, row.reason) == ("failed", "start went wrong")
+    assert row.finished_at is not None
+    assert row.hosts is None
+    (logged,) = [r for r in caplog.records if "could not read the hosts" in r.getMessage()]
+    assert logged.getMessage() == f"could not read the hosts of run {row.id} (TypeError)"
+    assert logged.exc_info is None
 
 
 async def test_a_run_the_proxy_has_no_record_of_keeps_no_hosts(
@@ -3445,36 +3503,28 @@ async def test_a_run_the_proxy_has_no_record_of_keeps_no_hosts(
     assert "could not read the hosts" not in caplog.text
 
 
-async def test_a_name_holding_the_password_is_saved_redacted(tmp_path: Path) -> None:
+async def test_a_name_holding_the_password_is_saved_redacted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The code under test chooses the names it asks for, and its seed step was given the
     password, so each name is redacted, as every other text the run saves is. The proxy keeps
     names in lower case, and the redaction ignores case."""
-    folder = two_pages(tmp_path, LOGIN_MANIFEST)
-    (folder / "footfall" / "briefs" / "default.md").write_text(
-        '+++\nstart = "signed-out"\n+++\nLook around.\n'
-    )
-
-    class Leaks(FakeRunner):
-        async def prepare(self, *arguments: Any) -> str | None:
-            lower = arguments[-1]["FOOTFALL_PASSWORD"].lower()
-            self.hosts_answer = Hosts(
-                reached=["api.example.com"],
-                refused=[f"{lower}.example.org", f"x-{lower}-y.example.net"],
-                more_refused=2,
-            )
-            return await super().prepare(*arguments)
-
-    runner = Leaks(lambda copy: "127.0.0.1:9")
+    lower = FIXED_PASSWORD.lower()
+    runner = FakeRunner(lambda copy: "127.0.0.1:9")
     runner.fail["start_app"] = RunnerError("start went wrong")
-    row = await run_row(folder, runner, None, tmp_path)
-    password = runner.envs[0]["FOOTFALL_PASSWORD"]
-    assert password.lower() != password  # the name differs from the password in case
+    runner.hosts_answer = Hosts(
+        reached=["api.example.com"],
+        refused=[f"{lower}.example.org", f"x-{lower}-y.example.net"],
+        more_refused=2,
+    )
+    row = await run_row(signed_in_folder(tmp_path, monkeypatch), runner, None, tmp_path)
+    assert runner.envs[0]["FOOTFALL_PASSWORD"] == FIXED_PASSWORD  # the run's own password
     assert row.hosts == {
         "reached": ["api.example.com"],
         "refused": ["[password].example.org", "x-[password]-y.example.net"],
         "more_refused": 2,
     }
-    assert password.lower() not in json.dumps(row.hosts).lower()
+    assert lower not in json.dumps(row.hosts).lower()
 
 
 # ---------------------------------------------------------------- copying safely
