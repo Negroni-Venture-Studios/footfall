@@ -209,7 +209,7 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--focus); out
 /* ---------- Findings ---------- */
 .problems { display: grid; gap: 1rem; }
 .problem { border: 1px solid var(--border); border-radius: var(--r); background: var(--surface); padding: 1.1rem 1.25rem; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 1rem 1.5rem; align-items: start; }
-.problem-body { display: grid; gap: 0.6rem; align-content: start; }
+.problem-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.6rem; align-content: start; min-width: 0; overflow-wrap: anywhere; }
 .problem h3 { font-size: 1rem; font-weight: 500; display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap; }
 .problem .where { font-size: 0.85rem; color: var(--text-2); display: flex; gap: 0.3rem 1rem; flex-wrap: wrap; }
 .problem .where code { color: var(--text); }

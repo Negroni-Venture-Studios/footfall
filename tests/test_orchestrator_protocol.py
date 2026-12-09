@@ -24,6 +24,7 @@ from typing import Any
 import pytest
 from asgiref.sync import sync_to_async
 from django.db import OperationalError, connection
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
 from footfall import anthropic_key
@@ -4120,6 +4121,25 @@ async def test_the_list_counts_each_runs_findings_and_testers(
         world.walkers: (3, 2),
         world.hoppers: (0, 0),
     }
+
+
+async def test_the_list_counts_only_the_runs_it_lists(people_live: Live, world: World) -> None:
+    """The query for the list carries no count, which would join every run the person may
+    see before the limit. Each count asks only about the runs listed."""
+    await findings_and_testers(world.walkers, findings=3, testers=2)
+
+    def asked() -> list[str]:
+        with CaptureQueriesContext(connection) as queries:
+            server._runs_for(WALKER)
+        return [query["sql"].upper() for query in queries.captured_queries]
+
+    sql = await sync_to_async(asked)()
+    listing = [query for query in sql if f"LIMIT {server.RUNS_LISTED}" in query]
+    counts = [query for query in sql if "COUNT(" in query]
+    assert len(listing) == 1
+    assert "COUNT(" not in listing[0]
+    assert len(counts) == 2
+    assert all(" IN (" in query for query in counts)
 
 
 async def test_counting_testers_does_not_multiply_findings(people_live: Live, world: World) -> None:
