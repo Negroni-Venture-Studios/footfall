@@ -262,14 +262,17 @@ Findings, most severe first
   Major   Pay button hidden under the keyboard   /checkout   3 testers   [] [] []
   Minor   ...
 
-Hosts reached
-  tile.openstreetmap.org    allowed
+Hosts
+  Host                      What the proxy did
+  tile.openstreetmap.org    Reached
+  metrics.example.net       Refused
+  The code under test chose every name on this list. A refused name may be written to mislead.
 ```
 
 - The top gives the repository, the commit, the ref, who started the run and when, its state, the testers finished, and the spend so far.
 - Each tester has a line with its device, language, text size, theme, state, step, and number of findings.
 - The findings are grouped as the merge grouped them, most severe first. Each shows its severity, title, page, the testers who saw it, and thumbnails that open the full screenshots. An HTML `details` element opens each one to every tester's steps and the expected and actual results. The page labels the findings as the testers' observations.
-- The hosts come from the egress proxy's record of the hosts each container requested. The runner collects it when the run ends.
+- The hosts come from the egress proxy's record of the hosts each container requested. When the run ends, the orchestrator asks the runner for it.
 - The person who started the run, or an admin, can stop it.
 
 ### Typing authenticator codes
@@ -379,7 +382,7 @@ Phase 3 is done when I have followed the guide on both passes with nothing from 
 - The orchestrator reads the manifest and the brief through GitHub's contents API before it queues a run.
 - A commit given by its SHA is accepted only when a branch or tag of the repository reaches it.
 - Footfall fetches a commit as a tarball and extracts it with `tarfile`'s `data` filter. The disk budget caps both the download and the extracted files.
-- The run's page needs no JavaScript and shows the hosts the run reached.
+- The run's page needs no JavaScript and shows the hosts the run reached and up to 32 host names the proxy refused it.
 - The person who started a run, or an admin, can stop it.
 - An app's code is RFC 6238 with SHA-1, six digits, and 30 seconds.
 - The scripted checks sign in once when an app asks for a code.

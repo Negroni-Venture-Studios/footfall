@@ -57,6 +57,7 @@ __all__ = [
     "App",
     "FindingView",
     "GroupView",
+    "HostsView",
     "OrchestratorClient",
     "OrchestratorError",
     "OrchestratorRefused",
@@ -326,10 +327,24 @@ class GroupView:
 
 
 @dataclass(frozen=True)
+class HostsView:
+    """The hosts outside the server that a run's containers reached through the egress proxy
+    and the names it refused them. Each list is as the run saved it. `more_refused` counts the
+    requests the proxy refused for names past those it kept. The code under test chose each
+    refused name. A saved name may also hold a redaction. Nothing checks these names as host
+    names or looks them up."""
+
+    reached: list[str]
+    refused: list[str]
+    more_refused: int
+
+
+@dataclass(frozen=True)
 class RunPage:
     """What a run's page shows: the run, its testers and how many of them are done, its
-    groups of findings most severe first, the findings no group holds, and the note that the
-    findings are the testers' observations."""
+    groups of findings most severe first, the findings no group holds, the note that the
+    findings are the testers' observations, and the run's hosts. `hosts` is None until the
+    run has saved them. It stays None when Footfall has no record of them."""
 
     run: RunSummary
     testers: list[PersonaLine]
@@ -337,6 +352,7 @@ class RunPage:
     groups: list[GroupView]
     ungrouped: list[FindingView]
     note: str
+    hosts: HostsView | None = None
 
 
 def _object(value: object) -> dict[str, Any]:
@@ -468,6 +484,22 @@ def _texts(value: object) -> list[str]:
     if not all(isinstance(item, str) for item in items):
         raise OrchestratorError(_GARBLED)
     return items
+
+
+def _hosts_view(value: object) -> HostsView | None:
+    """A run's hosts, or None when it has none. The names are checked only as texts, because
+    a saved name may hold a redaction."""
+    if value is None:
+        return None
+    data = _object(value)
+    more = _whole(data, "more_refused")
+    if more < 0:
+        raise OrchestratorError(_GARBLED)
+    return HostsView(
+        reached=_texts(data.get("reached")),
+        refused=_texts(data.get("refused")),
+        more_refused=more,
+    )
 
 
 def _app(value: object) -> App:
@@ -671,6 +703,7 @@ class OrchestratorClient:
             groups=[_group_view(one) for one in _list(data.get("groups"))],
             ungrouped=[_finding_view(one) for one in _list(data.get("ungrouped"))],
             note=_text(data, "note"),
+            hosts=_hosts_view(data.get("hosts")),
         )
 
     async def stop(self, by: int, run_id: str) -> str:

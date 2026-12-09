@@ -28,7 +28,9 @@ The proxy refuses the addresses in `FOOTFALL_SERVER_ADDRESSES` and every address
 
 Traffic to the manifest's hosts leaves from your server's own address. A service that trusts that address trusts every app you test.
 
-Name lookups and other UDP traffic stay inside the run. The proxy logs each host a container asked for and whether it was allowed. It never logs a path, a header, or a body.
+Name lookups and other UDP traffic stay inside the run. The proxy logs each host a container asked for and whether it was allowed. It never logs a path, a header, or a body. The run's page lists the host names the proxy refused. Only the proxy's log shows a refused request for an address or with a mismatched TLS server name.
+
+Once a run ends, its page lists the hosts its containers reached and up to 32 names the proxy refused them. The code under test chooses the name in each request. A refused name can be made to mislead. The page shows each name as text, never as a link. Footfall never looks a refused name up or fetches it to show it.
 
 The proxy lets a run hold at most 256 connections open at once. The cap leaves the rest of the proxy's connections to the other runs.
 

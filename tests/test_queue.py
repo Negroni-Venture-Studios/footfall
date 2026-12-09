@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 from asgiref.sync import sync_to_async
 
+from footfall.hosts import Hosts
 from footfall.orchestrator.queue import Queue, QueueFull, recover, remove_workspace, sweep
 from footfall.orchestrator.run import FAILED_FIRST
 from footfall.orchestrator.settings import Limits, LimitsError, load_limits
@@ -460,6 +461,9 @@ class FakeRunner:
     async def logs(self, *args: object) -> str:
         raise AssertionError
 
+    async def hosts(self, *args: object) -> Hosts | None:
+        raise AssertionError
+
 
 class _RecordingQueue(Queue):
     """A queue that notes each submit it accepts."""
@@ -515,6 +519,7 @@ async def test_runs_left_running_are_failed_and_stopped_and_queued_runs_keep_the
     assert failed.state == "failed"
     assert failed.reason == "the orchestrator restarted"
     assert failed.finished_at is not None
+    assert failed.hosts is None  # recover reads no hosts: the page says it has no record
     assert runner.stopped == [_id(0)]
     assert recorder.submitted == [(_id(1), 3)]
     assert (await Run.objects.aget(id=_id(1))).state == "queued"

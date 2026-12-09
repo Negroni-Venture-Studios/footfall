@@ -11,6 +11,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Final
 
+from footfall.hosts import Hosts, parse_hosts
 from footfall.runner.service import RunnerError
 
 # Replies carry at most a capped log tail, which JSON escaping can make several times longer.
@@ -27,7 +28,9 @@ def _decode(line: bytes) -> object:
     if not reply["ok"]:
         tail = reply.get("log_tail")
         raise RunnerError(str(reply.get("error")), tail if isinstance(tail, str) else "")
-    return reply.get("result")
+    if "result" not in reply:
+        raise RunnerError("the runner sent a reply with no result")
+    return reply["result"]
 
 
 def _text(result: object) -> str:
@@ -115,3 +118,12 @@ class RunnerClient:
     async def status(self, run_id: str) -> str | None:
         result = await self._call("status", run_id=run_id)
         return None if result is None else _text(result)
+
+    async def hosts(self, run_id: str) -> Hosts | None:
+        """The hosts a run reached and the names it was refused, as the egress proxy recorded
+        them, or None if the proxy holds no record of the run."""
+        result = await self._call("hosts", run_id=run_id)
+        try:
+            return parse_hosts(result)
+        except ValueError as error:
+            raise RunnerError("the runner sent a result that is not a run's hosts") from error

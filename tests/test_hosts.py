@@ -9,11 +9,15 @@ from typing import Any
 import pytest
 
 from footfall.hosts import (
+    MOST_REFUSED,
     HostError,
+    Hosts,
     Resolver,
+    is_host_list,
     is_public_address,
     own_addresses,
     parse_addresses,
+    parse_hosts,
     pooled_resolver,
     resolve_public,
     system_resolver,
@@ -72,6 +76,82 @@ def test_valid_names(name: str) -> None:
 def test_invalid_names(name: str) -> None:
     with pytest.raises(HostError):
         validate_host_name(name)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [[], ["api.example.com"], ["a.example.com", "b.example.com"], ["xn--bcher-kva.example"]],
+)
+def test_host_lists(value: list[str]) -> None:
+    assert is_host_list(value)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "api.example.com",
+        None,
+        {"api.example.com": 1},
+        [7],
+        ["Api.example.com"],
+        ["bücher.example"],
+        ["10.0.0.1"],
+        ["localhost"],
+        ["b.example.com", "a.example.com"],
+        ["a.example.com", "a.example.com"],
+    ],
+)
+def test_values_that_are_not_host_lists(value: object) -> None:
+    assert not is_host_list(value)
+
+
+RECORD = {"reached": ["api.example.com"], "refused": ["tracker.example.net"], "more_refused": 2}
+MOST = [f"n{number:02}.example.com" for number in range(MOST_REFUSED)]
+
+
+def test_a_run_keeps_at_most_32_refused_names() -> None:
+    assert MOST_REFUSED == 32
+
+
+@pytest.mark.parametrize(
+    ("result", "hosts"),
+    [
+        (RECORD, Hosts(["api.example.com"], ["tracker.example.net"], 2)),
+        ({**RECORD, "refused": MOST}, Hosts(["api.example.com"], MOST, 2)),
+        ({"reached": [], "refused": [], "more_refused": 0}, Hosts([], [], 0)),
+        (None, None),
+    ],
+)
+def test_parse_hosts(result: object, hosts: Hosts | None) -> None:
+    assert parse_hosts(result) == hosts
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        pytest.param([], id="a list"),
+        pytest.param(False, id="false"),
+        pytest.param(0, id="zero"),
+        pytest.param("", id="empty text"),
+        pytest.param({"reached": [], "refused": []}, id="a missing key"),
+        pytest.param({**RECORD, "extra": 1}, id="an extra key"),
+        pytest.param({**RECORD, "reached": "api.example.com"}, id="text for a list"),
+        pytest.param({**RECORD, "reached": [7]}, id="a number for a name"),
+        pytest.param({**RECORD, "refused": ["Tracker.example.net"]}, id="upper case"),
+        pytest.param({**RECORD, "refused": ["10.0.0.1"]}, id="an address"),
+        pytest.param({**RECORD, "reached": ["b.example.com", "a.example.com"]}, id="unsorted"),
+        pytest.param({**RECORD, "reached": ["a.example.com", "a.example.com"]}, id="a repeat"),
+        pytest.param({**RECORD, "refused": [*MOST, "n32.example.com"]}, id="33 refused"),
+        pytest.param({**RECORD, "more_refused": -1}, id="a negative count"),
+        pytest.param({**RECORD, "more_refused": 1.5}, id="a fractional count"),
+        pytest.param({**RECORD, "more_refused": "2"}, id="a count in text"),
+        pytest.param({**RECORD, "more_refused": True}, id="a boolean count"),
+        pytest.param({**RECORD, "more_refused": None}, id="a null count"),
+    ],
+)
+def test_parse_hosts_refuses_anything_else(result: object) -> None:
+    with pytest.raises(ValueError, match="not a run's hosts"):
+        parse_hosts(result)
 
 
 @pytest.mark.parametrize(

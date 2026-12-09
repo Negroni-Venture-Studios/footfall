@@ -399,6 +399,25 @@ def test_a_place_counts_only_while_the_run_is_queued() -> None:
     assert shown(a_run(state="preparing"), place=3)["run"]["place"] is None
 
 
+@pytest.mark.usefixtures("database")
+def test_the_page_gives_the_hosts_the_run_saved() -> None:
+    # In the order saved, and a redacted name as it is, though it is no host name.
+    saved = {
+        "reached": ["tile.openstreetmap.org", "api.stripe.com"],
+        "refused": ["[password].example.org", "evil.example"],
+        "more_refused": 7,
+    }
+    run = a_run(state="finished", hosts=saved)
+    assert shown(run)["hosts"] == saved
+
+
+@pytest.mark.usefixtures("database")
+def test_the_page_gives_no_hosts_for_a_run_that_saved_none() -> None:
+    page = shown(a_run(state="failed", reason="the orchestrator restarted"))
+    assert "hosts" in page
+    assert page["hosts"] is None
+
+
 # ---------------------------------------------------------------- screenshots
 
 SHOT = "walker/screenshots/03.jpg"

@@ -58,6 +58,14 @@ def test_the_database_is_in_wal_mode() -> None:
         assert cursor.fetchone() == (5000,)
 
 
+def test_a_run_has_no_hosts_until_they_are_saved() -> None:
+    run = _run()
+    assert Run.objects.get(id=run.id).hosts is None
+    hosts = {"reached": ["api.example.com"], "refused": ["tracker.example.org"], "more_refused": 3}
+    Run.objects.filter(id=run.id).update(hosts=hosts)
+    assert Run.objects.get(id=run.id).hosts == hosts
+
+
 def test_the_migrations_match_the_models() -> None:
     call_command("makemigrations", "--check", "--dry-run")
 

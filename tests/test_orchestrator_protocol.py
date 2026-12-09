@@ -40,6 +40,7 @@ from footfall.orchestrator.client import (
     AuditEntry,
     FindingView,
     GroupView,
+    HostsView,
     KeyView,
     OrchestratorClient,
     OrchestratorError,
@@ -4617,6 +4618,73 @@ async def test_the_personas_are_read_before_the_run_s_snapshot(
     monkeypatch.setattr(server, "load_personas", reading)
     await people_live.client.run_page(WALKER, world.walkers)
     assert in_transaction == [False]
+
+
+async def test_the_client_reads_the_hosts_a_run_saved(people_live: Live, world: World) -> None:
+    # A redacted name is no host name, and the client takes it as it was saved.
+    await Run.objects.filter(id=world.walkers).aupdate(
+        state="finished",
+        hosts={
+            "reached": ["tile.openstreetmap.org", "api.stripe.com"],
+            "refused": ["[password].example.org"],
+            "more_refused": 5,
+        },
+    )
+    await Run.objects.filter(id=world.hoppers).aupdate(state="failed")
+    walkers = await people_live.client.run_page(WALKER, world.walkers)
+    assert walkers.hosts == HostsView(
+        reached=["tile.openstreetmap.org", "api.stripe.com"],
+        refused=["[password].example.org"],
+        more_refused=5,
+    )
+    reply = await request(people_live.socket, "run_page", by=WALKER, run_id=world.hoppers)
+    assert reply["result"]["hosts"] is None
+    assert (await people_live.client.run_page(WALKER, world.hoppers)).hosts is None
+
+
+GARBLED_HOSTS = [
+    "tile.openstreetmap.org",
+    ["tile.openstreetmap.org"],
+    {"reached": "tile.openstreetmap.org", "refused": [], "more_refused": 0},
+    {"reached": [], "refused": [3], "more_refused": 0},
+    {"reached": [], "refused": None, "more_refused": 0},
+    {"refused": [], "more_refused": 0},
+    {"reached": [], "refused": []},
+    {"reached": [], "refused": [], "more_refused": -1},
+    {"reached": [], "refused": [], "more_refused": True},
+    {"reached": [], "refused": [], "more_refused": 2.5},
+    {"reached": [], "refused": [], "more_refused": "3"},
+]
+
+
+async def test_the_client_refuses_a_page_whose_hosts_it_does_not_understand(
+    people_live: Live, world: World
+) -> None:
+    """Each reply is the orchestrator's own for the run, with only its hosts changed."""
+    real = await request(people_live.socket, "run_page", by=WALKER, run_id=world.walkers)
+    sent: list[object] = []
+
+    async def answer(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        await reader.readline()
+        result = real["result"] | {"hosts": sent[-1]}
+        writer.write(json.dumps({"ok": True, "result": result}).encode() + b"\n")
+        await writer.drain()
+        writer.close()
+
+    with tempfile.TemporaryDirectory(prefix="ff") as directory:
+        path = Path(directory) / "o.sock"
+        listening = await asyncio.start_unix_server(answer, str(path))
+        async with listening:
+            client = OrchestratorClient(path)
+            sent.append({"reached": ["a.example"], "refused": [], "more_refused": 0})
+            assert (await client.run_page(WALKER, world.walkers)).hosts == HostsView(
+                ["a.example"], [], 0
+            )
+            for garbled in GARBLED_HOSTS:
+                sent.append(garbled)
+                with pytest.raises(OrchestratorError, match="reply") as caught:
+                    await client.run_page(WALKER, world.walkers)
+                assert type(caught.value) is OrchestratorError, garbled
 
 
 # ---------------------------------------------------------------- A run's screenshots

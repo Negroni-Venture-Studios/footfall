@@ -57,7 +57,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePath
 from typing import Any, Final, Literal, Protocol
 
-from footfall.hosts import HostError, validate_host_name
+from footfall.hosts import HostError, Hosts, validate_host_name
 from footfall.manifest import RUNTIMES
 from footfall.runner.engine import Engine, EngineError
 from footfall.runner.spec import APP_UID, container_config, network_config
@@ -172,14 +172,16 @@ class ProxyControl(Protocol):
     ValueError, an address another run still holds. `revoke_run` revokes every list held for a
     run. `listen` has the proxy listen at its own address on a run's network, for that run,
     until `revoke_run`; it refuses, with a ValueError, an address another run listens on or one
-    it cannot listen on. `runs` names every run the proxy holds anything for. Implementations
-    raise OSError when the proxy cannot be reached.
+    it cannot listen on. `hosts` gives the hosts a run reached and the names it was refused,
+    which the proxy keeps after `revoke_run`, or None if the proxy holds no record of the run.
+    `runs` names every run the proxy holds anything for. Implementations raise OSError when the
+    proxy cannot be reached.
     """
 
     def allow(self, ip: str, run_id: str, hosts: Sequence[str]) -> None: ...
     def revoke(self, ip: str) -> None: ...
     def revoke_run(self, run_id: str) -> None: ...
-    def reached(self, run_id: str) -> list[str]: ...
+    def hosts(self, run_id: str) -> Hosts | None: ...
     def listen(self, ip: str, run_id: str) -> None: ...
     def runs(self) -> list[str]: ...
 
@@ -1146,6 +1148,17 @@ class RunnerService:
             return reason
         note = "could not finish stopping the run: " + "; ".join(problems)
         return f"{reason}; {note}" if reason else note
+
+    def hosts(self, run_id: str) -> Hosts | None:
+        """The hosts a run reached and the names it was refused, as the egress proxy recorded
+        them, or None if the proxy holds no record of the run.
+
+        It asks the proxy alone, which keeps a run's record after the run stops, so it takes no
+        run's lock and answers for a run this runner has stopped, or has no record of.
+        """
+        with _as_runner_error():
+            _check_run_id(run_id)
+            return self._proxy.hosts(run_id)
 
     def check_runs(self) -> None:
         """Stop every live run past its lifetime, over its disk budget or that cannot be

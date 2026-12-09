@@ -16,9 +16,12 @@ from typing import Any
 
 import pytest
 
+from footfall.hosts import Hosts
+from footfall.proxy.control import ProxyRefused
 from footfall.runner.engine import EngineError
 from footfall.runner.service import (
     DISK_REASON,
+    LIFETIME_REASON,
     MAX_DEPTH,
     MEASURE_REASON,
     NEVER_PREPARED,
@@ -191,6 +194,18 @@ def test_a_proxy_that_cannot_listen_fails_the_prepare_and_leaves_nothing(h: Harn
     assert h.engine.names("create") == []
     assert ("revoke_run", RUN) in h.proxy.calls
     assert_nothing_left(h)
+
+
+def test_a_listen_on_another_runs_address_fails_the_prepare_and_opens_no_record(
+    h: Harness,
+) -> None:
+    address = OUTSIDE_IPS[PROXY]
+    h.proxy.listening[address] = OTHER  # as the real proxy refuses, so does the fake
+    with pytest.raises(RunnerError, match="another run"):
+        prepare(h)
+    assert h.engine.names("create") == []
+    assert h.proxy.listening == {address: OTHER}  # the other run's listener stays
+    assert h.service.hosts(RUN) is None
 
 
 def test_install_failure_raises_with_log_tail_and_cleans_its_container(h: Harness) -> None:
@@ -566,6 +581,75 @@ def test_stop_reports_what_it_could_not_remove(h: Harness) -> None:
     assert_nothing_left(h)
 
 
+# ---------------------------------------------------------------- the hosts a run reached
+
+REACHED = Hosts(["api.example.com", "fonts.gstatic.com"], ["tracker.example.net"], 3)
+
+
+def test_hosts_come_from_the_proxy_after_the_run_stops(h: Harness) -> None:
+    prepare(h, egress=["api.example.com"])
+    h.service.start_app(RUN, "anna", "python3 serve.py", 8000, ["api.example.com"])
+    assert h.service.hosts(RUN) == Hosts([], [], 0)  # opened as the proxy began to listen
+    h.proxy.run_hosts[RUN] = REACHED
+    h.service.stop(RUN)
+    assert_nothing_left(h)
+    h.proxy.calls.clear()
+    assert h.service.hosts(RUN) == REACHED
+    assert h.proxy.calls == [("hosts", RUN)]
+    assert h.service.hosts(OTHER) is None  # a run the proxy holds no record of
+
+
+def test_hosts_of_a_run_the_runner_stopped_itself(tmp_path: Path) -> None:
+    h = make_harness(tmp_path, lifetime=1234.0)
+    prepare(h)
+    h.service.start_app(RUN, "anna", "python3 serve.py", 8000, [])
+    h.proxy.run_hosts[RUN] = REACHED
+    h.clock.advance(1235)
+    h.service.check_runs()
+    assert h.service.status(RUN) == LIFETIME_REASON
+    assert_nothing_left(h)
+    assert h.service.hosts(RUN) == REACHED
+
+
+def test_hosts_answers_while_a_stop_holds_the_run(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prepare(h)
+    h.service.start_app(RUN, "anna", "python3 serve.py", 8000, [])
+    h.proxy.run_hosts[RUN] = REACHED
+    answers: list[Hosts | None] = []
+    revoke_run = h.proxy.revoke_run
+
+    def revoke_and_ask(run_id: str) -> None:
+        in_another_thread(lambda: answers.append(h.service.hosts(RUN)))
+        revoke_run(run_id)
+
+    monkeypatch.setattr(h.proxy, "revoke_run", revoke_and_ask)
+    h.service.stop(RUN)
+    assert answers == [REACHED]
+    assert_nothing_left(h)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ConnectionRefusedError(61, "Connection refused"),
+        ConnectionError("the proxy sent a result that is not a run's hosts"),
+    ],
+)
+def test_a_proxy_that_cannot_be_reached_is_a_runner_error(h: Harness, error: OSError) -> None:
+    h.proxy.failures["hosts"] = error
+    with pytest.raises(RunnerError, match=re.escape(str(error))) as caught:
+        h.service.hosts(RUN)
+    assert caught.value.__cause__ is error
+
+
+def test_a_proxy_that_refuses_hosts_is_a_runner_error(h: Harness) -> None:
+    h.proxy.failures["hosts"] = ProxyRefused("the proxy refused this run id")
+    with pytest.raises(RunnerError, match="the proxy refused this run id"):
+        h.service.hosts(RUN)
+
+
 # ---------------------------------------------------------------- refusals
 
 
@@ -649,6 +733,13 @@ def test_bad_run_id_refused(h: Harness, run_id: str) -> None:
     with pytest.raises(RunnerError, match="run id"):
         h.service.status(run_id)
     assert h.engine.calls == []
+
+
+@pytest.mark.parametrize("run_id", BAD_RUN_IDS)
+def test_hosts_refuses_a_bad_run_id(h: Harness, run_id: str) -> None:
+    with pytest.raises(RunnerError, match="run id"):
+        h.service.hosts(run_id)
+    assert h.proxy.calls == []
 
 
 @pytest.mark.parametrize(

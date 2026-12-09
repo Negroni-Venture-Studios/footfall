@@ -74,7 +74,7 @@ When the run leaves the queue it goes through four stages. `footfall status` sho
 3. **Running.** The personas test the app at the same time. Each has a browser context and a copy of the app of its own.
 4. **Merging.** One model call groups the findings that describe the same problem.
 
-The orchestrator then writes the run's `summary.json`. The runner removes the run's containers, its network, and its folder. The orchestrator deletes the workspace and records the run as finished. A quick run starts no copy for the personas and goes from checking to finished. A run that fails at any stage ends as failed. Its reason says why. `footfall cancel` ends a run as cancelled.
+The orchestrator then writes the run's `summary.json`. The runner removes the run's containers, its network, and its folder. The orchestrator deletes the workspace and asks the runner for the proxy's record of the run's hosts. It records the run as finished, with its hosts. A run whose hosts cannot be read ends as it would have, with none recorded. A quick run starts no copy for the personas and goes from checking to finished. A run that fails at any stage ends as failed. Its reason says why. `footfall cancel` ends a run as cancelled.
 
 When the manifest has a `[login]` section, the orchestrator makes a throwaway username and password for the run. Only the seed step gets the password in its environment. Footfall signs in each browser context of the scripted checks with the account. It signs in each persona too unless the brief starts signed out. The tester gets the account in its first message.
 
@@ -115,7 +115,7 @@ The download waits until the run leaves the queue. At most two downloads run at 
 
 The Runs page also lists the 50 newest runs the person may see, newest first. A person may see a run when Footfall lets them in and they are an admin or can read its repository, as the last check of their access found. Only admins see a run started from a local folder. A run a person may not see answers exactly as one that does not exist.
 
-Each run has a page at `/runs/<run>`. Its top line gives the repository, the commit, and the ref, who started the run and when, where the run stands, and what it has spent. A line for each tester gives its device, language, text size when it is not 100%, theme, status, step while it runs, and number of findings. The findings come in the merge's groups, most severe first. Any that the merge left ungrouped follow. Each group shows its severity, title, pages, how many testers saw it, and thumbnails that open its screenshots. A `details` element opens to each tester's steps and the expected and actual results. The page labels the findings as the testers' observations. It shows the run as it stood when the page loaded and has no JavaScript.
+Each run has a page at `/runs/<run>`. Its top line gives the repository, the commit, and the ref, who started the run and when, where the run stands, and what it has spent. A line for each tester gives its device, language, text size when it is not 100%, theme, status, step while it runs, and number of findings. The findings come in the merge's groups, most severe first. Any that the merge left ungrouped follow. Each group shows its severity, title, pages, how many testers saw it, and thumbnails that open its screenshots. A `details` element opens to each tester's steps and the expected and actual results. The page labels the findings as the testers' observations. Once the run has ended, the page lists the hosts its containers reached and then up to 32 host names the proxy refused them. Each name is text, never a link. The code under test chooses the names in its requests. The page says so under a list with a refused name. The page shows the run as it stood when the page loaded and has no JavaScript.
 
 The person who started a run, or an admin, can stop it with the button on its page. The orchestrator cancels the run. It records the stop in the audit log when the run had not ended and nothing had asked it to stop already. Until a run under way ends, its page says it is stopping and has no Stop button. A second press, from a page loaded before the first, records nothing. The web process does not mount the results. It asks the orchestrator for each screenshot. The orchestrator sends one only when one of the run's findings lists its path and it is a file of at most 4 MiB in the run's own folder. The web process answers a path of any other form as not found without asking.
 
@@ -125,7 +125,7 @@ Each of these operations takes the signed-in person's id. The orchestrator check
 |---|---|
 | `start_from_github` | Checks a run of a repository on GitHub as above, queues it for the person, and answers its id and place in the queue |
 | `runs_for` | Answers the 50 newest runs the person may see, newest first, each with the login of the person who started it |
-| `run_page` | Answers what a run's page shows: the run and whether it is stopping, its testers, its groups of findings, the findings no group holds, and the note that they are the testers' observations |
+| `run_page` | Answers what a run's page shows: the run and whether it is stopping, its testers, its groups of findings, the findings no group holds, the note that they are the testers' observations, and the run's hosts |
 | `stop` | Stops a run the person started, or any run for an admin, and answers its state |
 | `screenshot` | Answers one of a run's findings' screenshots, in base64 |
 
@@ -163,6 +163,8 @@ A run may hold 256 connections open through the proxy at once. The proxy refuses
 When the runner revokes a list, the proxy closes every connection and tunnel from that address.
 
 The proxy logs each decision with the client's address, the run, the host, the port, and the outcome. Past a budget for each client it counts its lines by host and outcome and writes one summary line for each. The proxy never logs a path, a query, a header, or a body.
+
+The proxy also keeps a record of each run's hosts. It opens the record when it starts listening for the run. The record holds every host the proxy reached for the run's containers. It also holds the first 32 names the proxy refused them because a name was off a container's list, did not resolve to public addresses only, or came with a port the proxy does not allow. The proxy counts the requests for any other refused name. Only its log shows other refusals, such as a request for an address. The record outlives the run's allow lists. The proxy keeps the records of the last 1024 runs. When the run ends, the orchestrator asks the runner for it with a `hosts` operation. The runner asks the proxy with one of its own. A proxy that has restarted since it began listening for the run holds no record of it.
 
 ## The browsers
 

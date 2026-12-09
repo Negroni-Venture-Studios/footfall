@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from footfall.hosts import Hosts
 from footfall.proxy.control import ProxyRefused
 from footfall.runner.engine import EngineError
 from footfall.runner.service import RunnerService
@@ -34,6 +35,9 @@ class FakeEngine:
         self.ips: dict[str, str] = {}
         self.networks: dict[str, dict[str, str]] = {}
         self.attached: set[tuple[str, str]] = set()  # (network, container) made by connect
+        # Each network's subnet, by the order it was first made, as Docker gives each run's
+        # network a subnet of its own. The first is 10.89.0.0/24, where OUTSIDE_IPS lie.
+        self.subnets: dict[str, int] = {}
         self.exit_codes: dict[str, int] = {}  # by role
         self.output: dict[str, str] = {}  # log text, by role
         self.slow: set[str] = set()  # roles whose wait times out
@@ -122,7 +126,8 @@ class FakeEngine:
             if name in self.live and self.configs[name]["HostConfig"]["NetworkMode"] == network:
                 return self.ips[name]
             if (network, name) in self.attached:
-                return OUTSIDE_IPS[name]
+                host = OUTSIDE_IPS[name].rsplit(".", 1)[1]
+                return f"10.89.{self.subnets[network]}.{host}"
             raise EngineError(f"container {name} has no address on network {network}")
 
     def has_stopped(self, container: str) -> bool:
@@ -147,6 +152,7 @@ class FakeEngine:
             if name in self.networks:
                 raise EngineError(f"network with name {name} already exists")
             self.networks[name] = dict(config["Labels"])
+            self.subnets.setdefault(name, len(self.subnets))
 
     def connect(self, network: str, container: str) -> None:
         with self._lock:
@@ -219,12 +225,18 @@ class FakeClock:
 
 
 class FakeProxy:
-    """The egress proxy's control interface, holding allow lists by address."""
+    """The egress proxy's control interface, holding allow lists by address.
+
+    As the proxy does, it refuses to listen where another run listens. It opens a run's record
+    of hosts, empty, when it starts listening for the run, and keeps it after `revoke_run`. A
+    test sets what the record holds in `run_hosts`.
+    """
 
     def __init__(self) -> None:
         self.calls: list[tuple[Any, ...]] = []
         self.allowed: dict[str, tuple[str, tuple[str, ...]]] = {}
         self.listening: dict[str, str] = {}  # address -> run
+        self.run_hosts: dict[str, Hosts] = {}  # run -> what the proxy recorded for it
         self.failures: dict[str, BaseException] = {}
 
     def allow(self, ip: str, run_id: str, hosts: Any) -> None:
@@ -251,14 +263,20 @@ class FakeProxy:
         for ip in [ip for ip, owner in self.listening.items() if owner == run_id]:
             del self.listening[ip]
 
-    def reached(self, run_id: str) -> list[str]:
-        return []
+    def hosts(self, run_id: str) -> Hosts | None:
+        self.calls.append(("hosts", run_id))
+        if "hosts" in self.failures:
+            raise self.failures["hosts"]
+        return self.run_hosts.get(run_id)
 
     def listen(self, ip: str, run_id: str) -> None:
         self.calls.append(("listen", ip, run_id))
         if "listen" in self.failures:
             raise self.failures["listen"]
+        if self.listening.get(ip, run_id) != run_id:
+            raise ProxyRefused(f"another run already listens on {ip}")
         self.listening[ip] = run_id
+        self.run_hosts.setdefault(run_id, Hosts([], [], 0))
 
     def runs(self) -> list[str]:
         self.calls.append(("runs",))

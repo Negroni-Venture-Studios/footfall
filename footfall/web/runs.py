@@ -1,6 +1,7 @@
 """The Runs page: the runs a person may see, and the form that starts a run of a repository on
-GitHub. A run's page, its Stop button, and its findings' screenshots. The orchestrator checks
-the person again on every call, because the pages are only a view of what it holds."""
+GitHub. A run's page, its Stop button, its findings' screenshots, and the hosts it reached. The
+orchestrator checks the person again on every call, because the pages are only a view of what
+it holds."""
 
 import secrets
 from dataclasses import dataclass
@@ -15,6 +16,7 @@ from django.views.decorators.http import require_http_methods
 
 from footfall.orchestrator.client import (
     FindingView,
+    HostsView,
     OrchestratorRefused,
     PersonAccess,
     PersonaLine,
@@ -55,6 +57,14 @@ _SAYS: Final = {
     "finished": "Finished.",
     "cancelled": "Stopped.",
 }
+# What a run's page says of its hosts when it has no list of them to show.
+_HOSTS_LATER: Final = "The hosts appear here when the run ends."
+_NO_RECORD: Final = "Footfall has no record of the hosts this run reached."
+_NO_HOSTS: Final = "The egress proxy recorded no host for this run's containers."
+# The note under a list that holds a refused name. The code under test chose that name.
+_MAY_MISLEAD: Final = (
+    "The code under test chose every name on this list. A refused name may be written to mislead."
+)
 _SIGN_IN_AGAIN: Final = RefusalPage("footfall/signin.html", NO_ACCESS, 403)
 # The tokens of the forms the Runs page has shown, newest last, kept in the session. Each lets
 # its form start one run, so that a double-click on Start, which a page without JavaScript
@@ -102,6 +112,25 @@ class _Problem:
     seen_by: str
     shots: list[_Shot]
     findings: list[FindingView]
+
+
+@dataclass(frozen=True)
+class _Host:
+    name: str
+    outcome: str
+
+
+@dataclass(frozen=True)
+class _Hosts:
+    """What a run's page shows of its hosts. `says` is a sentence in place of a list.
+    Otherwise `rows` are the list's rows, `more` is the line on the requests the proxy
+    refused for names past those it kept, and `note` is the note on refused names. A line the
+    page does not show is empty. The page shows the list only when it has a row."""
+
+    says: str = ""
+    rows: tuple[_Host, ...] = ()
+    more: str = ""
+    note: str = ""
 
 
 def _when(at: str) -> str:
@@ -286,6 +315,33 @@ def _tester(line: PersonaLine) -> str:
     return said
 
 
+def _hosts(state: str, hosts: HostsView | None) -> _Hosts:
+    """The egress proxy's record of the run's hosts outside the server, once the run has
+    ended. Those it reached come first. The names it refused follow. Each list keeps the order
+    the run saved. A name is shown as text, never as a link."""
+    if state not in Run.OVER:
+        return _Hosts(says=_HOSTS_LATER)
+    if hosts is None:
+        return _Hosts(says=_NO_RECORD)
+    if not (hosts.reached or hosts.refused or hosts.more_refused):
+        return _Hosts(says=_NO_HOSTS)
+    match hosts.more_refused:
+        case 0:
+            more = ""
+        case 1:
+            more = "The proxy also refused 1 request for another host."
+        case _:
+            more = f"The proxy also refused {hosts.more_refused} requests for other hosts."
+    return _Hosts(
+        rows=(
+            *(_Host(name, "Reached") for name in hosts.reached),
+            *(_Host(name, "Refused") for name in hosts.refused),
+        ),
+        more=more,
+        note=_MAY_MISLEAD if hosts.refused else "",
+    )
+
+
 def _problem(severity: str, title: str, pages: list[str], findings: list[FindingView]) -> _Problem:
     return _Problem(
         severity=severity.capitalize(),
@@ -316,13 +372,14 @@ def _show(
             _problem(f.severity, f.title, [f.page] if f.page else [], [f]) for f in run.ungrouped
         ],
         "note": run.note,
+        "hosts": _hosts(run.run.state, run.hosts),
     }
     return page(request, "footfall/run.html", context, status=status)
 
 
 @require_http_methods(["GET"])
 def run_view(request: HttpRequest, run_id: str) -> HttpResponse:
-    """A run's page: where it stands, its testers, and its findings."""
+    """A run's page: where it stands, its testers, its findings, and its hosts."""
     person = current_person(request)
     if person is None:
         return redirect("/signin")
