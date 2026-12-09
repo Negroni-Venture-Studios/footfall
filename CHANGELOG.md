@@ -10,6 +10,7 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 - The pages have a header with tabs, a theme toggle, and room to 1440 pixels wide. Signing in leads to Runs.
 - The list of runs shows each run's findings, beside the form to start a run.
 - A run's page opens with four figures, its state, testers, findings, and spend, and shows each tester as a tile with its steps.
+- A run's page reloads itself every 10 seconds until the run ends. A link under its heading stops the refresh.
 - Each section of Settings has its own Save button. Saving one leaves the others as they are.
 - The GitHub App that the first-run page creates has a description of Footfall. `docs/design/logo/footfall-icon-campari.png` is the logo to upload on the App's settings page.
 - The orchestrator starts a run of a repository on GitHub at a branch, a tag, or a commit, and downloads the commit's files when the run leaves the queue.
