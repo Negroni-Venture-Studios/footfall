@@ -68,6 +68,17 @@ def calls(orchestrator: FakeOrchestrator, name: str) -> list[dict[str, object]]:
     return [fields for operation, fields in orchestrator.calls if operation == name]
 
 
+def changed(orchestrator: FakeOrchestrator) -> list[object]:
+    """The values each change of settings sent the orchestrator, in order."""
+    return [fields["values"] for fields in calls(orchestrator, "change_settings")]
+
+
+def section_of(body: str, section: str) -> str:
+    """The section of the Settings page with the id `section`."""
+    start = body.index(f'<section class="settings-section" id="{section}"')
+    return body[start : body.index("</section>", start)]
+
+
 def test_a_person_who_is_not_an_admin_gets_403_from_every_settings_address(
     client: Client, orchestrator: FakeOrchestrator
 ) -> None:
@@ -128,7 +139,7 @@ def test_the_page_shows_only_the_keys_last_four_characters(
     client: Client, admin: FakeOrchestrator
 ) -> None:
     body = client.get("/settings").content.decode()
-    assert "Ends in wxyz." in body
+    assert 'Ends in <span class="mono">wxyz</span>.' in body
     assert "Replace the key" in body
     assert 'type="password"' in body
     assert 'autocomplete="off"' in body
@@ -161,30 +172,26 @@ def test_a_personal_instance_has_no_team_field(client: Client, admin: FakeOrches
     admin.settings_view = view(organisation=False)
     body = client.get("/settings").content.decode()
     assert "Team that may sign in" not in body
-    client.post("/settings", {"model": "m"})
-    assert "team" not in calls(admin, "change_settings")[0]["values"]  # type: ignore[operator]
+    client.post("/settings", {"section": "records", "team": "reviewers", "retention_days": "5"})
+    assert changed(admin) == [{"retention_days": "5"}]
 
 
-def test_saving_sends_every_value_and_redirects_with_saved(
+def test_saving_runs_sends_its_values_and_the_personas(
     client: Client, admin: FakeOrchestrator
 ) -> None:
     form = {
+        "section": "runs",
         "model": " claude-opus-z ",
         "personas_per_run": "3",
         "personas_at_once": "",
         "queued_runs": "11",
         "max_actions": "40",
         "run_ceiling_usd": "2.50",
-        "day_ceiling_usd": "",
-        "team": "reviewers",
         "retention_days": "90",
         "default_personas": ["cy", "ada", "unknown"],
     }
     response = client.post("/settings", form)
-    assert (response.status_code, response["Location"]) == (
-        302,
-        "/settings?saved=1",
-    )
+    assert (response.status_code, response["Location"]) == (302, "/settings?saved=runs#runs")
     assert response["Cache-Control"] == "no-store"
     assert calls(admin, "change_settings") == [
         {
@@ -195,23 +202,116 @@ def test_saving_sends_every_value_and_redirects_with_saved(
                 "personas_at_once": "",
                 "queued_runs": "11",
                 "max_actions": "40",
-                "run_ceiling_usd": "2.50",
-                "day_ceiling_usd": "",
-                "team": "reviewers",
-                "retention_days": "90",
                 "default_personas": "ada,cy",
             },
         }
     ]
-    assert '<p role="status">Saved.</p>' in client.get(response["Location"]).content.decode()
+
+
+def test_saving_spending_sends_only_its_two_values(client: Client, admin: FakeOrchestrator) -> None:
+    form = {
+        "section": "spending",
+        "run_ceiling_usd": " 5 ",
+        "day_ceiling_usd": "",
+        "model": "claude-fable-5-2",
+        "retention_days": "3",
+        "default_personas": ["ada"],
+    }
+    response = client.post("/settings", form)
+    assert response["Location"] == "/settings?saved=spending#spending"
+    assert changed(admin) == [{"run_ceiling_usd": "5", "day_ceiling_usd": ""}]
+
+
+def test_saving_records_leaves_out_the_team_without_an_organisation(
+    client: Client, admin: FakeOrchestrator
+) -> None:
+    form = {"section": "records", "team": "reviewers", "retention_days": "90", "model": "m"}
+    response = client.post("/settings", form)
+    assert response["Location"] == "/settings?saved=records#records"
+    admin.settings_view = view(organisation=False)
+    client.post("/settings", form)
+    assert changed(admin) == [
+        {"team": "reviewers", "retention_days": "90"},
+        {"retention_days": "90"},
+    ]
+
+
+@pytest.mark.parametrize("section", ["", "key", "people", "everything", None])
+def test_a_form_that_names_no_section_saves_nothing(
+    client: Client, admin: FakeOrchestrator, section: str | None
+) -> None:
+    form = {"model": "m", "retention_days": "90"}
+    response = client.post("/settings", form if section is None else {**form, "section": section})
+    body = response.content.decode()
+    assert response.status_code == 400
+    assert response["Cache-Control"] == "no-store"
+    assert (
+        '<p class="error" role="alert">Nothing was saved. Use a section&#x27;s Save button.</p>'
+        in body
+    )
+    assert "Saved." not in body
+    assert changed(admin) == []
+
+
+def test_saved_shows_in_the_saved_section_only(client: Client, admin: FakeOrchestrator) -> None:
+    body = client.get("/settings?saved=spending").content.decode()
+    assert '<span class="saved" role="status">' in section_of(body, "spending")
+    assert "Saved." in section_of(body, "spending")
+    assert body.count("Saved.") == 1
+    for other in ("bogus", "1", ""):
+        assert "Saved." not in client.get(f"/settings?saved={other}").content.decode()
     assert "Saved." not in client.get("/settings").content.decode()
+
+
+def test_the_key_and_a_persons_ceiling_return_to_their_sections(
+    client: Client, admin: FakeOrchestrator
+) -> None:
+    key = client.post("/settings/key", {"key": SECRET})
+    person = client.post("/settings/people/42", {"ceiling": "12"})
+    assert key["Location"] == "/settings?saved=key#key"
+    assert person["Location"] == "/settings?saved=people#people"
+    for section in ("key", "people"):
+        body = client.get(f"/settings?saved={section}").content.decode()
+        assert "Saved." in section_of(body, section)
+        assert body.count("Saved.") == 1
+
+
+def test_each_section_is_a_row_with_its_own_form(client: Client, admin: FakeOrchestrator) -> None:
+    body = client.get("/settings").content.decode()
+    assert body.count('<section class="settings-section"') == 6
+    for section in ("runs", "spending", "records"):
+        part = section_of(body, section)
+        assert part.count('<form class="form" method="post" action="/settings">') == 1
+        assert f'<input type="hidden" name="section" value="{section}">' in part
+    assert 'name="model"' in section_of(body, "runs")
+    assert 'name="default_personas"' in section_of(body, "runs")
+    assert 'name="run_ceiling_usd"' in section_of(body, "spending")
+    assert 'name="retention_days"' in section_of(body, "records")
+    assert 'action="/settings/key"' in section_of(body, "key")
+    assert 'action="/settings/people/42"' in section_of(body, "people")
+    admin.app = replace(admin.app, settings_url=None)
+    body = client.get("/settings").content.decode()
+    assert body.count('<section class="settings-section"') == 5
+
+
+def test_a_refused_section_keeps_what_was_typed_and_the_rest_as_held(
+    client: Client, admin: FakeOrchestrator
+) -> None:
+    admin.refusals["change_settings"] = "Cost ceiling for a run must be above 0."
+    form = {"section": "spending", "run_ceiling_usd": "-9", "model": "typed-elsewhere"}
+    body = client.post("/settings", form).content.decode()
+    assert 'value="-9"' in section_of(body, "spending")
+    assert 'value="claude-opus-y" placeholder="claude-sonnet-x"' in section_of(body, "runs")
+    assert "typed-elsewhere" not in body
+    assert 'value="bo" checked' in body
 
 
 def test_a_refused_change_shows_the_message_with_status_400(
     client: Client, admin: FakeOrchestrator
 ) -> None:
     admin.refusals["change_settings"] = "Personas in a run (9) must not be above 4."
-    response = client.post("/settings", {"personas_per_run": "9", "default_personas": ["cy"]})
+    form = {"section": "runs", "personas_per_run": "9", "default_personas": ["cy"]}
+    response = client.post("/settings", form)
     body = response.content.decode()
     assert response.status_code == 400
     assert response["Cache-Control"] == "no-store"
@@ -226,11 +326,11 @@ def test_replacing_the_key_sends_it_and_never_renders_it(
 ) -> None:
     response = client.post("/settings/key", {"key": SECRET})
     assert calls(admin, "set_key") == [{"by": OCTOCAT, "key": SECRET}]
-    assert (response.status_code, response["Location"]) == (302, "/settings?saved=1")
+    assert (response.status_code, response["Location"]) == (302, "/settings?saved=key#key")
     followed = client.get(response["Location"]).content.decode()
     assert SECRET not in followed
     assert SECRET[:-4] not in followed
-    assert "Ends in wxyz." in followed
+    assert 'Ends in <span class="mono">wxyz</span>.' in followed
 
 
 def test_a_refused_key_is_never_put_back(client: Client, admin: FakeOrchestrator) -> None:
@@ -242,7 +342,7 @@ def test_a_refused_key_is_never_put_back(client: Client, admin: FakeOrchestrator
     assert 'role="alert"' in body
     assert SECRET not in body
     assert SECRET[:-4] not in body
-    assert 'id="key" name="key" type="password"' in body
+    assert 'id="key-new" name="key" type="password"' in body
     assert 'value="' + SECRET[:6] not in body
 
 
@@ -250,7 +350,7 @@ def test_a_persons_ceiling_is_sent_and_a_refusal_keeps_what_was_typed(
     client: Client, admin: FakeOrchestrator
 ) -> None:
     response = client.post("/settings/people/42", {"ceiling": " 12.50 "})
-    assert (response.status_code, response["Location"]) == (302, "/settings?saved=1")
+    assert (response.status_code, response["Location"]) == (302, "/settings?saved=people#people")
     assert calls(admin, "set_person_ceiling") == [{"by": OCTOCAT, "person": 42, "usd": "12.50"}]
     admin.refusals["set_person_ceiling"] = "A person's daily ceiling must be above 0."
     refused = client.post("/settings/people/42", {"ceiling": "-3"})
@@ -276,7 +376,7 @@ def test_each_form_needs_the_csrf_token(client: Client, admin: FakeOrchestrator)
     checking.cookies = client.cookies
     token = client.cookies[settings.CSRF_COOKIE_NAME].value
     for address, form in (
-        ("/settings", {"model": "m"}),
+        ("/settings", {"section": "runs", "model": "m"}),
         ("/settings/key", {"key": SECRET}),
         ("/settings/people/42", {"ceiling": "5"}),
     ):
@@ -294,7 +394,7 @@ def test_the_settings_addresses_take_only_their_methods(
 
 
 def test_no_persona_ticked_sends_a_blank_list(client: Client, admin: FakeOrchestrator) -> None:
-    client.post("/settings", {"model": "m"})
+    client.post("/settings", {"section": "runs", "model": "m"})
     values = calls(admin, "change_settings")[0]["values"]
     assert values["default_personas"] == ""  # type: ignore[index]
 
@@ -303,7 +403,7 @@ def test_a_refused_change_posted_to_the_saved_address_does_not_say_saved(
     client: Client, admin: FakeOrchestrator
 ) -> None:
     admin.refusals["change_settings"] = "Days runs are kept must be a whole number."
-    response = client.post("/settings?saved=1", {"retention_days": "x"})
+    response = client.post("/settings?saved=records", {"section": "records", "retention_days": "x"})
     body = response.content.decode()
     assert response.status_code == 400
     assert "Days runs are kept must be a whole number." in body
@@ -346,7 +446,7 @@ def test_the_pages_default_ceiling_text_matches_the_orchestrators(
     client: Client, admin: FakeOrchestrator
 ) -> None:
     body = client.get("/settings").content.decode()
-    assert f"A blank ceiling means the default of ${PERSON_DAY_CEILING_USD:.0f}." in body
+    assert f"A blank ceiling means the default of ${PERSON_DAY_CEILING_USD:.2f}." in body
 
 
 def entry(number: int, action: str, login: str = "octocat", detail: str = "") -> AuditEntry:
@@ -504,4 +604,5 @@ def test_the_page_takes_the_persons_default_ceiling_from_settings(
     client: Client, admin: FakeOrchestrator, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr("footfall.web.admin.PERSON_DAY_CEILING_USD", Decimal("31"))
-    assert "A blank ceiling means the default of $31." in client.get("/settings").content.decode()
+    body = client.get("/settings").content.decode()
+    assert "A blank ceiling means the default of $31.00." in body
