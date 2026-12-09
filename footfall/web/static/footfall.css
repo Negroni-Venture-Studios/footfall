@@ -202,3 +202,27 @@ img.thumb {
   border: 1px solid var(--border);
   border-radius: 0.25rem;
 }
+
+section.problem {
+  border-top: 1px solid var(--border);
+  margin-top: 1rem;
+  padding-top: 0.25rem;
+}
+
+h3 {
+  font-size: 1.0625rem;
+  margin: 0.75rem 0 0.25rem;
+}
+
+h4 {
+  font-size: 1rem;
+  margin: 1rem 0 0.25rem;
+}
+
+dt {
+  font-weight: 600;
+}
+
+dd {
+  margin: 0 0 0.5rem;
+}

@@ -12,9 +12,13 @@ the run's findings lists it, it leads into the run's folder, and it is a file of
 MOST_SCREENSHOT bytes, which is opened by walking the path a name at a time, never through a
 link, `.` or `..`. Each check stands on its own: the walk cannot leave the run's folder by
 itself, and the check of where the path leads refuses a path out of it before the walk begins.
+
+`is_screenshot_path` gives the form of a screenshot's path. The socket refuses a path of any
+other form, and the web process answers one as not found without asking the orchestrator.
 """
 
 import os
+import re
 import stat
 from collections import Counter
 from collections.abc import Mapping
@@ -34,14 +38,22 @@ __all__ = [
     "LANGUAGES",
     "MOST_SCREENSHOT",
     "NO_SUCH_SCREENSHOT",
+    "SCREENSHOT_PATH_MOST",
     "NoSuchScreenshot",
     "describe",
+    "is_screenshot_path",
     "page_of",
     "screenshot_of",
 ]
 
 NO_SUCH_SCREENSHOT: Final = "Run {run_id} has no such screenshot."
 MOST_SCREENSHOT: Final = 4 * 1024**2
+SCREENSHOT_PATH_MOST: Final = 255
+# A screenshot's path in its run's folder: names joined by /, none of them . or .., the last
+# ending .jpg. `screenshot_of` checks each part again as it walks.
+_SCREENSHOT_PATH: Final = re.compile(
+    r"(?!\.{1,2}(?:/|$))[A-Za-z0-9._-]+(?:/(?!\.{1,2}(?:/|$))[A-Za-z0-9._-]+)*\.jpg"
+)
 
 # A name for each locale of the shipped personas. Any other is shown as its tag.
 LANGUAGES: Final[Mapping[str, str]] = {
@@ -73,6 +85,17 @@ _NOT_NAMES: Final = frozenset({"", ".", ".."})
 
 class NoSuchScreenshot(Exception):
     """The run has no screenshot at that path that the orchestrator will send."""
+
+
+def is_screenshot_path(value: object) -> bool:
+    """Whether `value` has the form of a screenshot's path: names of letters, digits, `-`, `.`
+    and `_`, none of them `.` or `..`, joined by `/`, ending `.jpg`, of at most
+    SCREENSHOT_PATH_MOST characters."""
+    return (
+        isinstance(value, str)
+        and len(value) <= SCREENSHOT_PATH_MOST
+        and _SCREENSHOT_PATH.fullmatch(value) is not None
+    )
 
 
 def describe(persona: Persona) -> str:

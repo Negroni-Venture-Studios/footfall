@@ -13,12 +13,13 @@ from typing import Any
 
 import pytest
 
-from footfall.orchestrator import run_page
+from footfall.orchestrator import run_page, server
 from footfall.orchestrator.run_page import (
     LANGUAGES,
     MOST_SCREENSHOT,
     NoSuchScreenshot,
     describe,
+    is_screenshot_path,
     page_of,
     screenshot_of,
 )
@@ -561,3 +562,32 @@ def test_a_screenshot_that_is_not_a_regular_file_is_refused(
     listing(run, "walker/screenshots/04.jpg")
     with pytest.raises(NoSuchScreenshot):
         screenshot_of(run, "walker/screenshots/04.jpg", results)
+
+
+@pytest.mark.parametrize(
+    ("path", "passes"),
+    [
+        (SHOT, True),
+        ("a" * 251 + ".jpg", True),  # 255 characters
+        (".walker/..screenshots/...jpg", True),
+        ("a" * 252 + ".jpg", False),
+        ("walker/../03.jpg", False),
+        ("walker/./03.jpg", False),
+        ("walker//03.jpg", False),
+        ("/etc/x.jpg", False),
+        ("walker/screenshots/03.png", False),
+        ("walker/screenshots/03 4.jpg", False),
+        ("", False),
+        (3, False),
+    ],
+)
+def test_a_screenshot_s_path_is_names_joined_by_slashes_ending_jpg(
+    path: object, passes: bool
+) -> None:
+    assert is_screenshot_path(path) is passes
+
+
+def test_the_socket_checks_a_screenshot_s_path_by_the_same_rule() -> None:
+    """The web process answers a path this rule refuses without asking the orchestrator, so the
+    socket must refuse no other."""
+    assert server._OPS["screenshot"]["path"][0] is is_screenshot_path

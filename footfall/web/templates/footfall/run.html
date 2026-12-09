@@ -1,0 +1,26 @@
+{% extends "footfall/base.html" %}
+{% block title %}{{ heading }}{% endblock %}
+{% block main %} class="wide"{% endblock %}
+{% block content %}
+<h1>{{ heading }}</h1>
+{% if message %}<p class="error" role="alert">{{ message }}</p>{% endif %}
+<p>{{ top }}</p>
+{% if run.may_stop %}<form method="post" action="/runs/{{ run.id }}/stop">
+{% csrf_token %}
+<button type="submit">Stop the run</button>
+</form>
+{% endif %}
+{% if testers %}<h2>Testers</h2>
+<ul>
+{% for line in testers %}<li>{{ line }}</li>
+{% endfor %}</ul>
+{% endif %}
+{% if groups or not ungrouped %}<h2>Findings, most severe first</h2>
+<p class="source">{{ note }}</p>
+{% for problem in groups %}{% include "footfall/run_problem.html" %}{% empty %}<p>No findings yet.</p>
+{% endfor %}{% endif %}
+{% if ungrouped %}<h2>Findings not grouped</h2>
+{% if not groups %}<p class="source">{{ note }}</p>
+{% endif %}{% for problem in ungrouped %}{% include "footfall/run_problem.html" %}{% endfor %}{% endif %}
+<p><a href="/runs">All runs</a></p>
+{% endblock %}

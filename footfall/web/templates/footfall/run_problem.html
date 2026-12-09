@@ -1,0 +1,19 @@
+<section class="problem">
+<h3>{{ problem.severity }}: {{ problem.title }}</h3>
+<p>{% for one in problem.pages %}<code>{{ one }}</code>{% if not forloop.last %}, {% endif %}{% endfor %}{% if problem.pages %}. {% endif %}{{ problem.seen_by }}.</p>
+{% if problem.shots %}<p>{% for shot in problem.shots %}<a href="/runs/{{ run.id }}/screenshots/{{ shot.path|urlencode }}"><img class="thumb" src="/runs/{{ run.id }}/screenshots/{{ shot.path|urlencode }}" alt="Screenshot from {{ shot.tester }}" loading="lazy" width="96"></a>{% endfor %}</p>
+{% endif %}<details>
+<summary>What each tester saw</summary>
+{% for finding in problem.findings %}<h4>{{ finding.tester }}</h4>
+<dl>
+{% if finding.steps %}<dt>Steps</dt>
+<dd><ol>
+{% for step in finding.steps %}<li>{{ step }}</li>
+{% endfor %}</ol></dd>
+{% endif %}<dt>Expected</dt>
+<dd>{{ finding.expected }}</dd>
+<dt>Actual</dt>
+<dd>{{ finding.actual }}</dd>
+</dl>
+{% endfor %}</details>
+</section>

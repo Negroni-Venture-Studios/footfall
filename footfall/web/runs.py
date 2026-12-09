@@ -1,6 +1,6 @@
 """The Runs page: the runs a person may see, and the form that starts a run of a repository on
-GitHub. The orchestrator checks the person again on every call, because the page is only a
-view of what it holds."""
+GitHub. A run's page, its Stop button, and its findings' screenshots. The orchestrator checks
+the person again on every call, because the pages are only a view of what it holds."""
 
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -10,31 +10,62 @@ from asgiref.sync import async_to_sync
 from django.http import HttpRequest, HttpResponse
 from django.views.decorators.http import require_http_methods
 
-from footfall.orchestrator.client import OrchestratorRefused, PersonAccess, RunListing
-from footfall.orchestrator.visible import NO_ACCESS
+from footfall.orchestrator.client import (
+    FindingView,
+    OrchestratorRefused,
+    PersonAccess,
+    PersonaLine,
+    RunListing,
+    RunPage,
+)
+from footfall.orchestrator.run_page import NO_SUCH_SCREENSHOT, is_screenshot_path
+from footfall.orchestrator.visible import NO_ACCESS, NO_SUCH_RUN, NOT_YOURS
+from footfall.runs.models import RUN_ID_PATTERN, Run
 from footfall.web import orchestrator
-from footfall.web.pages import page, redirect
+from footfall.web.pages import RefusalPage, jpeg, page, redirect, turned_away
 from footfall.web.signin import current_person
 
 _FORM: Final = ("repository", "ref", "mode", "brief", "focus")
 _BLANK: Final = {"repository": "", "ref": "", "mode": "quick", "brief": "default", "focus": ""}
-# In English whatever the locale, which `%b` would follow.
+# In English whatever the locale, which `%B` and `%b` would follow.
 _MONTHS: Final = (
-    "Jan",
-    "Feb",
-    "Mar",
-    "Apr",
+    "January",
+    "February",
+    "March",
+    "April",
     "May",
-    "Jun",
-    "Jul",
-    "Aug",
-    "Sep",
-    "Oct",
-    "Nov",
-    "Dec",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
 )
 # A cancelled run is shown as stopped, as its page and its Stop button call it.
 _STATES: Final = {"cancelled": "Stopped"}
+# What a run's page says of a run in a state that has nothing to add.
+_SAYS: Final = {
+    "preparing": "Preparing.",
+    "checking": "Running the scripted checks.",
+    "merging": "Merging the findings.",
+    "finished": "Finished.",
+    "cancelled": "Stopped.",
+}
+_SIGN_IN_AGAIN: Final = RefusalPage("footfall/signin.html", NO_ACCESS, 403)
+
+
+class RunId:
+    """A run's id in an address, as `new_run_id` makes them. Any other is not found, and the
+    orchestrator is never asked about it."""
+
+    regex = RUN_ID_PATTERN.pattern
+
+    def to_python(self, value: str) -> str:
+        return value
+
+    def to_url(self, value: str) -> str:
+        return value
 
 
 @dataclass(frozen=True)
@@ -46,10 +77,34 @@ class _Row:
     started: str
 
 
+@dataclass(frozen=True)
+class _Shot:
+    path: str
+    tester: str
+
+
+@dataclass(frozen=True)
+class _Problem:
+    """A group of findings, or a finding no group holds, as a run's page shows it."""
+
+    severity: str
+    title: str
+    pages: list[str]
+    seen_by: str
+    shots: list[_Shot]
+    findings: list[FindingView]
+
+
 def _when(at: str) -> str:
-    """An ISO 8601 time as the pages show it: `9 Dec 2026, 15:02 UTC`."""
+    """An ISO 8601 time as the Runs page shows it: `9 Dec 2026, 15:02 UTC`."""
     moment = datetime.fromisoformat(at).astimezone(UTC)
-    return f"{moment.day} {_MONTHS[moment.month - 1]} {moment:%Y, %H:%M} UTC"
+    return f"{moment.day} {_MONTHS[moment.month - 1][:3]} {moment:%Y, %H:%M} UTC"
+
+
+def _at(at: str) -> str:
+    """An ISO 8601 time as a run's page says it: `15:02 UTC on 9 December 2026`."""
+    moment = datetime.fromisoformat(at).astimezone(UTC)
+    return f"{moment:%H:%M} UTC on {moment.day} {_MONTHS[moment.month - 1]} {moment.year}"
 
 
 def _source(repository: str, commit: str, app_name: str) -> str:
@@ -59,13 +114,17 @@ def _source(repository: str, commit: str, app_name: str) -> str:
     return f"{app_name}, from a local folder"
 
 
-def _turned_away(request: HttpRequest, refusal: OrchestratorRefused) -> HttpResponse:
-    """The page for a read the orchestrator refused. It refuses a person it no longer lets in,
-    who is asked to sign in again. Any other refusal is not the person's to read, so it gets
-    the page of an orchestrator that cannot answer."""
-    if str(refusal) == NO_ACCESS:
-        return page(request, "footfall/signin.html", {"message": NO_ACCESS}, status=403)
-    return page(request, "footfall/unavailable.html", status=503)
+def _refusals(run_id: str) -> dict[str, RefusalPage]:
+    """The refusals of a request about a run that are the person's to read: a person the
+    orchestrator no longer lets in is asked to sign in again, and a run they may not see, or
+    a screenshot it does not have, is not found."""
+    gone = NO_SUCH_RUN.format(run_id=run_id)
+    missing = NO_SUCH_SCREENSHOT.format(run_id=run_id)
+    return {
+        NO_ACCESS: _SIGN_IN_AGAIN,
+        gone: RefusalPage("footfall/no_such_run.html", gone, 404),
+        missing: RefusalPage("footfall/no_such_run.html", missing, 404),
+    }
 
 
 def _row(run: RunListing) -> _Row:
@@ -91,7 +150,7 @@ def _render(
     try:
         runs = async_to_sync(orchestrator.connect().runs_for)(person.id)
     except OrchestratorRefused as refusal:
-        return _turned_away(request, refusal)
+        return turned_away(request, refusal, {NO_ACCESS: _SIGN_IN_AGAIN})
     context = {
         "repositories": person.repositories,
         "typed": typed or _BLANK,
@@ -124,3 +183,119 @@ def runs_page(request: HttpRequest) -> HttpResponse:
         # sign-in page in place of this refusal's reason. Nothing was started either way.
         return _render(request, person, status=400, message=str(refusal), typed=typed)
     return redirect(f"/runs/{started.run_id}")
+
+
+def _count(number: int, noun: str) -> str:
+    return f"{number} {noun}" if number == 1 else f"{number} {noun}s"
+
+
+def _heading(run: RunPage) -> str:
+    """Where the run's files came from, with the branch or tag that named its commit."""
+    summary = run.run
+    source = _source(summary.repository, summary.commit, summary.app_name)
+    return f"{source} ({summary.ref})" if summary.repository and summary.ref else source
+
+
+def _top(run: RunPage) -> str:
+    """Who started the run and when, where it stands, and what it has spent."""
+    summary = run.run
+    who = f"by {summary.started_by_login}" if summary.started_by_login else "from the command line"
+    match summary.state:
+        case "queued" if summary.place is not None:
+            state = f"Waiting in the queue, number {summary.place}."
+        case "queued":  # the queue let it go a moment before its row said so
+            state = "Waiting in the queue."
+        case "running":
+            state = f"Running, {run.done} of {len(run.testers)} testers done."
+        case "failed":
+            # Most reasons have no full stop of their own. A few do.
+            reason = summary.reason.rstrip(".")
+            state = f"Failed: {reason}." if reason else "Failed."
+        case _:
+            state = _SAYS.get(summary.state, f"{summary.state.capitalize()}.")
+    spent = "spent" if summary.state in Run.OVER else "so far"
+    return f"Started {who} at {_at(summary.created_at)}. {state} ${summary.cost_usd:.2f} {spent}."
+
+
+def _tester(line: PersonaLine) -> str:
+    said = f"{line.description}: {line.status}"
+    if line.status == "running":
+        said += f", step {line.step}"
+    if line.findings:
+        said += f", {_count(line.findings, 'finding')}"
+    return said
+
+
+def _problem(severity: str, title: str, pages: list[str], findings: list[FindingView]) -> _Problem:
+    return _Problem(
+        severity=severity.capitalize(),
+        title=title,
+        pages=pages,
+        seen_by=f"Seen by {_count(len({one.source for one in findings}), 'tester')}",
+        shots=[_Shot(path, one.tester) for one in findings for path in one.screenshots],
+        findings=findings,
+    )
+
+
+def _show(
+    request: HttpRequest, person: PersonAccess, run_id: str, *, status: int = 200, message: str = ""
+) -> HttpResponse:
+    """The run's page as the orchestrator shows it to the person now."""
+    try:
+        run = async_to_sync(orchestrator.connect().run_page)(person.id, run_id)
+    except OrchestratorRefused as refusal:
+        return turned_away(request, refusal, _refusals(run_id))
+    context = {
+        "run": run.run,
+        "heading": _heading(run),
+        "top": _top(run),
+        "message": message,
+        "testers": [_tester(one) for one in run.testers],
+        "groups": [_problem(g.severity, g.title, g.pages, g.findings) for g in run.groups],
+        "ungrouped": [
+            _problem(f.severity, f.title, [f.page] if f.page else [], [f]) for f in run.ungrouped
+        ],
+        "note": run.note,
+    }
+    return page(request, "footfall/run.html", context, status=status)
+
+
+@require_http_methods(["GET"])
+def run_view(request: HttpRequest, run_id: str) -> HttpResponse:
+    """A run's page: where it stands, its testers, and its findings."""
+    person = current_person(request)
+    if person is None:
+        return redirect("/signin")
+    return _show(request, person, run_id)
+
+
+@require_http_methods(["POST"])
+def stop_view(request: HttpRequest, run_id: str) -> HttpResponse:
+    """Stop the run, and come back to its page."""
+    person = current_person(request)
+    if person is None:
+        return redirect("/signin")
+    try:
+        async_to_sync(orchestrator.connect().stop)(person.id, run_id)
+    except OrchestratorRefused as refusal:
+        if str(refusal) == NOT_YOURS:
+            return _show(request, person, run_id, status=403, message=NOT_YOURS)
+        return turned_away(request, refusal, _refusals(run_id))
+    return redirect(f"/runs/{run_id}")
+
+
+@require_http_methods(["GET"])
+def screenshot_view(request: HttpRequest, run_id: str, path: str) -> HttpResponse:
+    """One of the run's findings' screenshots. A path of a form the orchestrator refuses is not
+    found, and the orchestrator is not asked."""
+    if not is_screenshot_path(path):
+        missing = NO_SUCH_SCREENSHOT.format(run_id=run_id)
+        return page(request, "footfall/no_such_run.html", {"message": missing}, status=404)
+    person = current_person(request)
+    if person is None:
+        return redirect("/signin")
+    try:
+        data = async_to_sync(orchestrator.connect().screenshot)(person.id, run_id, path)
+    except OrchestratorRefused as refusal:
+        return turned_away(request, refusal, _refusals(run_id))
+    return jpeg(data)

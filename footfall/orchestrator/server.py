@@ -132,7 +132,9 @@ from footfall.orchestrator.run import (
 )
 from footfall.orchestrator.run_page import (
     NO_SUCH_SCREENSHOT,
+    SCREENSHOT_PATH_MOST,
     NoSuchScreenshot,
+    is_screenshot_path,
     page_of,
     screenshot_of,
 )
@@ -211,12 +213,6 @@ _REPOSITORY_PATTERN: Final = re.compile(
 )
 _REF_MOST: Final = 255
 _BRIEF_PATTERN: Final = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")  # as `footfall.manifest` names it
-# A screenshot's path in its run's folder: names joined by /, none of them . or .., the last
-# ending .jpg. `footfall.orchestrator.run_page` checks it again.
-_SCREENSHOT_PATTERN: Final = re.compile(
-    r"(?!\.{1,2}(?:/|$))[A-Za-z0-9._-]+(?:/(?!\.{1,2}(?:/|$))[A-Za-z0-9._-]+)*\.jpg"
-)
-_SCREENSHOT_MOST: Final = 255
 _GITHUB_DOWN: Final = "GitHub did not answer. Try again in a minute."
 # The events the web process may add to the audit log: the two the first-run page records.
 WEB_ACTIONS: Final = frozenset({"setup_code_used", "setup_code_wrong"})
@@ -332,14 +328,6 @@ def _is_web_action(value: object) -> bool:
     return isinstance(value, str) and value in WEB_ACTIONS
 
 
-def _is_screenshot_path(value: object) -> bool:
-    return (
-        isinstance(value, str)
-        and len(value) <= _SCREENSHOT_MOST
-        and _SCREENSHOT_PATTERN.fullmatch(value) is not None
-    )
-
-
 _RUN = (_is_run_id, "must be a run id, r_ and 26 of the letters a to z and digits 2 to 7")
 _TEXT = (_is_text, "must be a string")
 _ABSOLUTE = (_is_absolute_path, "must be the tested folder's absolute path")
@@ -372,9 +360,9 @@ _BRIEF = (_is_brief_name, "must be lower-case letters, digits and -, up to 64 of
 _REF = (_is_ref, f"must be a string of at most {_REF_MOST} characters")
 _WEB_ACTION = (_is_web_action, f"must be one of {', '.join(sorted(WEB_ACTIONS))}")
 _SCREENSHOT = (
-    _is_screenshot_path,
+    is_screenshot_path,
     "must be a path to a .jpg in the run's folder, of letters, digits, - . _ and /, "
-    f"up to {_SCREENSHOT_MOST} of them",
+    f"up to {SCREENSHOT_PATH_MOST} of them",
 )
 
 _OPTIONAL_CEILING = (
