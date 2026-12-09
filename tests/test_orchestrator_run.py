@@ -14,6 +14,7 @@ test's own process that runs `execute`.
 """
 
 import asyncio
+import base64
 import contextlib
 import dataclasses
 import hashlib
@@ -2362,11 +2363,11 @@ def test_results_are_made_for_their_owner_alone(tmp_path: Path) -> None:
     out = tmp_path / "new" / "out"
     results = export.prepare_results(out, ["low-vision"], two_pages(tmp_path))
     try:
-        run._write_json(results.out, "summary.json", {"run": "r"}, None)
+        run._write_json(results.out, "summary.json", {"run": "r"}, frozenset())
         # Each way `footfall test` writes in a persona's folder: the report, the trace's
         # lines, and the screenshots' folder and the screenshots in it (part B, Minor 9).
         persona = results.personas["low-vision"]
-        run._write_json(persona, "report.json", {"persona": "low-vision"}, None)
+        run._write_json(persona, "report.json", {"persona": "low-vision"}, frozenset())
         persona.append("trace.jsonl", b"{}\n")
         screenshots = persona.make("screenshots")
         try:
@@ -2465,7 +2466,7 @@ def test_a_results_file_is_never_written_through_a_link(tmp_path: Path) -> None:
     folder = Folder.at(tmp_path)
     try:
         with pytest.raises(FileExistsError):
-            run._write_json(folder, "report.json", {"summary": "s"}, None)
+            run._write_json(folder, "report.json", {"summary": "s"}, frozenset())
     finally:
         folder.close()
     assert not target.exists()
@@ -2597,6 +2598,19 @@ def demo_folder(tmp_path: Path) -> Path:
     shutil.copytree(DEMO, folder, ignore=shutil.ignore_patterns("*.sqlite3*", "__pycache__"))
     brief = folder / "footfall" / "briefs" / "signed-out.md"
     brief.write_text('+++\nstart = "signed-out"\n+++\n\nSign in and look at your list.\n')
+    return folder
+
+
+def with_codes(folder: Path) -> Path:
+    """`folder`, its manifest changed to say the app asks for an authenticator code after the
+    password, in the field and with the button that the demo app's code step has."""
+    manifest = folder / "footfall.toml"
+    text = manifest.read_text()
+    line = 'submit = "Sign in"\n'
+    assert text.count(line) == 1
+    manifest.write_text(
+        text.replace(line, line + 'code_label = "Authenticator code"\ncode_submit = "Verify"\n')
+    )
     return folder
 
 
@@ -2880,6 +2894,44 @@ async def test_the_password_is_never_in_the_database(
     assert "[password]" in everything
     assert password not in everything
     assert password not in strip_invisible(everything)
+
+
+async def test_an_app_that_asks_for_a_code_gives_its_seed_a_secret(
+    tmp_path: Path,
+    demo_folder: Path,
+    local_runner: LocalRunner,
+    connect: tuple[Connect, list[tuple[str, str]]],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    await run_row(with_codes(demo_folder), local_runner, connect[0], tmp_path, mode="quick")
+    secret = local_runner.envs[0]["FOOTFALL_TOTP_SECRET"]
+    assert len(base64.b32decode(secret)) == 20
+    for folder in (tmp_path / "out", tmp_path / "results"):
+        if folder.exists():
+            assert secret.encode() not in everything_written(folder)
+    assert secret not in capsys.readouterr().out
+
+
+async def test_an_app_without_a_code_gives_its_seed_no_secret(
+    tmp_path: Path,
+    demo_folder: Path,
+    local_runner: LocalRunner,
+    connect: tuple[Connect, list[tuple[str, str]]],
+) -> None:
+    await run_row(demo_folder, local_runner, connect[0], tmp_path, mode="quick")
+    assert "FOOTFALL_TOTP_SECRET" not in local_runner.envs[0]
+
+
+async def test_the_authenticator_secret_is_never_in_the_database(
+    tmp_path: Path,
+    demo_folder: Path,
+    local_runner: LocalRunner,
+    connect: tuple[Connect, list[tuple[str, str]]],
+) -> None:
+    await run_row(with_codes(demo_folder), local_runner, connect[0], tmp_path, mode="quick")
+    secret = local_runner.envs[0]["FOOTFALL_TOTP_SECRET"]
+    everything = await sync_to_async(every_value_in_the_database)()
+    assert secret.lower() not in strip_invisible(everything).lower()
 
 
 # ---------------------------------------------------------------- which files are copied
@@ -3188,6 +3240,29 @@ async def test_a_runner_errors_message_never_rebuilds_the_password(tmp_path: Pat
     assert passwords[0] not in strip_invisible(clean_text(message, 10**9))
 
 
+async def test_a_runner_error_never_shows_the_secret_in_any_case(tmp_path: Path) -> None:
+    """A seed can print the secret in an `otpauth://` address, and in lower case."""
+    folder = with_codes(two_pages(tmp_path, LOGIN_MANIFEST))
+    secrets: list[str] = []
+
+    class StartFails(FakeRunner):
+        async def prepare(self, run_id: str, workspace: Path, *rest: Any) -> str:
+            secrets.append(rest[-1]["FOOTFALL_TOTP_SECRET"])
+            return "runsc"
+
+        async def start_app(self, *arguments: Any) -> str:
+            raise RunnerError(f"seed said otpauth://totp/x?secret={secrets[0].lower()}")
+
+    async def no_browsers(engine: str, endpoint: str) -> Browser:
+        raise BrowserConnectError("not reached in this test")
+
+    row = await run_row(folder, StartFails(lambda copy: "127.0.0.1:9"), no_browsers, tmp_path)
+    message = row.reason
+    assert message.startswith("seed said otpauth://totp/x?secret=")
+    assert "[password]" in message
+    assert secrets[0].lower() not in message.lower()
+
+
 async def test_an_app_log_tail_never_rebuilds_the_password(
     tmp_path: Path, connect: tuple[Connect, list[tuple[str, str]]]
 ) -> None:
@@ -3237,11 +3312,11 @@ async def test_a_report_that_cannot_be_written_stops_nothing(
     runner = FakeRunner(lambda copy: f"127.0.0.1:{app_server.port}")
     real_write = run._write_json
 
-    def write(folder: Folder, name: str, data: object, password: str | None) -> None:
+    def write(folder: Folder, name: str, data: object, redact: frozenset[str]) -> None:
         runner.calls.append(("written", folder.path.name, name))
         if folder.path.name == "one-handed":
             raise OSError(28, "No space left on device")
-        real_write(folder, name, data, password)
+        real_write(folder, name, data, redact)
 
     monkeypatch.setattr(run, "_write_json", write)
     row = await run_row(

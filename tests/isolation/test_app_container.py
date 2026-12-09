@@ -139,7 +139,13 @@ def test_the_workspace_belongs_to_the_app_user(sandbox: dict[str, Any]) -> None:
 def test_the_environment_holds_no_secret(sandbox: dict[str, Any]) -> None:
     names = set(sandbox["environment"])
     assert {"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "FOOTFALL", "PORT"} <= names
-    for forbidden in ("FOOTFALL_PASSWORD", "FOOTFALL_USERNAME", "ANTHROPIC_API_KEY"):
+    forbidden_names = (
+        "FOOTFALL_PASSWORD",
+        "FOOTFALL_USERNAME",
+        "FOOTFALL_TOTP_SECRET",
+        "ANTHROPIC_API_KEY",
+    )
+    for forbidden in forbidden_names:
         assert forbidden not in names
     risky = {"KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL"}
     named = [n for n in names - {"GPG_KEY"} if any(word in n.upper() for word in risky)]

@@ -58,6 +58,7 @@ NETWORK = f"footfall-{RUN}"
 INSTALL = f"footfall-{RUN}-install-prepare"
 SEED = f"footfall-{RUN}-seed-prepare"
 PASSWORD = "pw-7f3k2m9q4x8z"  # gitleaks:allow
+SECRET = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"  # gitleaks:allow  # an authenticator secret
 MIB = 1024 * 1024
 PAGE = 4096
 
@@ -788,6 +789,27 @@ def test_bad_seed_env_refused(h: Harness, env: dict[str, str]) -> None:
     with pytest.raises(RunnerError, match="env"):
         prepare(h, seed="python3 seed.py", env=env)
     assert h.engine.calls == []
+
+
+def test_a_seed_may_have_the_authenticator_secret(h: Harness) -> None:
+    env = {"FOOTFALL_USERNAME": "tester", "FOOTFALL_PASSWORD": PASSWORD}
+    prepare(
+        h,
+        install="pip install -r requirements.txt",
+        seed="python3 seed.py",
+        env={**env, "FOOTFALL_TOTP_SECRET": SECRET},
+    )
+    install, seed = h.engine.configs[INSTALL], h.engine.configs[SEED]
+    assert f"FOOTFALL_TOTP_SECRET={SECRET}" in seed["Env"]
+    assert not any(SECRET in item for item in install["Env"])
+
+
+def test_a_copy_log_that_shows_the_authenticator_secret_has_it_redacted(h: Harness) -> None:
+    env = {"FOOTFALL_USERNAME": "tester", "FOOTFALL_PASSWORD": PASSWORD}
+    prepare(h, env={**env, "FOOTFALL_TOTP_SECRET": SECRET})
+    h.service.start_app(RUN, "anna", "python3 serve.py", 8000, [])
+    h.engine.output["app"] = f"set up tester with otpauth://totp/x?secret={SECRET}\n"
+    assert h.service.logs(RUN, "anna") == "set up tester with otpauth://totp/x?secret=[redacted]\n"
 
 
 @pytest.mark.parametrize("command", ["", "  ", "pip\x00install"])

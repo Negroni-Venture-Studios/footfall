@@ -175,28 +175,29 @@ jobs:
           sudo cp -r /var/lib/footfall/test-results "$FOOTFALL_TEST_RESULTS" || mkdir -p "$FOOTFALL_TEST_RESULTS"
           sudo chown -R "$(id -u):$(id -g)" "$FOOTFALL_TEST_RESULTS"
           uv run $PYTEST tests/isolation/test_runner_host.py tests/isolation/test_docker_host.py
-      - name: No service's log holds a seed's password
-        # test_seed_password.py's seed prints the password after FOOTFALL-PW:, which the runner
-        # and the orchestrator redact. Whatever follows the label in the proxy's, the runner's,
-        # and the orchestrator's logs must be a marker. The step prints only the count.
+      - name: No service's log holds a seed's password or secret
+        # test_seed_password.py's seed prints the password after FOOTFALL-PW: and the
+        # authenticator secret after FOOTFALL-TOTP:, which the runner and the orchestrator
+        # redact. Whatever follows either label in the proxy's, the runner's, and the
+        # orchestrator's logs must be a marker. The step prints only the count.
         if: success() || failure()
         working-directory: deploy/dev
         run: |
           $COMPOSE logs --no-color proxy runner orchestrator > "$RUNNER_TEMP/services.log" || true
-          leaked=$(grep -o 'FOOTFALL-PW:[^[:space:]"\\]*' "$RUNNER_TEMP/services.log" \
-            | grep -vcE '^FOOTFALL-PW:(\[redacted\]|\[password\])$' || true)
-          echo "In the services' logs: $leaked seed passwords not redacted."
+          leaked=$(grep -oE 'FOOTFALL-(PW|TOTP):[^[:space:]"\\]*' "$RUNNER_TEMP/services.log" \
+            | grep -vcE '^FOOTFALL-(PW|TOTP):(\[redacted\]|\[password\])$' || true)
+          echo "In the services' logs: $leaked seed passwords or secrets not redacted."
           if [ "$leaked" -gt 0 ]; then
-            echo "::error::A service's log shows a seed's password. Delete this run's logs."
+            echo "::error::A service's log shows a seed's password or secret. Delete this run's logs."
             exit 1
           fi
       - name: The stack's logs
-        # A leaked password must not reach the job's log. Here sed replaces whatever follows
-        # the password's label with [cut].
+        # A leaked password or secret must not reach the job's log. Here sed replaces whatever
+        # follows either label with [cut].
         if: always()
         working-directory: deploy/dev
         run: |
-          hide='s/FOOTFALL-PW:[^[:space:]"\\]*/FOOTFALL-PW:[cut]/g'
+          hide='s/FOOTFALL-(PW|TOTP):[^[:space:]"\\]*/FOOTFALL-\1:[cut]/g'
           { $COMPOSE logs --no-color --timestamps || true; } | sed -E "$hide"
           { sudo cat /var/lib/footfall/test-logs/proxy.log || true; } | sed -E "$hide"
       - name: Stop the dev stack

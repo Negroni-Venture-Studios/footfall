@@ -12,7 +12,9 @@ the hosts outside the server that its containers asked the egress proxy for, and
 them with how the run ended.
 
 When the manifest has a `[login]` section, the run makes a throwaway username and password.
-The password reaches a container only through the seed step's environment (AGENTS.md rule 3).
+When the section has a `code_label` too, the run makes a throwaway authenticator secret as well.
+The password and the secret reach a container only through the seed step's environment
+(AGENTS.md rule 3), and every redaction of the password below redacts the secret too.
 Footfall signs in each browser context of the scripted checks, and each persona when the
 brief starts signed in. Either way the tester is given the account in its first message, and
 every executor redacts the password from the trace and the report wherever it appears whole,
@@ -101,10 +103,10 @@ from footfall.tester.report import (
     Finding,
     PersonaReport,
     clean_text,
-    strip_invisible,
 )
 from footfall.tester.tools import REDACTED, Executor, Redactor
 from footfall.tester.trace import Step
+from footfall.totp import new_secret
 from footfall.workspace import LocalRunError
 
 __all__ = [
@@ -263,14 +265,14 @@ def _failed(
     )
 
 
-def _write_json(folder: Folder, name: str, data: object, password: str | None) -> None:
-    """Write `data` as JSON to the new file `name` in `folder`, with the password taken out
-    once more in case anything held it. The file is made exclusively, which never follows a
-    link, even one to nothing: a name already there, link or not, raises FileExistsError. It
-    is the operator's alone, mode 0o600."""
+def _write_json(folder: Folder, name: str, data: object, redact: frozenset[str]) -> None:
+    """Write `data` as JSON to the new file `name` in `folder`, with the password and any
+    secret taken out once more in case anything held them. The file is made exclusively,
+    which never follows a link, even one to nothing: a name already there, link or not,
+    raises FileExistsError. It is the operator's alone, mode 0o600."""
     text = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
-    if password:
-        text = text.replace(password, REDACTED)
+    for secret in redact:
+        text = text.replace(secret, REDACTED)
     folder.write(name, text.encode("utf-8"))
 
 
@@ -280,13 +282,15 @@ def _write_json(folder: Folder, name: str, data: object, password: str | None) -
 @dataclass(frozen=True)
 class _App:
     """What a run tests: the manifest and the brief in its workspace, its personas and their
-    devices, and the throwaway account when the app has its own sign-in."""
+    devices, and the throwaway account when the app has its own sign-in. `totp_secret` is
+    the account's authenticator secret, when the app asks for a code after the password."""
 
     manifest: Manifest
     brief: Brief
     devices: Mapping[str, Device]
     personas: list[Persona]
     account: tuple[str, str] | None
+    totp_secret: str | None = None
 
 
 def _load(row: Run, workspace: Path) -> _App:
@@ -295,11 +299,14 @@ def _load(row: Run, workspace: Path) -> _App:
     devices = load_devices()
     personas = select(load_personas(devices), list(row.persona_ids))
     account = None
+    totp_secret = None
     if manifest.login is not None:
         account = ("tester-" + secrets.token_urlsafe(6), secrets.token_urlsafe(24))
         # Never masked here: this process's output reaches a job log only through `docker
         # compose logs`, which prefixes each line, so a mask command would print the password.
-    return _App(manifest, brief, devices, personas, account)
+        if manifest.login.code_label is not None:
+            totp_secret = new_secret()
+    return _App(manifest, brief, devices, personas, account, totp_secret)
 
 
 def _run_folder(results: Path, run_id: str) -> Folder:
@@ -343,7 +350,8 @@ class _Run:
         self.personas = app.personas
         self.account = app.account
         self.password = app.account[1] if app.account else None
-        self.redact = frozenset({self.password}) if self.password else frozenset[str]()
+        self.totp_secret = app.totp_secret
+        self.redact = frozenset(x for x in (self.password, self.totp_secret) if x)
         self.redactor = Redactor(self.redact)
         self.saver = saver
         self.runner = runner
@@ -408,7 +416,7 @@ class _Run:
         if not isinstance(error, Exception):
             raise error  # KeyboardInterrupt or SystemExit: recorded and raised by `execute`
         log_failure(self.run_id, error)
-        return Run.State.FAILED, _reason(error, self.password)
+        return Run.State.FAILED, _reason(error, self.redact)
 
     async def stage(self, state: str) -> None:
         # A run that has lost a row fails here, before its next stage and what that costs.
@@ -446,7 +454,7 @@ class _Run:
                 reports = await self.run_personas(browsers, addresses)
                 await self.stage(Run.State.MERGING)
                 await self.merging()
-            _write_json(self.folder, "summary.json", self.summary(reports), self.password)
+            _write_json(self.folder, "summary.json", self.summary(reports), self.redact)
 
     async def prepare(self) -> dict[str, str]:
         """Prepare the app, start its copies, and wait until each answers. Returns each copy's
@@ -455,6 +463,8 @@ class _Run:
         env: dict[str, str] = {}
         if self.account is not None:
             env = {"FOOTFALL_USERNAME": self.account[0], "FOOTFALL_PASSWORD": self.account[1]}
+        if self.totp_secret is not None:
+            env["FOOTFALL_TOTP_SECRET"] = self.totp_secret
         LOG.info("preparing run %s", self.run_id)
         runtime = await self.runner.prepare(
             self.run_id, self.workspace, app.runtime, app.install, app.seed, app.egress, env
@@ -586,7 +596,7 @@ class _Run:
             page=clean_text(page, PAGE_CAP, single_line=True),
             steps=(clean_text(step, CAPS["step"], single_line=True),),
             expected="The run's account signs in",
-            actual=clean_text(_clean_tail(str(error), self.password), CAPS["actual"]),
+            actual=clean_text(_clean_tail(str(error), self.redact), CAPS["actual"]),
             screenshots=(),
             source="scripted",
             device=name,
@@ -691,7 +701,7 @@ class _Run:
                 if screenshots is not None:
                     screenshots.close()
             try:
-                _write_json(folder, "report.json", report.to_json(), self.password)
+                _write_json(folder, "report.json", report.to_json(), self.redact)
             except OSError as error:
                 # The report is still saved, and goes in the summary and the table.
                 path = folder.path / "report.json"
@@ -877,17 +887,16 @@ async def _close_browsers(browsers: Mapping[str, Browser]) -> None:
                 await browser.close()
 
 
-def _clean_tail(text: str, password: str | None) -> str:
-    """A log tail, safe to print: no terminal control characters and the password out.
+def _clean_tail(text: str, redact: frozenset[str]) -> str:
+    """A log tail, safe to print: no terminal control characters and the password and any
+    secret out.
 
-    It is cleaned, then stripped of characters that show nothing, then redacted, as the
-    executor does, so that cleaning can never join a password split by such a character.
-    It is cut to its last `LOG_TAIL_CAP` characters only then, so no cut leaves part of one.
+    It is cleaned, then redacted as the executor redacts, which takes out the characters
+    that show nothing first and ignores case. Cleaning can then never join a password split
+    by such a character, and a secret a seed printed in lower case is still found. It is cut
+    to its last `LOG_TAIL_CAP` characters only then, so no cut leaves part of one.
     """
-    text = clean_text(text, sys.maxsize)
-    if password:
-        text = strip_invisible(text).replace(password, REDACTED)
-    return text[-LOG_TAIL_CAP:]
+    return Redactor(redact)(clean_text(text, sys.maxsize))[-LOG_TAIL_CAP:]
 
 
 class FetchFailed(Exception):
@@ -924,7 +933,7 @@ NO_RUN_KEY: Final = (
 )
 
 
-def _reason(error: BaseException, password: str | None) -> str:
+def _reason(error: BaseException, redact: frozenset[str]) -> str:
     """Why a run failed, as its row keeps it. A Footfall error gives its message, cleaned and
     redacted as a log tail is, and the app's last output after `APP_OUTPUT` when it holds
     some. The runner redacts its logs and messages, but by plain replacement, which a
@@ -932,9 +941,9 @@ def _reason(error: BaseException, password: str | None) -> str:
     path the seed named. Any other error gives its class alone."""
     if not isinstance(error, _TOLD):
         return type(error).__name__
-    message = _clean_tail(str(error), password)
+    message = _clean_tail(str(error), redact)
     tail = getattr(error, "log_tail", "")
-    tail = _clean_tail(tail, password) if isinstance(tail, str) else ""
+    tail = _clean_tail(tail, redact) if isinstance(tail, str) else ""
     return f"{message}\n\n{APP_OUTPUT}\n{tail}" if tail.strip() else message
 
 
@@ -962,7 +971,7 @@ async def _ready(run: _Run, copy: str, address: str) -> None:
         raise NotReadyError(
             f"the copy of the app for {copy} did not answer {app.ready} within "
             f"{app.ready_timeout} seconds",
-            _clean_tail(tail, run.password),
+            _clean_tail(tail, run.redact),
         ) from None
 
 
@@ -1073,19 +1082,19 @@ async def execute(
             state, reason = Run.State.FAILED, STOPPED
     except Exception as error:  # noqa: BLE001  # the run's failure, recorded below
         log_failure(run_id, error)
-        state, reason = Run.State.FAILED, _reason(error, run.password if run else None)
+        state, reason = Run.State.FAILED, _reason(error, run.redact if run else frozenset())
     except BaseException as error:  # noqa: BLE001  # recorded, then raised again
         # KeyboardInterrupt, SystemExit: the run is stopped and recorded as failed below,
         # then the exception goes on.
         interrupted = error
         state, reason = Run.State.FAILED, type(error).__name__
-    password = run.password if run else None
+    redact = run.redact if run else frozenset[str]()
     try:
         # The runner first: whatever else goes wrong from here, the run is stopped.
         try:
             await _finish(runner, run_id, workspaces, quiet=state != Run.State.FINISHED)
         except Exception as error:  # noqa: BLE001  # a stop that failed fails the run
-            state, reason = Run.State.FAILED, _reason(error, password)
+            state, reason = Run.State.FAILED, _reason(error, redact)
         # Once the containers are gone, so that the proxy's record of the run is complete.
         hosts = await _hosts(runner, run_id, run.redactor if run else Redactor())
         try:

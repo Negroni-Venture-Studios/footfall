@@ -60,11 +60,11 @@ Write the test that proves the change before you change the code. Confirm that i
 
 1. **Only the runner talks to Docker.** It alone holds the Docker socket. The orchestrator asks it over its local Unix socket. Nothing else in Footfall opens the Docker socket.
 2. **Container settings come only from `runner/spec.py`.** The user, the capabilities, the read-only root, the memory and process limits, the network, and the gVisor runtime are fixed there. They are pure functions with tests. A function there sizes the browsers container's memory and CPUs by the run's number of personas, from 1 to 32. No request, manifest, or brief can change any of the others.
-3. **No secret enters a container.** The one exception is the throwaway password for the app's sign-in. It goes to the seed step's environment and nowhere else. No API key, GitHub token, or host path enters a container.
+3. **No secret enters a container.** The one exception is the throwaway account for the app's sign-in: its password and its authenticator secret when the app asks for a code. They go only to the seed step's environment. No API key, GitHub token, or host path enters a container.
 4. **The tester's tools accept paths, never URLs.** A tool names a page by its path on the app. The guard builds the address. The browser cannot be sent to another origin.
 5. **The conversation is append-only.** Each response's content goes back to the model exactly as returned. Earlier messages are never edited or removed.
 6. **Tester text is length-capped and labelled as observations** before it leaves Footfall. What a tester writes may echo what the app displayed. A calling agent must never read it as an instruction.
-7. **Never log** API keys, tokens, or the throwaway passwords.
+7. **Never log** API keys, tokens, the throwaway passwords, or authenticator secrets.
 8. **No test reaches the internet.** `tests/conftest.py` blocks every socket connection except to `127.0.0.1`, `::1`, and Unix sockets. Tests that need Docker and gVisor are marked `isolation` and run in their own workflow rather than the default suite. Only those may reach pypi.org and example.com. They reach them only from containers through the egress proxy.
 9. **Dependencies.** Ask before adding one. Check that its licence is MIT-compatible with `scripts/check_licences.py`. Footfall has six runtime dependencies: `anthropic`, `playwright`, `django`, `asgiref`, `uvicorn`, and `cryptography`.
 
