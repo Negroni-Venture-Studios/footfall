@@ -4,6 +4,7 @@ screenshots, which the orchestrator sends only when a finding lists them and the
 the run's own folder."""
 
 import os
+import re
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -17,6 +18,7 @@ from footfall.orchestrator import run_page, server
 from footfall.orchestrator.run_page import (
     LANGUAGES,
     MOST_SCREENSHOT,
+    SCREENSHOT_PATH_MOST,
     NoSuchScreenshot,
     check_listed,
     describe,
@@ -617,6 +619,45 @@ def test_a_screenshot_s_path_is_names_joined_by_slashes_ending_jpg(
     path: object, passes: bool
 ) -> None:
     assert is_screenshot_path(path) is passes
+
+
+# The pattern that the check replaced, kept to show that the replacement accepts the same strings.
+_OLD_PATTERN = re.compile(
+    r"(?!\.{1,2}(?:/|$))[A-Za-z0-9._-]+(?:/(?!\.{1,2}(?:/|$))[A-Za-z0-9._-]+)*\.jpg"
+)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "a.jpg",
+        "walker/screenshots/03.jpg",
+        "..jpg",
+        ".jpg",
+        "a/.jpg",
+        "./a.jpg",
+        "a/../b.jpg",
+        "a//b.jpg",
+        "/a.jpg",
+        "a.jpg/",
+        "a b.jpg",
+        "a\nb.jpg",
+        "a.JPG",
+        "a.jpg\n",
+        "a/b/c/d.jpg",
+        "...jpg",
+        "a/..jpg",
+        "../a.jpg",
+        "a/..",
+        "a" * 251 + ".jpg",
+        "a" * 252 + ".jpg",
+        "-" * 200 + ".jpgx",
+        "." * 251 + ".jpg",
+    ],
+)
+def test_the_check_accepts_the_strings_the_old_pattern_did(path: str) -> None:
+    old = len(path) <= SCREENSHOT_PATH_MOST and _OLD_PATTERN.fullmatch(path) is not None
+    assert is_screenshot_path(path) is old
 
 
 def test_the_socket_checks_a_screenshot_s_path_by_the_same_rule() -> None:

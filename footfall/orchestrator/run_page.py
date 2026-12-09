@@ -51,11 +51,10 @@ __all__ = [
 NO_SUCH_SCREENSHOT: Final = "Run {run_id} has no such screenshot."
 MOST_SCREENSHOT: Final = 4 * 1024**2
 SCREENSHOT_PATH_MOST: Final = 255
-# A screenshot's path in its run's folder: names joined by /, none of them . or .., the last
-# ending .jpg. `read_screenshot` checks each part again as it walks.
-_SCREENSHOT_PATH: Final = re.compile(
-    r"(?!\.{1,2}(?:/|$))[A-Za-z0-9._-]+(?:/(?!\.{1,2}(?:/|$))[A-Za-z0-9._-]+)*\.jpg"
-)
+# One name in a screenshot's path in its run's folder. `read_screenshot` checks each part again
+# as it walks.
+_SCREENSHOT_NAME: Final = re.compile(r"[A-Za-z0-9._-]+")
+_EXTENSION: Final = ".jpg"
 
 # A name for each locale of the shipped personas. Any other is shown as its tag.
 LANGUAGES: Final[Mapping[str, str]] = {
@@ -93,10 +92,15 @@ def is_screenshot_path(value: object) -> bool:
     """Whether `value` has the form of a screenshot's path: names of letters, digits, `-`, `.`
     and `_`, none of them `.` or `..`, joined by `/`, ending `.jpg`, of at most
     SCREENSHOT_PATH_MOST characters."""
+    if not isinstance(value, str) or len(value) > SCREENSHOT_PATH_MOST:
+        return False
+    # Split and check each part, which takes time in proportion to the length, where one
+    # pattern for the whole path backtracks over the dots.
+    parts = value.split("/")
     return (
-        isinstance(value, str)
-        and len(value) <= SCREENSHOT_PATH_MOST
-        and _SCREENSHOT_PATH.fullmatch(value) is not None
+        len(parts[-1]) > len(_EXTENSION)
+        and parts[-1].endswith(_EXTENSION)
+        and all(part not in _NOT_NAMES and _SCREENSHOT_NAME.fullmatch(part) for part in parts)
     )
 
 
