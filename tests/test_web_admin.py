@@ -285,18 +285,6 @@ def test_each_form_needs_the_csrf_token(client: Client, admin: FakeOrchestrator)
     assert len(calls(admin, "change_settings")) == 1
 
 
-def test_the_home_page_links_an_admin_to_settings_and_the_audit_log(
-    client: Client, admin: FakeOrchestrator
-) -> None:
-    body = client.get("/").content.decode()
-    assert 'href="/settings"' in body
-    assert 'href="/audit"' in body
-    admin.people[OCTOCAT] = PersonAccess(OCTOCAT, "octocat", True, False, "", [])
-    body = client.get("/").content.decode()
-    assert 'href="/settings"' not in body
-    assert 'href="/audit"' not in body
-
-
 def test_the_settings_addresses_take_only_their_methods(
     client: Client, admin: FakeOrchestrator
 ) -> None:
@@ -352,15 +340,6 @@ def test_each_note_is_tied_to_its_input(client: Client, admin: FakeOrchestrator)
     assert '<p class="source" id="model-source">Set here.</p>' in body
     assert 'aria-describedby="team-source"' in body
     assert 'id="team-source">The default. Leave it empty to let every member sign in.' in body
-
-
-def test_the_home_links_are_a_list_in_a_labelled_nav(
-    client: Client, admin: FakeOrchestrator
-) -> None:
-    body = client.get("/").content.decode()
-    assert '<nav aria-label="Admin"><ul>' in body
-    assert '<li><a href="/settings">Settings</a></li>' in body
-    assert '<li><a href="/audit">Audit log</a></li>' in body
 
 
 def test_the_pages_default_ceiling_text_matches_the_orchestrators(

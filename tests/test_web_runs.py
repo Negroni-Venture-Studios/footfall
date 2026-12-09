@@ -493,14 +493,6 @@ def test_the_runs_page_takes_only_get_and_post(client: Client, signed_in: FakeOr
     assert client.delete("/runs").status_code == 405
 
 
-def test_the_home_page_links_to_runs(client: Client, signed_in: FakeOrchestrator) -> None:
-    person = signed_in.people[OCTOCAT]
-    signed_in.people[OCTOCAT] = replace(person, admin=False)
-    body = client.get("/").content.decode()
-    assert "You're an admin." not in body
-    assert '<a href="/runs">Runs</a>' in body
-
-
 # ---------------------------------------------------------------- A run's page
 
 WALKER = FindingView(
@@ -807,7 +799,8 @@ def test_no_such_run_is_a_404(client: Client, signed_in: FakeOrchestrator) -> No
         body = response.content.decode()
         assert "<h1>Not found</h1>" in body
         assert f"<p>{gone}</p>" in body
-        assert '<a href="/runs">All runs</a>' in body
+        assert '<nav class="tabs" aria-label="Footfall">' in body
+        assert '<a href="/runs">Go to Runs</a>' in body
     asked = {"by": OCTOCAT, "run_id": UNKNOWN_RUN}
     assert calls(signed_in, "run_page") == [asked]
     assert calls(signed_in, "stop") == [asked]

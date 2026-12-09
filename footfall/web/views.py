@@ -1,5 +1,6 @@
 """The web process's views, which are synchronous: Django's ASGI handler runs them in a thread."""
 
+from contextlib import suppress
 from functools import cache
 from pathlib import Path
 from typing import Final
@@ -10,6 +11,7 @@ from django.http import Http404, HttpRequest, HttpResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 
+from footfall.orchestrator.client import OrchestratorError
 from footfall.web import orchestrator
 from footfall.web.pages import page, redirect
 from footfall.web.signin import current_person
@@ -70,15 +72,19 @@ def favicon(request: HttpRequest) -> HttpResponse:
 
 
 def root(request: HttpRequest) -> HttpResponse:
-    """The home page for a signed-in person. Before the App is installed the way on is the
-    setup page, and for anyone else it is signing in."""
+    """Runs, for a signed-in person. Before the App is installed the way on is the setup
+    page, and for anyone else it is signing in."""
     if not async_to_sync(orchestrator.connect().github)().installed:
         return redirect("/setup")
-    person = current_person(request)
-    if person is None:
+    if current_person(request) is None:
         return redirect("/signin")
-    return page(request, "footfall/home.html", {"person": person})
+    return redirect("/runs")
 
 
 def csrf_failure(request: HttpRequest, reason: str = "") -> HttpResponse:
+    """The page for a form that came without its token. A person signed in keeps the
+    header. Django calls this view from its CSRF middleware, where an orchestrator that
+    cannot answer would end in a 500, so the page then goes without the header."""
+    with suppress(OrchestratorError):
+        current_person(request)
     return page(request, "footfall/csrf.html", status=403)

@@ -294,8 +294,10 @@ def sign_in(client: Client, orchestrator: FakeOrchestrator, code: str = "abc123"
 
 
 def every_page(client: Client, orchestrator: FakeOrchestrator) -> list[str]:
-    """The form, the owner form, the create page, the install page, the failed page, the
-    closed page, and the CSRF page, each reached as a deployer would reach it."""
+    """The first-run pages (the form, the closed page, the form with each error, the owner
+    form, the create page, the failed page, and the install page), the CSRF page, and the
+    sign-in pages, each reached as a deployer would reach it. Their order is fixed: the
+    tests below pick the first-run pages out by position."""
     pages = [client.get("/setup").content.decode()]
     pages.append(client.post("/setup", {"code": WRONG_CODE}).content.decode())  # closed: no code
     code = issue(timezone.now())
@@ -315,12 +317,15 @@ def every_page(client: Client, orchestrator: FakeOrchestrator) -> list[str]:
     orchestrator.sign_ins["no"] = SignIn(7, "mallory", False, False, "You are not a member.")
     state = start_sign_in(client)
     pages.append(client.get("/signin/callback", {"code": "no", "state": state}).content.decode())
-    sign_in(client, orchestrator)
-    pages.append(client.get("/").content.decode())  # home
     return pages
 
 
-def test_the_root_goes_to_setup_then_sign_in_then_home(
+def first_run(pages: list[str]) -> list[str]:
+    """The first-run pages of `every_page`: all but the CSRF page and the sign-in pages."""
+    return pages[:4] + pages[5:9]
+
+
+def test_the_root_goes_to_setup_then_sign_in_then_runs(
     client: Client, orchestrator: FakeOrchestrator
 ) -> None:
     response = client.get("/")
@@ -332,9 +337,83 @@ def test_the_root_goes_to_setup_then_sign_in_then_home(
     assert response["Cache-Control"] == "no-store"
     sign_in(client, orchestrator)
     response = client.get("/")
-    assert response.status_code == 200
-    assert "Signed in as octocat" in response.content.decode()
+    assert (response.status_code, response["Location"]) == (302, "/runs")
     assert response["Cache-Control"] == "no-store"
+
+
+def test_the_sign_in_page_is_a_card_with_githubs_button(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    orchestrator.app = INSTALLED
+    body = client.get("/signin").content.decode()
+    assert '<body class="auth">' in body
+    assert '<div class="card">' in body
+    assert "<h1>Sign in</h1>" in body
+    assert "<p>Sign in with the GitHub account that can read your repositories.</p>" in body
+    assert '<a class="btn btn-primary btn-wide" href="/signin/github"><svg class="icon"' in body
+    assert "Sign in with GitHub</a>" in body
+
+
+def test_the_first_run_pages_use_the_wide_card(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    pages = every_page(client, orchestrator)
+    for body in first_run(pages):
+        assert '<body class="auth">' in body
+        assert '<div class="card wide">' in body
+    for body in (pages[4], *pages[9:]):
+        assert '<div class="card">' in body
+    for body in pages:
+        assert '<nav class="tabs"' not in body
+
+
+def test_each_first_run_form_has_a_main_button(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    for body in first_run(every_page(client, orchestrator)):
+        main = body.split('<main id="main"', 1)[1]
+        for button in re.findall(r"<button\b[^>]*>", main):
+            assert 'class="btn' in button
+
+
+def test_a_csrf_failure_keeps_the_header_for_someone_signed_in(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    sign_in(client, orchestrator)
+    assert client.get("/runs").status_code == 200  # the page with the form sets the CSRF cookie
+    checking = Client(
+        enforce_csrf_checks=True,
+        HTTP_HOST=DOMAIN,
+        HTTP_X_FORWARDED_PROTO="https",
+        HTTP_ORIGIN=f"https://{DOMAIN}",
+        HTTP_REFERER=f"https://{DOMAIN}/",
+    )
+    checking.cookies = client.cookies
+    response = checking.post("/signout")
+    assert response.status_code == 403
+    body = response.content.decode()
+    assert '<nav class="tabs" aria-label="Footfall">' in body
+    assert '<div class="narrow notice">' in body
+    assert '<a href="/runs">Go to Runs</a>' in body
+
+
+def test_a_csrf_failure_while_the_orchestrator_is_down_still_says_why(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    sign_in(client, orchestrator)
+    assert client.get("/runs").status_code == 200
+    orchestrator.down = True
+    checking = Client(
+        enforce_csrf_checks=True,
+        HTTP_HOST=DOMAIN,
+        HTTP_X_FORWARDED_PROTO="https",
+        HTTP_ORIGIN=f"https://{DOMAIN}",
+        HTTP_REFERER=f"https://{DOMAIN}/",
+    )
+    checking.cookies = client.cookies
+    response = checking.post("/signout")
+    assert response.status_code == 403
+    assert "Your browser did not send this page's cookie" in response.content.decode()
 
 
 def test_the_form_asks_for_the_setup_code(client: Client) -> None:
@@ -427,11 +506,13 @@ def test_no_page_has_a_script_or_an_inline_style(
     client: Client, orchestrator: FakeOrchestrator
 ) -> None:
     pages = every_page(client, orchestrator)
-    assert len(pages) == 13
+    assert len(pages) == 12
     for body in pages:
         assert "<script" not in body
         assert " style=" not in body
         assert 'rel="stylesheet" href="/static/footfall.css"' in body
+        assert '<link rel="icon" href="/favicon.svg" type="image/svg+xml">' in body
+        assert '<html lang="en-GB" data-theme="dark">' in body
         assert "Footfall" in body
 
 
@@ -540,12 +621,14 @@ def contrast(first: tuple[int, int, int], second: tuple[int, int, int]) -> float
         ("--text-2", "--tint"),
         ("--text-3", "--surface"),
         ("--text-3", "--bg"),
+        ("--text-2", "--bg"),
         ("--link", "--surface"),
         ("--link", "--bg"),
         ("--link", "--tint"),
         ("--ok", "--surface"),
         ("--warn", "--surface"),
         ("--danger", "--surface"),
+        ("--danger", "--bg"),
         ("--on-action", "--action"),
     ],
 )
@@ -1186,14 +1269,14 @@ def test_starting_a_sign_in_deletes_every_session_past_its_end(
     assert PersonSession.objects.filter(session_key=live).exists()
 
 
-def test_a_signed_in_person_sees_their_login_role_and_repositories(
+def test_a_signed_in_person_sees_their_login_tabs_and_repositories(
     client: Client, orchestrator: FakeOrchestrator
 ) -> None:
     sign_in(client, orchestrator)
-    body = client.get("/").content.decode()
-    assert "Signed in as octocat" in body
-    assert "You&#x27;re an admin." in body or "You're an admin." in body
-    assert READABLE in body
+    body = client.get("/runs").content.decode()
+    assert '<span class="who-am-i">octocat</span>' in body
+    assert '<a href="/settings">Settings</a>' in body
+    assert f'<option value="{READABLE}"' in body
     assert 'action="/signout"' in body
     row = PersonSession.objects.get(session_key=client.session.session_key)
     assert row.person == OCTOCAT
@@ -1208,16 +1291,16 @@ def test_a_signed_in_person_who_is_no_admin_and_reads_nothing_is_told_so(
     orchestrator.people[OCTOCAT] = replace(
         orchestrator.people[OCTOCAT], admin=False, repositories=[]
     )
-    body = client.get("/").content.decode()
-    assert "admin" not in body.lower()
-    assert "any of the repositories" in body
+    body = client.get("/runs").content.decode()
+    assert '<a href="/settings">' not in body
+    assert "cannot read any of your repositories yet" in body
 
 
 def test_the_session_does_not_slide(client: Client, orchestrator: FakeOrchestrator) -> None:
     sign_in(client, orchestrator)
     key = client.session.session_key
     before = PersonSession.objects.get(session_key=key).expire_date
-    assert client.get("/").status_code == 200
+    assert client.get("/runs").status_code == 200
     session = client.session
     session["seen"] = True  # a change, so that it is saved as a later request would save it
     session.save()
@@ -1263,7 +1346,7 @@ def test_signing_out_needs_the_csrf_token(client: Client, orchestrator: FakeOrch
     """The request comes from the instance's own pages, so it passes the origin check and is
     refused for want of the token alone."""
     sign_in(client, orchestrator)
-    assert client.get("/").status_code == 200  # the page with the form sets the CSRF cookie
+    assert client.get("/runs").status_code == 200  # the page with the form sets the CSRF cookie
     key = client.session.session_key
     checking = Client(
         enforce_csrf_checks=True,
@@ -1447,7 +1530,7 @@ def test_signing_out_ends_the_session(client: Client, orchestrator: FakeOrchestr
 def test_signing_out_needs_a_post(client: Client, orchestrator: FakeOrchestrator) -> None:
     sign_in(client, orchestrator)
     assert client.get("/signout").status_code == 405
-    assert client.get("/")["Content-Type"].startswith("text/html")
+    assert client.get("/runs").status_code == 200
 
 
 def test_sign_in_waits_for_the_app_to_be_installed(

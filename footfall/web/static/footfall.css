@@ -241,8 +241,11 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--focus); out
 .auth main { flex: 1; display: flex; align-items: flex-start; justify-content: center; padding-top: 12vh; }
 .card { width: 100%; max-width: 24rem; }
 .card.wide { max-width: 32rem; }
-.card h1 { font-size: 2.1rem; font-weight: 300; letter-spacing: -0.025em; margin-bottom: 0.6rem; }
+.card h1, .notice h1 { font-size: 2.1rem; font-weight: 300; letter-spacing: -0.025em; margin-bottom: 0.6rem; }
 .card p { color: var(--text-2); margin-bottom: 1.5rem; }
+.card .form p { margin-bottom: 0; }
+.card .form.or { margin-top: 1.5rem; padding-top: 1.5rem; border-top: 1px solid var(--border); }
+p.error, .card p.error { color: var(--danger); }
 .card .small { font-size: 0.85rem; color: var(--text-3); margin-top: 1.25rem; margin-bottom: 0; }
 
 /* ---------- Footer ---------- */

@@ -24,13 +24,11 @@ def icon(name: str, extra_class: str = "") -> SafeString:
     """A Phosphor icon, or the GitHub mark, inline and coloured by the text around it."""
     if not _NAME.match(name) or (extra_class and not _NAME.match(extra_class)):
         raise template.TemplateSyntaxError(f"Bad icon name or class: {name!r} {extra_class!r}")
-    classes = f"icon {extra_class}".strip()
-    svg = _read(f"icons/{name}.svg").replace(
-        "<svg ", f'<svg class="{classes}" aria-hidden="true" focusable="false" ', 1
-    )
+    svg = _read(f"icons/{name}.svg")
+    attributes = f'class="{f"icon {extra_class}".strip()}" aria-hidden="true" focusable="false" '
     if 'fill="' not in svg.split(">", 1)[0]:
-        svg = svg.replace("<svg ", '<svg fill="currentColor" ', 1)
-    return mark_safe(svg)  # noqa: S308 - Footfall's own files, never what a person sent
+        attributes += 'fill="currentColor" '
+    return mark_safe(svg.replace("<svg ", "<svg " + attributes, 1))  # noqa: S308 - Footfall's own files, never what a person sent
 
 
 @register.simple_tag
