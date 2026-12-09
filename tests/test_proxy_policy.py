@@ -4,8 +4,8 @@ from typing import Any
 
 import pytest
 
-from footfall.hosts import Hosts
-from footfall.proxy.policy import ALLOWED_PORTS, MOST_REFUSED, UNKNOWN_CLIENT, Decision, Policy
+from footfall.hosts import MOST_REFUSED, Hosts
+from footfall.proxy.policy import ALLOWED_PORTS, UNKNOWN_CLIENT, Decision, Policy
 
 RUN = "r_abcdefghijklmnopqrstuvwxyz"
 OTHER = "r_" + "q" * 26

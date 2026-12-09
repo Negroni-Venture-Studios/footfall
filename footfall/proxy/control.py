@@ -52,9 +52,8 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Final
 
-from footfall.hosts import Hosts, is_host_list
+from footfall.hosts import Hosts, parse_hosts
 from footfall.peers import peer_uid
-from footfall.proxy.policy import MOST_REFUSED
 from footfall.proxy.server import ProxyServer
 
 __all__ = ["MAX_REQUEST", "ProxyControlClient", "ProxyRefused", "serve_control"]
@@ -360,24 +359,10 @@ class ProxyControlClient:
     def hosts(self, run_id: str) -> Hosts | None:
         """The proxy's record of a run, or None if it holds none."""
         result = self._call("hosts", run_id=run_id)
-        if result is None:
-            return None
-        if (
-            not isinstance(result, dict)
-            or result.keys() != {"reached", "refused", "more_refused"}
-            or not is_host_list(result["reached"])
-            or not is_host_list(result["refused"])
-            or len(result["refused"]) > MOST_REFUSED
-            or not isinstance(result["more_refused"], int)
-            or isinstance(result["more_refused"], bool)
-            or result["more_refused"] < 0
-        ):
-            raise ConnectionError("the proxy sent a result that is not a run's hosts")
-        return Hosts(
-            reached=result["reached"],
-            refused=result["refused"],
-            more_refused=result["more_refused"],
-        )
+        try:
+            return parse_hosts(result)
+        except ValueError as error:
+            raise ConnectionError("the proxy sent a result that is not a run's hosts") from error
 
     def runs(self) -> list[str]:
         result = self._call("runs")

@@ -24,11 +24,10 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Final
 
-from footfall.hosts import HostError, Hosts, validate_host_name
+from footfall.hosts import MOST_REFUSED, HostError, Hosts, validate_host_name
 
 __all__ = [
     "ALLOWED_PORTS",
-    "MOST_REFUSED",
     "NOT_ON_LIST",
     "UNKNOWN_CLIENT",
     "Decision",
@@ -42,7 +41,6 @@ UNKNOWN_CLIENT: Final = "unknown client"
 NOT_ON_LIST: Final = "is not on this client's allow list"  # the end of the reason, after the host
 ALLOWED: Final = "allowed"
 INVALID_HOST: Final = "not a valid host name"
-MOST_REFUSED: Final = 32  # distinct refused names kept for each run
 
 _RUN_ID: Final = re.compile(r"r_[a-z2-7]{26}")
 

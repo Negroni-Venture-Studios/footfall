@@ -11,8 +11,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Final
 
-from footfall.hosts import Hosts, is_host_list
-from footfall.proxy.policy import MOST_REFUSED
+from footfall.hosts import Hosts, parse_hosts
 from footfall.runner.service import RunnerError
 
 # Replies carry at most a capped log tail, which JSON escaping can make several times longer.
@@ -124,21 +123,7 @@ class RunnerClient:
         """The hosts a run reached and the names it was refused, as the egress proxy recorded
         them, or None if the proxy holds no record of the run."""
         result = await self._call("hosts", run_id=run_id)
-        if result is None:
-            return None
-        if (
-            not isinstance(result, dict)
-            or result.keys() != {"reached", "refused", "more_refused"}
-            or not is_host_list(result["reached"])
-            or not is_host_list(result["refused"])
-            or len(result["refused"]) > MOST_REFUSED
-            or not isinstance(result["more_refused"], int)
-            or isinstance(result["more_refused"], bool)
-            or result["more_refused"] < 0
-        ):
-            raise RunnerError("the runner sent a result that is not a run's hosts")
-        return Hosts(
-            reached=result["reached"],
-            refused=result["refused"],
-            more_refused=result["more_refused"],
-        )
+        try:
+            return parse_hosts(result)
+        except ValueError as error:
+            raise RunnerError("the runner sent a result that is not a run's hosts") from error

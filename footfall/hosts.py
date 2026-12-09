@@ -3,7 +3,8 @@
 The manifest check uses `validate_host_name`. The egress proxy uses `resolve_public`, so
 a sandboxed app can reach public internet addresses only: never the droplet, its
 metadata service or a private network. `Hosts` is the proxy's record of the hosts a run
-reached and the names it refused, as the runner and the orchestrator pass it on.
+reached and the names it refused, as the runner and the orchestrator pass it on, and
+`parse_hosts` checks one as it arrives over the proxy's or the runner's socket.
 """
 
 import asyncio
@@ -14,8 +15,10 @@ import socket
 from collections.abc import Awaitable, Callable
 from concurrent.futures import Executor
 from dataclasses import dataclass
+from typing import Final
 
 __all__ = [
+    "MOST_REFUSED",
     "HostError",
     "Hosts",
     "IPAddress",
@@ -24,6 +27,7 @@ __all__ = [
     "is_public_address",
     "own_addresses",
     "parse_addresses",
+    "parse_hosts",
     "pooled_resolver",
     "resolve_public",
     "system_resolver",
@@ -35,14 +39,17 @@ class HostError(ValueError):
     """A host name is not acceptable, or it does not lead to a public address."""
 
 
+MOST_REFUSED: Final = 32  # distinct refused names the proxy keeps for each run
+
+
 @dataclass(frozen=True, slots=True)
 class Hosts:
     """The hosts outside the server that a run's containers asked the egress proxy for.
 
     `reached` holds the hosts the proxy connected to, and `refused` the names it refused,
-    each list sorted and without repeats. The proxy keeps only so many refused names, and
-    `more_refused` counts the requests it refused for any other. A refused name was chosen
-    by the code under test.
+    each list sorted and without repeats. The proxy keeps at most `MOST_REFUSED` refused
+    names, and `more_refused` counts the requests it refused for any other. A refused name
+    was chosen by the code under test.
     """
 
     reached: list[str]
@@ -108,6 +115,34 @@ def is_host_list(value: object) -> bool:
     except HostError:
         return False
     return value == checked and checked == sorted(set(checked))
+
+
+def parse_hosts(result: object) -> Hosts | None:
+    """A run's `Hosts` from its form on the proxy's and the runner's sockets, or None for
+    null, which says the proxy holds no record of the run.
+
+    Anything else must be an object with exactly `reached`, `refused` and `more_refused`:
+    two lists that `is_host_list` accepts, at most `MOST_REFUSED` refused names, and a count
+    that is a whole number and not negative. Otherwise it raises ValueError.
+    """
+    if result is None:
+        return None
+    if (
+        not isinstance(result, dict)
+        or result.keys() != {"reached", "refused", "more_refused"}
+        or not is_host_list(result["reached"])
+        or not is_host_list(result["refused"])
+        or len(result["refused"]) > MOST_REFUSED
+        or not isinstance(result["more_refused"], int)
+        or isinstance(result["more_refused"], bool)
+        or result["more_refused"] < 0
+    ):
+        raise ValueError("not a run's hosts")
+    return Hosts(
+        reached=result["reached"],
+        refused=result["refused"],
+        more_refused=result["more_refused"],
+    )
 
 
 # IPv6 ranges that carry an IPv4 address inside, which `is_global` can pass while the
