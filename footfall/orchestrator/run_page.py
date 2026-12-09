@@ -8,8 +8,10 @@ carries the note that it is their observations.
 
 `screenshot_of` reads one of a run's screenshots from its folder of results, which the web
 process cannot open. The path comes from a person's request, so it is read only when one of
-the run's findings lists it, it leads into the run's folder, nothing on the way is a link, and
-it is a file of at most MOST_SCREENSHOT bytes. Each check stands on its own.
+the run's findings lists it, it leads into the run's folder, and it is a file of at most
+MOST_SCREENSHOT bytes, which is opened by walking the path a name at a time, never through a
+link, `.` or `..`. Each check stands on its own: the walk cannot leave the run's folder by
+itself, and the check of where the path leads refuses a path out of it before the walk begins.
 """
 
 import os
@@ -17,7 +19,7 @@ import stat
 from collections import Counter
 from collections.abc import Mapping
 from decimal import Decimal
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any, Final, get_args
 
 from django.db.models import Max
@@ -64,6 +66,9 @@ _RANK: Final = {severity: rank for rank, severity in enumerate(get_args(Severity
 _FOLDER: Final = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 # O_NONBLOCK so that a pipe does not wait for a writer; it changes nothing for a file.
 _FILE: Final = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+# Parts that name nothing in a folder: . and .., and the empty part of a path that starts
+# with / or has // in it.
+_NOT_NAMES: Final = frozenset({"", ".", ".."})
 
 
 class NoSuchScreenshot(Exception):
@@ -190,8 +195,9 @@ def page_of(
 def screenshot_of(run: Run, path: str, results: Path) -> bytes:
     """The screenshot at `path` in the run's folder, `results / run.id`, read synchronously,
     for `sync_to_async`. Raises NoSuchScreenshot unless one of the run's findings lists the
-    path, the path resolves to somewhere inside the run's folder, nothing it names under that
-    folder is a link, and it is a regular file of at most MOST_SCREENSHOT bytes."""
+    path, the path resolves to somewhere inside the run's folder, every part of it is a name
+    and none of them under that folder is a link, and it is a regular file of at most
+    MOST_SCREENSHOT bytes."""
     listed = Finding.objects.filter(run=run).values_list("screenshots", flat=True)
     if not any(path in shots for shots in listed):
         raise NoSuchScreenshot
@@ -203,22 +209,26 @@ def screenshot_of(run: Run, path: str, results: Path) -> bytes:
     if not inside:
         raise NoSuchScreenshot
     try:
-        return _read(folder, PurePosixPath(path).parts)
+        return _read(folder, path)
     except OSError:
         raise NoSuchScreenshot from None
 
 
-def _read(folder: Path, parts: tuple[str, ...]) -> bytes:
-    """Open the run's folder, then each of `parts` in turn by its name in the folder opened
-    before it, never following a link, and read the file at the end. A link anywhere raises
-    OSError."""
+def _read(folder: Path, path: str) -> bytes:
+    """Open the run's folder, then each part of `path` in turn by its name in the folder
+    opened before it, never following a link, and read the file at the end. A part that is
+    empty, `.` or `..` raises NoSuchScreenshot before anything is opened, so that the walk
+    stays in the run's folder on its own. A link anywhere raises OSError."""
+    *folders, name = parts = path.split("/")
+    if not _NOT_NAMES.isdisjoint(parts):
+        raise NoSuchScreenshot
     fd = os.open(folder, _FOLDER)
     try:
-        for part in parts[:-1]:
+        for part in folders:
             inner = os.open(part, _FOLDER, dir_fd=fd)
             os.close(fd)
             fd = inner
-        file = os.open(parts[-1], _FILE, dir_fd=fd)
+        file = os.open(name, _FILE, dir_fd=fd)
     finally:
         os.close(fd)
     with os.fdopen(file, "rb") as handle:

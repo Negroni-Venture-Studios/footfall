@@ -211,8 +211,11 @@ _REPOSITORY_PATTERN: Final = re.compile(
 )
 _REF_MOST: Final = 255
 _BRIEF_PATTERN: Final = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")  # as `footfall.manifest` names it
-# A screenshot's path in its run's folder, as `footfall.orchestrator.run_page` checks it again.
-_SCREENSHOT_PATTERN: Final = re.compile(r"[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*\.jpg")
+# A screenshot's path in its run's folder: names joined by /, none of them . or .., the last
+# ending .jpg. `footfall.orchestrator.run_page` checks it again.
+_SCREENSHOT_PATTERN: Final = re.compile(
+    r"(?!\.{1,2}(?:/|$))[A-Za-z0-9._-]+(?:/(?!\.{1,2}(?:/|$))[A-Za-z0-9._-]+)*\.jpg"
+)
 _SCREENSHOT_MOST: Final = 255
 _GITHUB_DOWN: Final = "GitHub did not answer. Try again in a minute."
 # The events the web process may add to the audit log: the two the first-run page records.
@@ -370,7 +373,8 @@ _REF = (_is_ref, f"must be a string of at most {_REF_MOST} characters")
 _WEB_ACTION = (_is_web_action, f"must be one of {', '.join(sorted(WEB_ACTIONS))}")
 _SCREENSHOT = (
     _is_screenshot_path,
-    f"must be a path to a .jpg, of letters, digits, - . _ and /, up to {_SCREENSHOT_MOST} of them",
+    "must be a path to a .jpg in the run's folder, of letters, digits, - . _ and /, "
+    f"up to {_SCREENSHOT_MOST} of them",
 )
 
 _OPTIONAL_CEILING = (

@@ -13,6 +13,7 @@ from typing import Any
 
 import pytest
 
+from footfall.orchestrator import run_page
 from footfall.orchestrator.run_page import (
     LANGUAGES,
     MOST_SCREENSHOT,
@@ -432,16 +433,68 @@ def test_a_listed_screenshot_that_is_not_there_is_refused(results: Path) -> None
         screenshot_of(run, SHOT, results)
 
 
-@pytest.mark.usefixtures("database")
-@pytest.mark.parametrize("path", ["../other/x.jpg", "/etc/x.jpg", "walker/../../x.jpg"])
-def test_paths_that_leave_the_run_s_folder_are_refused(results: Path, path: str) -> None:
+# Paths out of the run's folder, filled in with the results folder and another run's id.
+LEAVING = [
+    "../other/x.jpg",
+    "{results}/x.jpg",
+    "walker/../../x.jpg",
+    "walker/../../{other}/walker/screenshots/03.jpg",
+]
+LEAVING_IDS = ["up-and-across", "absolute", "down-and-up", "into-another-run"]
+
+
+def leaving(results: Path, template: str) -> tuple[Run, str]:
+    """A run, and the path `template` gives, which one of its findings lists and which leads
+    out of the run's folder to a file that is there: in the folder of results, or in another
+    run's folder."""
     run = a_run(state="finished")
+    other = a_run(state="finished")
     saved_shot(results, run, SHOT, SHOP_03)
-    # Files where ../other/x.jpg and walker/../../x.jpg lead, so that nothing but the check of
-    # where a path leads refuses them.
+    saved_shot(results, other, SHOT, b"\xff\xd8other-run")
     (results / "other").mkdir()
     (results / "other" / "x.jpg").write_bytes(b"\xff\xd8other")
     (results / "x.jpg").write_bytes(b"\xff\xd8results")
+    path = template.format(results=results, other=other.id)
+    listing(run, SHOT, path)
+    return run, path
+
+
+@pytest.mark.usefixtures("database")
+@pytest.mark.parametrize("template", LEAVING, ids=LEAVING_IDS)
+def test_paths_that_leave_the_run_s_folder_are_refused(results: Path, template: str) -> None:
+    run, path = leaving(results, template)
+    with pytest.raises(NoSuchScreenshot):
+        screenshot_of(run, path, results)
+
+
+@pytest.mark.usefixtures("database")
+@pytest.mark.parametrize("template", LEAVING, ids=LEAVING_IDS)
+def test_the_check_of_where_a_path_leads_refuses_them_on_its_own(
+    results: Path, template: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def following(folder: Path, path: str) -> bytes:
+        return (folder / path).read_bytes()  # through .., links and an absolute path
+
+    run, path = leaving(results, template)
+    assert following(results / run.id, path).startswith(b"\xff\xd8")  # it would read them
+    monkeypatch.setattr(run_page, "_read", following)
+    with pytest.raises(NoSuchScreenshot):
+        screenshot_of(run, path, results)
+
+
+@pytest.mark.usefixtures("database")
+@pytest.mark.parametrize("template", LEAVING, ids=LEAVING_IDS)
+def test_the_walk_refuses_them_on_its_own(results: Path, template: str) -> None:
+    run, path = leaving(results, template)
+    with pytest.raises(NoSuchScreenshot):
+        run_page._read(results / run.id, path)
+
+
+@pytest.mark.usefixtures("database")
+@pytest.mark.parametrize("path", ["walker/./screenshots/03.jpg", "walker//screenshots/03.jpg"])
+def test_a_path_with_an_empty_or_dot_part_is_refused(results: Path, path: str) -> None:
+    run = a_run(state="finished")
+    saved_shot(results, run, SHOT, SHOP_03)  # where the path leads
     listing(run, SHOT, path)
     with pytest.raises(NoSuchScreenshot):
         screenshot_of(run, path, results)

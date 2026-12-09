@@ -4504,7 +4504,10 @@ async def test_the_personas_are_read_before_the_run_s_snapshot(
 
 SHOT = "walker/screenshots/03.jpg"
 SHOP_03 = b"\xff\xd8shop-03"
-PATH_RULE = "path must be a path to a .jpg, of letters, digits, - . _ and /, up to 255 of them"
+PATH_RULE = (
+    "path must be a path to a .jpg in the run's folder, of letters, digits, - . _ and /, "
+    "up to 255 of them"
+)
 
 
 async def a_screenshot(results: Path, run: str, path: str = SHOT, data: bytes = SHOP_03) -> None:
@@ -4566,6 +4569,11 @@ async def test_a_screenshot_of_a_run_the_person_cannot_see_is_no_such_run(
         "walker/screenshots/03.jpg.png",
         "walker/screenshots/03.jpg\n",
         "/etc/x.jpg",
+        "../other/x.jpg",
+        "walker/../../x.jpg",
+        "./walker/03.jpg",
+        "walker/./03.jpg",
+        "walker/../walker/03.jpg",
         "walker//03.jpg",
         "walker/screenshots/03 4.jpg",
         "walker\\screenshots\\03.jpg",
@@ -4584,11 +4592,16 @@ async def test_a_path_that_is_not_a_jpg_fails_the_field_rule(
     assert reply == {"ok": False, "error": PATH_RULE}
 
 
-async def test_a_path_of_255_characters_passes_the_field_rule(
-    people_live: Live, world: World
+@pytest.mark.parametrize(
+    "path",
+    ["a" * 251 + ".jpg", ".walker/..screenshots/...jpg"],
+    ids=["255-characters", "names-that-begin-with-dots"],
+)
+async def test_a_path_at_the_edge_of_the_field_rule_passes_it(
+    people_live: Live, world: World, path: str
 ) -> None:
     reply = await request(
-        people_live.socket, "screenshot", by=WALKER, run_id=world.walkers, path="a" * 251 + ".jpg"
+        people_live.socket, "screenshot", by=WALKER, run_id=world.walkers, path=path
     )
     assert reply == {"ok": False, "error": NO_SUCH_SCREENSHOT.format(run_id=world.walkers)}
 
