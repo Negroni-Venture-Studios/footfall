@@ -1084,14 +1084,16 @@ class Orchestrator:
 
     async def stop(self, by: int, run_id: str) -> dict[str, Any]:
         """Stop a run for the person `by`, as `cancel` does, when they may see it and started
-        it or are an admin. A run that was queued or under way is recorded in the audit log;
-        one that is over is left as it is. Returns the run's state as it stands."""
+        it or are an admin. A run that was queued or under way, and that the cancel took off the
+        queue or asked to stop, is recorded in the audit log; one that is over, or that ended on
+        its own meanwhile, is left as it is. Returns the run's state as it stands."""
         person, run = await sync_to_async(_stoppable)(by, run_id)
         try:
             stopped = await self.cancel(run_id)
         except Run.DoesNotExist:  # swept since it was read
             raise Refused(NO_SUCH_RUN.format(run_id=run_id)) from None
-        if run.state not in Run.OVER:
+        state = stopped["state"]
+        if run.state not in Run.OVER and (state == Run.State.CANCELLED or state not in Run.OVER):
             await sync_to_async(audit.record)(
                 AuditEvent.Action.RUN_STOPPED,
                 at=self._clock(),

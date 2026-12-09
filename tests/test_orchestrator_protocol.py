@@ -4108,7 +4108,7 @@ async def test_runs_for_lists_the_50_newest_the_person_may_see(
     seen = await people_live.client.runs_for(WALKER)
     assert [line.id for line in seen] == [world.hoppers, world.walkers]
     everything = await people_live.client.runs_for(ROOT)
-    assert [line.id for line in everything] == newer[:0:-1]
+    assert [line.id for line in everything] == list(reversed(newer))[:50]
 
 
 async def test_a_local_run_is_listed_for_admins_only(people_live: Live, world: World) -> None:
@@ -4255,3 +4255,19 @@ async def test_repository_names_match_whatever_their_case(people_live: Live, wor
     assert await audit_rows() == [
         ("run_stopped", casual, "casual", f"Negroni-Venture-Studios/Shop at {SHOP_HEAD[:7]}")
     ]
+
+
+@pytest.mark.parametrize("ended", ["finished", "failed"])
+async def test_a_run_that_ends_on_its_own_as_it_is_stopped_is_not_audited(
+    people_live: Live, world: World, monkeypatch: pytest.MonkeyPatch, ended: str
+) -> None:
+    await Run.objects.filter(id=world.walkers).aupdate(state="running")
+
+    async def ends_first(run_id: str) -> dict[str, Any]:
+        # The run ends after `stop` read it as running and before the cancel reached it.
+        await Run.objects.filter(id=run_id).aupdate(state=ended)
+        return {"run_id": run_id, "state": ended}
+
+    monkeypatch.setattr(people_live.orchestrator, "cancel", ends_first)
+    assert await people_live.client.stop(WALKER, world.walkers) == ended
+    assert not await AuditEvent.objects.aexists()

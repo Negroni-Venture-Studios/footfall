@@ -7,8 +7,9 @@ typed. Only admins see a run started from a local folder. A run a person may not
 exactly as a run that does not exist. Only the person who started a run, or an admin, can stop
 it.
 
-Each function here reads the run database and is synchronous, for `sync_to_async`. The refusals'
-copy is here too, so that the web process can tell them apart by their text.
+`viewer` and `visible_run` read the run database, synchronously, for `sync_to_async`;
+`visible_runs` gives the query that reads it, and `may_stop` reads only what it is given. The
+refusals' copy is here too, so that the web process can tell them apart by their text.
 """
 
 from typing import Final
