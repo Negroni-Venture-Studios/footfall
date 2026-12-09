@@ -23,7 +23,7 @@
 
 | Name | Value | Where |
 |---|---|---|
-| `MOST_REFUSED` | 32 distinct refused names kept per run | `footfall/proxy/policy.py` |
+| `MOST_REFUSED` | 32 distinct refused names kept per run | `footfall/hosts.py` |
 | `remembered_runs` | 1024 runs, as now; the refused names share its eviction | `footfall/proxy/policy.py` |
 
 ### The copy
