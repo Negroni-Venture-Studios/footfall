@@ -37,8 +37,8 @@
 <thead><tr><th scope="col">Run</th><th scope="col">Repository</th><th scope="col">State</th><th scope="col">Started by</th><th scope="col">Started</th></tr></thead>
 <tbody>
 {% for run in rows %}<tr>
-<td><a href="/runs/{{ run.id }}">{{ run.id }}</a></td>
-<td>{{ run.source }}</td>
+<td><code>{{ run.id }}</code></td>
+<td><a href="/runs/{{ run.id }}">{{ run.source }}</a></td>
 <td>{{ run.state }}</td>
 <td>{{ run.by }}</td>
 <td>{{ run.started }}</td>

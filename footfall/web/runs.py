@@ -18,6 +18,23 @@ from footfall.web.signin import current_person
 
 _FORM: Final = ("repository", "ref", "mode", "brief", "focus")
 _BLANK: Final = {"repository": "", "ref": "", "mode": "quick", "brief": "default", "focus": ""}
+# In English whatever the locale, which `%b` would follow.
+_MONTHS: Final = (
+    "Jan",
+    "Feb",
+    "Mar",
+    "Apr",
+    "May",
+    "Jun",
+    "Jul",
+    "Aug",
+    "Sep",
+    "Oct",
+    "Nov",
+    "Dec",
+)
+# A cancelled run is shown as stopped, as its page and its Stop button call it.
+_STATES: Final = {"cancelled": "Stopped"}
 
 
 @dataclass(frozen=True)
@@ -32,7 +49,7 @@ class _Row:
 def _when(at: str) -> str:
     """An ISO 8601 time as the pages show it: `9 Dec 2026, 15:02 UTC`."""
     moment = datetime.fromisoformat(at).astimezone(UTC)
-    return f"{moment.day} {moment:%b %Y, %H:%M} UTC"
+    return f"{moment.day} {_MONTHS[moment.month - 1]} {moment:%Y, %H:%M} UTC"
 
 
 def _source(repository: str, commit: str, app_name: str) -> str:
@@ -55,7 +72,7 @@ def _row(run: RunListing) -> _Row:
     return _Row(
         id=run.id,
         source=_source(run.repository, run.commit, run.app_name),
-        state=run.state.capitalize(),
+        state=_STATES.get(run.state, run.state.capitalize()),
         by=run.started_by_login or "Command line",
         started=_when(run.created_at),
     )
@@ -103,5 +120,7 @@ def runs_page(request: HttpRequest) -> HttpResponse:
             focus=typed["focus"] or None,
         )
     except OrchestratorRefused as refusal:
+        # The list is read again. Should that be refused with NO_ACCESS, the person sees the
+        # sign-in page in place of this refusal's reason. Nothing was started either way.
         return _render(request, person, status=400, message=str(refusal), typed=typed)
     return redirect(f"/runs/{started.run_id}")

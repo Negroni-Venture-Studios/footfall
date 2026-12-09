@@ -1,6 +1,8 @@
 """The Runs page: who may see it, the runs it lists, and the run its form starts."""
 
+import locale
 import re
+from collections.abc import Iterator
 from dataclasses import replace
 from html import unescape
 from pathlib import Path
@@ -106,14 +108,21 @@ def test_the_runs_page_lists_the_person_s_runs(client: Client, signed_in: FakeOr
     for column in ("Run", "Repository", "State", "Started by", "Started"):
         assert f'<th scope="col">{column}</th>' in body
     github = row_of(body, FROM_GITHUB.id)
-    assert f'<a href="/runs/{FROM_GITHUB.id}">{FROM_GITHUB.id}</a>' in github
-    assert "<td>Negroni-Venture-Studios/snug at 3f2a9c1</td>" in github
+    assert f"<td><code>{FROM_GITHUB.id}</code></td>" in github
+    assert (
+        f'<td><a href="/runs/{FROM_GITHUB.id}">Negroni-Venture-Studios/snug at 3f2a9c1</a></td>'
+        in github
+    )
+    assert github.count("<a ") == 1
     assert "<td>Running</td>" in github
     assert "<td>hubot</td>" in github
     assert "<td>9 Dec 2026, 15:02 UTC</td>" in github
     local = row_of(body, FROM_A_FOLDER.id)
-    assert f'<a href="/runs/{FROM_A_FOLDER.id}">{FROM_A_FOLDER.id}</a>' in local
-    assert "<td>Tiny Tasks, from a local folder</td>" in local
+    assert f"<td><code>{FROM_A_FOLDER.id}</code></td>" in local
+    assert (
+        f'<td><a href="/runs/{FROM_A_FOLDER.id}">Tiny Tasks, from a local folder</a></td>' in local
+    )
+    assert local.count("<a ") == 1
     assert "<td>Finished</td>" in local
     assert "<td>Command line</td>" in local
     assert "<td>8 Dec 2026, 08:05 UTC</td>" in local
@@ -121,6 +130,37 @@ def test_the_runs_page_lists_the_person_s_runs(client: Client, signed_in: FakeOr
     assert "No runs yet." not in body
     assert "<script" not in body
     assert " style=" not in body
+
+
+def test_a_cancelled_run_is_listed_as_stopped(client: Client, signed_in: FakeOrchestrator) -> None:
+    signed_in.runs = [replace(FROM_GITHUB, state="cancelled")]
+    body = client.get("/runs").content.decode()
+    assert "<td>Stopped</td>" in row_of(body, FROM_GITHUB.id)
+    assert "ancelled" not in body
+
+
+@pytest.fixture
+def french_month_names() -> Iterator[None]:
+    """Month names in French, where `%b` gives `déc.` for December, for as long as a test
+    runs. Not every machine has the locale."""
+    before = locale.setlocale(locale.LC_TIME)
+    try:
+        locale.setlocale(locale.LC_TIME, "fr_FR.UTF-8")
+    except locale.Error:
+        pytest.skip("this machine has no fr_FR.UTF-8 locale")
+    try:
+        yield
+    finally:
+        locale.setlocale(locale.LC_TIME, before)
+
+
+@pytest.mark.usefixtures("french_month_names")
+def test_the_month_is_in_english_whatever_the_locale(
+    client: Client, signed_in: FakeOrchestrator
+) -> None:
+    signed_in.runs = [FROM_GITHUB]
+    body = client.get("/runs").content.decode()
+    assert "<td>9 Dec 2026, 15:02 UTC</td>" in row_of(body, FROM_GITHUB.id)
 
 
 def test_the_form_asks_for_a_quick_run_of_the_default_brief(
