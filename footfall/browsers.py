@@ -272,7 +272,13 @@ def _still_on_app(page: Page, app_origin: str) -> None:
 
 
 async def sign_in(
-    page: Page, login: LoginSection, username: str, password: str, app_origin: str
+    page: Page,
+    login: LoginSection,
+    username: str,
+    password: str,
+    app_origin: str,
+    *,
+    code: Callable[[], Awaitable[str]] | None = None,
 ) -> None:
     """Sign in on the app's sign-in page, as its manifest describes it.
 
@@ -287,12 +293,24 @@ async def sign_in(
     button leaves the app, or if the page is still the sign-in page once the app has
     answered. No error carries a browser message, since one can quote the page or what was
     typed.
+
+    When the app asks for a code from an authenticator app after the password,
+    `login.code_label` names its field and `code` gives the code to type. The password's
+    button is then pressed without waiting for a new page, since an app can show the code's
+    field in place. The code's field and button are found as the others are, on the app,
+    and only then is `code` asked for, so that a page off the app never meets one. The
+    sign-in has failed if pressing the code's button leaves the page where the code was
+    typed, as an app that refuses a code does. Raises ValueError if the app asks for a code
+    and `code` is None.
     """
+    if login.code_label is not None and code is None:
+        raise ValueError("the app asks for an authenticator code, and no code was given")
     timeout_ms = SIGN_IN_TIMEOUT * 1000
     target = urljoin(app_origin + "/", login.page)
     step = f"open {quote(login.page, 80)}"
     failure: SignInError | None = None
     handles: list[ElementHandle] = []
+    typed_at: str | None = None  # the path where the code was typed, once it has been
     try:
         await page.goto(target, timeout=timeout_ms)
         if _origin(page.url) != _origin(app_origin):
@@ -314,8 +332,26 @@ async def sign_in(
         await handles[1].fill(password, timeout=timeout_ms)
         step = f"press the button {quote(login.submit, 80)}"
         _still_on_app(page, app_origin)
-        async with page.expect_navigation(timeout=timeout_ms):
+        if login.code_label is None or code is None:
+            async with page.expect_navigation(timeout=timeout_ms):
+                await handles[2].click(timeout=timeout_ms)
+        else:
             await handles[2].click(timeout=timeout_ms)
+            code_submit = login.code_submit or login.submit
+            step = f"find the field labelled {quote(login.code_label, 80)}"
+            field = page.get_by_label(login.code_label, exact=True)
+            handles.append(await _on_app(page, field, app_origin, timeout_ms))
+            step = f"find the button {quote(code_submit, 80)}"
+            verify = page.get_by_role("button", name=code_submit, exact=True)
+            handles.append(await _on_app(page, verify, app_origin, timeout_ms))
+            step = f"fill the field labelled {quote(login.code_label, 80)}"
+            _still_on_app(page, app_origin)
+            typed_at = urlsplit(page.url).path
+            await handles[3].fill(await code(), timeout=timeout_ms)
+            step = f"press the button {quote(code_submit, 80)}"
+            _still_on_app(page, app_origin)
+            async with page.expect_navigation(timeout=timeout_ms):
+                await handles[4].click(timeout=timeout_ms)
     except _LeftTheApp:
         failure = SignInError(f"could not sign in: {quote(login.page, 80)} left the app")
     except PlaywrightError:
@@ -323,11 +359,14 @@ async def sign_in(
     finally:
         await _let_go(*(handle.dispose for handle in handles))
     if failure is None:
+        last = login.submit if typed_at is None else (login.code_submit or login.submit)
         if _origin(page.url) != _origin(app_origin):
+            failure = SignInError(f"could not sign in: pressing {quote(last, 80)} left the app")
+        elif typed_at is not None and urlsplit(page.url).path == typed_at:
             failure = SignInError(
-                f"could not sign in: pressing {quote(login.submit, 80)} left the app"
+                f"could not sign in: still asked for a code after pressing {quote(last, 80)}"
             )
-        elif urlsplit(page.url).path == urlsplit(target).path:
+        elif typed_at is None and urlsplit(page.url).path == urlsplit(target).path:
             failure = SignInError(
                 f"could not sign in: still on {quote(login.page, 80)} after pressing "
                 f"{quote(login.submit, 80)}"

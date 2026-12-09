@@ -106,7 +106,7 @@ from footfall.tester.report import (
 )
 from footfall.tester.tools import REDACTED, Executor, Redactor
 from footfall.tester.trace import Step
-from footfall.totp import new_secret
+from footfall.totp import fresh_code, new_secret
 from footfall.workspace import LocalRunError
 
 __all__ = [
@@ -560,10 +560,14 @@ class _Run:
         return self.manifest.login is not None and self.account is not None
 
     async def sign_in_to(self, page: Page, origin: str) -> None:
-        """Sign the run's account in on `page`, if the app has a sign-in."""
+        """Sign the run's account in on `page`, if the app has a sign-in, with a fresh code
+        from the account's secret when the app asks for one."""
         login = self.manifest.login
         if login is not None and self.account is not None:
-            await sign_in(page, login, *self.account, origin)
+            code = None
+            if self.totp_secret is not None:
+                code = functools.partial(fresh_code, self.totp_secret)
+            await sign_in(page, login, *self.account, origin, code=code)
 
     async def open_guarded(
         self, persona: Persona, device: Device, browser: Browser, origin: str

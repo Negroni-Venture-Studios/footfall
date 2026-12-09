@@ -41,7 +41,7 @@ from django.utils import timezone
 from playwright.async_api import Browser, async_playwright
 from playwright.async_api import Error as PlaywrightError
 
-from footfall import anthropic_key, workspace
+from footfall import anthropic_key, totp, workspace
 from footfall.browsers import BrowserConnectError, SignInError, open_context, sign_in
 from footfall.checks import CHECKS_COPY
 from footfall.checks.scripted import check_pages
@@ -2796,11 +2796,11 @@ async def test_a_sign_in_that_fails_in_the_checks_is_a_finding_not_a_failed_run(
     attempts: list[str] = []
     checked: list[str] = []
 
-    async def fails_once(page: Any, *arguments: Any) -> None:
+    async def fails_once(page: Any, *arguments: Any, **options: Any) -> None:
         attempts.append(page.url)
         if len(attempts) == 1:
             raise SignInError(SIGN_IN_FAILED)
-        await sign_in(page, *arguments)
+        await sign_in(page, *arguments, **options)
 
     async def counting(context: Any, **options: Any) -> Any:
         checked.append(options["device"].name)
@@ -2840,7 +2840,7 @@ async def test_a_sign_in_that_fails_in_the_quick_checks_still_finishes_the_run(
     connect: tuple[Connect, list[tuple[str, str]]],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    async def fails(page: Any, *arguments: Any) -> None:
+    async def fails(page: Any, *arguments: Any, **options: Any) -> None:
         raise SignInError(SIGN_IN_FAILED)
 
     monkeypatch.setattr(run, "sign_in", fails)
@@ -2872,9 +2872,9 @@ async def test_the_password_is_never_in_the_database(
     monkeypatch.setattr(run, "model_from_spec", lambda spec, api_key=None: tester)
     signed_in: list[str] = []
 
-    async def recording_sign_in(page: Any, *arguments: Any) -> None:
+    async def recording_sign_in(page: Any, *arguments: Any, **options: Any) -> None:
         signed_in.append(page.url)
-        await sign_in(page, *arguments)
+        await sign_in(page, *arguments, **options)
 
     monkeypatch.setattr(run, "sign_in", recording_sign_in)
     row = await run_row(demo_folder, local_runner, connect[0], tmp_path, brief="signed-out")
@@ -2910,6 +2910,26 @@ async def test_an_app_that_asks_for_a_code_gives_its_seed_a_secret(
         if folder.exists():
             assert secret.encode() not in everything_written(folder)
     assert secret not in capsys.readouterr().out
+
+
+async def test_the_run_signs_in_with_the_code_its_secret_gives(
+    tmp_path: Path,
+    demo_folder: Path,
+    local_runner: LocalRunner,
+    connect: tuple[Connect, list[tuple[str, str]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    typed: list[tuple[float, str]] = []
+
+    async def recording_sign_in(*arguments: Any, code: Any = None) -> None:
+        typed.append((time.time(), await code()))
+
+    monkeypatch.setattr(run, "sign_in", recording_sign_in)
+    await run_row(with_codes(demo_folder), local_runner, connect[0], tmp_path, mode="quick")
+    secret = local_runner.envs[0]["FOOTFALL_TOTP_SECRET"]
+    assert typed
+    for at, given in typed:
+        assert given in {totp.code(secret, at), totp.code(secret, at + totp.PERIOD)}
 
 
 async def test_an_app_without_a_code_gives_its_seed_no_secret(
