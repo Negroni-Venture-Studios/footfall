@@ -4,7 +4,9 @@
 `sync_to_async`; call it inside a transaction, so that what it reads is one snapshot, and read
 the personas before opening it. Each tester is named by its persona's device, language, text
 size and theme, as `describe` gives them. The findings' text is the testers' own, so the page
-carries the note that it is their observations.
+carries the note that it is their observations. The run's hosts go as the run saved them.
+Nothing here checks a saved name as a host name. The code under test chose each refused name.
+A saved name may also hold a redaction.
 
 `check_listed` and `read_screenshot` serve one of a run's screenshots from its folder of
 results, which the web process cannot open. The path comes from a person's request.
@@ -134,7 +136,9 @@ def page_of(
     removed from the personas file is named by its id. The groups come most severe first,
     then in the order they were made. A group's pages are its findings' pages, each once,
     leaving out a finding that names none. The findings, in each group and outside any, come
-    in the order the run saved them."""
+    in the order the run saved them. `hosts` is the run's record of the hosts its containers
+    reached and the names the egress proxy refused them, as saved. It is None until the run
+    ends, and for good when Footfall could not read them."""
 
     def named(persona: str) -> str:
         found = personas.get(persona)
@@ -226,6 +230,7 @@ def page_of(
         ],
         "ungrouped": [shown(finding) for finding in members.get(None, [])],
         "note": OBSERVATIONS,
+        "hosts": run.hosts,
     }
 
 

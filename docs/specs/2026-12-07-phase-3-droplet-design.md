@@ -262,14 +262,17 @@ Findings, most severe first
   Major   Pay button hidden under the keyboard   /checkout   3 testers   [] [] []
   Minor   ...
 
-Hosts reached
-  tile.openstreetmap.org    allowed
+Hosts
+  Host                      What the proxy did
+  tile.openstreetmap.org    Reached
+  metrics.example.net       Refused
+  The code under test chooses the names it asks for, so a refused name may be made to mislead.
 ```
 
 - The top gives the repository, the commit, the ref, who started the run and when, its state, the testers finished, and the spend so far.
 - Each tester has a line with its device, language, text size, theme, state, step, and number of findings.
 - The findings are grouped as the merge grouped them, most severe first. Each shows its severity, title, page, the testers who saw it, and thumbnails that open the full screenshots. An HTML `details` element opens each one to every tester's steps and the expected and actual results. The page labels the findings as the testers' observations.
-- The hosts come from the egress proxy's record of the hosts each container requested. The runner collects it when the run ends.
+- The hosts come from the egress proxy's record of the hosts each container requested. When the run ends, the orchestrator asks the runner for it.
 - The person who started the run, or an admin, can stop it.
 
 ### Typing authenticator codes

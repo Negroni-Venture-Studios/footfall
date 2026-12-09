@@ -19,6 +19,7 @@ from django.urls import reverse
 from footfall.orchestrator.client import (
     FindingView,
     GroupView,
+    HostsView,
     PersonAccess,
     PersonaLine,
     RunListing,
@@ -1136,6 +1137,129 @@ def test_a_finding_without_a_page_or_steps_says_neither(
     assert "<code>" not in body
     assert "<dt>Steps</dt>" not in body
     assert "<dt>Expected</dt>" in body
+
+
+# ---------------------------------------------------------------- A run's hosts
+
+HOSTS = HostsView(
+    reached=["tile.openstreetmap.org", "api.stripe.com"],
+    refused=["evil.example", "[password].example.org"],
+    more_refused=0,
+)
+LATER = "The hosts appear here when the run ends."
+NO_RECORD = "Footfall has no record of the hosts this run reached."
+NONE_ASKED = "The run's containers asked for no host outside the server."
+MISLEAD = (
+    "The code under test chooses the names it asks for, so a refused name may be made to mislead."
+)
+HOST_HEADINGS = (
+    '<thead><tr><th scope="col">Host</th><th scope="col">What the proxy did</th></tr></thead>'
+)
+
+
+def ended(hosts: HostsView | None, state: str = "finished") -> RunPage:
+    """Snug's page once the run has ended, with the hosts the test gives."""
+    return replace(SNUG_PAGE, run=replace(SNUG, state=state, may_stop=False), hosts=hosts)
+
+
+def hosts_of(client: Client) -> str:
+    """The Hosts section of Snug's page, unescaped: from its heading to the link to all runs."""
+    body = unescape(client.get(run_address()).content.decode())
+    found = re.search(r"<h2>Hosts</h2>\n(.*)<p><a href=\"/runs\">All runs</a></p>", body, re.DOTALL)
+    assert found is not None, "the page should have a Hosts section before the link"
+    return found[1]
+
+
+@pytest.mark.parametrize(
+    "run",
+    [
+        {"state": "queued", "place": 1},
+        {"state": "preparing"},
+        {"state": "checking"},
+        {"state": "running"},
+        {"state": "merging"},
+        {"state": "running", "stopping": True, "may_stop": False},
+    ],
+    ids=["queued", "preparing", "checking", "running", "merging", "stopping"],
+)
+def test_a_run_not_ended_says_its_hosts_come_when_it_ends(
+    client: Client, signed_in: FakeOrchestrator, run: dict[str, object]
+) -> None:
+    # Whatever the page holds of hosts, as a run only has them once it has ended.
+    signed_in.pages[SNUG.id] = replace(a_page(**run), hosts=HOSTS)
+    assert hosts_of(client) == f"<p>{LATER}</p>\n"
+
+
+@pytest.mark.parametrize("state", ["finished", "failed", "cancelled"])
+def test_an_ended_run_with_no_record_of_its_hosts_says_so(
+    client: Client, signed_in: FakeOrchestrator, state: str
+) -> None:
+    signed_in.pages[SNUG.id] = ended(None, state)
+    assert hosts_of(client) == f"<p>{NO_RECORD}</p>\n"
+
+
+def test_an_ended_run_that_asked_for_no_host_says_so(
+    client: Client, signed_in: FakeOrchestrator
+) -> None:
+    signed_in.pages[SNUG.id] = ended(HostsView(reached=[], refused=[], more_refused=0), "failed")
+    assert hosts_of(client) == f"<p>{NONE_ASKED}</p>\n"
+
+
+def test_the_hosts_reached_come_first_then_those_refused_with_the_note(
+    client: Client, signed_in: FakeOrchestrator
+) -> None:
+    signed_in.pages[SNUG.id] = ended(HOSTS)
+    section = hosts_of(client)
+    assert section == (
+        "<table>\n"
+        f"{HOST_HEADINGS}\n"
+        "<tbody>\n"
+        "<tr><td><code>tile.openstreetmap.org</code></td><td>Reached</td></tr>\n"
+        "<tr><td><code>api.stripe.com</code></td><td>Reached</td></tr>\n"
+        "<tr><td><code>evil.example</code></td><td>Refused</td></tr>\n"
+        "<tr><td><code>[password].example.org</code></td><td>Refused</td></tr>\n"
+        "</tbody>\n"
+        "</table>\n"
+        f'<p class="source">{MISLEAD}</p>\n'
+    )
+    assert "<a" not in section
+    body = unescape(client.get(run_address()).content.decode())
+    in_order = ["<h2>Findings, most severe first</h2>", "<h2>Findings not grouped</h2>"]
+    assert all(body.index(one) < body.index("<h2>Hosts</h2>") for one in in_order)
+
+
+def test_hosts_reached_with_none_refused_have_no_note(
+    client: Client, signed_in: FakeOrchestrator
+) -> None:
+    signed_in.pages[SNUG.id] = ended(replace(HOSTS, refused=[]), "cancelled")
+    section = hosts_of(client)
+    assert "<tr><td><code>api.stripe.com</code></td><td>Reached</td></tr>" in section
+    assert "Refused" not in section
+    assert MISLEAD not in section
+
+
+def test_one_more_refused_request_is_counted(client: Client, signed_in: FakeOrchestrator) -> None:
+    signed_in.pages[SNUG.id] = ended(replace(HOSTS, more_refused=1))
+    section = hosts_of(client)
+    assert (
+        "</table>\n<p>The proxy also refused 1 request for another host.</p>\n"
+        f'<p class="source">{MISLEAD}</p>\n'
+    ) == section[section.index("</table>") :]
+
+
+def test_more_refused_requests_are_counted(client: Client, signed_in: FakeOrchestrator) -> None:
+    signed_in.pages[SNUG.id] = ended(replace(HOSTS, more_refused=4096))
+    section = hosts_of(client)
+    assert "<p>The proxy also refused 4096 requests for other hosts.</p>" in section
+    assert "1 request" not in section
+
+
+def test_a_refused_name_is_escaped(client: Client, signed_in: FakeOrchestrator) -> None:
+    script = "<script>alert(1)</script>.example"
+    signed_in.pages[SNUG.id] = ended(replace(HOSTS, refused=[script]))
+    body = client.get(run_address()).content.decode()
+    assert f"<tr><td><code>{escape(script)}</code></td><td>Refused</td></tr>" in body
+    assert "<script" not in body
 
 
 def test_a_run_s_page_takes_only_get(client: Client, signed_in: FakeOrchestrator) -> None:

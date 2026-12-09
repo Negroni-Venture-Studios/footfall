@@ -22,5 +22,15 @@
 {% if ungrouped %}<h2>Findings not grouped</h2>
 {% if not groups %}<p class="source">{{ note }}</p>
 {% endif %}{% for problem in ungrouped %}{% include "footfall/run_problem.html" %}{% endfor %}{% endif %}
-<p><a href="/runs">All runs</a></p>
+<h2>Hosts</h2>
+{% if hosts.says %}<p>{{ hosts.says }}</p>
+{% else %}<table>
+<thead><tr><th scope="col">Host</th><th scope="col">What the proxy did</th></tr></thead>
+<tbody>
+{% for host in hosts.rows %}<tr><td><code>{{ host.name }}</code></td><td>{{ host.outcome }}</td></tr>
+{% endfor %}</tbody>
+</table>
+{% if hosts.more %}<p>{{ hosts.more }}</p>
+{% endif %}{% if hosts.note %}<p class="source">{{ hosts.note }}</p>
+{% endif %}{% endif %}<p><a href="/runs">All runs</a></p>
 {% endblock %}
