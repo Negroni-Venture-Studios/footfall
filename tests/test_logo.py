@@ -60,3 +60,9 @@ def test_every_logo_file_is_a_standalone_svg() -> None:
         assert svg.startswith('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200"')
         assert svg.endswith("</svg>") and svg.count("<svg") == 1, path.name
         assert all(shape.endswith("/>") for shape in shapes(svg)), path.name
+
+
+def test_the_mockups_draw_the_logos_glyph() -> None:
+    page = (ROOT / "docs/design/mockups/runs.html").read_text()
+    tile = page.split('<svg class="brand-tile"', 1)[1].split("</svg>", 1)[0]
+    assert shapes(tile) == shapes(glyph())
