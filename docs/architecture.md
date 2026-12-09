@@ -248,9 +248,10 @@ The first-run page at `/setup` creates the App and has the deployer install it.
 
 1. The deployer types the setup code that `footfall setup` printed. The web process checks it against the hash in its own database. It asks the orchestrator to record each use and each wrong try in the audit log.
 2. The deployer chooses who owns the App: an organisation they name, or their own account.
-3. The page posts the App's manifest to GitHub for that owner. The manifest sets the App's permissions and its addresses on the instance. The deployer creates the App there. GitHub sends the browser back to `/setup/app` with a code.
+3. The page posts the App's manifest to GitHub for that owner. The manifest sets the App's description, its permissions, and its addresses on the instance. The deployer creates the App there. GitHub sends the browser back to `/setup/app` with a code.
 4. The web process passes the code to the orchestrator. The orchestrator converts it through GitHub's API into the App's id, client id, private key, client secret, and webhook secret. It writes the key and the two secrets to three files in the folder `FOOTFALL_KEYS` names. It records the rest in the run database and the App's creation in the audit log.
 5. The web process sends the deployer to install the App. GitHub sends them back to `/setup/installed` with the installation's id. The orchestrator checks that the installation is of this App and on its owner's account before it records it.
+6. GitHub's manifest takes no picture. The deployer uploads `docs/design/logo/footfall-icon-campari.png` as the App's logo, under Display information on the App's settings page.
 
 GitHub creates the App before it sends the browser back to `/setup/app`. If step 4 fails, the App stays on GitHub and Footfall cannot use it. The deployer deletes it in the developer settings of its account on GitHub before starting again. The page says so when the orchestrator cannot write the key files or the setup's hour has passed.
 

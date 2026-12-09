@@ -352,9 +352,10 @@ The repository's `AGENTS.md` has a section an agent can follow to set Footfall u
 2. point a DNS name at it;
 3. run `sudo footfall setup` in DigitalOcean's console. It writes the domain, the server's public addresses, and the secret key and prints a one-time setup code;
 4. open the address, type the setup code, and follow the first-run page. It creates the GitHub App and has the person install it on their repositories;
-5. paste the Anthropic key into Settings;
-6. make a token and add Footfall to the agent's MCP configuration;
-7. write a manifest and a brief for one of the person's own repositories and start a run.
+5. upload Footfall's logo on the App's settings page on GitHub;
+6. paste the Anthropic key into Settings;
+7. make a token and add Footfall to the agent's MCP configuration;
+8. write a manifest and a brief for one of the person's own repositories and start a run.
 
 ### Front end and branding
 

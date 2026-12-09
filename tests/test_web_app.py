@@ -27,6 +27,11 @@ def expected(domain: str, members: bool) -> dict[str, object]:
     return {
         "name": domain,
         "url": f"https://{domain}",
+        "description": (
+            "Footfall tests web apps the way strangers would use them. People sign in to"
+            " Footfall with this App. Footfall tests the apps in the repositories you choose"
+            " when you install the App."
+        ),
         "redirect_url": f"https://{domain}/setup/app",
         "callback_urls": [f"https://{domain}/signin/callback"],
         "setup_url": f"https://{domain}/setup/installed",

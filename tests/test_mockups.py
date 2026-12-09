@@ -79,6 +79,17 @@ async def test_render_names_each_width_when_a_page_has_two(tmp_path: pathlib.Pat
     }
 
 
+async def test_render_logo_draws_a_tile_as_a_square_png(tmp_path: pathlib.Path) -> None:
+    tile = tmp_path / "tile.svg"
+    tile.write_text(
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200">'
+        '<rect width="200" height="200" fill="#FF6200"/></svg>'
+    )
+    drawn = await render.render_logo(tile, tmp_path / "out" / "tile.png", size=300)
+    assert drawn == tmp_path / "out" / "tile.png"
+    assert png_size(drawn) == (300, 300)
+
+
 IMAGES = sorted((ROOT / "docs/images/mockups").glob("*.png"))
 
 
