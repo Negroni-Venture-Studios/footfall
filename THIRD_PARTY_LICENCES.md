@@ -37,8 +37,10 @@ These packages use the Apache-2.0, BSD-3-Clause, MIT, MIT-0, and PSF-2.0 licence
 | cffi | MIT-0 | cryptography's link to its compiled code |
 | pycparser | BSD-3-Clause | cffi's reading of C declarations |
 
-## Fonts
+## Fonts and icons
 
 | Asset | Licence | Where |
 |---|---|---|
-| Geist and Geist Mono, by Vercel | SIL Open Font Licence 1.1 | `docs/diagrams/fonts/`, with `OFL.txt` |
+| Geist and Geist Mono, by Vercel | SIL Open Font Licence 1.1 | `docs/diagrams/fonts/` and `docs/design/fonts/`, each with `OFL.txt` |
+| Phosphor icons, from `@phosphor-icons/core` v2.0.8 | MIT | `docs/design/icons/`, with `LICENSE.txt` |
+| The GitHub mark, linking to the source in the footer | GitHub's logo guidelines, which allow it for linking to a project on GitHub (https://github.com/logos) | `docs/design/icons/github-mark.svg` |

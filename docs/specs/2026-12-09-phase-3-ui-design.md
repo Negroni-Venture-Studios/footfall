@@ -1,6 +1,6 @@
 # Footfall's pages: the UI pass in phase 3
 
-Status: proposed, 9 December 2026.
+Status: approved, 9 December 2026.
 
 ## Summary
 

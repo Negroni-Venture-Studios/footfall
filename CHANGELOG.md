@@ -6,6 +6,7 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 
 ### Added
 
+- Footfall has a logo, two footprints on a Campari tile. A modified version you distribute as your own product needs a different icon as well as a different name.
 - The orchestrator starts a run of a repository on GitHub at a branch, a tag, or a commit, and downloads the commit's files when the run leaves the queue.
 - The Runs page lists the newest runs of the repositories you can read and has a form to start a run of one of them. An admin sees every run.
 - Each run has a page with where it stands, a line for each tester, and its findings with their screenshots. The person who started the run, or an admin, can stop it there. Starting a run and stopping one each add an entry to the audit log, with the run's id.
