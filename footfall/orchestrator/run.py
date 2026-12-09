@@ -7,7 +7,9 @@ holds Docker. Nothing here starts a container or opens the Docker socket (AGENTS
 the scripted checks and, in a full run, one for each persona, then one browser container, and
 to stop it all at the end, whatever happened in between. The row says which stage the run is
 in as it goes: preparing, checking, running, merging, and then finished, failed or cancelled.
-A quick run goes from checking to finished.
+A quick run goes from checking to finished. Once the run is stopped, the runner is asked for
+the hosts outside the server that its containers asked the egress proxy for, and the row keeps
+them with how the run ended.
 
 When the manifest has a `[login]` section, the run makes a throwaway username and password.
 The password reaches a container only through the seed step's environment (AGENTS.md rule 3).
@@ -66,6 +68,7 @@ from footfall.browsers import (
 )
 from footfall.checks import CHECKS_COPY
 from footfall.checks.scripted import PAGE_TIMEOUT, check_pages, merge_identical
+from footfall.hosts import Hosts
 from footfall.manifest import Brief, Manifest, ManifestError, load_brief, load_manifest
 from footfall.merge import SPENDER as MERGE_SPENDER
 from footfall.merge import AnthropicMergeClient, FakeMergeClient, MergeClient, Merged, merge
@@ -141,6 +144,9 @@ LOG_TAIL_CAP: Final = 20_000
 # on the run's browser container is bounded here too. Read when used, so that a test can
 # shorten them.
 CLOSE_TIMEOUT = 10.0  # seconds for a persona's context to close, after which it is abandoned
+# Seconds the runner may take to give a run's hosts once the run is stopped. Its client keeps
+# no timer of its own, and the end of a run must not wait on it for ever.
+HOSTS_WAIT = 30.0
 # Seconds a persona may take beyond what its model calls may: setting up its context and
 # signing in, which take at most about two and a quarter minutes by their own timeouts, and
 # the browser's part of the turns that run past the time limit, about a minute each.
@@ -164,7 +170,9 @@ RUNC_WARNING: Final = (
 
 class Runner(Protocol):
     """What a run needs from the runner; `RunnerClient` is the real one. `prepare` returns the
-    runtime the run's containers start under, as the runner says, or None."""
+    runtime the run's containers start under, as the runner says, or None. `hosts` returns the
+    egress proxy's record of the hosts the run reached and the names it refused, or None when
+    the proxy holds no record of the run."""
 
     async def prepare(
         self,
@@ -186,6 +194,8 @@ class Runner(Protocol):
     async def logs(self, run_id: str, copy: str) -> str: ...
 
     async def stop(self, run_id: str) -> None: ...
+
+    async def hosts(self, run_id: str) -> Hosts | None: ...
 
 
 class DatabaseOpenError(Exception):
@@ -981,7 +991,9 @@ async def execute(
     find it for fails with `PERSON_UNKNOWN`. A full run fails at once when `person`, the day's
     spend of whoever started it, has reached its ceiling, or `day`, the service's spend for
     the day, has, and a quick run, which makes no model call, goes ahead. However
-    the run ends, the runner is asked to stop it, and its workspace is deleted.
+    the run ends, the runner is asked to stop it, and its workspace is deleted. Then the row
+    keeps the hosts the run reached and the names the proxy refused, each redacted, unless the
+    runner cannot say, which leaves them null and never fails the run.
 
     `connect` takes an engine and the run's Playwright endpoint and returns a browser; by
     default it connects to the run's browser container. The merge uses `merger`, or a client
@@ -1072,6 +1084,8 @@ async def execute(
             await _finish(runner, run_id, workspaces, quiet=state != Run.State.FINISHED)
         except Exception as error:  # noqa: BLE001  # a stop that failed fails the run
             state, reason = Run.State.FAILED, _reason(error, password)
+        # Once the containers are gone, so that the proxy's record holds all they asked for.
+        hosts = await _hosts(runner, run_id, run.redactor if run else Redactor())
         try:
             await saver.drain()
         except SaveError as error:
@@ -1079,8 +1093,9 @@ async def execute(
                 state, reason = Run.State.FAILED, str(error)
         if row.mode == Run.Mode.FULL and state != Run.State.FINISHED:
             await end_personas(row, CANCELLED if state == Run.State.CANCELLED else FAILED_FIRST)
-        row.state, row.reason, row.finished_at = state, reason, timezone.now()
-        await row.asave(update_fields=["state", "reason", "finished_at"])
+        # The hosts with the state, so that no run is seen to have ended without them.
+        row.state, row.reason, row.finished_at, row.hosts = state, reason, timezone.now(), hosts
+        await row.asave(update_fields=["state", "reason", "finished_at", "hosts"])
     finally:
         await saver.close()
         if run is not None:
@@ -1120,6 +1135,28 @@ async def _fetch_unless_cancelled(
     if cancelled.is_set() and isinstance(error, Exception):
         return False
     raise error
+
+
+async def _hosts(
+    runner: Runner, run_id: str, redactor: Callable[[str], str]
+) -> dict[str, object] | None:
+    """The run's hosts as its row keeps them, with each name redacted, or None when the proxy
+    holds no record of the run. A read that fails or takes longer than `HOSTS_WAIT` is logged
+    and gives None too: recording hosts never fails a run."""
+    try:
+        async with asyncio.timeout(HOSTS_WAIT):
+            hosts = await runner.hosts(run_id)
+    except Exception as error:  # noqa: BLE001  # a run is never failed for its hosts
+        # The class alone, as for a stop that fails.
+        LOG.error("could not read the hosts of run %s (%s)", run_id, type(error).__name__)
+        return None
+    if hosts is None:
+        return None
+    return {
+        "reached": [redactor(name) for name in hosts.reached],
+        "refused": [redactor(name) for name in hosts.refused],
+        "more_refused": hosts.more_refused,
+    }
 
 
 async def _finish(runner: Runner, run_id: str, workspaces: Path, *, quiet: bool) -> None:

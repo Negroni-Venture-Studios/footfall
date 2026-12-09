@@ -71,6 +71,10 @@ class Run(models.Model):
     repository = models.CharField(max_length=140, blank=True, default="")
     ref = models.CharField(max_length=255, blank=True, default="")
     commit = models.CharField(max_length=40, blank=True, default="")
+    # The hosts outside the server that the run's containers asked the egress proxy for, as
+    # it recorded them: {"reached": [...], "refused": [...], "more_refused": n}. Null until the
+    # run ends, and for good when they could not be read.
+    hosts = models.JSONField(null=True, blank=True)
 
 
 class RunPersona(models.Model):

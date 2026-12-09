@@ -43,6 +43,7 @@ from footfall import anthropic_key, workspace
 from footfall.browsers import BrowserConnectError, SignInError, open_context, sign_in
 from footfall.checks import CHECKS_COPY
 from footfall.checks.scripted import check_pages
+from footfall.hosts import Hosts
 from footfall.manifest import ManifestError, load_manifest
 from footfall.merge import FakeMergeClient, MergeReply, merge
 from footfall.orchestrator import client as orchestrator_client
@@ -136,7 +137,8 @@ async def rows(
 
 
 class FakeRunner:
-    """Answers as the runner would, and records every request."""
+    """Answers as the runner would, and records every request. `hosts_answer` is what
+    `hosts` gives: by default the hosts of a run that asked for none."""
 
     def __init__(self, address: Callable[[str], str]) -> None:
         self.address = address
@@ -145,6 +147,7 @@ class FakeRunner:
         self.log_text = ""
         self.fail: dict[str, Exception] = {}
         self.workspace_files: list[str] = []
+        self.hosts_answer: Hosts | None = Hosts(reached=[], refused=[], more_refused=0)
 
     def _maybe_fail(self, op: str) -> None:
         if op in self.fail:
@@ -191,6 +194,11 @@ class FakeRunner:
     async def stop(self, run_id: str) -> None:
         self.calls.append(("stop", run_id))
         self._maybe_fail("stop")
+
+    async def hosts(self, run_id: str) -> Hosts | None:
+        self.calls.append(("hosts", run_id))
+        self._maybe_fail("hosts")
+        return self.hosts_answer
 
     def ops(self) -> list[str]:
         return [call[0] for call in self.calls]
@@ -511,7 +519,7 @@ async def test_footfall_test_writes_results(
         for copy in [*CHROMIUM_PERSONAS, CHECKS_COPY]
     ]
     assert ("start_browsers", run_id, ("fonts.example.com",), 2) in runner.calls  # two personas
-    assert runner.ops()[-1] == "stop"
+    assert runner.ops()[-2:] == ["stop", "hosts"]
     assert runner.ops().count("stop") == 1
     assert launches == [("chromium", ENDPOINT)]
     assert not workspace.exists()
@@ -662,7 +670,7 @@ async def test_unready_app_fails_with_logs_and_cleans_up(
     assert "OSError: port in use" in row.reason  # the app's last output
     assert "\x1b" not in row.reason  # no terminal escapes reach the operator
     assert ("logs", runner.calls[0][1], "low-vision") in runner.calls
-    assert runner.ops()[-1] == "stop"
+    assert runner.ops()[-2:] == ["stop", "hosts"]
     assert "start_browsers" not in runner.ops()
     assert connect[1] == []
     assert list((tmp_path / "workspaces").iterdir()) == []
@@ -687,7 +695,7 @@ async def test_footfall_test_raises_the_runs_reason_with_the_apps_last_output(
     assert "OSError" not in str(caught.value)  # the message, apart from the output
     assert "OSError: port in use" in caught.value.log_tail
     assert "\x1b" not in caught.value.log_tail  # no terminal escapes reach the operator
-    assert runner.ops()[-1] == "stop"
+    assert runner.ops()[-2:] == ["stop", "hosts"]
     # Nothing was written for the persona, so its empty folder goes, and a run can follow.
     assert list((tmp_path / "out").iterdir()) == []
 
@@ -706,7 +714,7 @@ async def test_stop_is_called_when_a_step_fails(
     assert row.state == "failed"
     assert row.reason.startswith(f"{op} went wrong")
     assert row.reason.endswith("the last lines")
-    assert runner.ops()[-1] == "stop"
+    assert runner.ops()[-2:] == ["stop", "hosts"]
     assert list((tmp_path / "workspaces").iterdir()) == []
 
 
@@ -721,7 +729,7 @@ async def test_stop_is_called_when_the_browsers_cannot_be_reached(
 
     row = await run_row(two_pages(tmp_path), runner, unreachable, tmp_path)
     assert (row.state, row.reason) == ("failed", "could not connect to the run's chromium browser")
-    assert runner.ops()[-1] == "stop"
+    assert runner.ops()[-2:] == ["stop", "hosts"]
 
 
 async def test_a_failed_stop_is_reported(
@@ -766,7 +774,7 @@ async def test_a_persona_that_fails_leaves_the_others_running(
     failed = json.loads((tmp_path / "out" / "one-handed" / "report.json").read_text())
     assert failed["status"] == "failed"
     assert "broke" not in json.dumps(failed)
-    assert runner.ops()[-1] == "stop"
+    assert runner.ops()[-2:] == ["stop", "hosts"]
     printed = capsys.readouterr().out
     assert re.split(r"\s{2,}", printed.splitlines()[3]) == [
         "one-handed",
@@ -828,7 +836,7 @@ async def test_a_persona_that_never_ends_is_stopped_at_its_hard_limit(
     )
     written = report_of(tmp_path, row, "low-vision")
     assert written["status"] == "failed"
-    assert runner.ops()[-1] == "stop"
+    assert runner.ops()[-2:] == ["stop", "hosts"]
     assert row.state == "finished"
 
 
@@ -1020,7 +1028,7 @@ async def test_a_browser_that_never_closes_does_not_hold_the_run(
         pytest.fail("the run was still waiting for its browser to close")
     row = task.result()
     assert (await personas_of(row))["low-vision"].status == "failed"
-    assert runner.ops()[-1] == "stop"
+    assert runner.ops()[-2:] == ["stop", "hosts"]
 
 
 async def test_a_context_that_never_closes_closes_the_connection_to_the_browsers(
@@ -1051,7 +1059,7 @@ async def test_a_context_that_never_closes_closes_the_connection_to_the_browsers
     assert (results_folder(tmp_path, row) / "low-vision" / "report.json").exists()
     (browser,) = browsers
     assert not browser.is_connected()
-    assert runner.ops()[-1] == "stop"
+    assert runner.ops()[-2:] == ["stop", "hosts"]
 
 
 async def test_a_page_that_stops_answering_ends_only_its_persona(
@@ -1332,7 +1340,7 @@ async def test_a_quick_run_runs_no_persona_and_makes_no_model_call(
     assert [call[2] for call in runner.calls if call[0] == "start_app"] == [CHECKS_COPY]
     # The scripted checks open a context for each persona, so the browsers are sized for both.
     assert [call[3] for call in runner.calls if call[0] == "start_browsers"] == [2]
-    assert runner.ops()[-1] == "stop"
+    assert runner.ops()[-2:] == ["stop", "hosts"]
     assert not await Charge.objects.filter(run=row).aexists()
     assert not await StepRow.objects.filter(persona__run=row).aexists()
     summary = json.loads((results_folder(tmp_path, row) / "summary.json").read_text())
@@ -1385,7 +1393,7 @@ async def test_cancelling_a_run_stops_its_personas_and_its_containers(
     persona = (await personas_of(row))["low-vision"]
     assert (persona.status, persona.reason) == ("failed", CANCELLED)
     assert runner.ops().count("stop") == 1
-    assert runner.ops()[-1] == "stop"
+    assert runner.ops()[-2:] == ["stop", "hosts"]
     assert list((tmp_path / "workspaces").iterdir()) == []
 
 
@@ -1420,7 +1428,7 @@ async def test_cancelling_a_run_closes_a_real_personas_browser_context(
     for context in contexts:
         with pytest.raises(PlaywrightError):
             await context.new_page()  # a closed context opens no page
-    assert runner.ops()[-1] == "stop"
+    assert runner.ops()[-2:] == ["stop", "hosts"]
 
 
 async def cancelled_from_outside(
@@ -1478,7 +1486,7 @@ async def test_a_run_under_way_when_the_orchestrator_stops_fails(
     persona = (await personas_of(row))["low-vision"]
     assert (persona.status, persona.reason) == ("failed", FAILED_FIRST)
     assert runner.ops().count("stop") == 1
-    assert runner.ops()[-1] == "stop"
+    assert runner.ops()[-2:] == ["stop", "hosts"]
     assert list((tmp_path / "workspaces").iterdir()) == []
 
 
@@ -1490,7 +1498,7 @@ async def test_a_run_asked_to_stop_as_the_orchestrator_stops_is_cancelled(
     assert (row.state, row.reason) == ("cancelled", CANCELLED)
     persona = (await personas_of(row))["low-vision"]
     assert (persona.status, persona.reason) == ("failed", CANCELLED)
-    assert runner.ops()[-1] == "stop"
+    assert runner.ops()[-2:] == ["stop", "hosts"]
     assert list((tmp_path / "workspaces").iterdir()) == []
 
 
@@ -1507,7 +1515,7 @@ async def test_a_run_whose_day_is_spent_fails_before_preparing(
     )
     assert "tester" not in row.reason
     assert "prepare" not in runner.ops()
-    assert runner.ops() == ["stop"]  # asked to stop all the same, as every run is
+    assert runner.ops() == ["stop", "hosts"]  # asked to stop all the same, as every run is
     assert row.started_at is None
     assert row.finished_at is not None
     assert list((tmp_path / "workspaces").iterdir()) == []
@@ -1540,7 +1548,7 @@ async def test_a_database_error_finding_the_persons_spend_fails_the_run_cleanly(
     assert (row.state, row.reason) == ("failed", PERSON_UNKNOWN)
     assert "secret-marker" not in row.reason
     assert row.started_at is None
-    assert runner.ops() == ["stop"]
+    assert runner.ops() == ["stop", "hosts"]
     assert list((tmp_path / "workspaces").iterdir()) == []
 
 
@@ -1566,7 +1574,7 @@ async def test_a_person_whose_ceiling_is_zero_fails_the_run_cleanly(
     )
     found = await Run.objects.aget(id=row.id)
     assert (found.state, found.reason) == ("failed", PERSON_UNKNOWN)
-    assert runner.ops() == ["stop"]
+    assert runner.ops() == ["stop", "hosts"]
     assert list((tmp_path / "workspaces").iterdir()) == []
 
 
@@ -1813,7 +1821,7 @@ async def test_a_workspace_the_run_cannot_read_fails_it_before_the_runner_prepar
     row = await Run.objects.aget(id=row.id)
     assert row.state == "failed"
     assert row.reason.startswith("The manifest or brief has problems:")
-    assert runner.ops() == ["stop"]
+    assert runner.ops() == ["stop", "hosts"]
     assert list((tmp_path / "workspaces").iterdir()) == []
     (persona,) = (await personas_of(row)).values()
     assert (persona.status, persona.reason) == ("failed", run.FAILED_FIRST)
@@ -1880,7 +1888,7 @@ async def test_a_failed_fetch_fails_the_run_with_its_reason_and_leaves_no_worksp
     row = await execute_with(await github_run(tmp_path), tmp_path, runner, fetch)
     assert (row.state, row.reason) == ("failed", "GitHub did not send the files at 7c2e91d.")
     assert row.finished_at is not None
-    assert runner.ops() == ["stop"]
+    assert runner.ops() == ["stop", "hosts"]
     assert list((tmp_path / "workspaces").iterdir()) == []
 
 
@@ -1888,7 +1896,7 @@ async def test_a_run_from_github_with_no_fetch_fails_loudly(tmp_path: Path) -> N
     runner = FakeRunner(lambda copy: "127.0.0.1:9")
     row = await execute_with(await github_run(tmp_path), tmp_path, runner, None)
     assert (row.state, row.reason) == ("failed", "RuntimeError")
-    assert runner.ops() == ["stop"]
+    assert runner.ops() == ["stop", "hosts"]
     assert not list((tmp_path / "workspaces").glob("*"))
 
 
@@ -1922,7 +1930,7 @@ async def test_scripted_checks_that_never_end_fail_the_run_at_their_hard_limit(
         "the scripted checks on Pixel 7 ran past their hard limit of 0.5 s, so Footfall "
         "stopped the run"
     )
-    assert runner.ops()[-1] == "stop"
+    assert runner.ops()[-2:] == ["stop", "hosts"]
     assert (await personas_of(row))["low-vision"].status == "failed"
 
 
@@ -1986,7 +1994,7 @@ async def test_a_charge_that_cannot_be_saved_fails_the_run(
         "failed",
         "a row of the run could not be saved (DatabaseError)",
     )
-    assert runner.ops()[-1] == "stop"
+    assert runner.ops()[-2:] == ["stop", "hosts"]
     assert not await Charge.objects.filter(run=row).aexists()
     # The class was logged, and not the database's message, which can quote the row.
     assert "a row of the run could not be saved (DatabaseError)" in caplog.text
@@ -2090,7 +2098,7 @@ async def test_an_interrupt_in_a_stage_still_stops_the_run_and_propagates(
     assert (row.state, row.reason) == ("failed", "Interrupt")
     assert row.finished_at is not None
     assert runner.ops().count("stop") == 1
-    assert runner.ops()[-1] == "stop"
+    assert runner.ops()[-2:] == ["stop", "hosts"]
     assert (await personas_of(row))["low-vision"].status == "failed"
     assert list((tmp_path / "workspaces").iterdir()) == []
 
@@ -3079,7 +3087,7 @@ async def test_a_listed_brief_or_one_copied_with_all_files_goes_ahead(
             all_files=mode == "all files",
             untracked=mode == "untracked",
         )
-    assert runner.ops() == ["prepare", "stop"]
+    assert runner.ops() == ["prepare", "stop", "hosts"]
     assert "footfall/briefs/default.md" in runner.workspace_files
 
 
@@ -3245,7 +3253,7 @@ async def test_a_report_that_cannot_be_written_stops_nothing(
     ]
     assert row.state == "finished"
     ops = [call[:2] for call in runner.calls]
-    assert ops.index(("stop", ops[-1][1])) == len(ops) - 1
+    assert ops[ops.index(("stop", row.id)) :] == [("stop", row.id), ("hosts", row.id)]
     assert ("written", "low-vision") in ops and ("written", "one-handed") in ops
 
 
@@ -3273,7 +3281,7 @@ async def test_every_persona_ends_before_a_failure_is_raised(
     # The run fails, by the error's class alone: its message could quote a page.
     assert (row.state, row.reason) == ("failed", "RuntimeError")
     ops = runner.ops()
-    assert ops[-2:] == ["ended", "stop"]
+    assert ops[-3:] == ["ended", "stop", "hosts"]
     grace = report_of(tmp_path, row, "low-vision")
     assert grace["status"] == "finished"  # not cut short when its browser was closed
     reports = await personas_of(row)
@@ -3282,6 +3290,191 @@ async def test_every_persona_ends_before_a_failure_is_raised(
         "failed",
         run.FAILED_FIRST,
     )
+
+
+# ---------------------------------------------------------------- the hosts a run reached
+
+# What the proxy recorded for a run, and the form the run's row keeps it in.
+FOUND = Hosts(
+    reached=["api.example.com", "fonts.example.net"],
+    refused=["tracker.example.org"],
+    more_refused=3,
+)
+FOUND_SAVED = {
+    "reached": ["api.example.com", "fonts.example.net"],
+    "refused": ["tracker.example.org"],
+    "more_refused": 3,
+}
+
+
+async def quick_finished_run(
+    tmp_path: Path, app_server: AppServer, monkeypatch: pytest.MonkeyPatch, runner: FakeRunner
+) -> Run:
+    """A quick run that finishes, with every part that would use a browser stood in for."""
+    serve_two_pages(app_server)
+    connect_browser = without_a_browser(monkeypatch)
+    return await run_row(two_pages(tmp_path), runner, connect_browser, tmp_path, mode="quick")
+
+
+async def test_a_finished_run_saves_its_hosts(
+    tmp_path: Path, app_server: AppServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = FakeRunner(lambda copy: f"127.0.0.1:{app_server.port}")
+    runner.hosts_answer = FOUND
+    row = await quick_finished_run(tmp_path, app_server, monkeypatch, runner)
+    assert (row.state, row.reason) == ("finished", "")
+    assert row.hosts == FOUND_SAVED
+    assert runner.calls[-1] == ("hosts", row.id)
+
+
+async def test_a_failed_run_saves_its_hosts(tmp_path: Path) -> None:
+    runner = FakeRunner(lambda copy: "127.0.0.1:9")
+    runner.fail["start_app"] = RunnerError("start went wrong")
+    runner.hosts_answer = FOUND
+    row = await run_row(two_pages(tmp_path), runner, None, tmp_path)
+    assert (row.state, row.reason) == ("failed", "start went wrong")
+    assert row.hosts == FOUND_SAVED
+
+
+async def test_a_cancelled_run_saves_its_hosts(
+    tmp_path: Path, app_server: AppServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Even when the orchestrator cancels `execute` itself as the run is cancelled."""
+    runner = FakeRunner(lambda copy: f"127.0.0.1:{app_server.port}")
+    runner.hosts_answer = FOUND
+    row = await cancelled_from_outside(tmp_path, app_server, monkeypatch, runner, asked=True)
+    assert (row.state, row.reason) == ("cancelled", CANCELLED)
+    assert row.hosts == FOUND_SAVED
+
+
+async def test_hosts_are_read_after_the_runner_stops_the_run(
+    tmp_path: Path, app_server: AppServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The proxy's record is read once the run's containers are gone, so that it holds every
+    request they made, and before the run's row says it has ended, so that no reader sees an
+    ended run whose hosts are still to come."""
+    seen: list[tuple[str, str]] = []
+
+    class Watching(FakeRunner):
+        async def stop(self, run_id: str) -> None:
+            seen.append(("stop", (await Run.objects.aget(id=run_id)).state))
+            await super().stop(run_id)
+
+        async def hosts(self, run_id: str) -> Hosts | None:
+            seen.append(("hosts", (await Run.objects.aget(id=run_id)).state))
+            return await super().hosts(run_id)
+
+    runner = Watching(lambda copy: f"127.0.0.1:{app_server.port}")
+    row = await quick_finished_run(tmp_path, app_server, monkeypatch, runner)
+    assert row.state == "finished", row.reason
+    assert runner.ops()[-2:] == ["stop", "hosts"]
+    assert runner.ops().count("hosts") == 1
+    assert runner.calls[-1] == ("hosts", row.id)
+    assert seen == [("stop", "checking"), ("hosts", "checking")]
+    # An answer that holds no host is saved as one, not left as no record.
+    assert row.hosts == {"reached": [], "refused": [], "more_refused": 0}
+
+
+async def test_hosts_are_read_even_when_the_stop_fails(
+    tmp_path: Path, app_server: AppServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stop that fails a run that had finished is raised from the stop, and the hosts are
+    read all the same."""
+    runner = FakeRunner(lambda copy: f"127.0.0.1:{app_server.port}")
+    runner.fail["stop"] = RunnerError("could not remove footfall-r_x-app-grace")
+    runner.hosts_answer = FOUND
+    row = await quick_finished_run(tmp_path, app_server, monkeypatch, runner)
+    assert (row.state, row.reason) == ("failed", "could not remove footfall-r_x-app-grace")
+    assert runner.ops()[-2:] == ["stop", "hosts"]
+    assert row.hosts == FOUND_SAVED
+
+
+async def test_a_failed_hosts_read_leaves_the_run_as_it_ended(
+    tmp_path: Path,
+    app_server: AppServer,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    runner = FakeRunner(lambda copy: f"127.0.0.1:{app_server.port}")
+    runner.fail["hosts"] = RunnerError("the proxy could not answer " + "/a/path/it/quoted")
+    row = await quick_finished_run(tmp_path, app_server, monkeypatch, runner)
+    assert (row.state, row.reason) == ("finished", "")
+    assert row.finished_at is not None
+    assert row.hosts is None
+    (logged,) = [r for r in caplog.records if "could not read the hosts" in r.getMessage()]
+    assert logged.getMessage() == f"could not read the hosts of run {row.id} (RunnerError)"
+    assert logged.exc_info is None
+    assert "a/path/it/quoted" not in caplog.text
+
+
+async def test_a_hosts_read_that_never_answers_is_given_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The runner's client keeps no timer of its own, so the read is bounded here, and a read
+    that runs out of time has failed."""
+    monkeypatch.setattr(run, "HOSTS_WAIT", 0.1)
+
+    class NeverAnswers(FakeRunner):
+        async def hosts(self, run_id: str) -> Hosts | None:
+            self.calls.append(("hosts", run_id))
+            await asyncio.Event().wait()
+            return FOUND
+
+    runner = NeverAnswers(lambda copy: "127.0.0.1:9")
+    runner.fail["start_app"] = RunnerError("start went wrong")
+    async with asyncio.timeout(15):  # a bound for this test, should the read keep none
+        row = await run_row(two_pages(tmp_path), runner, None, tmp_path)
+    assert (row.state, row.reason) == ("failed", "start went wrong")
+    assert runner.ops()[-1] == "hosts"
+    assert row.hosts is None
+    assert f"could not read the hosts of run {row.id} (TimeoutError)" in caplog.messages
+
+
+async def test_a_run_the_proxy_has_no_record_of_keeps_no_hosts(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The proxy has no record of a run it never allowed, or of one it has forgotten since it
+    restarted or since it remembered too many runs. That is not a run that asked for no host,
+    so its hosts stay null."""
+    runner = FakeRunner(lambda copy: "127.0.0.1:9")
+    runner.fail["start_app"] = RunnerError("start went wrong")
+    runner.hosts_answer = None
+    row = await run_row(two_pages(tmp_path), runner, None, tmp_path)
+    assert runner.ops()[-1] == "hosts"
+    assert row.hosts is None
+    assert "could not read the hosts" not in caplog.text
+
+
+async def test_a_name_holding_the_password_is_saved_redacted(tmp_path: Path) -> None:
+    """The code under test chooses the names it asks for, and its seed step was given the
+    password, so each name is redacted, as every other text the run saves is. The proxy keeps
+    names in lower case, and the redaction ignores case."""
+    folder = two_pages(tmp_path, LOGIN_MANIFEST)
+    (folder / "footfall" / "briefs" / "default.md").write_text(
+        '+++\nstart = "signed-out"\n+++\nLook around.\n'
+    )
+
+    class Leaks(FakeRunner):
+        async def prepare(self, *arguments: Any) -> str | None:
+            lower = arguments[-1]["FOOTFALL_PASSWORD"].lower()
+            self.hosts_answer = Hosts(
+                reached=["api.example.com"],
+                refused=[f"{lower}.example.org", f"x-{lower}-y.example.net"],
+                more_refused=2,
+            )
+            return await super().prepare(*arguments)
+
+    runner = Leaks(lambda copy: "127.0.0.1:9")
+    runner.fail["start_app"] = RunnerError("start went wrong")
+    row = await run_row(folder, runner, None, tmp_path)
+    password = runner.envs[0]["FOOTFALL_PASSWORD"]
+    assert password.lower() != password  # the name differs from the password in case
+    assert row.hosts == {
+        "reached": ["api.example.com"],
+        "refused": ["[password].example.org", "x-[password]-y.example.net"],
+        "more_refused": 2,
+    }
+    assert password.lower() not in json.dumps(row.hosts).lower()
 
 
 # ---------------------------------------------------------------- copying safely

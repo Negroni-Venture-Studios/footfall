@@ -31,6 +31,7 @@ from django.db import connections
 from django.utils import timezone
 
 from footfall.accounts import Accounts
+from footfall.hosts import Hosts
 from footfall.orchestrator.checks import Deliveries
 from footfall.orchestrator.client import OrchestratorClient
 from footfall.orchestrator.doctor import Check
@@ -299,11 +300,13 @@ class RecordingRunner:
     `runtime` is what `prepare` returns. `fail` maps a call's name to the error it raises, after
     it is recorded. `address` is what `start_app` gives, which a test points at a loopback
     server. `workspace_files` is what the workspace held when `prepare` was called.
+    `hosts_answer` is what `hosts` gives: by default the hosts of a run that asked for none.
     """
 
     def __init__(self, address: str = "127.0.0.1:9", runtime: str | None = "runsc") -> None:
         self.address = address
         self.runtime = runtime
+        self.hosts_answer: Hosts | None = Hosts(reached=[], refused=[], more_refused=0)
         self.fail: dict[str, Exception] = {}
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.workspace_files: dict[str, int] = {}
@@ -357,6 +360,10 @@ class RecordingRunner:
 
     async def stop(self, run_id: str) -> None:
         self._record("stop", run_id=run_id)
+
+    async def hosts(self, run_id: str) -> Hosts | None:
+        self._record("hosts", run_id=run_id)
+        return self.hosts_answer
 
 
 @contextlib.contextmanager
