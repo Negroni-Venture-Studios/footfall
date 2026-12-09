@@ -50,7 +50,8 @@ def test_the_firewall_and_disk_come_before_the_installs() -> None:
     disk = TEXT.index("mkfs.ext4")
     docker = TEXT.index("download.docker.com")
     gvisor = TEXT.index("runsc install")
-    assert firewall < ssh < disk < docker < gvisor
+    footfall = TEXT.index('sh "$bootstrap" update')
+    assert firewall < ssh < disk < docker < gvisor < footfall
 
 
 def test_it_adds_2_gib_of_swap() -> None:
@@ -94,3 +95,35 @@ def test_it_turns_on_unattended_upgrades() -> None:
 def test_it_holds_no_secret() -> None:
     lines = [line for line in TEXT.splitlines() if "PasswordAuthentication" not in line]
     assert not re.search(r"(?i)(api[_-]?key|token|secret|password)\s*[:=]", "\n".join(lines))
+
+
+def runcmd_steps() -> list[str]:
+    """Each step of runcmd, from its `  - ` to the next, without the comments between them."""
+    steps = TEXT.split("\nruncmd:\n", 1)[1].split("\n  - ")
+    return [
+        "\n".join(line for line in step.splitlines() if not line.startswith("  #"))
+        for step in steps[1:]
+    ]
+
+
+def test_it_installs_the_command_and_the_latest_release_last() -> None:
+    """The latest release's own footfall update checks every file, pins each image, and
+    installs the footfall command itself.
+    """
+    last = runcmd_steps()[-1]
+    lines = [line.strip() for line in last.splitlines()]
+    assert lines == [
+        "|",
+        "set -e",
+        "bootstrap=$(mktemp)",
+        'curl -fsSL --retry 5 -o "$bootstrap" '
+        "https://github.com/Negroni-Venture-Studios/footfall/releases/latest/download/footfall",
+        'sh "$bootstrap" update',
+        'rm -f "$bootstrap"',
+    ]
+    assert TEXT.index("systemctl restart docker") < TEXT.index('sh "$bootstrap" update')
+
+
+def test_it_never_installs_a_branch() -> None:
+    for text in ("--build", "FOOTFALL_REF", "raw.githubusercontent.com", "/main/"):
+        assert text not in TEXT, text

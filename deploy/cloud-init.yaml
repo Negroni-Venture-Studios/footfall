@@ -93,3 +93,12 @@ runcmd:
     apt-get install -y runsc
     runsc install
     systemctl restart docker
+  # Footfall. The latest release's own footfall update checks every file
+  # against the release's checksums, pins each image by its digest, and
+  # installs the footfall command. This step holds no secret either.
+  - |
+    set -e
+    bootstrap=$(mktemp)
+    curl -fsSL --retry 5 -o "$bootstrap" https://github.com/Negroni-Venture-Studios/footfall/releases/latest/download/footfall
+    sh "$bootstrap" update
+    rm -f "$bootstrap"
