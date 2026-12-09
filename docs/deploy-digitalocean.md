@@ -175,6 +175,8 @@ sudo env FOOTFALL_REF=v0.3.0 footfall update --build
 |---|---|
 | `footfall: command not found` | The droplet is still installing. Run `cloud-init status --wait` and try again once it prints `status: done`. |
 | `cloud-init status` says `status: error` | Type `sudo tail -n 40 /var/log/cloud-init-output.log` to see the step that failed. Then type `sudo cloud-init clean --logs --reboot`. The droplet restarts and runs every step again. |
+| The log ends with `Could not find Footfall's latest release on GitHub` | The droplet could not reach GitHub, or Footfall has no release yet. Wait a few minutes, then type `sudo cloud-init clean --logs --reboot`. |
+| The log ends with `does not match its checksum` | The footfall command the droplet downloaded is not the one the release published, and the droplet did not run it. Type `sudo cloud-init clean --logs --reboot` to try again. If it happens again, report it as [SECURITY.md](../SECURITY.md) describes. |
 | Setup says your address `has no A record` or `has no AAAA record` | Add the record from step 2, wait a few minutes, and run `sudo footfall setup` again. |
 | Setup says your address has a record `which is not this droplet's address` | Change the record's value to the droplet's address. |
 | Setup says `this droplet has no IPv6 address` | Delete the AAAA record, or turn on IPv6 on the droplet's **Networking** page and add the record again. |

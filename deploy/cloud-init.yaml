@@ -93,12 +93,31 @@ runcmd:
     apt-get install -y runsc
     runsc install
     systemctl restart docker
-  # Footfall. The latest release's own footfall update checks every file
-  # against the release's checksums, pins each image by its digest, and
-  # installs the footfall command. This step holds no secret either.
+  # Footfall. The latest release is found once. Its footfall command runs only
+  # if it matches that release's deploy.sha256. Its update then checks every
+  # file against the same checksums, pins each image by its digest, and
+  # installs the footfall command. The folder goes however the step ends. A
+  # failure here ends cloud-init with status: error. This step holds no secret
+  # either.
   - |
     set -e
-    bootstrap=$(mktemp)
-    curl -fsSL --retry 5 -o "$bootstrap" https://github.com/Negroni-Venture-Studios/footfall/releases/latest/download/footfall
-    sh "$bootstrap" update
-    rm -f "$bootstrap"
+    releases=https://github.com/Negroni-Venture-Studios/footfall/releases
+    bootstrap=$(mktemp -d "${TMPDIR:-/tmp}/footfall.XXXXXXXX")
+    trap 'rm -rf "$bootstrap"' EXIT
+    latest=$(curl -fsSL --retry 5 --head --output /dev/null --write-out '%{url_effective}' "$releases/latest") || latest=
+    tag=${latest#"$releases"/tag/}
+    case $tag in
+      '' | *[!v0-9.]*)
+        echo "Could not find Footfall's latest release on GitHub." >&2
+        exit 1
+        ;;
+    esac
+    curl -fsSL --retry 5 -o "$bootstrap/footfall" "$releases/download/$tag/footfall"
+    curl -fsSL --retry 5 -o "$bootstrap/deploy.sha256" "$releases/download/$tag/deploy.sha256"
+    want=$(awk '$2 == "footfall" || $2 == "*footfall" { print $1; exit }' "$bootstrap/deploy.sha256")
+    have=$(sha256sum "$bootstrap/footfall" | cut -d ' ' -f 1)
+    if [ -z "$want" ] || [ "$want" != "$have" ]; then
+      echo "The footfall command of release $tag does not match its checksum." >&2
+      exit 1
+    fi
+    sh "$bootstrap/footfall" update
