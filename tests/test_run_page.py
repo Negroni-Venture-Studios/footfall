@@ -18,10 +18,11 @@ from footfall.orchestrator.run_page import (
     LANGUAGES,
     MOST_SCREENSHOT,
     NoSuchScreenshot,
+    check_listed,
     describe,
     is_screenshot_path,
     page_of,
-    screenshot_of,
+    read_screenshot,
 )
 from footfall.personas import Persona, load_devices, load_personas
 from footfall.runs.models import Charge, Finding, FindingGroup, Person, Run, RunPersona, Step
@@ -421,6 +422,13 @@ def listing(run: Run, *paths: str) -> Finding:
     return a_finding(run, "walker", "Pay is hidden", order=0, screenshots=paths)
 
 
+def served(run: Run, path: str, results: Path) -> bytes:
+    """The screenshot at `path` as the orchestrator sends it: one that a finding of the run
+    lists, read from the run's folder."""
+    check_listed(run, path)
+    return read_screenshot(results / run.id, path)
+
+
 @pytest.mark.usefixtures("database")
 def test_a_finding_s_screenshot_comes_back_whole(results: Path) -> None:
     run = a_run(state="finished")
@@ -429,8 +437,8 @@ def test_a_finding_s_screenshot_comes_back_whole(results: Path) -> None:
     saved_shot(results, run, checked, b"\xff\xd8small-text")
     listing(run, "walker/screenshots/02.jpg", SHOT)
     a_finding(run, "scripted", "Text too small", order=1, screenshots=(checked,))
-    assert screenshot_of(run, SHOT, results) == SHOP_03
-    assert screenshot_of(run, checked, results) == b"\xff\xd8small-text"
+    assert served(run, SHOT, results) == SHOP_03
+    assert served(run, checked, results) == b"\xff\xd8small-text"
 
 
 @pytest.mark.usefixtures("database")
@@ -444,7 +452,7 @@ def test_a_path_no_finding_lists_is_refused(results: Path) -> None:
     saved_steps(a_tester(run, "walker", "finished"), 3)
     listing(a_run(state="finished"), SHOT)
     with pytest.raises(NoSuchScreenshot):
-        screenshot_of(run, SHOT, results)
+        served(run, SHOT, results)
 
 
 @pytest.mark.usefixtures("database")
@@ -452,10 +460,10 @@ def test_a_listed_screenshot_that_is_not_there_is_refused(results: Path) -> None
     run = a_run(state="finished")
     listing(run, SHOT)
     with pytest.raises(NoSuchScreenshot):  # the run has no folder
-        screenshot_of(run, SHOT, results)
+        served(run, SHOT, results)
     saved_shot(results, run, "walker/screenshots/04.jpg", b"\xff\xd8shop-04")
     with pytest.raises(NoSuchScreenshot):  # it has a folder without the file
-        screenshot_of(run, SHOT, results)
+        served(run, SHOT, results)
 
 
 # Paths out of the run's folder, filled in with the results folder and another run's id.
@@ -489,7 +497,7 @@ def leaving(results: Path, template: str) -> tuple[Run, str]:
 def test_paths_that_leave_the_run_s_folder_are_refused(results: Path, template: str) -> None:
     run, path = leaving(results, template)
     with pytest.raises(NoSuchScreenshot):
-        screenshot_of(run, path, results)
+        served(run, path, results)
 
 
 @pytest.mark.usefixtures("database")
@@ -504,7 +512,7 @@ def test_the_check_of_where_a_path_leads_refuses_them_on_its_own(
     assert following(results / run.id, path).startswith(b"\xff\xd8")  # it would read them
     monkeypatch.setattr(run_page, "_read", following)
     with pytest.raises(NoSuchScreenshot):
-        screenshot_of(run, path, results)
+        served(run, path, results)
 
 
 @pytest.mark.usefixtures("database")
@@ -522,7 +530,7 @@ def test_a_path_with_an_empty_or_dot_part_is_refused(results: Path, path: str) -
     saved_shot(results, run, SHOT, SHOP_03)  # where the path leads
     listing(run, SHOT, path)
     with pytest.raises(NoSuchScreenshot):
-        screenshot_of(run, path, results)
+        served(run, path, results)
 
 
 @pytest.mark.usefixtures("database")
@@ -546,8 +554,8 @@ def test_a_symlinked_screenshot_is_refused(
     (results / run.id / link).symlink_to(outside if target is None else target)
     listing(run, SHOT, path)
     with pytest.raises(NoSuchScreenshot):
-        screenshot_of(run, path, results)
-    assert screenshot_of(run, SHOT, results) == SHOP_03
+        served(run, path, results)
+    assert served(run, SHOT, results) == SHOP_03
 
 
 @pytest.mark.usefixtures("database")
@@ -559,7 +567,7 @@ def test_a_run_folder_that_is_a_link_is_refused(results: Path, tmp_path: Path) -
     (results / run.id).symlink_to(elsewhere)
     listing(run, SHOT)
     with pytest.raises(NoSuchScreenshot):
-        screenshot_of(run, SHOT, results)
+        served(run, SHOT, results)
 
 
 @pytest.mark.usefixtures("database")
@@ -569,9 +577,9 @@ def test_a_screenshot_over_the_limit_is_refused(results: Path) -> None:
     saved_shot(results, run, "walker/screenshots/04.jpg", at_most)
     saved_shot(results, run, "walker/screenshots/05.jpg", at_most + b"\x02")
     listing(run, "walker/screenshots/04.jpg", "walker/screenshots/05.jpg")
-    assert screenshot_of(run, "walker/screenshots/04.jpg", results) == at_most
+    assert served(run, "walker/screenshots/04.jpg", results) == at_most
     with pytest.raises(NoSuchScreenshot):
-        screenshot_of(run, "walker/screenshots/05.jpg", results)
+        served(run, "walker/screenshots/05.jpg", results)
     assert MOST_SCREENSHOT == 4 * 1024**2
 
 
@@ -585,7 +593,7 @@ def test_a_screenshot_that_is_not_a_regular_file_is_refused(
     make(results / run.id / "walker/screenshots/04.jpg")  # a pipe must not block the read
     listing(run, "walker/screenshots/04.jpg")
     with pytest.raises(NoSuchScreenshot):
-        screenshot_of(run, "walker/screenshots/04.jpg", results)
+        served(run, "walker/screenshots/04.jpg", results)
 
 
 @pytest.mark.parametrize(

@@ -134,9 +134,10 @@ from footfall.orchestrator.run_page import (
     NO_SUCH_SCREENSHOT,
     SCREENSHOT_PATH_MOST,
     NoSuchScreenshot,
+    check_listed,
     is_screenshot_path,
     page_of,
-    screenshot_of,
+    read_screenshot,
 )
 from footfall.orchestrator.settings import Limits, load_limits
 from footfall.orchestrator.visible import (
@@ -624,9 +625,7 @@ class Orchestrator:
             case "stop":
                 return await self.stop(fields["by"], fields["run_id"])
             case "screenshot":
-                return await sync_to_async(_screenshot)(
-                    fields["by"], fields["run_id"], fields["path"], self._results
-                )
+                return await self.screenshot(fields["by"], fields["run_id"], fields["path"])
             case "github":
                 return await self._github().state()
             case "create_app":
@@ -1161,6 +1160,14 @@ class Orchestrator:
             )
         return stopped
 
+    async def screenshot(self, by: int, run_id: str, path: str) -> dict[str, str]:
+        """The screenshot at `path` of the run, in base64, for the person `by`, or Refused.
+        Whether they may see the run and whether a finding lists the path are read on the
+        thread every database call shares. The file, up to 4 MiB, is read and encoded in a
+        thread of its own, so that it never holds up a run's saves."""
+        run = await sync_to_async(_listed_screenshot)(by, run_id, path)
+        return await asyncio.to_thread(_encoded_screenshot, self._results / run.id, run_id, path)
+
     async def _start(self, run_id: str) -> None:
         """Run a run the queue has started. `execute` records its own failures; if it raises
         anyway, the run is failed with the error's class alone, and the error raised again,
@@ -1234,13 +1241,23 @@ def _stoppable(by: int, run_id: str) -> tuple[Person, Run]:
     return person, run
 
 
-def _screenshot(by: int, run_id: str, path: str, results: Path) -> dict[str, str]:
-    """The screenshot at `path` of the run, in base64, for the person `by`, or Refused. The
-    file is read after the transaction that finds the run."""
+def _listed_screenshot(by: int, run_id: str, path: str) -> Run:
+    """The run, when the person `by` may see it and one of its findings lists `path`, or
+    Refused. The findings are read after the transaction that finds the run."""
     with transaction.atomic():
         _, run = _visible(by, run_id)
     try:
-        data = screenshot_of(run, path, results)
+        check_listed(run, path)
+    except NoSuchScreenshot:
+        raise Refused(NO_SUCH_SCREENSHOT.format(run_id=run_id)) from None
+    return run
+
+
+def _encoded_screenshot(folder: Path, run_id: str, path: str) -> dict[str, str]:
+    """The screenshot at `path` in the run's folder, in base64, or Refused. It reads only the
+    disk, for `asyncio.to_thread`."""
+    try:
+        data = read_screenshot(folder, path)
     except NoSuchScreenshot:
         raise Refused(NO_SUCH_SCREENSHOT.format(run_id=run_id)) from None
     return {"jpeg": base64.b64encode(data).decode("ascii")}

@@ -67,7 +67,7 @@ from footfall.orchestrator.run import (
     FetchFailed,
     execute,
 )
-from footfall.orchestrator.run_page import NO_SUCH_SCREENSHOT
+from footfall.orchestrator.run_page import NO_SUCH_SCREENSHOT, check_listed, read_screenshot
 from footfall.orchestrator.server import (
     MAX_REQUEST,
     NO_KEY,
@@ -4663,6 +4663,40 @@ async def test_a_screenshot_goes_to_a_reader_of_its_repository(
     with pytest.raises(OrchestratorRefused) as refused:
         await people_live.client.screenshot(WALKER, world.hoppers, unlisted)
     assert str(refused.value) == NO_SUCH_SCREENSHOT.format(run_id=world.hoppers)
+
+
+async def test_a_listed_screenshot_that_is_not_on_disk_is_no_such_screenshot(
+    people_live: Live, world: World, results: Path
+) -> None:
+    await a_screenshot(results, world.hoppers)
+    (results / world.hoppers / SHOT).unlink()
+    reply = await request(
+        people_live.socket, "screenshot", by=WALKER, run_id=world.hoppers, path=SHOT
+    )
+    assert reply == {"ok": False, "error": NO_SUCH_SCREENSHOT.format(run_id=world.hoppers)}
+
+
+async def test_a_screenshot_is_read_off_the_database_s_thread(
+    people_live: Live, world: World, results: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Up to 4 MiB of file and its base64 must not hold up the one thread that every run's
+    saves use."""
+    threads: dict[str, int] = {}
+
+    def listing(run: Run, path: str) -> None:
+        threads["listed"] = threading.get_ident()
+        check_listed(run, path)
+
+    def reading(folder: Path, path: str) -> bytes:
+        threads["read"] = threading.get_ident()
+        return read_screenshot(folder, path)
+
+    monkeypatch.setattr(server, "check_listed", listing)
+    monkeypatch.setattr(server, "read_screenshot", reading)
+    await a_screenshot(results, world.hoppers)
+    assert await people_live.client.screenshot(WALKER, world.hoppers, SHOT) == SHOP_03
+    assert threads.keys() == {"listed", "read"}
+    assert threads["read"] != threads["listed"]
 
 
 async def test_a_screenshot_of_a_run_the_person_cannot_see_is_no_such_run(

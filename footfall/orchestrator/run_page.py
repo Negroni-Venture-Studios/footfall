@@ -6,10 +6,11 @@ the personas before opening it. Each tester is named by its persona's device, la
 size and theme, as `describe` gives them. The findings' text is the testers' own, so the page
 carries the note that it is their observations.
 
-`screenshot_of` reads one of a run's screenshots from its folder of results, which the web
-process cannot open. The path comes from a person's request, so it is read only when one of
-the run's findings lists it, it leads into the run's folder, and it is a file of at most
-MOST_SCREENSHOT bytes, which is opened by walking the path a name at a time, never through a
+`check_listed` and `read_screenshot` serve one of a run's screenshots from its folder of
+results, which the web process cannot open. The path comes from a person's request.
+`check_listed` asks the database whether one of the run's findings lists it. `read_screenshot`
+then reads it only when it leads into the run's folder and is a file of at most
+MOST_SCREENSHOT bytes, which it opens by walking the path a name at a time, never through a
 link, `.` or `..`. Each check stands on its own: the walk cannot leave the run's folder by
 itself, and the check of where the path leads refuses a path out of it before the walk begins.
 
@@ -40,17 +41,18 @@ __all__ = [
     "NO_SUCH_SCREENSHOT",
     "SCREENSHOT_PATH_MOST",
     "NoSuchScreenshot",
+    "check_listed",
     "describe",
     "is_screenshot_path",
     "page_of",
-    "screenshot_of",
+    "read_screenshot",
 ]
 
 NO_SUCH_SCREENSHOT: Final = "Run {run_id} has no such screenshot."
 MOST_SCREENSHOT: Final = 4 * 1024**2
 SCREENSHOT_PATH_MOST: Final = 255
 # A screenshot's path in its run's folder: names joined by /, none of them . or .., the last
-# ending .jpg. `screenshot_of` checks each part again as it walks.
+# ending .jpg. `read_screenshot` checks each part again as it walks.
 _SCREENSHOT_PATH: Final = re.compile(
     r"(?!\.{1,2}(?:/|$))[A-Za-z0-9._-]+(?:/(?!\.{1,2}(?:/|$))[A-Za-z0-9._-]+)*\.jpg"
 )
@@ -223,16 +225,20 @@ def page_of(
     }
 
 
-def screenshot_of(run: Run, path: str, results: Path) -> bytes:
-    """The screenshot at `path` in the run's folder, `results / run.id`, read synchronously,
-    for `sync_to_async`. Raises NoSuchScreenshot unless one of the run's findings lists the
-    path, the path resolves to somewhere inside the run's folder, every part of it is a name
-    and none of them under that folder is a link, and it is a regular file of at most
-    MOST_SCREENSHOT bytes."""
+def check_listed(run: Run, path: str) -> None:
+    """Raise NoSuchScreenshot unless one of the run's findings lists `path` as a screenshot.
+    It reads the database, so it runs under `sync_to_async`."""
     listed = Finding.objects.filter(run=run).values_list("screenshots", flat=True)
     if not any(path in shots for shots in listed):
         raise NoSuchScreenshot
-    folder = results / run.id
+
+
+def read_screenshot(folder: Path, path: str) -> bytes:
+    """The screenshot at `path` in a run's folder, `results / run.id`. It reads only the disk,
+    so it runs in a thread of its own and not on the one the database's calls share. Raises
+    NoSuchScreenshot unless the path resolves to somewhere inside the run's folder, every
+    part of it is a name and none of them under that folder is a link, and it is a regular
+    file of at most MOST_SCREENSHOT bytes."""
     try:
         inside = folder.resolve() in (folder / path).resolve().parents
     except (OSError, RuntimeError):  # RuntimeError: a loop of links
