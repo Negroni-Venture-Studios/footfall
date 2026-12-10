@@ -7,12 +7,25 @@ from collections.abc import Hashable
 from typing import Any
 
 import stdmcp
-from stdmcp import App, BearerAuth, Reply, Tool, answer
+from stdmcp import App, BearerAuth, Limiter, Reply, Tool, answer
 
 METADATA = "https://f.test/.well-known/oauth-protected-resource/mcp"
 CHALLENGE = f'Bearer resource_metadata="{METADATA}"'
 REFUSED = CHALLENGE + ', error="invalid_token"'
 CALLER = ("person", 583231)
+ACCEPTED: dict[str, Hashable] = {
+    "tok-42": CALLER,
+    "tok-43": ("person", 2),
+    "tok-44": ("person", 3),
+    "tok-45": ("person", 4),
+    # A caller whose value is an address, which must not share the address's bucket.
+    "tok-ip": "192.0.2.1",
+}
+LIMITED: dict[str, object] = {
+    "jsonrpc": "2.0",
+    "id": None,
+    "error": {"code": -32000, "message": "Rate limited"},
+}
 SCHEMA = {"type": "object", "properties": {"station": {"type": "string"}}}
 
 
@@ -28,7 +41,7 @@ class Host:
         self.asked.append(token)
         if self.fail:
             raise RuntimeError("the database is locked")
-        return CALLER if token == "tok-42" else None
+        return ACCEPTED.get(token)
 
     def record(self, caller: Hashable, **arguments: Any) -> dict[str, object]:
         self.calls.append((caller, arguments))
@@ -37,7 +50,7 @@ class Host:
     def crash(self, caller: Hashable, **arguments: Any) -> dict[str, object]:
         raise RuntimeError("the queue is full")
 
-    def app(self) -> App:
+    def app(self, limiter: Limiter | None = None) -> App:
         return App(
             name="example",
             version="1.0.0",
@@ -50,6 +63,7 @@ class Host:
                 Tool("crash", "Crash", "Fails.", SCHEMA, self.crash),
             ),
             auth=BearerAuth(METADATA, self.authorise),
+            limiter=limiter,
         )
 
 
@@ -62,6 +76,18 @@ def call(tool: str, **arguments: Any) -> dict[str, Any]:
 
 
 VERSION = {"MCP-Protocol-Version": "2025-11-25"}
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def bearer(token: str) -> dict[str, str]:
+    return {**VERSION, "Authorization": f"Bearer {token}"}
 
 
 class BearerTests(unittest.TestCase):
@@ -169,6 +195,74 @@ class BearerTests(unittest.TestCase):
         reply = answer(app, VERSION, call("record", station="taf"))
         self.assertEqual(reply.status, 200)
         self.assertEqual(calls, [{"station": "taf"}])
+
+
+class LimitTests(unittest.TestCase):
+    def test_each_caller_has_a_bucket_of_its_own(self) -> None:
+        app = Host().app(Limiter((60, 2), (1000, 1000), clock=Clock()))
+        statuses = [answer(app, bearer("tok-42"), message("ping")).status for _ in range(2)]
+        self.assertEqual(statuses, [200, 200])
+        limited = answer(app, bearer("tok-42"), message("ping"))
+        self.assertEqual(limited, Reply(429, LIMITED, {"Retry-After": "1"}))
+        self.assertEqual(answer(app, bearer("tok-43"), message("ping")).status, 200)
+
+    def test_all_callers_share_the_overall_limit(self) -> None:
+        app = Host().app(Limiter((60, 5), (60, 3), clock=Clock()))
+        statuses = [
+            answer(app, bearer(token), message("ping")).status
+            for token in ("tok-42", "tok-43", "tok-44", "tok-45")
+        ]
+        self.assertEqual(statuses, [200, 200, 200, 429])
+
+    def test_refused_tokens_are_counted_by_address_and_not_overall(self) -> None:
+        """A flood of bad tokens cannot use up what real callers share."""
+        app = Host().app(Limiter((60, 2), (60, 3), clock=Clock()))
+        statuses = [
+            answer(app, bearer("tok-41"), message("ping"), address="192.0.2.1").status
+            for _ in range(10)
+        ]
+        self.assertEqual(statuses, [401, 401] + [429] * 8)
+        reply = answer(app, bearer("tok-42"), message("ping"), address="192.0.2.1")
+        self.assertEqual(reply.status, 200)
+
+    def test_a_caller_and_an_address_never_share_a_bucket(self) -> None:
+        app = Host().app(Limiter((60, 1), (1000, 1000), clock=Clock()))
+        self.assertEqual(answer(app, bearer("tok-ip"), message("ping")).status, 200)
+        self.assertEqual(answer(app, {}, message("ping"), address="192.0.2.1").status, 401)
+        self.assertEqual(answer(app, bearer("tok-ip"), message("ping")).status, 429)
+        self.assertEqual(answer(app, {}, message("ping"), address="192.0.2.1").status, 429)
+
+    def test_retry_after_is_whole_seconds_and_at_least_one(self) -> None:
+        clock = Clock()
+        app = Host().app(Limiter((60, 1), (1000, 1000), clock=clock))
+        answer(app, bearer("tok-42"), message("ping"))
+        clock.now += 0.8  # 0.2 seconds left
+        self.assertEqual(
+            answer(app, bearer("tok-42"), message("ping")).headers, {"Retry-After": "1"}
+        )
+        slow = Host().app(Limiter((24, 1), (1000, 1000), clock=Clock()))
+        answer(slow, bearer("tok-42"), message("ping"))
+        # 24 a minute is one every 2.5 seconds.
+        self.assertEqual(
+            answer(slow, bearer("tok-42"), message("ping")).headers, {"Retry-After": "3"}
+        )
+
+    def test_the_limit_comes_before_the_message_is_read(self) -> None:
+        app = Host().app(Limiter((60, 1), (1000, 1000), clock=Clock()))
+        answer(app, bearer("tok-42"), message("ping"))
+        self.assertEqual(answer(app, bearer("tok-42"), "not a message").status, 429)
+
+    def test_without_auth_the_limit_is_by_address_and_overall(self) -> None:
+        app = dataclasses.replace(Host().app(Limiter((60, 1), (60, 2), clock=Clock())), auth=None)
+        self.assertEqual(answer(app, VERSION, message("ping"), address="192.0.2.1").status, 200)
+        self.assertEqual(answer(app, VERSION, message("ping"), address="192.0.2.1").status, 429)
+        self.assertEqual(answer(app, VERSION, message("ping"), address="192.0.2.2").status, 200)
+        self.assertEqual(answer(app, VERSION, message("ping"), address="192.0.2.3").status, 429)
+
+    def test_dispatch_refuses_an_app_with_a_limiter(self) -> None:
+        app = dataclasses.replace(Host().app(Limiter((60, 1), (60, 1))), auth=None)
+        with self.assertRaises(ValueError):
+            stdmcp.dispatch(app, VERSION, message("ping"))
 
 
 if __name__ == "__main__":

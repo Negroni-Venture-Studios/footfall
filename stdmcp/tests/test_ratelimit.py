@@ -36,6 +36,13 @@ class TokenBucketTests(unittest.TestCase):
 
 
 class LimiterTests(unittest.TestCase):
+    def test_a_check_outside_the_overall_limit_leaves_it_untouched(self) -> None:
+        limiter = Limiter(per_client=(60, 5), overall=(60, 1), clock=FakeClock())
+        for _ in range(3):
+            self.assertEqual(limiter.check("anonymous", overall=False), 0)
+        self.assertEqual(limiter.check("caller"), 0)
+        self.assertGreater(limiter.check("another"), 0)
+
     def test_overall_limit_applies_across_clients(self) -> None:
         clock = FakeClock()
         limiter = Limiter(per_client=(60, 10), overall=(60, 3), clock=clock)

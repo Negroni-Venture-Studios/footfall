@@ -14,10 +14,12 @@ A request whose ``MCP-Protocol-Version`` header is the modern version, or whose
 import base64
 import json
 import logging
+import math
 from collections.abc import Hashable, Mapping
 from dataclasses import dataclass
 
 from stdmcp.auth import BearerAuth
+from stdmcp.ratelimit import Limiter
 from stdmcp.tools import Image, Result, Tool, ToolError, validate
 
 MODERN = "2026-07-28"
@@ -59,6 +61,8 @@ class App:
     max_image_bytes: int = 3_750_000
     # With auth, every request needs a caller and each handler takes it first.
     auth: BearerAuth | None = None
+    # Counts each caller, and every caller together, before the message is read.
+    limiter: Limiter | None = None
 
     def server_info(self) -> dict[str, object]:
         """The ``Implementation`` object of the 2026-07-28 schema."""
@@ -258,6 +262,20 @@ def _legacy(
 
 
 @dataclass(frozen=True)
+class _Address:
+    """The bucket of requests with no caller. No caller the host returns is equal to it."""
+
+    address: str
+
+
+_LIMITED = {"jsonrpc": "2.0", "id": None, "error": {"code": -32000, "message": "Rate limited"}}
+
+
+def _limited(delay: float) -> "Reply":
+    return Reply(429, dict(_LIMITED), {"Retry-After": str(max(1, math.ceil(delay)))})
+
+
+@dataclass(frozen=True)
 class Reply:
     """An HTTP answer: status, JSON-RPC body or None, and headers such as a challenge."""
 
@@ -278,7 +296,17 @@ def answer(app: App, headers: Mapping[str, str], message: object, *, address: st
     if app.auth is not None:
         caller, refused = app.auth.caller(lowered)
         if caller is None:
+            # Requests with no caller count by address and stay out of the overall limit,
+            # so a flood of bad tokens cannot use up what real callers share.
+            if app.limiter is not None:
+                delay = app.limiter.check(_Address(address), overall=False)
+                if delay > 0:
+                    return _limited(delay)
             return Reply(401, None, {"WWW-Authenticate": app.auth.challenge(refused)})
+    if app.limiter is not None:
+        delay = app.limiter.check(_Address(address) if app.auth is None else caller)
+        if delay > 0:
+            return _limited(delay)
     status, body = _respond(app, lowered, message, caller)
     return Reply(status, body, {})
 
@@ -290,8 +318,10 @@ def dispatch(
 
     An App with ``auth`` needs ``answer``, whose Reply carries the 401's challenge.
     """
-    if app.auth is not None:
-        raise ValueError("an App with auth answers through answer(), which returns its headers")
+    if app.auth is not None or app.limiter is not None:
+        raise ValueError(
+            "an App with auth or a limiter answers through answer(), which returns its headers"
+        )
     reply = answer(app, headers, message)
     return reply.status, reply.body
 

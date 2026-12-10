@@ -2,6 +2,7 @@
 
 from stdmcp.auth import BearerAuth
 from stdmcp.protocol import SUPPORTED_VERSIONS, App, Reply, answer, dispatch
+from stdmcp.ratelimit import Limiter
 from stdmcp.tools import Hints, Image, Result, Tool, ToolError
 
 __all__ = [
@@ -10,6 +11,7 @@ __all__ = [
     "BearerAuth",
     "Hints",
     "Image",
+    "Limiter",
     "Reply",
     "Result",
     "Tool",

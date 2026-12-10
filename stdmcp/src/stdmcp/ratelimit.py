@@ -59,16 +59,22 @@ class Limiter:
         self._clients: OrderedDict[Hashable, TokenBucket] = OrderedDict()
         self._lock = threading.Lock()
 
-    def check(self, client: Hashable) -> float:
-        """Count one request. Returns 0 if allowed, else the seconds the client should wait."""
+    def check(self, client: Hashable, *, overall: bool = True) -> float:
+        """Count one request. Returns 0 if allowed, else the seconds the client should wait.
+
+        With ``overall`` false the request leaves the shared bucket alone.
+        """
         with self._lock:
             bucket = self._clients.get(client)
             if bucket is None:
                 bucket = TokenBucket(*self._per_client, clock=self._clock)
-            delay = max(bucket.wait(), self._overall.wait())
+            delay = bucket.wait()
+            if overall:
+                delay = max(delay, self._overall.wait())
             if delay == 0:
                 bucket.spend()
-                self._overall.spend()
+                if overall:
+                    self._overall.spend()
             self._remember(client, bucket)
             return delay
 
