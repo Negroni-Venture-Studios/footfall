@@ -2,7 +2,7 @@
 
 Footfall runs an app it has never seen and sends AI testers through its pages. It treats the app, its pages, and everything a tester writes as hostile. It keeps your API key, your server, and your other runs away from them. It cannot protect against anyone with root on the server or anyone who can use Docker there.
 
-Footfall runs on one Linux server as the development stack in [`deploy/dev/compose.yaml`](../deploy/dev/compose.yaml). You run its commands in the orchestrator's container. The detail behind each part is in [How Footfall works](architecture.md).
+Footfall runs on one Linux server as five services: Caddy, the web process, the orchestrator, the runner, and the egress proxy. [`deploy/compose.yaml`](../deploy/compose.yaml) sets each one up. The detail behind each part is in [How Footfall works](architecture.md).
 
 ## The app under test
 
@@ -76,7 +76,7 @@ The commands reach the orchestrator over a Unix socket. The socket has mode 0660
 
 Only the orchestrator opens the run database. The file has mode 0600 and belongs to the orchestrator's user. On a server it is in a folder of mode 0700 that only the orchestrator's container mounts. The orchestrator refuses to open a link, a file of another user, or anything but a regular file at the database's path. The orchestrator checks each queued run's id before it uses the id as a folder name. It fails a row whose id Footfall did not make. The runner also checks the id of every run it is asked to stop. It accepts only an id that Footfall made.
 
-The web process runs as user 10002 in group 10003. It reaches the orchestrator's data only through the socket. It keeps the setup code's hash and the sessions in a database of its own, in a folder of mode 0700 that only its container mounts. It makes that file with the same mode and checks as the run database. The web process cannot make a workspace. Workspaces belong to user 10001, have mode 0750, and are not mounted into its container. It cannot read a key. The orchestrator answers it only the seventeen operations in `WEB_OPERATIONS`.
+The web process runs as user 10002 in group 10003. It reaches the orchestrator's data only through the socket. It keeps the setup code's hash and the sessions in a database of its own, in a folder of mode 0700 that only its container mounts. It makes that file with the same mode and checks as the run database. The web process cannot make a workspace. Workspaces belong to user 10001, have mode 0750, and are not mounted into its container. It cannot read a key. The orchestrator answers it only the eighteen operations in `WEB_OPERATIONS`.
 
 ## GitHub's webhook
 
@@ -134,14 +134,23 @@ Caddy, the web process, the runner, the orchestrator, and the egress proxy run o
 
 ## Where gVisor differs from Linux
 
-Footfall's isolation tests found four places where gVisor release 20261026 behaves differently from Linux. One of them was not checked against Linux itself.
+Footfall's isolation tests found four places where [gVisor](https://gvisor.dev/) behaves differently from Linux. The isolation workflow pins gVisor's release 20261026. Each test writes what it found to the workflow's log as a `FOOTFALL-FACT` line. Every run of the workflow checks these differences again.
 
-- Docker's name service does not answer inside a gVisor container. The runner writes the egress proxy's name and address into each container's hosts file instead.
-- A fork bomb runs out of memory before it reaches the limit of 256 processes. In the tests the container's memory limit stopped it after 109. The tests do not show whether gVisor enforces the process limit itself.
-- A browser in the container cannot open `file:///proc/version`. This was not checked against the same browsers on Linux. The tests read the kernel release that Chromium reports instead. Under gVisor it is `4.19.0-gvisor`.
-- The mount list shows `/tmp` without `nodev`. No program can run from `/tmp`. No device file can be made there because every capability is dropped.
+### Docker's name service does not answer
 
-The detail of each is in [the gVisor notes](notes/gvisor-differences.md).
+Inside a gVisor container on a run's network a lookup of another container's name fails with `EAI_AGAIN`, a temporary failure. Docker answers names at 127.0.0.11 through firewall rules in the container's network namespace. gVisor's own network stack does not use those rules. The browsers find the egress proxy by its name. The runner therefore writes the proxy's name and address into every container's hosts file. Nothing else in a run looks a container up by name.
+
+### A fork bomb runs out of memory first
+
+On Linux a container with a limit of 256 processes is refused the next one with `EAGAIN`. Under gVisor each process also costs the sandbox memory on the host. In the tests the container's 512 MiB limit refused a process after 109, with `ENOMEM`. Either way the bomb stops below 256. The process that started it survives. The tests do not show whether gVisor enforces the process limit itself because memory runs out first.
+
+### A browser cannot read /proc through file://
+
+Opening `file:///proc/version` in the browser container gave an empty page in Chromium and crashed WebKit's page. This was not checked against the same browsers on Linux. The tests read the kernel release that Chromium reports on `chrome://gpu` instead. Under gVisor's release 20261026 it is `4.19.0-gvisor`. Both engines run under one browser server in one container. WebKit therefore runs on the same kernel. The app containers' own check reads `/proc/version` from Python.
+
+### The mount list leaves nodev off /tmp
+
+The runner asks Docker for every container's `/tmp` with `rw,noexec,nosuid,nodev`. Under gVisor `/proc/self/mounts` lists it without `nodev`. The tests check the behaviour instead. A script written to `/tmp` is refused with `EACCES`. The same script runs from `/workspace`. No device file can be made in `/tmp` because every capability is dropped.
 
 ## What Footfall cannot protect against
 
@@ -155,7 +164,7 @@ On a server, each of Footfall's five services has a memory limit, and its swap l
 
 Footfall removes the throwaway password and any authenticator secret wherever either appears whole in what it keeps or prints. It removes them from the reports, the step traces, the run database, the results, and the app's output in a failed run's reason. The isolation tests run a seed step that prints the password and the secret. They check that the commands' error output and the results show a marker in place of each. The isolation workflow then checks the logs of the proxy, the runner, and the orchestrator the same way. A screenshot can still show the password when the app shows what was typed. Hiding it in screenshots is [issue #7](https://github.com/Negroni-Venture-Studios/footfall/issues/7).
 
-Someone with the webhook secret can end a person's sessions and start checks. A check costs one call to GitHub for each person on each repository. They can start at most 12 an hour beyond the hourly one. Deleting the App and making it again replaces the secret.
+Someone with the webhook secret can end a person's sessions and start checks. A check costs one call to GitHub for each person on each repository. Checks start at least five minutes apart. That limits them to 12 an hour in all. Deleting the App and making it again replaces the secret.
 
 A tester can be wrong. A page can also mislead it. Footfall keeps every screenshot and every step so that you can check a finding.
 

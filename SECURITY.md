@@ -31,7 +31,7 @@ Out of scope:
 
 ## Supported versions
 
-Security fixes go into the next release. Only the latest release is supported. Footfall has no release yet.
+Security fixes go into the next release. Only the latest release is supported.
 
 ## How changes are checked
 

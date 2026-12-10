@@ -298,7 +298,7 @@ class ProxyLog:
 
 def fact(name: str, data: object) -> None:
     """Write what a test found about gVisor or Docker to the job's log, as it is found, so
-    that docs/notes/gvisor-differences.md can be checked against every run. It goes straight
+    that what docs/security.md says of gVisor can be checked against every run. It goes straight
     to file descriptor 1, which pytest's sys-level capture leaves alone. Never a secret."""
     os.write(1, f"FOOTFALL-FACT {name}: {json.dumps(data, sort_keys=True)}\n".encode())
 

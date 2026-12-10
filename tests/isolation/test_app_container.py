@@ -123,7 +123,7 @@ def test_tmp_runs_nothing_and_a_crash_dumps_no_core(sandbox: dict[str, Any]) -> 
     # The control: the same script runs from the workspace, so the probe can run one.
     assert sandbox["run"] == {"/workspace": "ran", "/tmp": "EACCES"}, sandbox["run"]  # noqa: S108
     # gVisor lists the mount without nodev, which Docker asks for; with every capability
-    # dropped no device file can be made there anyway (docs/notes/gvisor-differences.md).
+    # dropped no device file can be made there anyway (docs/security.md).
     assert {"noexec", "nosuid"} <= set(sandbox["tmp_options"]), sandbox["tmp_options"]
     assert sandbox["core"] == [0, 0]
 
@@ -190,7 +190,7 @@ async def test_a_fork_bomb_stops_at_the_process_limit(run: LiveRun) -> None:
     fact("a fork bomb under a limit of 256 processes", result)
     # On Linux the process limit refuses the 256th with EAGAIN. Under gVisor each process
     # also costs the sandbox host memory, and the memory limit refuses one first, with
-    # ENOMEM, at about 110 (docs/notes/gvisor-differences.md). Either way the bomb stops
+    # ENOMEM, at about 110 (docs/security.md). Either way the bomb stops
     # below the process limit, and the probe that set it off lives to say so.
     assert result["refused"] in ("EAGAIN", "ENOMEM"), result
     assert 0 < result["started"] < 256, result

@@ -1,8 +1,8 @@
 # Planted bugs in Tiny Tasks
 
-Tiny Tasks has twelve planted bugs. Each one is a usability or accessibility problem that a person on a particular device would meet. Footfall's phase 1 is done when its testers find most of them. The default brief does not mention any of them.
+Tiny Tasks has twelve planted bugs. Each one is a usability or accessibility problem that a person on a particular device would meet. The default brief does not mention any of them. [docs/measured-runs.md](../docs/measured-runs.md) gives which of them each full run found.
 
-Personas are named by their ids in `footfall/data/personas.toml`. The manifest's default personas are `largest-text`, `low-vision`, `skims`, `less-motion`, `right-to-left`, and `first-visit`. Any other persona is marked "when run". It can catch the bug if someone adds it to `test.personas` or names it for a run. "The accessibility check" means the accessibility warnings that the tester's `look` tool is meant to give for each screen. A control with no name and a target that is too small are two examples. "The scripted checks" are the ones phase 2 adds. They load `test.pages` and read the browser's console.
+Personas are named by their ids in `footfall/data/personas.toml`. The manifest's default personas are `largest-text`, `low-vision`, `skims`, `less-motion`, `right-to-left`, and `first-visit`. Any other persona is marked "when run". It can catch the bug if someone adds it to `test.personas` or names it for a run. "The accessibility check" means the accessibility warnings that the tester's `look` tool is meant to give for each screen. A control with no name and a target that is too small are two examples. "The scripted checks" are the checks Footfall runs without a model. They load `test.pages` and read the browser's console.
 
 ## Bug 1: every sign-in error says "Something went wrong"
 

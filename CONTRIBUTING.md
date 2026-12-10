@@ -20,7 +20,25 @@ uv run playwright install chromium webkit
 uv run pre-commit install
 ```
 
-The default suite never reaches the internet. The tests that start containers need Docker with gVisor on Linux. They run only in the isolation workflow (`.github/workflows/isolation.yml`). Their containers reach `pypi.org` and `example.com` through the egress proxy. Docker Desktop on a Mac has no gVisor. For development there the runner accepts `FOOTFALL_RUNTIME=runc`. Footfall warns you while it is set. The isolation tests refuse to run at all. Never set it on a server.
+The default suite never reaches the internet. The tests that start containers need Docker with gVisor on Linux. They run only in the isolation workflow (`.github/workflows/isolation.yml`). Their containers reach `pypi.org` and `example.com` through the egress proxy.
+
+## The development stack
+
+The development stack in [deploy/dev/compose.yaml](deploy/dev/compose.yaml) runs the egress proxy, the runner, and the orchestrator on your own machine. It has no web pages. `footfall run` sends the testers at an app in a folder instead. You need Docker with gVisor on Linux. A full run also needs an Anthropic API key in `ANTHROPIC_API_KEY`.
+
+Build the images as [images/README.md](images/README.md) describes. Then start the stack from `deploy/dev/` and test [Tiny Tasks](demo-app/README.md), the demo app:
+
+```bash
+sudo install -d -o 10001 -g 10001 -m 0750 /var/lib/footfall /var/lib/footfall/workspaces
+sudo install -d -o root -g root -m 0700 /var/lib/footfall-runs
+FOOTFALL_REPO=/path/to/a/repository docker compose up -d
+docker compose exec orchestrator footfall run /repo/demo-app --wait
+docker compose exec orchestrator footfall results <the run's id>
+```
+
+`FOOTFALL_REPO` defaults to this repository and its demo app. `footfall run` prints the run's id first. When the run ends it prints a table of the testers' results. `footfall results <the run's id> --json` gives their findings and the groups of findings that describe the same problem. `footfall run --quick` runs only the scripted checks and needs no API key.
+
+Docker Desktop on a Mac has no gVisor. To develop on a Mac set `FOOTFALL_RUNTIME=runc` before `docker compose up`. The runner then starts the containers under test without gVisor. Footfall warns you with each command while it is set. The isolation tests refuse to run at all. Never set it on a server.
 
 ## Everyday commands
 
@@ -75,10 +93,9 @@ A release is a tag of the form `vX.Y.Z` on `main`. Publishing it on GitHub build
 1. Make a branch named `release-X.Y.Z`. Set the version in `pyproject.toml`, `footfall/__init__.py`, and `tests/test_package.py`, and run `uv lock`. In CHANGELOG.md turn `[Unreleased]` into `## [X.Y.Z] - YYYY-MM-DD`, with a new empty `[Unreleased]` above it.
 2. Open a pull request and merge it once CI is green.
 3. Open **Releases** on GitHub and click **Draft a new release**.
-4. Create the tag `vX.Y.Z` on `main`. Title the release `Footfall X.Y.Z` and paste the changelog's section as its notes.
-5. Tick **Set as a pre-release** and click **Publish release**. The Release workflow starts and takes about 20 minutes. Its last step makes the release the latest, once its files are attached.
-6. The first time, the workflow stops at its step named `Anyone can pull each image` because the four packages start private. Make each one public on the organisation's **Packages** page. Open the package, then **Package settings**, then **Change visibility**. Then run the workflow again from **Actions** with the tag.
-7. The release then has nine files and is the latest. Run `sudo footfall update` on a server to install it.
+4. Create the tag `vX.Y.Z` on `main`. Title the release `Footfall X.Y.Z`. Write notes that summarise the release and link the changelog.
+5. Tick **Set as a pre-release** and click **Publish release**. The Release workflow starts and takes about 3 minutes. Its last step makes the release the latest, once its files are attached.
+6. The release then has nine files and is the latest. Run `sudo footfall update` on a server to install it.
 
 While the release is a pre-release, new droplets and `sudo footfall update` install the release before it. If the workflow fails, the release stays a pre-release. Fix the cause and run the workflow again from **Actions** with the tag.
 

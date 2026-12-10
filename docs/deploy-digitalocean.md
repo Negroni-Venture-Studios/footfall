@@ -2,6 +2,13 @@
 
 Footfall runs on one DigitalOcean droplet, for a GitHub organisation or for your own GitHub account. Every step happens in your web browser. DigitalOcean's website has a window onto the droplet called the console. You type the few commands Footfall needs there.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/diagrams/setup-dark.svg">
+  <img alt="A DigitalOcean droplet with 4 vCPUs and 8 GB runs Footfall on Ubuntu 24.04. Footfall is Caddy, the web process, the orchestrator, the runner, and the egress proxy. Docker and gVisor run each test in a sandbox. Your domain's DNS has an A and an AAAA record that point your Footfall address, such as footfall.yourcompany.com, at the droplet. People sign in from their browsers at that address over HTTPS. Footfall's GitHub App belongs to your organisation or your own account. Footfall signs people in through it, hears from GitHub through its webhook, and reads code through it. The App is installed on the repositories Footfall may test. An admin adds the Anthropic key in Settings. Full runs use it to call Anthropic's API, and the key's workspace has a spend limit." src="images/diagrams/setup-light.svg">
+</picture>
+
+*What you set up, and how the parts connect.*
+
 ## Before you start
 
 You need:
@@ -26,7 +33,7 @@ Decide on the address people will use for Footfall. A part of your own domain wo
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/diagrams/memory-dark.svg">
-  <img alt="A bar chart of the first run of twelve personas on a droplet with 4 vCPUs and 8 GB. One browsers container served all twelve personas. It peaked at 1,985 MiB under an earlier limit of 2 GiB. Its limit is now 4 GiB. Each of the twelve app copies peaked at 47 MiB of its 512 MiB limit, 564 MiB in all. The orchestrator peaked at 200 MiB, the egress proxy at 96, and the runner at 96. None of them had a limit then. They now have 1 GiB, 256 MiB, and 256 MiB. The seed step runs once before the copies start. It peaked at 31 MiB of 512. At its busiest moment the whole stack used 2,706 MiB. Each container peaked at its own moment. Counting all twelve copies, their peaks add up to 2,972 MiB." src="images/diagrams/memory-light.svg">
+  <img alt="A bar chart of two runs of twelve personas on a droplet with 4 vCPUs and 8 GB, on 27 November and 2 December 2026. One browsers container served all twelve personas. It peaked at 1,985 MiB under the 2 GiB limit it had then, and at 2,098 MiB under its limit now of 4 GiB. Each app copy peaked at 47 and then 67 MiB of 512. The orchestrator peaked at 200 and 392 MiB of the 1,024 it now has. The egress proxy peaked at 96 and 110 MiB of 256, and the runner at 96 and 113 of 256. The seed step peaked at 31 and 28 MiB of 512." src="images/diagrams/memory-light.svg">
 </picture>
 
 6. Under **Authentication**, choose **SSH Key** and tick your key.
@@ -91,6 +98,13 @@ Your own code will be different. Leave the console open because step 6 uses it a
 ## 4. Create the GitHub App
 
 Footfall signs people in through a GitHub App. It creates the App for you.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/screenshots/setup-dark.png">
+  <img alt="The first page of a new Footfall instance, headed Set up Footfall. A line asks for the setup code that sudo footfall setup printed on your server. Below it are a field labelled Setup code and an orange button, Continue." src="images/screenshots/setup-light.png">
+</picture>
+
+*The first page of a new instance.*
 
 1. In your browser, open your Footfall address followed by `/setup`, such as `https://footfall.yourcompany.com/setup`. If the browser says the connection is not private, wait a minute and reload the page.
 2. Type the setup code into **Setup code** and click **Continue**.

@@ -83,7 +83,7 @@ async def test_footfall_proxy_resolves_on_a_run_network(run: LiveRun) -> None:
     proxy = sandbox["proxy"].removeprefix("http://").rpartition(":")[0]
     resolved = await run.probe("resolve", "resolve", "footfall-proxy", "footfall-orchestrator")
     # The proxy is in the hosts file; the orchestrator, on the same network, only in Docker's
-    # name service, which docs/notes/gvisor-differences.md says gVisor does not reach.
+    # name service, which docs/security.md says gVisor does not reach.
     fact("names on a run's network, from an app container", resolved)
     assert resolved["footfall-proxy"] == [proxy]
 

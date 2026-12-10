@@ -7,7 +7,7 @@ Instructions for AI coding agents working in this repository. People will find t
 Footfall is a self-hosted service that tests web apps the way strangers would use them. Negroni Venture Studios publishes it as MIT-licensed open source. A coding agent asks Footfall to test a change. Footfall runs the app in a sandbox and sends AI testers at it. Each plays a different person on a different emulated device. Footfall returns what they found as structured findings.
 
 - **[docs/design.md](docs/design.md) is the source of truth.**
-- The repository is at phase 3: the droplet. Its first five pull requests are merged: the security fixes, the droplet behind Caddy, the GitHub App with sign-in, the App's webhook, and Settings with the audit log's page. All three pull requests for runs from GitHub are merged too. The first is the orchestrator's half. The second adds the pages that start, list, show, and stop runs. The third lists the hosts each run reached. The UI pass is merged too. It gave Footfall a logo, tabs, a theme toggle, and wider pages. Authenticator codes are merged too. Footfall types the code when an app asks for one after the password. The release workflow, `footfall update` for releases, and the deployment guide are merged too. Cutting release 0.3.0 completes phase 3. Later phases are in the design's build order. Deferred work becomes a GitHub issue rather than a note in docs/design.md.
+- Phase 3, the droplet, is complete, and release 0.3.0 is published. Footfall runs on a server behind Caddy. People sign in with GitHub through the instance's GitHub App and start runs of their repositories from the Runs page. Admins add the Anthropic key in Settings and read the audit log. Phase 4, agents over MCP, comes next. Later phases are in the design's build order. Deferred work becomes a GitHub issue rather than a note in docs/design.md.
 - If something you need is missing from docs/design.md or contradicts it, **ask rather than deciding silently.**
 
 ## Commands
@@ -51,7 +51,7 @@ Connecting you to their Footfall over MCP arrives in phase 4.
 | `images/` | The container images' Dockerfiles |
 | `demo-app/` | Tiny Tasks, the demo app with planted bugs |
 | `scripts/` | CI and maintenance scripts (`check_licences.py`; `release_files.sh` writes a release's files) |
-| `docs/` | `design.md` on how Footfall is designed; `deploy-digitalocean.md` on setting up a server and `configuration.md` on every setting; `docs/specs/` and `docs/plans/` each phase's design and plans; `docs/diagrams/` holds the diagrams' sources and `build.py`; `docs/design/` the mockups |
+| `docs/` | `README.md`, the index that takes a reader through the documentation; `design.md` on how Footfall is designed; `deploy-digitalocean.md` on setting up a server and `configuration.md` on every setting; `using-footfall.md` on the pages; `measured-runs.md` on what runs found and cost; `docs/specs/` and `docs/plans/` each phase's design and plans; `docs/diagrams/` holds the diagrams' sources and `build.py`; `docs/design/` the mockups |
 | `.github/` | CI workflows, CodeQL, Dependabot, templates |
 
 ## Rules

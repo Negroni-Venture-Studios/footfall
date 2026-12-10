@@ -16,7 +16,7 @@ Each service has a memory limit: 1 GiB for the orchestrator, 512 MiB for the web
 
 ## The commands
 
-You run Footfall's commands in the orchestrator's container with `docker compose exec orchestrator footfall`. They run as the orchestrator's own user. They reach the service over its Unix socket. Without a shared group the socket's mode is 0600, so only that user can reach it. On a server the socket is 0660 in the shared group 10003, so that the web process (user 10002) can connect too. The orchestrator asks the kernel which user is calling and refuses any user it does not know. It answers the web process's user only the seventeen operations in `WEB_OPERATIONS`: `start_from_github`, `runs_for`, `run_page`, `stop`, `screenshot`, `github`, `create_app`, `install`, `sign_in`, `person`, `audit`, `deliver`, `settings`, `change_settings`, `set_key`, `set_person_ceiling`, and `audit_log`. [Runs from GitHub](#runs-from-github) says what the first five do. [Signing in](#signing-in) and [Changes on GitHub](#changes-on-github) say what the seven after `screenshot` do. [Settings](#settings) says what the last five do. `footfall setup-code` runs in the web process's container instead. It runs as the web process's user and writes to the web process's own database.
+You run Footfall's commands in the orchestrator's container with `docker compose exec orchestrator footfall`. They run as the orchestrator's own user. They reach the service over its Unix socket. Without a shared group the socket's mode is 0600, so only that user can reach it. On a server the socket is 0660 in the shared group 10003, so that the web process (user 10002) can connect too. The orchestrator asks the kernel which user is calling and refuses any user it does not know. It answers the web process's user only the eighteen operations in `WEB_OPERATIONS`: `start_from_github`, `runs_for`, `kept_days`, `run_page`, `stop`, `screenshot`, `github`, `create_app`, `install`, `sign_in`, `person`, `audit`, `deliver`, `settings`, `change_settings`, `set_key`, `set_person_ceiling`, and `audit_log`. [Runs from GitHub](#runs-from-github) says what the first six do. [Signing in](#signing-in) and [Changes on GitHub](#changes-on-github) say what the seven after `screenshot` do. [Settings](#settings) says what the last five do. `footfall setup-code` runs in the web process's container instead. It runs as the web process's user and writes to the web process's own database.
 
 | Command | What it does |
 |---|---|
@@ -270,7 +270,7 @@ The first-run page at `/setup` creates the App and has the deployer install it.
 
 GitHub creates the App before it sends the browser back to `/setup/app`. If step 4 fails, the App stays on GitHub and Footfall cannot use it. The deployer deletes it in the developer settings of its account on GitHub before starting again. The page says so when the orchestrator cannot write the key files or the setup's hour has passed.
 
-Every setup address answers 404 once the App is installed. `footfall setup` and `footfall setup-code` then give no code. They say where to change the App's addresses on GitHub.
+`footfall setup` and `footfall setup-code` give no code once the App exists, installed or not. They say where to change the App's addresses on GitHub. Every setup address answers 404 once the App is installed.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/diagrams/sign-in-dark.svg">
@@ -392,32 +392,32 @@ The orchestrator takes each value in Settings from the database and each of the 
 
 ## Memory and time
 
-A run of twelve personas against [Tiny Tasks](../demo-app/README.md), the demo app, used at most 2,706 MiB of memory in phase 1. Most of it was the browsers container. These figures are from the first of two runs on a droplet with 4 vCPUs and 8 GB. `scripts/measure_memory.py` read each container's peak from its cgroup.
+A run of twelve personas against [Tiny Tasks](../demo-app/README.md), the demo app, used at most 3,061 MiB of memory. Most of it was the browsers container. These figures are from two runs on a droplet with 4 vCPUs and 8 GB, on 27 November and 2 December 2026. `scripts/measure_memory.py` read each container's peak from its cgroup.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/diagrams/memory-dark.svg">
-  <img alt="A bar chart of the first run of twelve personas on a droplet with 4 vCPUs and 8 GB. One browsers container served all twelve personas. It peaked at 1,985 MiB under an earlier limit of 2 GiB. Its limit is now 4 GiB. Each of the twelve app copies peaked at 47 MiB of its 512 MiB limit, 564 MiB in all. The orchestrator peaked at 200 MiB, the egress proxy at 96, and the runner at 96. None of them had a limit then. They now have 1 GiB, 256 MiB, and 256 MiB. The seed step runs once before the copies start. It peaked at 31 MiB of 512. At its busiest moment the whole stack used 2,706 MiB. Each container peaked at its own moment. Counting all twelve copies, their peaks add up to 2,972 MiB." src="images/diagrams/memory-light.svg">
+  <img alt="A bar chart of two runs of twelve personas on a droplet with 4 vCPUs and 8 GB, on 27 November and 2 December 2026. One browsers container served all twelve personas. It peaked at 1,985 MiB under the 2 GiB limit it had then, and at 2,098 MiB under its limit now of 4 GiB. Each app copy peaked at 47 and then 67 MiB of 512. The orchestrator peaked at 200 and 392 MiB of the 1,024 it now has. The egress proxy peaked at 96 and 110 MiB of 256, and the runner at 96 and 113 of 256. The seed step peaked at 31 and 28 MiB of 512." src="images/diagrams/memory-light.svg">
 </picture>
 
 <details>
 <summary>The chart's figures</summary>
 
-| Container | Peak (MiB) | Limit (MiB) |
-|---|---|---|
-| Browsers, one for the run | 1,985 | 4,096 |
-| Each of 12 app copies | 47 | 512 |
-| Orchestrator | 200 | None |
-| Egress proxy | 96 | None |
-| Runner | 96 | None |
-| Seed | 31 | 512 |
+| Container | 27 November (MiB) | 2 December (MiB) | Limit now (MiB) |
+|---|---|---|---|
+| Browsers, one for the run | 1,985 | 2,098 | 4,096 |
+| Each of 12 app copies | 47 | 67 | 512 |
+| Orchestrator | 200 | 392 | 1,024 |
+| Egress proxy | 96 | 110 | 256 |
+| Runner | 96 | 113 | 256 |
+| Seed | 31 | 28 | 512 |
 
-The browsers' peak was measured under an earlier limit of 2 GiB.
+On 27 November the browsers had 2 GiB. The orchestrator, the proxy, and the runner had no limit.
 
 </details>
 
-With the browsers at their 4 GiB limit a run of twelve could use up to 4,864 MiB at its busiest moment. That is phase 1's 2,706 MiB less the browsers' 1,985 MiB, plus 4,096 MiB for the browsers and 47 MiB for the scripted checks' copy of the app. A droplet with 8 GB holds that.
+With the browsers at their 4 GiB limit a run of twelve could use about 5,100 MiB at its busiest moment. That is 2 December's 3,061 MiB less the browsers' sampled 2,083 MiB, plus 4,096 MiB. A droplet with 8 GB holds that.
 
-Preparing Tiny Tasks took 22 seconds. The last of the twelve reports came 2 min 24 s after the run started. Both runs are in [docs/phase-1-run.md](phase-1-run.md).
+A run of twelve personas took 2 min 24 s to 2 min 33 s. [docs/measured-runs.md](measured-runs.md) gives every run measured on a droplet.
 
 ## Tests
 

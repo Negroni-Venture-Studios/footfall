@@ -111,3 +111,8 @@ def test_the_setup_section_names_every_credential_the_agent_never_handles() -> N
     section = agents_section()
     for name in ("setup code", "Anthropic key", "`footfall.env`", "App's keys", "SSH key"):
         assert name in section, name
+
+
+def test_the_guide_shows_the_parts_you_set_up() -> None:
+    assert "images/diagrams/setup-light.svg" in GUIDE
+    assert "images/diagrams/setup-dark.svg" in GUIDE
