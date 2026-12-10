@@ -39,7 +39,7 @@ Footfall can test a repository once its GitHub App is installed there and the re
 
 The scripted checks load each page the manifest lists on every persona's device. They find pages wider than the screen, controls with no name, touch targets under 44 by 44 CSS pixels, console errors, and failed requests.
 
-A full run needs the Anthropic key in Settings. A run's ceiling is $12 unless an admin changes it. Once a run has spent it, its testers stop. A full run fails before it starts when the instance has reached its ceiling for the day. It does the same when you have reached your own.
+A full run needs the Anthropic key in Settings. A run's ceiling is $12 unless an admin changes it. Once a run has spent it, its testers stop. Footfall refuses a full run once the instance has reached its ceiling for the day. It does the same once you have reached your own. A full run already in the queue fails before it starts if either ceiling is reached while it waits.
 
 ## A run's page
 

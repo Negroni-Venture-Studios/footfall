@@ -18,9 +18,9 @@ name: Release
 #
 # The tag must be vX.Y.Z and the version in pyproject.toml, in
 # footfall/__init__.py, and in a heading of CHANGELOG.md. A droplet pulls the
-# images without signing in. Each package must therefore be public before the
-# files are attached. Once the packages are public, run this again by hand
-# from Actions with the release's tag.
+# images without signing in. Every package is therefore public. GitHub makes
+# a new package private. After the first push of a new image, make its package
+# public and run this again by hand from Actions with the release's tag.
 #
 # Each release is published as a pre-release. Publishing a pre-release starts
 # this workflow too, and GitHub's latest release passes over it. The last step

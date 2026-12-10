@@ -5,6 +5,7 @@ wording is the writers' own; the tests check that each document is where the sto
 """
 
 import itertools
+import json
 import pathlib
 import re
 
@@ -144,3 +145,77 @@ def test_the_designs_table_lists_every_document_there_is() -> None:
     listed = set(re.findall(r"`docs/([\w-]+\.md)`", table))
     assert {p.name for p in DOCS.glob("*.md")} <= listed
     assert listed - {p.name for p in DOCS.glob("*.md")} == {"connecting-agents.md"}
+
+
+RUN = json.loads(read("tests/fixtures/screenshots/run.json"))
+NUMBERS = {"Two": 2, "Three": 3, "Four": 4, "Five": 5, "Six": 6}
+# A tester may draw the delete control as the multiplication sign it shows.
+DELETE = re.compile("(?i)delete|\N{MULTIPLICATION SIGN}")
+TINY = re.compile(r"(?i)tiny|16x16")
+DUE_DATES = re.compile(r"(?i)due dates?")
+CUT_OFF = re.compile(r"(?i)cut off|clipped")
+
+
+def _sentences_by_persona() -> dict[str, list[str]]:
+    persona = {t["description"]: t["persona"] for t in RUN["testers"]}
+    found = [f for g in RUN["groups"] for f in g["findings"]] + RUN["ungrouped"]
+    said: dict[str, list[str]] = {}
+    for f in found:
+        if f["tester"] in persona:
+            text = " ".join(f.get(k) or "" for k in ("title", "actual"))
+            said.setdefault(persona[f["tester"]], []).extend(re.split(r"(?<=[.!?])\s+", text))
+    return said
+
+
+def test_bug_8_on_10_december_counts_every_persona_that_called_delete_tiny() -> None:
+    tiny = {
+        who
+        for who, sentences in _sentences_by_persona().items()
+        if any(DELETE.search(s) and TINY.search(s) for s in sentences)
+    }
+    row = next(r for r in read("docs/measured-runs.md").splitlines() if r.startswith("| 8. "))
+    cell = row.strip("|").split("|")[-1].strip()
+    assert NUMBERS[cell.split()[0]] == len(tiny), (cell, sorted(tiny))
+
+
+def test_only_the_runs_since_phase_1_had_a_daily_ceiling() -> None:
+    text = read("docs/measured-runs.md")
+    for sentence in re.split(r"(?<=\.)\s+", text):
+        if "$50 a day" in sentence:
+            assert "27 November" not in sentence and not sentence.startswith("Each ran"), sentence
+
+
+def test_the_due_dates_line_gives_a_text_size_every_reporter_had() -> None:
+    persona = {t["persona"]: t["description"] for t in RUN["testers"]}
+    sizes = {
+        (re.search(r"(\d+)% text", persona[who]) or [None, "100"])[1]
+        for who, sentences in _sentences_by_persona().items()
+        if any(DUE_DATES.search(s) and CUT_OFF.search(s) for s in sentences)
+    }
+    lines = read("docs/measured-runs.md").splitlines()
+    line = next(x for x in lines if "due dates are cut off" in x)
+    stated = re.search(r"At (\d+)% text", line)
+    assert stated is None or sizes == {stated[1]}, (line, sizes)
+
+
+def test_the_merged_report_says_which_groups_footfall_caused() -> None:
+    text = read("docs/measured-runs.md")
+    after = text.split("| Usability | Cosmetic | The settings page is nearly empty | 4 | 0 |")[1]
+    paragraph = after.strip().split("\n\n")[0]
+    assert "Mark done changed the wrong task" in paragraph
+    assert "(#what-the-runs-found-in-footfall)" in paragraph
+
+
+@pytest.mark.parametrize("name", ["README.md", "docs/README.md"])
+def test_the_overview_caption_says_when_the_unbuilt_parts_arrive(name: str) -> None:
+    text = read(name)
+    caption = text.split("overview-light.svg")[1].split("</picture>")[1].strip().split("\n")[0]
+    assert "phase 4" in caption and "phase 5" in caption, caption
+
+
+def test_the_guide_gives_both_ways_a_reached_ceiling_stops_a_run() -> None:
+    assert "await self._refuse_a_reached_ceiling(by)" in read("footfall/orchestrator/server.py")
+    assert "over.reason_before_start" in read("footfall/orchestrator/run.py")
+    paragraphs = read("docs/using-footfall.md").split("\n\n")
+    paragraph = next(p for p in paragraphs if "ceiling for the day" in p)
+    assert "refuses" in paragraph and "queue" in paragraph, paragraph

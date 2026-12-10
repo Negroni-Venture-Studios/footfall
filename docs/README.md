@@ -31,7 +31,7 @@ Footfall runs other people's code and lets a model drive a browser against it. [
   <img alt="Agents and people reach Footfall through Caddy. The web process serves the pages, sign-in, the MCP endpoint and live updates. The orchestrator runs the queue, clones repositories, runs the testers and merges their findings. It alone talks to the Anthropic API and fetches code from GitHub. The web process and the orchestrator each have a database of their own. The orchestrator writes the screenshots. The web process asks it for them over its socket. Only the runner holds the Docker socket. For each run it starts an app container for every persona and one browser container. All of them run under gVisor and hold no secrets. The orchestrator drives the browsers through Playwright and the browsers reach the app. Anything else either container fetches goes through the egress proxy. The proxy allows only the hosts the run's manifest names." src="images/diagrams/overview-light.svg">
 </picture>
 
-*Footfall's services and the containers of a run. The MCP endpoint arrives in phase 4.*
+*Footfall's services and the containers of a run. The MCP endpoint arrives in phase 4. Live updates arrive in phase 5.*
 
 ## Working on Footfall
 

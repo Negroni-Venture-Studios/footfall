@@ -368,3 +368,8 @@ def test_an_older_release_published_again_leaves_the_latest_alone(tmp_path: Path
 def test_the_comment_says_each_release_is_published_as_a_pre_release() -> None:
     comment = WORKFLOW.split("\non:\n", 1)[0]
     assert "pre-release" in comment
+
+
+def test_its_comments_say_the_packages_are_already_public() -> None:
+    assert "Once the packages are public" not in WORKFLOW
+    assert "must therefore be public" not in WORKFLOW

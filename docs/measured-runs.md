@@ -38,7 +38,7 @@ Each cell names the personas that found the bug. A persona is one of the twelve 
 | 5. "1 tasks left" | No | No | No | No |
 | 6. No empty state | Yes | `edge-cases` and `unusual-text` | `in-a-hurry` and `edge-cases` | No |
 | 7. Task text is unreadable in dark mode | Yes | Six personas | All six with a dark colour scheme | `skims` and `largest-text` |
-| 8. The delete control is tiny and permanent | Yes | Nine personas | Ten personas, and the touch-target check | Three personas, and the touch-target check |
+| 8. The delete control is tiny and permanent | Yes | Nine personas | Ten personas, and the touch-target check | Five personas, and the touch-target check |
 | 9. The settings button has no accessible name | Yes | All twelve | All twelve, and the accessible-name check | All six, and the accessible-name check |
 | 10. The toolbar overflows small phones | Yes | Eight personas | Eight personas, and the check for sideways scrolling | All six, and the check for sideways scrolling |
 | 11. Due dates always show the month first | Yes | Six personas | Four personas | `less-motion` and `right-to-left` |
@@ -78,6 +78,8 @@ Since phase 2 Footfall merges the testers' findings and the scripted checks' int
 | Usability | Minor | The tablet layout stays one narrow column | 1 | 0 |
 | Usability | Cosmetic | The settings page is nearly empty | 4 | 0 |
 
+Footfall itself caused two of these problems. The group "Mark done changed the wrong task" came from a tap after a scroll. Part of the console errors came from Footfall's screenshots on WebKit. [What the runs found in Footfall](#what-the-runs-found-in-footfall) describes both faults.
+
 That merge joined the scripted checks' findings to the testers' only for the page that scrolls sideways. Bugs 8 and 9 each have two groups: the testers' findings and the scripted checks' describe the same control in different words.
 
 On 10 December the merge put 54 findings into 10 groups. It joined the two kinds of finding in three of them.
@@ -104,7 +106,7 @@ The testers also found real problems that `BUGS.md` does not list. The runs on a
 - Beside the wide buttons, task titles squeeze into a column one word wide.
 - The settings page has a Preferences heading with nothing under it.
 - The app is only in English. It keeps a left-to-right layout for Arabic.
-- At 200% text the due dates are cut off at the right edge of each task. One tester reported it on 2 December and three on 10 December.
+- At large text the due dates are cut off at the right edge of each task. One tester reported it on 2 December and three on 10 December.
 - On an iPad Mini the layout stays one narrow column. Only `tablet-layout` uses an iPad Mini. It did not run on 10 December.
 
 ### What the runs found in Footfall
@@ -120,7 +122,7 @@ One mistake in phase 1 was the model's. `edge-cases` deleted the wrong task by r
 
 ## What they cost
 
-The four runs cost $0.58, $0.61, $0.61, and $0.25. Each ran under the default ceilings of $12 a run and $50 a day. None used more than about 5% of its run's ceiling. With twelve personas a run cost about 5 cents a persona: $0.58 and $0.61 over twelve is $0.048 and $0.051. The six personas on 10 December cost $0.042 each.
+The four runs cost $0.58, $0.61, $0.61, and $0.25. Each ran under the default ceiling of $12 a run. The runs on 2 and 10 December also had a ceiling of $50 a day for the instance. None used more than about 5% of its run's ceiling. With twelve personas a run cost about 5 cents a persona: $0.58 and $0.61 over twelve is $0.048 and $0.051. The six personas on 10 December cost $0.042 each.
 
 The most any persona cost was $0.11 in phase 1 and $0.09 on 2 December. The merge's one model call cost $0.02 of the 2 December run. A quick run uses no model and costs nothing. [docs/configuration.md](configuration.md) says how to change the ceilings.
 
