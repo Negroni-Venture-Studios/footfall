@@ -7,7 +7,8 @@ when it refused the request.
 
 The rest is what `footfall run` and `footfall test` do around a request. The command line
 checks the folder as phase 1 did, resolves the personas, makes the run's id, copies the
-folder into the run's workspace, and only then asks the orchestrator to start the run. A
+folder into the run's workspace, and only then asks the orchestrator to start the run. It
+holds a lock on the workspace from before the copy until the orchestrator answers. A
 refusal deletes the copy. While it waits for the run to end, an interruption asks the
 orchestrator to cancel it.
 """
@@ -19,6 +20,7 @@ import functools
 import json
 import logging
 import math
+import os
 import shutil
 import sys
 from collections.abc import Callable, Mapping, Sequence
@@ -45,6 +47,7 @@ from footfall.workspace import (
     Listing,
     LocalRunError,
     copy_folder,
+    hold_workspace,
     list_files,
     name_untracked,
     refuse_a_link_into,
@@ -970,8 +973,13 @@ async def _start(
     the reply is lost, the orchestrator may have the run, so its workspace stays."""
     run_id = new_run_id()
     workspace = workspaces / run_id
+    held: int | None = None
     sent = False
     try:
+        # As it starts, the orchestrator deletes the workspace of every run it does not have,
+        # but not a held one. Holding is quick. It is done here, not in a thread that an
+        # interrupt could not stop.
+        held = hold_workspace(workspace)
         await _copy(prepared, workspace, out)
         sent = True
         return await client.start(
@@ -998,6 +1006,9 @@ async def _start(
     except BaseException:
         await _remove(workspace)
         raise
+    finally:
+        if held is not None:
+            os.close(held)
 
 
 async def wait_for(

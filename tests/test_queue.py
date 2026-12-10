@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import os
 from collections.abc import Awaitable, Callable
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -23,6 +24,7 @@ from footfall.runs.models import (
     RunPersona,
     Step,
 )
+from footfall.workspace import hold_workspace
 
 LIMITS = Limits(
     personas_per_run=12,
@@ -704,6 +706,23 @@ async def test_recovery_deletes_every_workspace_but_those_of_the_runs_it_queues(
     assert sorted(path.name for path in root.iterdir()) == sorted([_id(1), "not-a-run"])
     assert (root / _id(1) / "app" / ".env").is_file()
     assert (other / "app" / ".env").is_file()
+
+
+async def test_recovery_leaves_a_workspace_a_command_line_holds(
+    async_database: Path, tmp_path: Path
+) -> None:
+    # A command line holds its workspace from before its copy starts until the orchestrator
+    # answers, and its run is not queued until then.
+    root = tmp_path / "workspaces"
+    held = hold_workspace(root / _id(4))
+    (root / _id(4) / "copied").write_text("the first file of a copy")
+    try:
+        await recover(Recorder().queue, FakeRunner(), root)
+        assert (root / _id(4) / "copied").is_file()
+    finally:
+        os.close(held)
+    await recover(Recorder().queue, FakeRunner(), root)
+    assert not (root / _id(4)).exists()
 
 
 async def test_recovery_follows_no_link_named_as_a_run(
