@@ -36,6 +36,17 @@ class TokenBucketTests(unittest.TestCase):
 
 
 class LimiterTests(unittest.TestCase):
+    def test_buckets_outside_the_overall_limit_never_push_out_a_counted_one(self) -> None:
+        """Requests from many addresses must not hand a caller a fresh bucket."""
+        limiter = Limiter(
+            per_client=(60, 1), overall=(6000, 1000), max_clients=2, clock=FakeClock()
+        )
+        self.assertEqual(limiter.check("caller"), 0)
+        self.assertGreater(limiter.check("caller"), 0)
+        for n in range(5):
+            limiter.check(f"2001:db8::{n}", overall=False)
+        self.assertGreater(limiter.check("caller"), 0)
+
     def test_a_check_outside_the_overall_limit_leaves_it_untouched(self) -> None:
         limiter = Limiter(per_client=(60, 5), overall=(60, 1), clock=FakeClock())
         for _ in range(3):

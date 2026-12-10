@@ -57,6 +57,9 @@ class Limiter:
         self._max_clients = max_clients
         self._overall = TokenBucket(*overall, clock=clock)
         self._clients: OrderedDict[Hashable, TokenBucket] = OrderedDict()
+        # Buckets for checks outside the overall limit, kept apart so that requests from
+        # many addresses cannot push out a counted client's bucket and reset its limit.
+        self._outside: OrderedDict[Hashable, TokenBucket] = OrderedDict()
         self._lock = threading.Lock()
 
     def check(self, client: Hashable, *, overall: bool = True) -> float:
@@ -65,7 +68,8 @@ class Limiter:
         With ``overall`` false the request leaves the shared bucket alone.
         """
         with self._lock:
-            bucket = self._clients.get(client)
+            buckets = self._clients if overall else self._outside
+            bucket = buckets.get(client)
             if bucket is None:
                 bucket = TokenBucket(*self._per_client, clock=self._clock)
             delay = bucket.wait()
@@ -75,11 +79,13 @@ class Limiter:
                 bucket.spend()
                 if overall:
                     self._overall.spend()
-            self._remember(client, bucket)
+            self._remember(buckets, client, bucket)
             return delay
 
-    def _remember(self, client: Hashable, bucket: TokenBucket) -> None:
-        self._clients[client] = bucket
-        self._clients.move_to_end(client)
-        while len(self._clients) > self._max_clients:
-            self._clients.popitem(last=False)
+    def _remember(
+        self, buckets: OrderedDict[Hashable, TokenBucket], client: Hashable, bucket: TokenBucket
+    ) -> None:
+        buckets[client] = bucket
+        buckets.move_to_end(client)
+        while len(buckets) > self._max_clients:
+            buckets.popitem(last=False)
