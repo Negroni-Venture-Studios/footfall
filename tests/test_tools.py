@@ -859,6 +859,37 @@ async def test_a_scroll_on_a_zoomed_out_page_turns_the_wheel_in_the_middle_of_th
     assert await s.page.evaluate("document.getElementById('box').scrollTop") > 0
 
 
+# Two tall pages a phone draws at a zoom other than 1. With no viewport tag a page lays out
+# 980 pixels wide and a Pixel 7 zooms it out to 0.42. The other asks to be drawn at 2.
+LONG_ZOOMED_OUT = (
+    "<!doctype html><title>Zoomed out</title><body style='margin:0'>"
+    "<div style='width:980px;height:12000px'></div>"
+)
+LONG_ZOOMED_IN = (
+    '<!doctype html><meta name="viewport" content="width=device-width, initial-scale=2">'
+    "<title>Zoomed in</title><body style='margin:0'><div style='height:12000px'></div>"
+)
+# How far down the page the top of the screen is, in the page's CSS pixels.
+SCREEN_TOP = "scrollY + (window.visualViewport ? visualViewport.offsetTop : 0)"
+
+
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+@pytest.mark.parametrize("page", [LONG_ZOOMED_OUT, LONG_ZOOMED_IN], ids=["out", "in"])
+async def test_a_scroll_moves_the_screen_by_its_share_at_any_zoom(
+    engine_session: MakeSession, app_server: AppServer, engine: str, page: str
+) -> None:
+    app_server.page("/long", page)
+    s = await engine_session("/long", **PIXEL_7)
+    scale = await s.page.evaluate("window.visualViewport ? visualViewport.scale : 1")
+    before = await s.page.evaluate(SCREEN_TOP)
+    await s.executor.run("scroll", {"direction": "down"})
+    after = await s.page.evaluate(SCREEN_TOP)
+    moved = (after - before) * scale
+    assert s.page.viewport_size is not None
+    height = s.page.viewport_size["height"]
+    assert moved == pytest.approx(height * tools.SCROLL_SHARE, rel=0.03), (scale, before, after)
+
+
 # A form that posts and is sent back to the same address, as Tiny Tasks' forms are. Each
 # document numbers itself. The test can then tell the page after the post from the one before.
 POST_BACK = """<!doctype html><title>Form</title>
