@@ -1,4 +1,5 @@
 import re
+import types
 import unittest
 from typing import Any
 
@@ -105,10 +106,10 @@ class SchemaTests(unittest.TestCase):
             validate(long, {"name": "a"})
 
     def test_an_optional_array_may_be_left_out(self) -> None:
-        absent = Tool("t", "T", "T.", _object({"personas": PERSONAS}), lambda **kw: {})
+        absent = Tool("t", "T", "T.", _object({"personas": PERSONAS}), lambda **kw: {}, Hints())
         self.assertEqual(validate(absent.input_schema, {}), {})
         given = _object({"personas": {**PERSONAS, "default": []}})
-        Tool("t", "T", "T.", given, lambda **kw: {})
+        Tool("t", "T", "T.", given, lambda **kw: {}, Hints())
         self.assertEqual(validate(given, {}), {"personas": []})
 
     def test_each_call_gets_its_own_copy_of_a_default_list(self) -> None:
@@ -141,23 +142,78 @@ class SchemaTests(unittest.TestCase):
                 "additionalProperties",
             ),
             (_object({"site": {"type": "string", "maxLength": -1}}), "site", "maxLength"),
+            (_object({"site": {"type": "string"}}, anyOf=[{"required": ["site"]}]), "", "anyOf"),
+            (_object({"site": {"type": "string"}}, oneOf=[{"required": ["site"]}]), "", "oneOf"),
+            ({**_object({"site": {"type": "string"}}), "$ref": "#/x"}, "", "$ref"),
+            (_object({"site": {"type": "string", "pattern": "("}}), "site", "pattern"),
+            (_object({"site": {"type": "string", "enum": []}}), "site", "enum"),
+            (_object({"site": {"type": "string", "enum": "ab"}}), "site", "enum"),
+            (_object({"site": {"type": "string", "enum": [1, 2]}}), "site", "enum"),
+            (_object({"site": {"type": "string", "enum": ["a", 1]}}), "site", "enum"),
+            (_object({"days": {"type": "integer", "enum": [True]}}), "days", "enum"),
+            (_object({"days": {"type": "integer", "minimum": 1.5}}), "days", "minimum"),
+            (
+                _object({"names": {"type": "array", "items": PERSONAS["items"], "uniqueItems": 1}}),
+                "names",
+                "uniqueItems",
+            ),
+            (_object({"site": {"type": "string"}}, required={"site": True}), "", "required"),
         ]
         for schema, argument, keyword in refused:
             with self.subTest(keyword=keyword, argument=argument):
                 with self.assertRaises(ValueError) as caught:
-                    Tool("start_run", "Start a run", "Starts a run.", schema, lambda **kw: {})
+                    Tool(
+                        "start_run",
+                        "Start a run",
+                        "Starts a run.",
+                        schema,
+                        lambda **kw: {},
+                        Hints(),
+                    )
                 message = str(caught.exception)
                 self.assertIn("start_run", message)
                 self.assertIn(argument, message)
                 self.assertIn(keyword, message)
+
+    def test_a_keyword_on_the_wrong_type_is_named_with_its_type(self) -> None:
+        for kind, article in (("integer", "an integer"), ("array", "an array")):
+            schema = _object({"x": {"type": kind, "pattern": "a"}})
+            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, f"for {article}$"):
+                Tool("t", "T", "T.", schema, lambda **kw: {}, Hints())
+
+    def test_a_schema_must_be_plain_json_objects(self) -> None:
+        """The host sends the schema in tools/list, and json.dumps takes only a dict."""
+        for schema in (
+            types.MappingProxyType(_object({"site": {"type": "string"}})),
+            _object({"site": types.MappingProxyType({"type": "string"})}),
+            _object(
+                {"names": {"type": "array", "items": types.MappingProxyType({"type": "string"})}}
+            ),
+        ):
+            with self.subTest(schema=schema), self.assertRaises(ValueError):
+                Tool("t", "T", "T.", schema, lambda **kw: {}, Hints())
+
+    def test_a_pattern_matches_ascii_classes_and_the_whole_value(self) -> None:
+        """JSON Schema clients read \\d as 0 to 9, so stdmcp must too."""
+        schema = _object({"code": {"type": "string", "pattern": "\\d+"}})
+        self.assertEqual(validate(schema, {"code": "123"}), {"code": "123"})
+        for value in ("\u0661\u0662\u0663", "\uff11\uff12\uff13", "123a"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "does not match"):
+                validate(schema, {"code": value})
 
 
 class HintsTests(unittest.TestCase):
     """tools/list hints (server/tools.mdx, "ToolAnnotations"): a tool that changes
     things says so, so a client can ask its person first."""
 
-    def test_tool_annotations_default_to_read_only_idempotent_and_closed_world(self) -> None:
-        tool = Tool("get_x", "Get X", "Gets X.", SCHEMA, lambda **kw: {})
+    def test_a_tool_must_say_its_hints(self) -> None:
+        """Left out, a tool that starts runs would tell clients it is read-only."""
+        make: Any = Tool
+        with self.assertRaises(TypeError):
+            make("start_run", "Start a run", "Starts a run.", SCHEMA, lambda **kw: {})
+
+    def test_hints_default_to_read_only_idempotent_and_closed_world(self) -> None:
+        tool = Tool("get_x", "Get X", "Gets X.", SCHEMA, lambda **kw: {}, Hints())
         annotations = tool.annotations()
         self.assertIs(annotations["readOnlyHint"], True)
         self.assertIs(annotations["destructiveHint"], False)
@@ -185,7 +241,7 @@ class HintsTests(unittest.TestCase):
 
 class ToolTests(unittest.TestCase):
     def test_listing_shape(self) -> None:
-        tool = Tool("get_x", "Get X", "Gets X.", SCHEMA, lambda **kw: {})
+        tool = Tool("get_x", "Get X", "Gets X.", SCHEMA, lambda **kw: {}, Hints())
         self.assertEqual(
             tool.listing(),
             {
@@ -205,7 +261,7 @@ class ToolTests(unittest.TestCase):
 
     def test_schemas_outside_the_subset_fail_at_construction(self) -> None:
         def tool(schema: Any) -> Tool:
-            return Tool("get_x", "Get X", "Gets X.", schema, lambda **kw: {})
+            return Tool("get_x", "Get X", "Gets X.", schema, lambda **kw: {}, Hints())
 
         for schema in [
             {"type": "array"},

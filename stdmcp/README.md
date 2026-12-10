@@ -7,18 +7,19 @@ The host is the program that serves HTTP. It passes `stdmcp` each request's head
 ## What it does
 
 - **Revisions.** It answers 2026-07-28 and the handshake revisions 2025-11-25, 2025-06-18, and 2025-03-26. It negotiates the version, checks the headers against the body, and answers with plain JSON.
-- **Tools.** Each `Tool` has a name, a title, a description, a schema for its arguments, and a handler. Its `Hints` say whether it is read-only, destructive, idempotent, and open-world. A tool is read-only, idempotent, and closed-world unless its hints say otherwise.
-- **Arguments.** It checks each call's arguments against the tool's schema. A property is a string, an integer, a boolean, or an array of strings. The schema may use `enum`, `pattern`, `minLength`, `maxLength`, `minimum`, `maximum`, `minItems`, `maxItems`, and `uniqueItems`. A tool whose schema uses any other keyword raises `ValueError` when it is made. Arguments that break the schema become a message the agent can read and correct.
-- **Results.** A handler returns a mapping. `stdmcp` sends it as structured content and as JSON text. A handler may instead return a `Result` that holds structured content, images, or both. An image is PNG, JPEG, GIF, or WebP. A `ToolError` becomes a message the agent can read. `stdmcp` logs any other exception and tells the agent only that the server couldn't answer.
+- **Tools.** Each `Tool` has a name, a title, a description, a schema for its arguments, a handler, and its `Hints`. The hints say whether it is read-only, destructive, idempotent, and open-world. `Hints()` means read-only, idempotent, and closed-world.
+- **Arguments.** It checks each call's arguments against the tool's schema. A property is a string, an integer, a boolean, or an array of strings. The schema may use `enum`, `pattern`, `minLength`, `maxLength`, `minimum`, `maximum`, `minItems`, `maxItems`, and `uniqueItems`. A `pattern` is a Python regular expression with ASCII classes, matched against the whole value. A tool whose schema uses any other keyword raises `ValueError` when it is made. Arguments that break the schema become a message the agent can read and correct.
+- **Results.** A handler returns a mapping. `stdmcp` sends it as structured content and as JSON text. A handler may instead return a `Result` that holds structured content, images, or both. An image is PNG, JPEG, GIF, or WebP, given as `bytes`. A `ToolError` becomes a message the agent can read. `stdmcp` logs any other exception and tells the agent only that the server couldn't answer.
 - **Bearer tokens.** `BearerAuth` takes the address of the resource's metadata and an `authorise` function. That function turns a token into a caller, or returns `None` to refuse it. With `BearerAuth` a request without an accepted token gets `401` with the metadata's address, as in [RFC 9728](https://www.rfc-editor.org/rfc/rfc9728). A handler then takes the caller as its first argument. Without `BearerAuth` a handler takes its arguments alone.
-- **Limits.** With a `Limiter` it counts requests for each caller and for all callers together. Requests without a caller count by the client's address. A request over a limit gets `429` with `Retry-After`.
+- **The caller.** `authorise` must return an equal, hashable value for each request from the same person. The limiter counts requests by that value. An exception from `authorise` reaches the host. The host should answer it with `500`. A `401` would send the client to sign in again.
+- **Limits.** With a `Limiter` it counts requests for each caller and for all callers together. A request over a limit gets `429` with `Retry-After`. Requests without a caller count by the client's address, outside the overall limit. `answer` needs that address whenever the `App` has a limiter. Behind a proxy that is the address the proxy forwards. `authorise` runs before the address is counted. A real caller is then never refused because of other traffic from its address.
 
 It leaves out HTTP itself, streams, sessions, sampling, and prompts. Questions mid-call, the Tasks extension, and skills are still to come.
 
 ## Using it
 
 ```python
-from stdmcp import App, BearerAuth, Limiter, Tool, ToolError, answer
+from stdmcp import App, BearerAuth, Hints, Limiter, Tool, ToolError, answer
 
 RUNS = {"r_7": "finished"}
 TOKENS = {"tok-42": "person-583231"}
@@ -48,6 +49,7 @@ app = App(
                 "required": ["run"],
             },
             handler=run_state,
+            hints=Hints(),
         ),
     ),
     auth=BearerAuth("https://runs.example/.well-known/oauth-protected-resource/mcp", TOKENS.get),

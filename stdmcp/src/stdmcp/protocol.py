@@ -268,11 +268,14 @@ class _Address:
     address: str
 
 
-_LIMITED = {"jsonrpc": "2.0", "id": None, "error": {"code": -32000, "message": "Rate limited"}}
-
-
 def _limited(delay: float) -> "Reply":
-    return Reply(429, dict(_LIMITED), {"Retry-After": str(max(1, math.ceil(delay)))})
+    # A fresh body each time, so a host that changes one cannot change the next.
+    body: dict[str, object] = {
+        "jsonrpc": "2.0",
+        "id": None,
+        "error": {"code": -32000, "message": "Rate limited"},
+    }
+    return Reply(429, body, {"Retry-After": str(max(1, math.ceil(delay)))})
 
 
 @dataclass(frozen=True)
@@ -291,13 +294,17 @@ def answer(app: App, headers: Mapping[str, str], message: object, *, address: st
     the host's ``authorise`` reaches the host.
     """
     # email.message.Message (from http.server) and dicts both yield items().
+    if app.limiter is not None and not address:
+        raise ValueError("an App with a limiter needs the client's address")
     lowered = {key.lower(): value for key, value in headers.items()}
     caller: Hashable = None
     if app.auth is not None:
         caller, refused = app.auth.caller(lowered)
         if caller is None:
             # Requests with no caller count by address and stay out of the overall limit,
-            # so a flood of bad tokens cannot use up what real callers share.
+            # so a flood of bad tokens cannot use up what real callers share. authorise has
+            # already run: a real caller is never refused for its neighbours' traffic, and
+            # the address's bucket turns 401 into 429 but saves the host no lookups.
             if app.limiter is not None:
                 delay = app.limiter.check(_Address(address), overall=False)
                 if delay > 0:

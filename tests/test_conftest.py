@@ -1,6 +1,9 @@
 """The suite's own network guard, in `tests/conftest.py`."""
 
 import socket
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 from playwright.async_api import Browser
@@ -95,3 +98,27 @@ def test_loopback_is_still_reachable(method: str) -> None:
             client.settimeout(2)
             result = getattr(client, method)(server.getsockname())
             assert result in (None, 0)
+
+
+def test_the_guard_covers_stdmcps_tests_too() -> None:
+    """stdmcp's tests sit outside tests/, so tests/conftest.py alone would not reach them."""
+    root = Path(__file__).resolve().parent.parent
+    plan = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "--setup-plan",
+            "-q",
+            "-p",
+            "no:cacheprovider",
+            "stdmcp/tests/test_auth.py::BearerTests::test_a_cookie_is_never_a_credential",
+        ],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert plan.returncode == 0, plan.stdout + plan.stderr
+    assert "SETUP    F no_network" in plan.stdout

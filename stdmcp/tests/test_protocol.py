@@ -14,7 +14,7 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 import stdmcp
-from stdmcp import SUPPORTED_VERSIONS, App, Image, Result, Tool, ToolError
+from stdmcp import SUPPORTED_VERSIONS, App, Hints, Image, Result, Tool, ToolError
 from stdmcp.protocol import MODERN
 
 SERVER_INFO_KEY = "io.modelcontextprotocol/serverInfo"
@@ -74,6 +74,7 @@ def _tool(name: str, handler: Callable[..., Any]) -> Tool:
         description=f"The {name} tool.",
         input_schema=SCHEMA,
         handler=handler,
+        hints=Hints(),
     )
 
 
@@ -471,7 +472,7 @@ def _imaging(
     max_result_chars: int = APP.max_result_chars,
 ) -> App:
     """APP with one tool, "shot", that takes no arguments."""
-    tool = Tool("shot", "Shot", "Takes a screenshot.", NO_ARGUMENTS, handler)
+    tool = Tool("shot", "Shot", "Takes a screenshot.", NO_ARGUMENTS, handler, Hints())
     return dataclasses.replace(
         APP, tools=(tool,), max_image_bytes=max_image_bytes, max_result_chars=max_result_chars
     )
@@ -537,6 +538,24 @@ class ImageTests(unittest.TestCase):
         result = _shot(app)
         self.assertIs(result["isError"], False)
         self.assertGreater(len(result["content"][1]["data"]), 40)
+
+    def test_something_else_among_the_images_is_a_tool_failure(self) -> None:
+        stray: Any = ("not an image",)
+        app = _imaging(lambda: Result(images=stray))
+        with self.assertLogs("stdmcp", "ERROR") as logs:
+            result = _shot(app)
+        self.assertEqual(
+            result["content"],
+            [{"type": "text", "text": "The server couldn't answer that just now."}],
+        )
+        self.assertIn("among its images", "\n".join(logs.output))
+
+    def test_an_images_data_must_be_bytes(self) -> None:
+        """A str would fail outside the handler, and a memoryview's len counts items."""
+        for data in ("iVBORw0KGgo=", memoryview(PNG).cast("Q"), bytearray(PNG)):
+            data_: Any = data
+            with self.subTest(data=type(data).__name__), self.assertRaises(TypeError):
+                Image(data_, "image/png")
 
     def test_an_empty_result_is_refused(self) -> None:
         with self.assertRaises(ValueError):

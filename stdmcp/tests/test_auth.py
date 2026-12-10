@@ -7,7 +7,7 @@ from collections.abc import Hashable
 from typing import Any
 
 import stdmcp
-from stdmcp import App, BearerAuth, Limiter, Reply, Tool, answer
+from stdmcp import App, BearerAuth, Hints, Limiter, Reply, Tool, answer
 
 METADATA = "https://f.test/.well-known/oauth-protected-resource/mcp"
 CHALLENGE = f'Bearer resource_metadata="{METADATA}"'
@@ -21,6 +21,7 @@ ACCEPTED: dict[str, Hashable] = {
     # A caller whose value is an address, which must not share the address's bucket.
     "tok-ip": "192.0.2.1",
 }
+HERE = "192.0.2.9"
 LIMITED: dict[str, object] = {
     "jsonrpc": "2.0",
     "id": None,
@@ -59,8 +60,8 @@ class Host:
             instructions="Ask about runs.",
             url="https://f.test/mcp",
             tools=(
-                Tool("record", "Record", "Records its call.", SCHEMA, self.record),
-                Tool("crash", "Crash", "Fails.", SCHEMA, self.crash),
+                Tool("record", "Record", "Records its call.", SCHEMA, self.record, Hints()),
+                Tool("crash", "Crash", "Fails.", SCHEMA, self.crash, Hints()),
             ),
             auth=BearerAuth(METADATA, self.authorise),
             limiter=limiter,
@@ -190,7 +191,9 @@ class BearerTests(unittest.TestCase):
             return {"ok": True}
 
         app = dataclasses.replace(
-            Host().app(), auth=None, tools=(Tool("record", "Record", "R.", SCHEMA, record),)
+            Host().app(),
+            auth=None,
+            tools=(Tool("record", "Record", "R.", SCHEMA, record, Hints()),),
         )
         reply = answer(app, VERSION, call("record", station="taf"))
         self.assertEqual(reply.status, 200)
@@ -200,16 +203,18 @@ class BearerTests(unittest.TestCase):
 class LimitTests(unittest.TestCase):
     def test_each_caller_has_a_bucket_of_its_own(self) -> None:
         app = Host().app(Limiter((60, 2), (1000, 1000), clock=Clock()))
-        statuses = [answer(app, bearer("tok-42"), message("ping")).status for _ in range(2)]
+        statuses = [
+            answer(app, bearer("tok-42"), message("ping"), address=HERE).status for _ in range(2)
+        ]
         self.assertEqual(statuses, [200, 200])
-        limited = answer(app, bearer("tok-42"), message("ping"))
+        limited = answer(app, bearer("tok-42"), message("ping"), address=HERE)
         self.assertEqual(limited, Reply(429, LIMITED, {"Retry-After": "1"}))
-        self.assertEqual(answer(app, bearer("tok-43"), message("ping")).status, 200)
+        self.assertEqual(answer(app, bearer("tok-43"), message("ping"), address=HERE).status, 200)
 
     def test_all_callers_share_the_overall_limit(self) -> None:
         app = Host().app(Limiter((60, 5), (60, 3), clock=Clock()))
         statuses = [
-            answer(app, bearer(token), message("ping")).status
+            answer(app, bearer(token), message("ping"), address=HERE).status
             for token in ("tok-42", "tok-43", "tok-44", "tok-45")
         ]
         self.assertEqual(statuses, [200, 200, 200, 429])
@@ -227,30 +232,32 @@ class LimitTests(unittest.TestCase):
 
     def test_a_caller_and_an_address_never_share_a_bucket(self) -> None:
         app = Host().app(Limiter((60, 1), (1000, 1000), clock=Clock()))
-        self.assertEqual(answer(app, bearer("tok-ip"), message("ping")).status, 200)
+        self.assertEqual(answer(app, bearer("tok-ip"), message("ping"), address=HERE).status, 200)
         self.assertEqual(answer(app, {}, message("ping"), address="192.0.2.1").status, 401)
-        self.assertEqual(answer(app, bearer("tok-ip"), message("ping")).status, 429)
+        self.assertEqual(answer(app, bearer("tok-ip"), message("ping"), address=HERE).status, 429)
         self.assertEqual(answer(app, {}, message("ping"), address="192.0.2.1").status, 429)
 
     def test_retry_after_is_whole_seconds_and_at_least_one(self) -> None:
         clock = Clock()
         app = Host().app(Limiter((60, 1), (1000, 1000), clock=clock))
-        answer(app, bearer("tok-42"), message("ping"))
+        answer(app, bearer("tok-42"), message("ping"), address=HERE)
         clock.now += 0.8  # 0.2 seconds left
         self.assertEqual(
-            answer(app, bearer("tok-42"), message("ping")).headers, {"Retry-After": "1"}
+            answer(app, bearer("tok-42"), message("ping"), address=HERE).headers,
+            {"Retry-After": "1"},
         )
         slow = Host().app(Limiter((24, 1), (1000, 1000), clock=Clock()))
-        answer(slow, bearer("tok-42"), message("ping"))
+        answer(slow, bearer("tok-42"), message("ping"), address=HERE)
         # 24 a minute is one every 2.5 seconds.
         self.assertEqual(
-            answer(slow, bearer("tok-42"), message("ping")).headers, {"Retry-After": "3"}
+            answer(slow, bearer("tok-42"), message("ping"), address=HERE).headers,
+            {"Retry-After": "3"},
         )
 
     def test_the_limit_comes_before_the_message_is_read(self) -> None:
         app = Host().app(Limiter((60, 1), (1000, 1000), clock=Clock()))
-        answer(app, bearer("tok-42"), message("ping"))
-        self.assertEqual(answer(app, bearer("tok-42"), "not a message").status, 429)
+        answer(app, bearer("tok-42"), message("ping"), address=HERE)
+        self.assertEqual(answer(app, bearer("tok-42"), "not a message", address=HERE).status, 429)
 
     def test_without_auth_the_limit_is_by_address_and_overall(self) -> None:
         app = dataclasses.replace(Host().app(Limiter((60, 1), (60, 2), clock=Clock())), auth=None)
@@ -258,6 +265,22 @@ class LimitTests(unittest.TestCase):
         self.assertEqual(answer(app, VERSION, message("ping"), address="192.0.2.1").status, 429)
         self.assertEqual(answer(app, VERSION, message("ping"), address="192.0.2.2").status, 200)
         self.assertEqual(answer(app, VERSION, message("ping"), address="192.0.2.3").status, 429)
+
+    def test_a_limited_app_needs_the_clients_address(self) -> None:
+        """Without it every request with no caller would share one bucket."""
+        app = Host().app(Limiter((60, 1), (1000, 1000), clock=Clock()))
+        with self.assertRaises(ValueError):
+            answer(app, bearer("tok-42"), message("ping"))
+
+    def test_one_429_cannot_change_the_next(self) -> None:
+        app = Host().app(Limiter((60, 1), (1000, 1000), clock=Clock()))
+        answer(app, bearer("tok-42"), message("ping"), address=HERE)
+        first = answer(app, bearer("tok-42"), message("ping"), address=HERE)
+        assert first.body is not None
+        error: Any = first.body["error"]
+        error["message"] = "changed by a host"
+        second = answer(app, bearer("tok-42"), message("ping"), address=HERE)
+        self.assertEqual(second.body, LIMITED)
 
     def test_dispatch_refuses_an_app_with_a_limiter(self) -> None:
         app = dataclasses.replace(Host().app(Limiter((60, 1), (60, 1))), auth=None)

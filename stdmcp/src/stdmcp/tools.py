@@ -44,6 +44,9 @@ class Image:
     mime_type: str
 
     def __post_init__(self) -> None:
+        # Only bytes: len() then counts bytes for max_image_bytes, and base64 takes it.
+        if type(self.data) is not bytes:
+            raise TypeError(f"an image's data must be bytes, not {type(self.data).__name__}")
         if self.mime_type not in IMAGE_TYPES:
             raise ValueError(
                 f"an image must be one of {', '.join(IMAGE_TYPES)}, not {self.mime_type}"
@@ -83,13 +86,15 @@ class Tool:
     description: str
     input_schema: Schema
     handler: Callable[..., Mapping[str, object] | Result]
-    hints: Hints = Hints()
+    # No default: a tool that changes things must never be listed as read-only by omission.
+    hints: Hints
 
     def __post_init__(self) -> None:
         # validate() checks only what it knows, so a schema outside its subset
         # would let arguments through unchecked; refuse it at start instead.
         schema = self.input_schema
-        if not isinstance(schema, Mapping) or schema.get("type") != "object":
+        # Plain dicts only: the host sends the schema in tools/list through json.dumps.
+        if not isinstance(schema, dict) or schema.get("type") != "object":
             raise ValueError(f"{self.name}: the input schema must be an object schema")
         for keyword in schema:
             if keyword not in _SCHEMA_KEYWORDS:
@@ -102,7 +107,7 @@ class Tool:
                 "every argument the schema does not name"
             )
         properties = schema.get("properties", {})
-        if not isinstance(properties, Mapping):
+        if not isinstance(properties, dict):
             raise ValueError(f"{self.name}: properties must be an object")
         for name, sub in properties.items():
             _check_property(self.name, name, sub)
@@ -133,22 +138,42 @@ class Tool:
         }
 
 
+_ARTICLES = {
+    "string": "a string",
+    "integer": "an integer",
+    "boolean": "a boolean",
+    "array": "an array",
+}
+
+
 def _is_whole(value: object) -> bool:
     # bool subclasses int, so it has to be excluded explicitly.
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def _is_of(kind: str, value: object) -> bool:
+    """Whether ``value`` has the JSON type ``kind``, as _check_value checks it."""
+    if kind == "string":
+        return isinstance(value, str)
+    if kind == "integer":
+        return _is_whole(value)
+    if kind == "boolean":
+        return isinstance(value, bool)
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
 def _check_property(tool: str, name: str, schema: object, *, item: bool = False) -> None:
     """Raise unless ``schema`` uses only keywords that ``_check_value`` checks."""
     types = ("string",) if item else TYPES
-    if not isinstance(schema, Mapping) or schema.get("type") not in types:
+    if not isinstance(schema, dict) or schema.get("type") not in types:
         raise ValueError(f"{tool}: argument {name} needs a type, one of {', '.join(types)}")
     kind = schema["type"]
     allowed = _ITEM_KEYWORDS if item else _KEYWORDS[kind]
     for keyword in schema:
         if keyword not in allowed:
             raise ValueError(
-                f"{tool}: argument {name} uses {keyword}, which stdmcp does not check for a {kind}"
+                f"{tool}: argument {name} uses {keyword}, which stdmcp does not check "
+                f"for {_ARTICLES[kind]}"
             )
     for keyword in _COUNTS:
         if keyword in schema and not (_is_whole(schema[keyword]) and schema[keyword] >= 0):
@@ -160,18 +185,20 @@ def _check_property(tool: str, name: str, schema: object, *, item: bool = False)
             raise ValueError(f"{tool}: argument {name}: {keyword} must be a whole number")
     if "pattern" in schema:
         try:
-            re.compile(schema["pattern"])
+            re.compile(schema["pattern"], re.ASCII)
         except (TypeError, re.error):
             raise ValueError(
                 f"{tool}: argument {name}: pattern is not a regular expression"
             ) from None
     if "enum" in schema and not (isinstance(schema["enum"], list) and schema["enum"]):
         raise ValueError(f"{tool}: argument {name}: enum must be a list of values")
+    if "enum" in schema and not all(_is_of(kind, value) for value in schema["enum"]):
+        raise ValueError(f"{tool}: argument {name}: each value in enum must be {_ARTICLES[kind]}")
     if "uniqueItems" in schema and not isinstance(schema["uniqueItems"], bool):
         raise ValueError(f"{tool}: argument {name}: uniqueItems must be true or false")
     if kind == "array":
         items = schema.get("items")
-        if not isinstance(items, Mapping) or items.get("type") != "string":
+        if not isinstance(items, dict) or items.get("type") != "string":
             raise ValueError(f"{tool}: argument {name} needs items, a string schema")
         _check_property(tool, f"{name}[]", items, item=True)
 
@@ -191,7 +218,8 @@ def _check_value(name: str, schema: Schema, value: object) -> None:
         if "maxLength" in schema and len(value) > schema["maxLength"]:
             raise ValueError(f"{name} must be at most {_count(schema['maxLength'], 'character')}")
         pattern = schema.get("pattern")
-        if pattern is not None and re.fullmatch(pattern, value) is None:
+        # ASCII classes, as JSON Schema clients read \d and \w, matched against the whole value.
+        if pattern is not None and re.fullmatch(pattern, value, re.ASCII) is None:
             raise ValueError(f"{name} does not match the required pattern {pattern}")
     elif kind == "integer":
         if isinstance(value, bool) or not isinstance(value, int):

@@ -112,7 +112,7 @@ python_version = "3.12"
 strict = true
 warn_unreachable = true
 plugins = ["mypy_django_plugin.main"]
-files = ["footfall", "tests", "scripts", "stdmcp/src", "stdmcp/tests"]
+files = ["conftest.py", "footfall", "tests", "scripts", "stdmcp/src", "stdmcp/tests"]
 
 [tool.django-stubs]
 django_settings_module = "footfall.settings"
