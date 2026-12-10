@@ -24,6 +24,28 @@ def test_the_package_and_the_project_have_one_version() -> None:
     assert footfall.__version__ == project["version"]
 
 
+def test_django_is_6_0_because_django_oauth_toolkit_supports_no_later() -> None:
+    """django-oauth-toolkit 3.4.2 supports Django 6.0 and not yet 6.1."""
+    lock = tomllib.loads((ROOT / "uv.lock").read_text())
+    versions = {p["name"]: p["version"] for p in lock["package"]}
+    for name in ("django", "django-stubs", "django-stubs-ext"):
+        assert versions[name].startswith("6.0."), (name, versions[name])
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    assert "django>=6.0.11,<6.1" in project["project"]["dependencies"]
+    dev = project["dependency-groups"]["dev"]
+    assert "django-stubs>=6.0.9,<6.1" in dev
+    assert "django-stubs-ext>=6.0.9,<6.1" in dev
+
+
+def test_dependabot_leaves_django_at_6_0() -> None:
+    """The weekly group would otherwise move Django and its stubs to 6.1 (issue #114)."""
+    text = (ROOT / ".github" / "dependabot.yml").read_text()
+    uv = text.split('package-ecosystem: "uv"', 1)[1].split("package-ecosystem:", 1)[0]
+    for name in ("django", "django-stubs", "django-stubs-ext"):
+        rule = rf'- dependency-name: "{re.escape(name)}"\n\s+versions: \[">=6\.1"\]'
+        assert re.search(rule, uv), name
+
+
 def test_network_is_blocked() -> None:
     with pytest.raises(OSError, match="blocked"):
         socket.create_connection(("192.0.2.1", 80), timeout=1)
