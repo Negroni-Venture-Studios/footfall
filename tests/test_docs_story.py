@@ -53,3 +53,14 @@ def test_every_figure_a_new_chart_gives_is_in_measured_runs(chart: str) -> None:
 def test_the_memory_chart_gives_phase_2s_peaks() -> None:
     for peak in ("2,098", "67", "392", "113", "110", "28"):
         assert peak in desc("memory"), peak
+
+
+def test_security_says_where_gvisor_differs_and_no_note_is_left() -> None:
+    section = read("docs/security.md").split("## Where gVisor differs from Linux")[1]
+    section = section.split("\n## ")[0]
+    for difference in ("name service", "fork bomb", "file://", "nodev"):
+        assert difference in section
+    assert not (DOCS / "notes").exists()
+    for path in (ROOT / "tests").rglob("*.py"):
+        if path != pathlib.Path(__file__):
+            assert "gvisor-differences" not in path.read_text(), path.name
