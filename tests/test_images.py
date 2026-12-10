@@ -386,6 +386,7 @@ def test_every_copy_source_is_in_the_build_context() -> None:
     sources = copy_sources()
     assert ("browsers", "images/browsers/gate.js") in sources
     assert ("footfall", "footfall") in sources
+    assert ("footfall", "stdmcp/src") in sources
     refused = [
         (image, file)
         for image, source in sources
@@ -393,6 +394,14 @@ def test_every_copy_source_is_in_the_build_context() -> None:
         if not admitted(file, ignore)
     ]
     assert refused == []
+
+
+def test_the_image_compiles_stdmcp() -> None:
+    """The root file system is read-only, so stdmcp is compiled at build time like Footfall."""
+    build = (ROOT / "images" / "footfall" / "Dockerfile").read_text().split("AS runtime", 1)[0]
+    compile_step = build.split("-m compileall", 1)[1].split("\n\n", 1)[0]
+    assert "/app/footfall" in compile_step
+    assert "/app/stdmcp/src" in compile_step
 
 
 @pytest.mark.parametrize(
