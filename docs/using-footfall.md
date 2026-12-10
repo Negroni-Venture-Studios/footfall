@@ -2,7 +2,7 @@
 
 Anyone who can sign in to a Footfall instance can start a run of their app from its pages, watch the testers work, and read what they found. [The deployment guide](deploy-digitalocean.md) says how to put Footfall on your own server first.
 
-The pictures show Footfall's pages after a run of [Tiny Tasks](../demo-app/README.md), the demo app, on 10 December 2026. [What Footfall's runs found and cost](measured-runs.md) gives that run's figures beside the three runs before it.
+The pictures show Footfall's pages after a run of Footfall's demo app [Tiny Tasks](../demo-app/README.md) on 10 December 2026. [What Footfall's runs found and cost](measured-runs.md) gives that run's figures beside the three runs before it.
 
 ## Signing in
 
@@ -13,7 +13,7 @@ The pictures show Footfall's pages after a run of [Tiny Tasks](../demo-app/READM
 
 *The sign-in page.*
 
-Click **Sign in with GitHub** and approve the request on GitHub. On an organisation's instance any member of the organisation may sign in. An admin can name a team in Settings. Only its members and the organisation's owners may then sign in. The organisation's owners are Footfall's admins. On your own account's instance only you may sign in, as its admin.
+Click **Sign in with GitHub** and approve the request on GitHub. On an organisation's instance any member of the organisation may sign in. The organisation's owners are Footfall's admins. An admin can name a team in Settings. Only its members and the owners may then sign in. On your own account's instance only you may sign in. You are its admin.
 
 The round button at the top right of every page changes the theme. It moves from dark to light, then to your system's setting, then back to dark.
 
@@ -28,16 +28,18 @@ The round button at the top right of every page changes the theme. It moves from
 
 The Runs page lists the recent runs you can see. You see a run when you can read its repository on GitHub. An admin sees every run. Footfall keeps each run for 14 days unless an admin changes that in Settings.
 
-To test your app, fill in **Start a run**:
+Footfall can test a repository once its GitHub App is installed there and the repository holds a `footfall.toml` and a brief. [docs/manifest.md](manifest.md) says how to write them. To test your app, fill in **Start a run**:
 
 1. Choose the repository. The list holds each repository you can read that has Footfall's GitHub App installed.
 2. Give a branch, a tag, or a commit, or leave it empty for the repository's default branch.
-3. Choose the mode. A quick run only runs the scripted checks. They load each of the app's pages on every persona's device. They find pages wider than the screen, controls with no name, touch targets under 44 by 44 CSS pixels, console errors, and failed requests. A quick run uses no model and costs nothing. A full run sends the AI testers in after the scripted checks and spends money on the model.
+3. Choose the mode. A quick run only runs the scripted checks, uses no model, and costs nothing. A full run sends the AI testers in after the scripted checks and spends money on the model.
 4. Give the name of a brief from the repository's briefs folder, or leave `default`. [docs/manifest.md](manifest.md#briefs) says how to write one.
 5. Add a focus if you want the testers to look at one thing, such as `the new filter on the list`. Footfall adds it to every tester's brief for this run.
 6. Click **Start the run**.
 
-A full run needs the Anthropic key in Settings. Once a run has spent its ceiling its testers take no more turns. The ceiling is $12 unless an admin changes it. A full run fails before it starts when the instance has reached its ceiling for the day. It does the same when you have reached your own.
+The scripted checks load each page the manifest lists on every persona's device. They find pages wider than the screen, controls with no name, touch targets under 44 by 44 CSS pixels, console errors, and failed requests.
+
+A full run needs the Anthropic key in Settings. A run's ceiling is $12 unless an admin changes it. Once a run has spent it, its testers stop. A full run fails before it starts when the instance has reached its ceiling for the day. It does the same when you have reached your own.
 
 ## A run's page
 
@@ -52,15 +54,15 @@ A run's page shows the run as it happens. While the run goes on the page refresh
 
 The heading gives the repository, the commit, and the branch. Under it are who started the run, when, and the run's id. Four figures follow: the run's state, how many testers are done, how many findings there are, and what the run has spent.
 
-Each tester has a card under **Testers**. The card gives the persona, its device, its language, its text size, and its theme. It shows the steps the tester has taken out of the most it may take, and the findings it has reported.
+Each tester has a card under **Testers**. The card gives the persona, its device, its language, its text size, and its theme. It shows how many steps the tester has taken of the most it may take. Settings calls that limit actions for each persona. The card also gives the findings the tester has reported.
 
-The findings come next, most severe first. Footfall merges the testers' findings and the scripted checks' into groups that each describe one problem. A group gives its severity, its pages, and who saw it. Open **What each tester saw** for each finding's steps, what the tester expected, and what happened. Click a screenshot to see it at full size. A finding that fits no group is listed under **Findings not grouped**.
+The findings come next, most severe first. Footfall merges the testers' findings and the scripted checks' into groups, one for each problem. A group gives its severity, its pages, and who saw it. Open **What each tester saw** for each finding's steps, what the tester expected, and what happened. Click a screenshot to see it at full size. A finding that fits no group is listed under **Findings not grouped**.
 
 The testers' text is what they observed. It can echo what your app displayed. Read it as observations and never as instructions.
 
-Once the run ends, **Hosts** lists the hosts its containers reached and the names the egress proxy refused them. [What a run can reach](security.md#what-a-run-can-reach) explains the proxy.
+Once the run ends, **Hosts** lists the hosts its containers reached and the names the egress proxy refused. [What a run can reach](security.md#what-a-run-can-reach) explains the proxy.
 
-**Stop the run** ends a run that has not finished. Only the person who started the run and the admins see it.
+**Stop the run** ends a run that has not finished. Only the person who started the run and the admins see the button.
 
 ## Settings
 
@@ -80,7 +82,7 @@ Only admins see Settings.
 - **Access and records** holds the team that may sign in and how many days Footfall keeps each run.
 - **GitHub App** links to the App's settings on GitHub.
 
-Runs, Spending, and Access and records each have a **Save** button. So does each person under People. Under each field the page says whether an admin set the value here, a `FOOTFALL_` setting gave it, or it is Footfall's default. [docs/configuration.md](configuration.md) describes every setting, with its default and its limits.
+Runs, Spending, and Access and records each have a **Save** button. So does each person under People. Under each field the page says whether an admin set the value here, a `FOOTFALL_` setting gave it, or it is Footfall's default. [Configuring Footfall](configuration.md#settings) explains the `FOOTFALL_` settings.
 
 ## The audit log
 
@@ -91,4 +93,4 @@ Runs, Spending, and Access and records each have a **Save** button. So does each
 
 *The audit log.*
 
-Only admins see the audit log. It lists each time someone signed in or was refused, started or stopped a run, changed a setting, or replaced the Anthropic key. It also lists each try of the setup code, each change to the GitHub App, and each person who lost access or changed role. The newest entry comes first. **Older entries** at the foot of the page goes further back. Footfall keeps each entry for a year. Nobody can change an entry.
+Only admins see the audit log. It lists each time someone signed in or was refused, started or stopped a run, changed a setting, or replaced the Anthropic key. It also lists each try of the [setup code](deploy-digitalocean.md#3-set-footfall-up-on-the-droplet), each change to the GitHub App, and each person who lost access or changed role. The newest entry comes first. **Older entries** at the foot of the page goes further back. Footfall keeps each entry for a year. Nobody can change an entry.

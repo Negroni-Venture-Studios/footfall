@@ -4,6 +4,7 @@ These tests hold the structure that docs/specs/2026-12-10-documentation-design.m
 wording is the writers' own; the tests check that each document is where the story needs it.
 """
 
+import itertools
 import pathlib
 import re
 
@@ -92,3 +93,47 @@ def test_every_label_using_footfall_quotes_is_on_a_page() -> None:
     for label in labels:
         # The whole text of an element, as test_deploy_guide.py checks the guide's labels.
         assert re.search(rf"(?:>|%\}}){re.escape(label)}(?:<|\{{%)", pages), label
+
+
+WORK = ["design.md", "plans/", "specs/"]
+INDEX = [
+    ("Setting it up", ["deploy-digitalocean.md", "configuration.md"]),
+    ("Using it", ["using-footfall.md"]),
+    ("Testing your app", ["manifest.md", "personas.md"]),
+    ("What runs find and what they cost", ["measured-runs.md"]),
+    ("Keeping it safe", ["security.md"]),
+    ("How it works", ["architecture.md"]),
+    ("Working on Footfall", ["../CONTRIBUTING.md", "../AGENTS.md", "../images/README.md", *WORK]),
+]
+
+
+def test_the_index_tells_the_story_in_order_and_links_every_document() -> None:
+    text = read("docs/README.md")
+    assert re.findall(r"^## (.+)$", text, re.MULTILINE) == [title for title, _ in INDEX]
+    for title, links in INDEX:
+        section = text.split(f"## {title}\n")[1].split("\n## ")[0]
+        for link in links:
+            assert f"]({link})" in section, (title, link)
+    listed = {link for _, links in INDEX for link in links}
+    assert {p.name for p in DOCS.glob("*.md")} - {"README.md"} <= listed
+
+
+def test_the_readme_leads_with_a_run_and_the_server() -> None:
+    text = read("README.md")
+    headings = re.findall(r"^## (.+)$", text, re.MULTILINE)
+    assert headings[:4] == ["How it works", "Run it for your team", "Test your app", "Status"]
+    assert text.index("screenshots/run-light.png") < text.index("## How it works")
+    assert "](docs/deploy-digitalocean.md)" in text and "](docs/README.md)" in text
+    assert "docker compose exec" not in text
+
+
+def test_contributing_runs_the_development_stack_with_its_own_commands() -> None:
+    text = read("CONTRIBUTING.md")
+    assert "](deploy/dev/compose.yaml)" in text
+    assert "FOOTFALL_RUNTIME=runc" in text
+    compose = read("deploy/dev/compose.yaml").splitlines()
+    header = itertools.takewhile(lambda line: line.startswith("#"), compose)
+    commands = [line[4:] for line in header if line.startswith("#   ")]
+    assert len(commands) == 5
+    for command in commands:
+        assert command in text, command

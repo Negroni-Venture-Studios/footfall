@@ -163,8 +163,8 @@ jobs:
             "footfall-python3.13=$PYTHON_DIGEST" \
             "footfall-node26=$NODE_DIGEST"
           cat release/deploy.sha256 release/*.digest
-      # A package starts private. The first release therefore stops here
-      # until each package is public on GitHub.
+      # Each package is public. This checks that someone signed out can still
+      # pull every image the release names.
       - name: Anyone can pull each image
         run: |
           docker logout ghcr.io

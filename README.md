@@ -1,12 +1,5 @@
 # <img src="docs/design/logo/footfall-icon-campari.svg" alt="" width="40" height="40"> Footfall
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/mockups/live-run-device-wall-dark.png">
-  <img alt="A mockup of Footfall's live device wall for an app on 12 devices. A bar across the top gives the commit and branch, how many testers are done, the findings so far and the model use. Below it are five device frames in their real proportions: a small phone, a large phone, a tablet, another phone and a laptop. Each frame is labelled with what its tester checks, the device, the language, the text size and the theme. A finished tester shows how many issues it found. The others show their current step." src="docs/images/mockups/live-run-device-wall-light.png">
-</picture>
-
-*A mockup of the live device wall.*
-
 Coding agents now build and change web apps in minutes. But most of the code they write is never read by a person. While tests check what the app is expected to do they won't show whether someone with their text at its largest can still sign up on a small phone, or whether the arrows point the right way for someone who reads Arabic.
 
 Developers have always found those problems by watching someone use the app. The cheapest version is hallway testing. You grab whoever is walking past, hand them your phone, and watch where they get stuck. Larger teams pay for QA, usability studies, and beta testers. All of it assumes people write the code at the speed people work and that somebody remembers to ask.
@@ -17,36 +10,52 @@ Footfall is the hallway. When an agent finishes a change it calls Footfall. Foot
 
 Footfall is open source and self-hosted. You run it on your own server with your own Anthropic API key.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/screenshots/run-dark.png">
+  <img alt="The page of a finished run of Negroni-Venture-Studios/tiny-tasks at 5699f6e on main, started by octocat at 10:14 UTC on 10 December 2026 and finished at 10:16. Four figures sit across the page: the state Finished, 6 of 6 testers done, 54 findings, and $0.25 spent. Under Testers, six cards each give a persona, its device, language, text size, and theme, its steps out of 30, and its findings: largest-text on an iPhone SE in Swedish at 200% text in dark, low-vision on a Pixel 7, skims, less-motion on an iPhone 13 in French, right-to-left in Arabic, and first-visit. Below them the findings begin, most severe first, under a note that the testers' text is what they observed." src="docs/images/screenshots/run-light.png">
+</picture>
+
+*The page of a finished run of Footfall's demo app Tiny Tasks.*
+
 ## How it works
 
-The agent asks Footfall over MCP to test its change. Each app's repository holds a brief that says what the app is for and what each kind of person should try to do there. The testers work from that brief. The brief stays the same however often the code is rebuilt.
+Each app's repository holds a manifest and a brief. The manifest says how to install the app, fill it with data, and start it. It also lists the pages to check. The brief says what the app is for and what each kind of person should try to do there. The testers work from that brief. The brief stays the same however often the code is rebuilt.
+
+A person starts a run of a branch or a commit from Footfall's Runs page. Footfall fetches the code from GitHub. It starts a copy of the app for each persona in a sandbox of its own under [gVisor](https://gvisor.dev/), Google's sandbox for containers. Scripted checks load each page the manifest lists on every persona's device and find problems without a model. A quick run stops there. It needs no model and costs nothing. Then each AI tester works through the brief on its own device. Footfall merges what they all found into one list of problems, most severe first. Each problem has screenshots and the steps to see it again.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/diagrams/overview-dark.svg">
   <img alt="Agents and people reach Footfall through Caddy. The web process serves the pages, sign-in, the MCP endpoint and live updates. The orchestrator runs the queue, clones repositories, runs the testers and merges their findings. It alone talks to the Anthropic API and fetches code from GitHub. The web process and the orchestrator each have a database of their own. The orchestrator writes the screenshots. The web process asks it for them over its socket. Only the runner holds the Docker socket. For each run it starts an app container for every persona and one browser container. All of them run under gVisor and hold no secrets. The orchestrator drives the browsers through Playwright and the browsers reach the app. Anything else either container fetches goes through the egress proxy. The proxy allows only the hosts the run's manifest names." src="docs/images/diagrams/overview-light.svg">
 </picture>
 
-[docs/architecture.md](docs/architecture.md) says how the orchestrator, the runner, the egress proxy, and the testers work.
+*Footfall's services and the containers of a run. The MCP endpoint arrives in phase 4.*
+
+[docs/architecture.md](docs/architecture.md) says how the orchestrator, the runner, the egress proxy, and the testers work. The rest of the documentation starts at [docs/README.md](docs/README.md). It goes from setting up Footfall to working on its code.
+
+## Run it for your team
+
+Footfall runs on one DigitalOcean droplet for a GitHub organisation or for your own account. The droplet needs 4 vCPUs and 8 GB of memory for a run of twelve personas. You also need a domain whose DNS you can change, an Anthropic API key, and owner rights on the organisation.
+
+[docs/deploy-digitalocean.md](docs/deploy-digitalocean.md) takes you through every step in your web browser. You create the droplet, point a name at it, and run `sudo footfall setup` in DigitalOcean's console. Footfall then creates its GitHub App for you. You add the Anthropic key in Settings and start a run.
+
+[docs/using-footfall.md](docs/using-footfall.md) shows each of Footfall's pages once it is running. Admins change its settings there or as [docs/configuration.md](docs/configuration.md) describes.
+
+## Test your app
+
+Footfall tests a web app that runs on Python 3.13 or Node 26. Its repository needs two files. `footfall.toml` at the root says how to install, seed, and start the app. A brief in `footfall/briefs/` says what the app is for and what each persona should try to do there. [docs/manifest.md](docs/manifest.md) describes both. [docs/personas.md](docs/personas.md) describes the twelve personas and their devices.
+
+Footfall's demo app [Tiny Tasks](demo-app/README.md) is a small to-do list with twelve bugs planted for the testers to find. Its [manifest](demo-app/footfall.toml) and [brief](demo-app/footfall/briefs/default.md) are a working example. On 10 December 2026 a full run of six personas found six of the twelve bugs for $0.25. [docs/measured-runs.md](docs/measured-runs.md) gives what every run found and what it cost.
+
 
 ## Status
 
-Phases 1, 2, and 3 of the [design](docs/design.md) are done. Phase 1 built the runner, the gVisor containers, the egress proxy, the browsers, the tester's tools and loop, and a demo app with planted bugs. Phase 2 added runs: a queue, scripted checks, merged findings, and spend limits. Phase 3 put Footfall on a droplet. Footfall runs there behind Caddy. The first-run page creates the instance's GitHub App. People sign in with GitHub. Admins add the Anthropic key and change limits in Settings. They read the audit log on its own page. People start runs of their repositories on GitHub from the Runs page. Each run has a page with its testers, its findings, and a button to stop it. Once the run ends, the page lists the hosts it reached. Footfall types the code when an app asks for one from an authenticator app after the password. [docs/deploy-digitalocean.md](docs/deploy-digitalocean.md) sets up an instance from one of Footfall's releases. Later phases add the MCP endpoint and the live device wall.
+Release [0.3.0](https://github.com/Negroni-Venture-Studios/footfall/releases/tag/v0.3.0) is the first that you can install on your own server. It completes phase 3 of the [design's build order](docs/design.md#build-order). People sign in with GitHub and start runs of their repositories from the Runs page. Each run's page shows its testers, its findings, and the hosts it reached. Admins add the Anthropic key, set spending ceilings and run limits in Settings, and read the audit log. Footfall signs in to the app under test with a throwaway password. When the app asks for a code from an authenticator app, Footfall types it.
 
-## Trying it
-
-`footfall run <folder>` sends the testers at an app in a folder on your own machine. You'll need an Anthropic API key and a Linux machine with Docker and gVisor.
-
-Build the images as [images/README.md](images/README.md) describes. Then start the development stack in [deploy/dev/compose.yaml](deploy/dev/compose.yaml) with the commands at the top of that file. The demo app [Tiny Tasks](demo-app/README.md) is a small to-do list with twelve bugs planted for the testers to find. `docker compose exec orchestrator footfall run /repo/demo-app --wait` tests it. It prints the run's id first. When the run ends it prints a table of the testers' results. `docker compose exec orchestrator footfall results <run> --json` then gives their findings and any groups of findings that describe the same problem. The scripted checks find console errors, unnamed controls, and small touch targets without a model. `footfall run --quick` runs them alone and needs no API key. With `--wait` it prints how many problems they found.
-
-[docs/manifest.md](docs/manifest.md) says how to write the manifest and briefs for your own app. [docs/personas.md](docs/personas.md) describes the twelve personas.
-
-[docs/measured-runs.md](docs/measured-runs.md) gives what each run of Tiny Tasks on a droplet found and what it cost.
-
-Docker Desktop on a Mac has no gVisor. To develop on a Mac set `FOOTFALL_RUNTIME=runc`. Footfall then runs the containers under test without gVisor and warns you. Never set it on a server.
+Phase 4 will let a coding agent start a run itself and read what the testers found. It does that over [MCP](https://modelcontextprotocol.io/), the protocol coding agents use to call other tools. A Claude Code session will then test its own change and fix what Footfall found before anyone else looks. Phase 5 will add a live page that shows each tester's screen as the run goes on, and a report of each run.
 
 ## Contributing and security
 
-- [CONTRIBUTING.md](CONTRIBUTING.md) explains how to set up Footfall, run the tests, and send a pull request.
+- [CONTRIBUTING.md](CONTRIBUTING.md) explains how to run Footfall's development stack, run the tests, and send a pull request.
 - Please report vulnerabilities privately. [SECURITY.md](SECURITY.md) says how.
 - [docs/security.md](docs/security.md) says what Footfall protects against and what it cannot.
 - Everyone taking part is expected to follow the [code of conduct](CODE_OF_CONDUCT.md).
