@@ -379,6 +379,7 @@ Documentation grows with each phase:
 | Document | For | Phase |
 |---|---|---|
 | `README.md` | Everyone | 1, and every phase after |
+| `docs/README.md` | Everyone, on which document to read next | 3 |
 | `docs/design.md` | Contributors; this document | Now |
 | `docs/architecture.md` | Contributors, on how the code works | 1 onwards |
 | `docs/security.md` | Deployers, on what Footfall protects against | 1 onwards |
@@ -387,7 +388,8 @@ Documentation grows with each phase:
 | `docs/configuration.md` | Admins, on every setting | 3 |
 | `docs/connecting-agents.md` | People connecting Claude Code locally, in the cloud, and other MCP clients | 4 |
 | `docs/personas.md` | Anyone editing the personas | 2 |
-| `docs/using-footfall.md` | People using the web pages | 5 |
+| `docs/measured-runs.md` | Anyone sizing a server or judging what runs find, on every measured run | 1 onwards |
+| `docs/using-footfall.md` | People using the web pages | 3 |
 
 Each diagram is drawn by hand as an SVG with classes in place of colours. `docs/diagrams/build.py` writes a light and a dark copy with the palette and fonts inside. The Markdown shows the one that suits the reader's theme. Each diagram's title says what the diagram shows. A diagram whose information appears nowhere else in the text gets a text version beside it in a collapsed block. Agents read these documents to set up Footfall. They cannot see images. Every embed uses a path relative to the repository. Charts use measured data only, such as memory against personas and the cost of real runs. A test fails if a built diagram is out of date. The screenshots of the web pages come from a test that serves the real web process with a recorded run of the demo app. It draws each page in both themes inside a browser window.
 

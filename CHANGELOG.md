@@ -4,6 +4,10 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+### Changed
+
+- The documentation has an index in `docs/README.md`, a guide to Footfall's pages with screenshots, and one document of measured runs.
+
 ## [0.3.0] - 2026-12-10
 
 ### Added

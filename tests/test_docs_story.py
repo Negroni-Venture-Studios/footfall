@@ -137,3 +137,10 @@ def test_contributing_runs_the_development_stack_with_its_own_commands() -> None
     assert len(commands) == 5
     for command in commands:
         assert command in text, command
+
+
+def test_the_designs_table_lists_every_document_there_is() -> None:
+    table = read("docs/design.md").split("### Documentation")[1].split("\n\n")[2]
+    listed = set(re.findall(r"`docs/([\w-]+\.md)`", table))
+    assert {p.name for p in DOCS.glob("*.md")} <= listed
+    assert listed - {p.name for p in DOCS.glob("*.md")} == {"connecting-agents.md"}
