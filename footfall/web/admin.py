@@ -44,6 +44,8 @@ _ACTIONS: Final = {
     "key_changed": "Anthropic key replaced",
     "run_started": "Run started",
     "run_stopped": "Run stopped",
+    "token_made": "Token made",
+    "token_revoked": "Token revoked",
 }
 _ADMINS_ONLY: Final = "Only an admin can see this page."
 # A read refused because the person is no longer an admin, which the orchestrator checks again.

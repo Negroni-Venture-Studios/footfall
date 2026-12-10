@@ -251,6 +251,42 @@ class Readable(models.Model):
         ]
 
 
+class AgentToken(models.Model):
+    """An agent token a person made on the Tokens page. Only the SHA-256 digest of its value is
+    kept. A token with no repositories reaches every repository its person can read."""
+
+    class Scope(models.TextChoices):
+        RUNS = "runs"  # start and read runs
+        READ = "read"  # read runs only
+
+    person = models.ForeignKey(Person, on_delete=models.CASCADE, related_name="agent_tokens")
+    name = models.CharField(max_length=64)
+    digest = models.CharField(max_length=64, unique=True)
+    scope = models.CharField(max_length=8, choices=Scope)
+    # The most a run it starts may cost without approval; null for a read-only token.
+    allowance_usd = models.DecimalField(max_digits=10, decimal_places=2, null=True)
+    made_at = models.DateTimeField()
+    expires_at = models.DateTimeField(null=True)  # null never expires
+    last_used_at = models.DateTimeField(null=True)
+
+    class Meta:
+        constraints: ClassVar = [
+            models.UniqueConstraint(fields=["person", "name"], name="token_name_once"),
+        ]
+
+
+class AgentTokenRepository(models.Model):
+    """A repository, as `owner/name`, that an agent token is limited to."""
+
+    token = models.ForeignKey(AgentToken, on_delete=models.CASCADE, related_name="repositories")
+    repository = models.CharField(max_length=140)
+
+    class Meta:
+        constraints: ClassVar = [
+            models.UniqueConstraint(fields=["token", "repository"], name="token_repository_once"),
+        ]
+
+
 class AuditEvent(models.Model):
     """One entry in the audit log. A trigger in the database keeps it append-only (see the
     migration `0003_audit_log_append_only`)."""
@@ -269,6 +305,8 @@ class AuditEvent(models.Model):
         KEY_CHANGED = "key_changed"
         RUN_STARTED = "run_started"
         RUN_STOPPED = "run_stopped"
+        TOKEN_MADE = "token_made"  # noqa: S105  # an audit action, not a secret
+        TOKEN_REVOKED = "token_revoked"  # noqa: S105  # an audit action, not a secret
 
     at = models.DateTimeField(db_index=True)
     action = models.CharField(max_length=32, choices=Action)
