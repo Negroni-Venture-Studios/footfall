@@ -1003,13 +1003,77 @@ def test_version_without_an_install_says_so(host: Host) -> None:
     assert host.lines("docker") == []
 
 
-def test_any_other_command_goes_to_the_orchestrator(host: Host) -> None:
+def test_an_orchestrator_command_goes_to_the_orchestrator(host: Host) -> None:
     host.install_previous()
     result = host.run("runs")
     assert result.returncode == 0, result.stderr
     assert "compose --project-name footfall" in host.log()
     assert "exec -T orchestrator footfall runs" in host.log()
     assert host.lines("docker") == [host.compose("exec -T orchestrator footfall runs")]
+
+
+# The orchestrator's commands that start Footfall's services.
+SERVICES = {"orchestrator", "runner", "proxy", "web"}
+# A server's orchestrator mounts no folder of the host, so it has none to copy for a run.
+FOLDER_COMMANDS = {"run", "test"}
+# The commands the script on the host runs itself.
+HOST_COMMANDS = {"setup", "update", "version", "doctor"}
+
+
+def _orchestrator_commands() -> set[str]:
+    source = (ROOT / "footfall" / "__main__.py").read_text()
+    return set(re.findall(r'commands\.add_parser\(\s*"([a-z-]+)"', source))
+
+
+def _passed_on() -> set[str]:
+    return _orchestrator_commands() - SERVICES - FOLDER_COMMANDS - HOST_COMMANDS
+
+
+def test_the_orchestrator_has_the_commands_these_tests_sort() -> None:
+    assert SERVICES | FOLDER_COMMANDS | {"doctor", "runs", "setup-code"} <= _orchestrator_commands()
+
+
+@pytest.mark.parametrize("command", sorted(_passed_on()))
+def test_each_orchestrator_command_that_works_on_a_server_is_passed_on(
+    host: Host, command: str
+) -> None:
+    host.install_previous()
+    host.run(command, "r1")
+    assert any(f" footfall {command} r1" in line for line in host.lines("docker"))
+
+
+def test_a_mistyped_command_prints_the_hosts_usage(host: Host) -> None:
+    host.install_previous()
+    result = host.run("versio")
+    assert result.returncode == 2
+    assert result.stderr.startswith("footfall has no command called versio.\n")
+    assert "Usage: footfall <command>" in result.stderr
+    assert host.lines("docker") == []
+
+
+@pytest.mark.parametrize("command", sorted(SERVICES | FOLDER_COMMANDS))
+def test_a_command_that_means_nothing_on_a_server_prints_the_hosts_usage(
+    host: Host, command: str
+) -> None:
+    host.install_previous()
+    result = host.run(command)
+    assert result.returncode == 2
+    assert f"footfall has no command called {command}." in result.stderr
+    assert host.lines("docker") == []
+
+
+@pytest.mark.parametrize("flag", ["-h", "--help"])
+def test_help_prints_the_hosts_usage(host: Host, flag: str) -> None:
+    result = host.run(flag)
+    assert result.returncode == 2
+    assert result.stderr.startswith("Usage: footfall <command>")
+    assert host.lines("docker") == []
+
+
+def test_the_usage_lists_every_command_the_host_runs_or_passes_on(host: Host) -> None:
+    result = host.run()
+    listed = set(re.findall(r"^  ([a-z-]+)", result.stderr, re.MULTILINE))
+    assert listed == _passed_on() | HOST_COMMANDS
 
 
 def test_setup_code_goes_to_the_web_process(host: Host) -> None:
