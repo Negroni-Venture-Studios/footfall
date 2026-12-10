@@ -24,6 +24,17 @@ def test_the_package_and_the_project_have_one_version() -> None:
     assert footfall.__version__ == project["version"]
 
 
+def test_stdmcp_is_a_workspace_member_that_footfall_depends_on() -> None:
+    root = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    assert "stdmcp" in root["project"]["dependencies"]
+    assert root["tool"]["uv"]["workspace"]["members"] == ["stdmcp"]
+    assert root["tool"]["uv"]["sources"]["stdmcp"] == {"workspace": True}
+    member = tomllib.loads((ROOT / "stdmcp" / "pyproject.toml").read_text())["project"]
+    assert member["license"] == "MIT"
+    assert member["requires-python"] == ">=3.12"
+    assert member["dependencies"] == []
+
+
 def test_network_is_blocked() -> None:
     with pytest.raises(OSError, match="blocked"):
         socket.create_connection(("192.0.2.1", 80), timeout=1)
@@ -62,7 +73,7 @@ def runtime_packages() -> set[str]:
         timeout=60,
     )
     names = set(re.findall(r"([a-z0-9][a-z0-9._-]*) v\d", done.stdout))
-    return names - {"footfall"}
+    return names - {"footfall", "stdmcp"}
 
 
 def test_the_runtime_packages_are_read_for_the_image() -> None:
