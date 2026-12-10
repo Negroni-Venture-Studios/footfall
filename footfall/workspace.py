@@ -12,6 +12,7 @@ file by descriptor, never following a link.
 import asyncio
 import contextlib
 import errno
+import fcntl
 import functools
 import logging
 import os
@@ -45,6 +46,9 @@ _CHUNK: Final = 1024 * 1024
 _GIT_PASSED: Final = ("PATH", "HOME", "XDG_CONFIG_HOME", "LANG", "LC_ALL")
 # The errors that mean one part of a path is a link or a file, not a folder.
 NOT_A_FOLDER: Final = frozenset({errno.ELOOP, errno.ENOTDIR, errno.EMLINK})
+# How many times a new workspace is made when the orchestrator deletes it before it is locked.
+# The orchestrator deletes such a folder only as it starts.
+HOLD_TRIES: Final = 3
 
 
 class LocalRunError(Exception):
@@ -951,7 +955,7 @@ def _copy_files(
     untracked: frozenset[PurePosixPath] = frozenset(),
     linked: _Linked = _NO_LINKS,
 ) -> None:
-    """Copy the named files into a new workspace, links as links, leaving the results out.
+    """Copy the named files into a workspace, new or empty, links as links, leaving the results out.
 
     Every name is opened one folder at a time from an open folder, never through a link, on
     both sides, as the runner copies. A name below a link, which a crafted index or a folder
@@ -972,7 +976,7 @@ def _copy_files(
         results.relative_to(base).parts if results is not None and _inside(results, base) else None
     )
     _refuse_a_git_folder(base, git_dirs)
-    workspace.mkdir()
+    _new_or_empty(workspace)
     source_top = os.open(base, os.O_RDONLY | os.O_DIRECTORY)
     try:
         top = os.fstat(source_top)
@@ -1097,13 +1101,55 @@ def _copy_folder(
     def ignore(where: str, names: list[str]) -> set[str]:
         return {name for name in names if left_out(Path(where) / name, name)}
 
-    shutil.copytree(base, workspace, symlinks=True, ignore=ignore)
+    _new_or_empty(workspace)
+    shutil.copytree(base, workspace, symlinks=True, ignore=ignore, dirs_exist_ok=True)
+
+
+def hold_workspace(workspace: Path) -> int:
+    """Make a new run's workspace and lock it, and return the open folder. Closing it lets go
+    of the lock.
+
+    As it starts, the orchestrator deletes the workspace of every run it does not have, but
+    not one that is locked. The command line holds the lock from before its copy starts until
+    the orchestrator answers. The orchestrator can delete the folder after it is made and
+    before it is locked. The folder is then made again.
+    """
+    workspace.parent.mkdir(parents=True, exist_ok=True)
+    for _ in range(HOLD_TRIES):
+        workspace.mkdir()
+        with contextlib.suppress(FileNotFoundError):
+            folder = os.open(workspace, _FOLDER_FLAGS)
+            try:
+                fcntl.flock(folder, fcntl.LOCK_EX)
+                if os.path.samestat(os.fstat(folder), workspace.lstat()):
+                    return folder
+            except BaseException:
+                os.close(folder)
+                raise
+            os.close(folder)
+    raise LocalRunError(
+        f"cannot make the workspace {shown(workspace)}: it was deleted {HOLD_TRIES} times"
+    )
+
+
+def _new_or_empty(workspace: Path) -> None:
+    """Make the workspace, or take the empty folder `hold_workspace` made. A folder that holds
+    anything, or a link, is refused, so that a copy never mixes with another."""
+    try:
+        workspace.mkdir()
+    except FileExistsError:
+        if not stat.S_ISDIR(workspace.lstat().st_mode):
+            raise
+        with os.scandir(workspace) as entries:
+            if next(entries, None) is not None:
+                raise
 
 
 async def copy_folder(
     folder: Path, workspace: Path, listing: Listing | None, *, out: Path | None
 ) -> None:
-    """Copy the folder under test into `workspace`, which must not exist yet.
+    """Copy the folder under test into `workspace`, which must be new, or empty as
+    `hold_workspace` leaves it.
 
     `listing` is the files git lists to copy, or None to copy every file in the folder. The
     results folder `out`, if it lies inside the folder, is left out of the copy.

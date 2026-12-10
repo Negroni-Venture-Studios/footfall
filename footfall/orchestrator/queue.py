@@ -7,12 +7,15 @@ each persona and a quick run takes one.
 
 The queue holds no state the database does not. A restart loses it, and `recover` rebuilds it
 from the rows, failing the runs that were under way, which nothing is left to carry on. It
-deletes every workspace but those of the runs it queues again.
+deletes every workspace but those of the runs it queues again and those a command line holds
+while it copies a folder.
 """
 
 import asyncio
 import contextlib
+import fcntl
 import logging
+import os
 import shutil
 import stat
 from collections import deque
@@ -267,7 +270,27 @@ def _remove_workspaces(workspaces: Path, kept: set[str]) -> None:
         return
     for workspace in found:
         if RUN_ID_PATTERN.fullmatch(workspace.name) and workspace.name not in kept:
-            remove_workspace(workspaces, workspace.name)
+            _remove_unless_held(workspaces, workspace.name)
+
+
+def _remove_unless_held(workspaces: Path, run_id: str) -> None:
+    """Delete a workspace the start-up sweep found, unless a command line holds it. A command
+    line holds its workspace from before its copy starts until the orchestrator answers, and
+    the run is not queued until then. The sweep holds the lock while it deletes the folder, so
+    that no copy starts in it meanwhile."""
+    try:
+        folder = os.open(workspaces / run_id, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return  # gone, or a link or a file, which remove_workspace never deletes
+    try:
+        try:
+            fcntl.flock(folder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            LOG.info("left the workspace of a copy that is under way")
+            return
+        remove_workspace(workspaces, run_id)
+    finally:
+        os.close(folder)
 
 
 async def recover(queue: Queue, runner: Runner, workspaces: Path) -> None:
@@ -276,8 +299,8 @@ async def recover(queue: Queue, runner: Runner, workspaces: Path) -> None:
     they were made. A queued run the limits no longer take is failed, with the refusal as its
     reason. A run the runner cannot stop is logged by the error's class, and the others are
     still dealt with. Then delete every workspace in `workspaces` but those of the runs
-    submitted again. That takes the copies of the runs failed here, and a copy whose command
-    was killed before it started its run.
+    submitted again and those a command line holds while it copies. That takes the copies of
+    the runs failed here, and a copy whose command was killed before it started its run.
 
     A run failed here keeps no record of its hosts. The code under test chose every name, so a
     name may hold the run's throwaway password. The password lived only in the orchestrator

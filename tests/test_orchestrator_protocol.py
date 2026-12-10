@@ -61,7 +61,7 @@ from footfall.orchestrator.client import (
 from footfall.orchestrator.doctor import Check
 from footfall.orchestrator.from_github import SHORT_OF_DISK
 from footfall.orchestrator.instance_settings import NAMES
-from footfall.orchestrator.queue import RESTARTED
+from footfall.orchestrator.queue import RESTARTED, recover
 from footfall.orchestrator.run import (
     CANCELLED,
     FAILED_FIRST,
@@ -2004,7 +2004,9 @@ class Answers(OrchestratorClient):
         return "cancelled"
 
 
-async def submit(client: OrchestratorClient, tmp_path: Path, workspaces: Path) -> None:
+async def submit(
+    client: OrchestratorClient, tmp_path: Path, workspaces: Path, *, wait: bool = True
+) -> None:
     await submit_folder(
         client,
         two_pages(tmp_path),
@@ -2016,6 +2018,7 @@ async def submit(client: OrchestratorClient, tmp_path: Path, workspaces: Path) -
         workspaces=workspaces,
         results=tmp_path / "results",
         all_files=True,
+        wait=wait,
     )
 
 
@@ -2066,7 +2069,6 @@ async def test_an_interrupted_copy_is_finished_before_the_workspace_is_deleted(
 
     def slow_copy(folder: Path, workspace: Path, *rest: Any) -> None:
         # A copy part way: the thread cannot be stopped, and writes after the interrupt.
-        workspace.mkdir(parents=True)
         (workspace / "early").write_text("written before the interrupt")
         inside.set()
         assert release.wait(10)
@@ -2087,6 +2089,52 @@ async def test_an_interrupted_copy_is_finished_before_the_workspace_is_deleted(
     assert list(workspaces.iterdir()) == []
 
 
+def files_in(folder: Path) -> list[str]:
+    return sorted(str(p.relative_to(folder)) for p in folder.rglob("*") if p.is_file())
+
+
+async def test_a_copy_under_way_as_the_orchestrator_starts_keeps_every_file(
+    live: Live, tmp_path: Path, workspaces: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A script that starts the stack and runs `footfall run` at once can still be copying when
+    # the orchestrator starts. As it starts, the orchestrator deletes the workspace of every
+    # run it does not have, and it has this one only once the copy ends.
+    real_copy = workspace_module._copy_folder
+    copying = threading.Event()
+    release = threading.Event()
+
+    def copy_then_wait(folder: Path, workspace: Path, *rest: Any) -> None:
+        real_copy(folder, workspace, *rest)
+        copying.set()
+        assert release.wait(10)
+
+    monkeypatch.setattr(workspace_module, "_copy_folder", copy_then_wait)
+    task = asyncio.ensure_future(submit(live.client, tmp_path, workspaces, wait=False))
+    while not copying.is_set():
+        await asyncio.sleep(0.01)
+    await recover(live.orchestrator.queue, RecordingRunner(), workspaces)
+    release.set()
+    await task
+    (copy,) = workspaces.iterdir()
+    assert files_in(copy) == files_in(tmp_path / "app")
+    assert "footfall.toml" in files_in(copy)
+
+
+async def test_a_hold_that_fails_leaves_no_workspace(
+    tmp_path: Path, workspaces: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def made_then_refused(workspace: Path) -> int:
+        workspace.mkdir()
+        raise OSError("no locks on this disk")
+
+    monkeypatch.setattr(orchestrator_client, "hold_workspace", made_then_refused)
+    client = Answers(OrchestratorError("never sent"), None)
+    with pytest.raises(OSError, match="no locks on this disk"):
+        await submit(client, tmp_path, workspaces)
+    assert client.started == []
+    assert list(workspaces.iterdir()) == []
+
+
 async def test_a_copy_that_fails_as_it_is_interrupted_leaves_nothing_and_no_warning(
     tmp_path: Path,
     workspaces: Path,
@@ -2097,7 +2145,6 @@ async def test_a_copy_that_fails_as_it_is_interrupted_leaves_nothing_and_no_warn
     release = threading.Event()
 
     def failing_copy(folder: Path, workspace: Path, *rest: Any) -> None:
-        workspace.mkdir(parents=True)
         (workspace / "early").write_text("part of a copy")
         inside.set()
         assert release.wait(10)
@@ -2131,7 +2178,6 @@ async def test_a_second_interrupt_while_the_copy_ends_still_removes_the_workspac
     release = threading.Event()
 
     def slow_copy(folder: Path, workspace: Path, *rest: Any) -> None:
-        workspace.mkdir(parents=True)
         inside.set()
         assert release.wait(10)
         (workspace / "late").write_text("written after both interrupts")

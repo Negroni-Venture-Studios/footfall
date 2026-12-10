@@ -7,6 +7,7 @@ as `footfall test` does, are in `test_orchestrator_run.py`.
 
 import contextlib
 import errno
+import fcntl
 import os
 import shutil
 import subprocess
@@ -859,12 +860,109 @@ def test_a_folder_that_cannot_be_opened_is_not_called_a_link(tmp_path: Path) -> 
     assert "link" not in str(caught.value)
 
 
-def test_the_workspace_must_be_new(tmp_path: Path) -> None:
+def copy_with(how: str, folder: Path, target: Path, out: Path) -> None:
+    if how == "files":
+        workspace._copy_files(folder, target, [PurePosixPath("page.html")], out)
+    else:
+        workspace._copy_folder(folder, target, out)
+
+
+@pytest.mark.parametrize("how", ["files", "folder"])
+def test_the_workspace_must_be_new_or_empty(tmp_path: Path, how: str) -> None:
     folder = tmp_path / "source"
     folder.mkdir()
-    (tmp_path / "workspace").mkdir()
+    (folder / "page.html").write_text("<p>Copied</p>")
+    full = tmp_path / "full"
+    full.mkdir()
+    (full / "stale").write_text("left from another copy")
     with pytest.raises(FileExistsError):
-        workspace._copy_files(folder, tmp_path / "workspace", [], tmp_path / "out")
+        copy_with(how, folder, full, tmp_path / "out")
+    assert sorted(p.name for p in full.iterdir()) == ["stale"]
+    (tmp_path / "empty").mkdir()
+    linked = tmp_path / "linked"
+    linked.symlink_to(tmp_path / "empty", target_is_directory=True)
+    with pytest.raises(FileExistsError):
+        copy_with(how, folder, linked, tmp_path / "out")
+    assert list((tmp_path / "empty").iterdir()) == []
+
+
+@pytest.mark.parametrize("how", ["files", "folder"])
+def test_a_copy_fills_the_empty_workspace_a_hold_made(tmp_path: Path, how: str) -> None:
+    folder = tmp_path / "source"
+    folder.mkdir()
+    (folder / "page.html").write_text("<p>Copied</p>")
+    target = tmp_path / "workspaces" / "run"
+    held = workspace.hold_workspace(target)
+    try:
+        copy_with(how, folder, target, tmp_path / "out")
+    finally:
+        os.close(held)
+    assert (target / "page.html").read_text() == "<p>Copied</p>"
+
+
+def can_lock(folder: Path) -> bool:
+    """Whether a second open of the folder can take its lock, as the orchestrator's sweep does."""
+    other = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    finally:
+        os.close(other)
+    return True
+
+
+def test_a_held_workspace_is_new_empty_and_locked_until_it_is_let_go(tmp_path: Path) -> None:
+    target = tmp_path / "workspaces" / "run"
+    held = workspace.hold_workspace(target)
+    try:
+        assert list(target.iterdir()) == []
+        assert os.path.samestat(os.fstat(held), target.lstat())
+        assert not can_lock(target)
+    finally:
+        os.close(held)
+    assert can_lock(target)
+
+
+def test_a_workspace_deleted_before_it_is_locked_is_made_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "workspaces" / "run"
+    real = fcntl.flock
+    deleted: list[Path] = []
+
+    def deleted_first(fd: int, operation: int) -> None:
+        if not deleted:  # the orchestrator's sweep deletes the folder before it is locked
+            target.rmdir()
+            deleted.append(target)
+        real(fd, operation)
+
+    monkeypatch.setattr(fcntl, "flock", deleted_first)
+    held = workspace.hold_workspace(target)
+    monkeypatch.undo()
+    try:
+        assert deleted == [target]
+        assert os.path.samestat(os.fstat(held), target.lstat())
+        assert not can_lock(target)
+    finally:
+        os.close(held)
+
+
+def test_a_workspace_deleted_every_time_is_given_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "workspaces" / "run"
+    deleted: list[Path] = []
+
+    def always_deleted(fd: int, operation: int) -> None:
+        target.rmdir()
+        deleted.append(target)
+
+    monkeypatch.setattr(fcntl, "flock", always_deleted)
+    with pytest.raises(LocalRunError, match="deleted 3 times"):
+        workspace.hold_workspace(target)
+    assert len(deleted) == workspace.HOLD_TRIES == 3
+    assert not target.exists()
 
 
 # ---------------------------------------------------------------- git folders, cleanup pass

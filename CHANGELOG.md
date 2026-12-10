@@ -8,6 +8,10 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 
 - The documentation has an index in `docs/README.md`, a guide to Footfall's pages with screenshots, and one document of measured runs.
 
+### Fixed
+
+- A `footfall run` that is copying its folder as the orchestrator starts keeps every file of its copy.
+
 ## [0.3.0] - 2026-12-10
 
 ### Added
