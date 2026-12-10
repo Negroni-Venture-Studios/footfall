@@ -7,10 +7,9 @@ import json
 import logging
 import os
 import re
-import socket
 import subprocess
 import sys
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import Iterator
 from dataclasses import replace
 from datetime import timedelta
 from html import unescape
@@ -19,8 +18,6 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 import pytest
-import uvicorn
-from asgiref.sync import sync_to_async
 from django.conf import settings
 from django.db import connections
 from django.test import AsyncClient, Client, override_settings
@@ -163,35 +160,8 @@ def test_the_web_process_is_configured_for_caddy() -> None:
     assert config.log_config is None and config.access_log
 
 
-@pytest.fixture
-async def serving(web_database: Path) -> AsyncIterator[int]:
-    """`web_config()` served on a loopback socket, and its port. Loading the application sets
-    the database's name from the environment, which is then pointed at the test's own file."""
-    import footfall.web.asgi  # noqa: F401  # sets the name, as the server's load would
-
-    # Only the name: the async ORM's thread, not this one, serves the requests, and its
-    # connections are closed here so that it opens the test's own file.
-    await sync_to_async(connections.close_all)()
-    connections["default"].settings_dict["NAME"] = db.read_write_uri(web_database)
-    sock = socket.socket()
-    sock.bind(("127.0.0.1", 0))
-    server = uvicorn.Server(web_config(host="127.0.0.1", port=0))
-    task = asyncio.create_task(server.serve(sockets=[sock]))
-    try:
-        while not server.started:
-            assert not task.done(), "the server stopped before it started"
-            await asyncio.sleep(0.01)
-        yield int(sock.getsockname()[1])
-    finally:
-        server.should_exit = True
-        await task
-        sock.close()
-        await sync_to_async(connections.close_all)()
-        connections["default"].settings_dict["NAME"] = str(UNUSED_DATABASE)
-
-
-async def test_the_web_process_answers_on_its_socket(serving: int) -> None:
-    reader, writer = await asyncio.open_connection("127.0.0.1", serving)
+async def test_the_web_process_answers_on_its_socket(web_serving: int) -> None:
+    reader, writer = await asyncio.open_connection("127.0.0.1", web_serving)
     writer.write(
         f"GET /health HTTP/1.1\r\nHost: {DOMAIN}\r\nX-Forwarded-Proto: https\r\n"
         "Connection: close\r\n\r\n".encode()
@@ -221,9 +191,9 @@ def paths_only() -> Iterator[None]:
 
 @pytest.mark.usefixtures("paths_only")
 async def test_the_access_log_of_a_sign_in_callback_holds_no_code(
-    serving: int, caplog: pytest.LogCaptureFixture
+    web_serving: int, caplog: pytest.LogCaptureFixture
 ) -> None:
-    reader, writer = await asyncio.open_connection("127.0.0.1", serving)
+    reader, writer = await asyncio.open_connection("127.0.0.1", web_serving)
     with caplog.at_level(logging.INFO, logger="uvicorn.access"):
         writer.write(
             "GET /signin/callback?code=SECRETCODE&state=SECRETSTATE HTTP/1.1\r\n"
@@ -1782,8 +1752,8 @@ def test_a_delivery_logs_no_body_or_signature(
     assert "abab" not in caplog.text
 
 
-async def test_a_chunked_body_over_40_kib_is_413(serving: int) -> None:
-    reader, writer = await asyncio.open_connection("127.0.0.1", serving)
+async def test_a_chunked_body_over_40_kib_is_413(web_serving: int) -> None:
+    reader, writer = await asyncio.open_connection("127.0.0.1", web_serving)
     head = "".join(f"{k}: {v}\r\n" for k, v in HEADERS.items())
     request = (
         f"POST /github/webhook HTTP/1.1\r\nHost: {DOMAIN}\r\nX-Forwarded-Proto: https\r\n"
