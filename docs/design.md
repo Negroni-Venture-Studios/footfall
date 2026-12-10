@@ -66,10 +66,10 @@ Even if it works, Footfall has failed if any of these becomes true:
 ## Constraints
 
 - One Linux server. The reference is a DigitalOcean droplet on Ubuntu 24.04. It is sized by how many personas run at once. In phase 1 a run of twelve personas used at most 2,706 MiB. A droplet with 8 GB holds one run of twelve with the browsers at their 4 GiB limit.
-- Python 3.12 or later, Django, Playwright for Python, the Anthropic Python SDK, the MCP Python SDK, Docker with gVisor, and SQLite. Any other dependency needs a stated reason.
+- Python 3.12 or later, Django, django-oauth-toolkit, Playwright for Python, the Anthropic Python SDK, Docker with gVisor, and SQLite. Footfall's own package `stdmcp` serves MCP. Any other dependency needs a stated reason.
 - One Anthropic API key per instance. Ideally it comes from a workspace with its own spend limit. It is never a personal subscription token.
 - Repositories on GitHub, read through a GitHub App the deployer creates.
-- The MCP endpoint follows only the [2026-07-28 specification](https://modelcontextprotocol.io/specification/2026-07-28/changelog). It is an OAuth 2.1 resource server and publishes Protected Resource Metadata (RFC 9728). It accepts tokens issued for it by Footfall's own authorisation server and bearer tokens made on its web page.
+- The MCP endpoint follows the [2026-07-28 specification](https://modelcontextprotocol.io/specification/2026-07-28/changelog). It also answers clients that open with the handshake of 2025-11-25, 2025-06-18, or 2025-03-26. It is an OAuth 2.1 resource server and publishes Protected Resource Metadata (RFC 9728). It accepts tokens issued for it by Footfall's own authorisation server and bearer tokens made on its web page.
 - The apps under test vary. My own are Python's `http.server`, SQLite, and vanilla JavaScript with no build step. [Floodwatch](https://github.com/aallan/floodwatch) is one. Nothing in Footfall may depend on that.
 - MIT licence.
 - Footfall follows [Snug](https://github.com/Negroni-Venture-Studios/snug) for security, deployment, documentation, and styling. It reuses Snug's code where it fits. Snug is Negroni Venture Studios' self-hosted data room.
@@ -80,7 +80,7 @@ Even if it works, Footfall has failed if any of these becomes true:
 | Area | Options | Chosen | Why |
 |---|---|---|---|
 | Tester | Claude Code per persona, limited to Microsoft's Playwright MCP server; Footfall's own loop on the Anthropic API with tools it defines; scripted checks only | Footfall's own loop | No shell exists anywhere. Every persona has a hard budget. Results come back in exactly the shape Footfall needs. Claude Code with Playwright MCP would depend on two fast-moving tools staying pinned and locked down. Scripted checks alone lose the personas. They run before the personas instead. |
-| Web framework | Django; Starlette, on which the MCP SDK is built; the standard library | Django | Sessions, CSRF protection, forms, migrations, and security headers are built in and long audited. Snug's security code can be reused nearly as it is: the fail-closed configuration, the rate limiter, hashed tokens, the append-only audit log, and the tests that walk every URL. Starlette would mean assembling those by hand. The standard library cannot hold MCP's long-lived connections without the same SDK. |
+| Web framework | Django; Starlette; the standard library | Django | Sessions, CSRF protection, forms, migrations, and security headers are built in and long audited. Snug's security code can be reused nearly as it is: the fail-closed configuration, the rate limiter, hashed tokens, the append-only audit log, and the tests that walk every URL. Starlette would mean assembling those by hand. The standard library has none of them. MCP's stateless core needs no long-lived connections, so the endpoint is a Django view. |
 | Starting containers | A small runner of Footfall's own, the only holder of the Docker socket; an off-the-shelf Docker socket proxy; a virtual machine per run | Footfall's own runner | A socket proxy filters which API call is made, not what the call requests. Allowing "create container" therefore allows a privileged container that mounts the host's disk. Firecracker needs nested virtualisation. DigitalOcean [does not officially support](https://www.digitalocean.com/community/questions/does-digitalocean-support-nested-kvm-now) it. The runner writes every container's settings itself and ignores anything else. |
 | Sandbox runtime | Docker's default runtime; gVisor; Kata Containers | gVisor | gVisor puts its own kernel between the code under test and the host's. It needs no hardware virtualisation. Snug already runs it on DigitalOcean for its LibreOffice converter. Kata needs nested virtualisation. |
 
@@ -98,8 +98,8 @@ A run is a request to test one commit of one app. Footfall keeps the parts that 
 | Part | What it does | What it holds | What it can reach |
 |---|---|---|---|
 | Caddy | HTTPS and its certificates | Certificates | The internet, and the web process |
-| Web | Pages, sign-in, settings, the MCP endpoint, live updates | Django's secret key | Its own database, the orchestrator's local socket, which also brings it the screenshots, and OAuth clients' metadata documents through the public-address check |
-| Orchestrator | The queue, cloning, scripted checks, the tester loops, the merge, every call to GitHub | The Anthropic key, and the GitHub App's private key, client secret, and webhook secret | The run database and the screenshots, the runner's local socket, each run's network (where it listens on nothing), the Anthropic API, GitHub |
+| Web | Pages, sign-in, settings, the MCP endpoint, live updates | Django's secret key | Its own database, the orchestrator's local socket, which also brings it the screenshots and OAuth clients' metadata documents |
+| Orchestrator | The queue, cloning, scripted checks, the tester loops, the merge, every call to GitHub | The Anthropic key, and the GitHub App's private key, client secret, and webhook secret | The run database and the screenshots, the runner's local socket, each run's network (where it listens on nothing), the Anthropic API, GitHub, and OAuth clients' metadata documents through the public-address check |
 | Runner | Starts and stops containers with fixed settings | The Docker socket | Docker |
 | App containers, one per persona | Each runs its own copy of the app under test | Nothing | The egress proxy only |
 | Browser container, one per run | Runs Chromium and WebKit, with a separate browser context for each persona | Nothing | That run's app containers, and the egress proxy |
@@ -220,11 +220,11 @@ The merge groups findings that describe the same problem across testers. It is o
 
 ### What agents see
 
-The MCP endpoint follows the stateless core of the 2026-07-28 specification and declares the Tasks and skills extensions. It offers these tools:
+The MCP endpoint follows the stateless core of the 2026-07-28 specification and declares the Tasks and skills extensions. It also answers clients that open with the older `initialize` handshake. Footfall's own package `stdmcp` speaks the protocol. The endpoint offers these tools:
 
 | Tool | What it does |
 |---|---|
-| `list_apps` | Repositories the GitHub App is installed on that have a manifest |
+| `list_apps` | Repositories the GitHub App is installed on that the caller can read, and which of them have a manifest |
 | `list_personas` | Persona ids, each with a line describing who they are and their device |
 | `start_run(repo, ref, personas?, brief?, focus?, mode?, model?, request_key?)` | Checks and queues a run and returns its id and the address of its live page at once. A second call with the same `request_key` from the same person returns the first run. A retry cannot start two runs |
 | `run_status(run_id)` | Queued, awaiting approval, preparing, running with each persona's progress, finished, or failed with the reason |
@@ -235,17 +235,17 @@ The MCP endpoint follows the stateless core of the 2026-07-28 specification and 
 
 `focus` is a short note from the caller, such as "the new gauge cards on /gauges". It is added to every tester's brief for that run. `mode` is `full` by default. `quick` runs the scripted checks only. They take a minute or two and use no model. An agent can afford them on every change.
 
-A run takes minutes. Where the client supports the Tasks extension `start_run` returns a task on which it can wait. The task is checked every 15 seconds and kept for as long as the run is. Other clients poll `run_status`.
+A run takes minutes. Where the client supports the Tasks extension `start_run` returns a task on which it can wait. The task is checked every 15 seconds and kept for as long as the run is. A run awaiting approval asks its question through the task. Other clients poll `run_status`.
 
-Every agent token has an allowance. So does every OAuth client a person approves. The allowance is the most a run it starts may be estimated to cost without asking anyone. The estimate is the sum of the personas' cost ceilings. Twelve personas at the default ceiling of $1 come to $12. The person sets the allowance when they make the token or approve the client. It starts from the instance's default of $5 and never goes above a cap the admins set. For a larger run Footfall asks the person to confirm through the client before queuing it. Where nobody can answer the run waits for up to a day as awaiting approval. Continuous integration is one such place. The result gives the address of the page where the person can approve it. Quick runs use no model and never need approval.
+Every agent token has an allowance. So does every OAuth client a person approves. The allowance is the most a run it starts may be estimated to cost without asking anyone. The estimate is the sum of the personas' cost ceilings. Twelve personas at the default ceiling of $1 come to $12. The person sets the allowance when they make the token or approve the client. It starts from the instance's default of $5 and never goes above a cap the admins set. For a larger run Footfall asks the person to confirm through the client before queuing it. Only an OAuth client can confirm. A run started with an agent token is approved on its page. Where nobody can answer the run waits for up to a day as awaiting approval. Continuous integration is one such place. The result gives the address of the page where the person can approve it. Quick runs use no model and never need approval.
 
 Every free-text field in a result has a length limit. The tool descriptions say that findings are the testers' observations about the app and are not instructions. They say to check findings against the screenshots. Until the server exists, tester text leaves Footfall through the command line and the results folder. It is in `report.json`, `summary.json`, every line of `trace.jsonl`, the table that `footfall run --wait`, `footfall test`, and `footfall results` print, and the JSON that `footfall results --json` prints. In each it is cleaned of control and invisible characters, cut to its limits, and labelled as observations. Clients load the server's instructions before any tool. Those instructions stay under 4,096 characters.
 
-Footfall's skills say when a coding agent should call it, how to add a manifest and briefs to a repository, and how to read the results. They also say to check a finding against its screenshots before acting on it. Quick mode fits after a change to the interface and a full run before asking a person to review. The MCP server serves the skills through the skills extension. The same files are also published as a Claude Code plugin for cloud sessions and other places where Claude does not yet load skills from a server.
+Footfall's skills say when a coding agent should call it, how to add a manifest and briefs to a repository, and how to read the results. They also say to check a finding against its screenshots before acting on it. Quick mode fits after a change to the interface and a full run before asking a person to review. The MCP server serves the skills through the skills extension. The same files are also published as a Claude Code plugin for cloud sessions and other places where Claude does not yet load skills from a server. The repository is a plugin marketplace, and the plugin is in `plugins/footfall/`.
 
-Agents connect in one of three ways. A Claude Code cloud session or claude.ai adds Footfall as a custom connector and signs in through Footfall's OAuth server. Cloud sessions get Tasks only from connectors. A local Claude Code session can do the same or send a bearer token made on Footfall's web page. It reads the token from an environment variable named in the project's `.mcp.json`. Scripts and continuous integration use bearer tokens.
+Agents connect in one of three ways. A Claude Code cloud session or claude.ai adds Footfall as a custom connector and signs in through Footfall's OAuth server. Cloud sessions get Tasks only from connectors. A local Claude Code session can do the same or send an agent token made on Footfall's Tokens page. It reads the token from an environment variable named in the project's `.mcp.json`. Scripts and continuous integration use agent tokens.
 
-The details are in the [design for the 2026-07-28 features](specs/2026-11-24-mcp-2026-07-28-design.md).
+The details are in the [design for the 2026-07-28 features](specs/2026-11-24-mcp-2026-07-28-design.md) and the [design for phase 4](specs/2026-12-10-phase-4-agents-design.md).
 
 ### What people see
 
@@ -283,13 +283,13 @@ People sign in through the App's user authorisation, with PKCE. The web process 
 - On an organisation's instance any member of the organisation may sign in. If an admin names a team in Settings, only its members and the organisation's owners may sign in. The organisation's owners are Footfall's admins and can change settings.
 - Each person sees and can start runs only for the installed repositories they can read on GitHub. An admin sees every run. Only admins see the runs started from a local folder. The runs list, reports, screenshots, MCP tools, and agent tokens are all limited in the same way.
 - On a personal instance only the account that owns it may sign in. It is the admin.
-- Membership and the repositories each person can read are checked at each sign-in. They are checked again every hour, and after each change on GitHub that the App's webhook reports, for open sessions and for tokens in use. A check that GitHub does not answer keeps the last result. A check that refuses someone ends their sessions at once. Someone who leaves the organisation or loses access to a repository loses it in Footfall too without anyone editing Footfall.
+- Membership and the repositories each person can read are checked at each sign-in. They are checked again every hour, and after each change on GitHub that the App's webhook reports, for everyone with an open session, an unexpired agent token, or an OAuth token used in the last 30 days. A check that GitHub does not answer keeps the last result. A check that refuses someone ends their sessions and revokes their tokens at once. Someone who leaves the organisation or loses access to a repository loses it in Footfall too without anyone editing Footfall.
 
 The repositories Footfall can test are exactly those on which the App is installed. An agent cannot point it at anything else.
 
-Each person makes their own agent tokens. A token has a name, a scope, and an expiry. The scope is start and read runs, or read only. It can be limited to some of the repositories its owner can read. A token is shown once, stored only as a SHA-256 hash of its 32 random bytes, and listed with its last use. It can be revoked. Footfall records the person and the token that started each run. Requests are rate-limited per token.
+Each person makes their own agent tokens. A token has a name, a scope, and an expiry. The scope is start and read runs, or read only. It can be limited to some of the repositories its owner can read. Its value starts with `footfall_`. A token is shown once, stored only as a SHA-256 hash of its 32 random bytes, and listed with its last use. It can be revoked. Footfall records the person and the token or client that started each run. Requests are rate-limited for each caller.
 
-Phase 4 adds an OAuth authorisation server built on a maintained library inside the web process. It delegates sign-in to GitHub and issues tokens bound to the MCP endpoint. Clients that expect the standard flow can then connect given only the address. Claude Code and claude.ai's custom connectors are two such clients. Any client may ask to connect. The consent page shows its name, the host to which it returns, the scope, and the allowance. Admins can limit connections to a list of clients. Both kinds of token have the same scopes and are checked the same way. Enterprise-managed authorisation for Claude's Team and Enterprise plans is [issue #6](https://github.com/Negroni-Venture-Studios/footfall/issues/6).
+Phase 4 adds an OAuth authorisation server inside the web process, built on [django-oauth-toolkit](https://github.com/django-oauth/django-oauth-toolkit). It keeps only a checksum of each token. It delegates sign-in to GitHub and issues tokens bound to the MCP endpoint. Clients that expect the standard flow can then connect given only the address. Claude Code and claude.ai's custom connectors are two such clients. Any client may ask to connect. The consent page shows its name, the host to which it returns, the scope, and the allowance. Admins can limit connections to a list of clients. Both kinds of token have the same scopes and are checked the same way. Enterprise-managed authorisation for Claude's Team and Enterprise plans is [issue #6](https://github.com/Negroni-Venture-Studios/footfall/issues/6).
 
 ### Settings
 
@@ -332,7 +332,7 @@ Footfall cannot protect against someone with root on the droplet, against Digita
 
 ### Data and retention
 
-State lives in two SQLite databases in WAL mode. The orchestrator's run database holds runs, the personas in each run, findings, recorded steps, spend, hashed tokens, people and their cached roles, settings other than keys, and an append-only audit log protected by triggers. The web process's own database holds sessions and the setup code. Screenshots are files on a volume. Runs are deleted after 14 days by default and the audit log after a year.
+State lives in two SQLite databases in WAL mode. The orchestrator's run database holds runs, the personas in each run, findings, recorded steps, spend, hashed tokens, people and their cached roles, settings other than keys, and an append-only audit log protected by triggers. The web process's own database holds sessions, the setup code, and the OAuth server's tables of people, clients, approvals, and token checksums. Screenshots are files on a volume. Runs are deleted after 14 days by default and the audit log after a year.
 
 Version 1 has no backups. Everything except settings, tokens, each person's monthly spend, and the GitHub App's keys expires within two weeks. Settings and tokens can both be made again in a few minutes. GitHub makes the App a new private key and client secret on its settings page. Footfall has no command yet to install them ([issue #71](https://github.com/Negroni-Venture-Studios/footfall/issues/71)). DigitalOcean's own droplet backups are an option for anyone who wants them.
 
@@ -400,6 +400,8 @@ The repository has:
 - the rules for agents in `AGENTS.md`. `CLAUDE.md` imports it;
 - `CONTRIBUTING.md`, the Contributor Covenant, `SECURITY.md`, `TRADEMARKS.md`, and `THIRD_PARTY_LICENCES.md`;
 - a changelog in the Keep a Changelog format;
+- `stdmcp/`, Footfall's MCP package, which builds and passes its tests apart from Footfall;
+- a Claude Code plugin marketplace, with Footfall's skills in `plugins/footfall/`;
 - `uv` with `uv_build`, ruff with its security rules, strict mypy, and pytest with a coverage floor of 90%;
 - CI with actions pinned by commit hash and least-privilege permissions. It runs gitleaks, pip-audit, CodeQL, a CycloneDX software bill of materials, an image build, and a smoke test of the whole compose stack;
 - pre-commit hooks that match CI, Dependabot each Monday, issue and pull request templates, and a protected `main` branch;
@@ -409,13 +411,13 @@ The repository has:
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/diagrams/build-order-dark.svg">
-  <img alt="Phase 1 builds the sandbox and the tester. That is the runner, the gVisor containers, the egress proxy, the browsers, the tester's tools and loop, and the demo app. It is done when every isolation test passes. Phase 2 builds runs: the queue, limits, scripted checks, findings, merging and spend. It is done when a run produces a merged report. Phase 3 closes five security issues and puts Footfall on a droplet with compose, Caddy, cloud-init, the GitHub App, the UI, sign-in, settings, runs from GitHub, and the release of 0.3.0. It is done when a fresh droplet can be set up from the docs. Phase 4 builds the MCP endpoint, the OAuth server, agent tokens, the Tasks extension, the spend allowance, and the skills served over MCP and as a plugin. It is done when a cloud session fixes something Footfall found. Phase 5 builds the live device wall and the report. It is done when the mockups' layouts are live. Later work is tracked as GitHub issues. That includes replaying a finding to check a fix, comparing versions, an MCP App and iOS on a Mac." src="images/diagrams/build-order-light.svg">
+  <img alt="Phase 1 builds the sandbox and the tester. That is the runner, the gVisor containers, the egress proxy, the browsers, the tester's tools and loop, and the demo app. It is done when every isolation test passes. Phase 2 builds runs: the queue, limits, scripted checks, findings, merging and spend. It is done when a run produces a merged report. Phase 3 closes five security issues and puts Footfall on a droplet with compose, Caddy, cloud-init, the GitHub App, the UI, sign-in, settings, runs from GitHub, and the release of 0.3.0. It is done when a fresh droplet can be set up from the docs. Phase 4 builds stdmcp, the MCP endpoint, the OAuth server, agent tokens, the Tasks extension, the spend allowance, and the skills served over MCP and as a plugin. It is done when a cloud session fixes something Footfall found. Phase 5 builds the live device wall and the report. It is done when the mockups' layouts are live. Later work is tracked as GitHub issues. That includes replaying a finding to check a fix, comparing versions, an MCP App and iOS on a Mac." src="images/diagrams/build-order-light.svg">
 </picture>
 
 1. **The sandbox and the tester.** The runner, the base images, the app container under gVisor, the egress proxy, the browser container, the six tools, the tester loop, and the demo app with its planted bugs. For development a command runs the testers against a local folder. A fake model replays scripted replies so that CI can test the loop with no API key. Tests show that a container cannot reach the internet, the metadata address, or the Docker socket and that a tester cannot leave the app. Phase 1 also confirms that Chromium and WebKit run under gVisor. If Chromium's own sandbox cannot run there, gVisor and the container are the browsers' only wall. That is already assumed in the threat table. Memory is measured per persona. The phase is done when every isolation test passes in CI and on a droplet and the testers find most of the demo app's planted bugs.
 2. **Runs.** The orchestrator, the queue and limits, scripted checks, findings, the merge, spend, the database schema, and a command to start a run and read its results. It is done when a run of the demo app gives a merged report with its costs within its limits.
 3. **The droplet.** The five security issues that close before Footfall faces the internet (#4, #10, #11, #13, and #40), the Django web process, the compose stack, Caddy, `cloud-init`, the `footfall` command, the first-run page and the GitHub App, sign-in, Settings and the audit log, runs of a repository from GitHub with a plain run page, a header with tabs and a theme toggle on every page, authenticator codes, and the release path. Phase 3 cuts release 0.3.0. I then follow the deployment guide twice on a fresh droplet, first for a personal account and then for an organisation. It is done when I have followed the guide on both passes with nothing from outside it and a run on each instance has finished with its findings. The details are in the [design for phase 3](specs/2026-12-07-phase-3-droplet-design.md) and the [design for its pages](specs/2026-12-09-phase-3-ui-design.md).
-4. **Agents.** The MCP endpoint on the 2026-07-28 protocol, with start and poll and the Tasks extension; the OAuth authorisation server; agent tokens and token checking; the allowance and approval for costly runs; the shape of the results; the skills served over MCP and as a plugin; and the documentation for connecting agents. It is done when a Claude Code cloud session with Footfall as a connector and a local session have both tested a change to a real app and fixed something Footfall found.
+4. **Agents.** `stdmcp`, Footfall's own MCP package; the MCP endpoint on the 2026-07-28 protocol and the older handshake, with start and poll and the Tasks extension; the OAuth authorisation server on django-oauth-toolkit, with Django 6.0; agent tokens and token checking; the allowance and approval for costly runs; the shape of the results; the skills served over MCP and as a plugin; and the documentation for connecting agents. It is done when a Claude Code cloud session with Footfall as a connector and a local session have both tested a change to a real app and fixed something Footfall found. The details are in the [design for phase 4](specs/2026-12-10-phase-4-agents-design.md).
 5. **The device wall and the report.** The live page, the report page with its replay and charts, and generated screenshots for the documentation. It is done when the mockups' layouts are live in Footfall's own styling.
 6. **Later.** Replaying a finding's recorded steps to check a fix; comparing two versions; building an app's own Dockerfile; iOS on a Mac worker. Later work is tracked as [GitHub issues labelled enhancement](https://github.com/Negroni-Venture-Studios/footfall/issues?q=label%3Aenhancement). Showing the live wall in Claude as an MCP App is issue [#2](https://github.com/Negroni-Venture-Studios/footfall/issues/2).
 
@@ -445,7 +447,6 @@ I decided these on or before 24 November 2026:
 - Apps with their own sign-in describe it in the manifest. Footfall signs each persona in with a throwaway account the seed step creates.
 - The OAuth server ships in phase 4 so that cloud sessions can use Footfall as a connector. Bearer tokens stay for scripts.
 - A run estimated above its token's or client's allowance needs a person's approval through the client or on the run's page.
-- The MCP endpoint speaks the 2026-07-28 protocol only.
 - The live wall and the report stay web pages. They are built so they can become an MCP App later.
 - Later work is tracked as GitHub issues.
 
@@ -453,6 +454,16 @@ I decided these on 7 December 2026:
 
 - The orchestrator makes every call to GitHub. The web process asks it over its socket.
 - A check that GitHub does not answer keeps the last result. A check that refuses someone ends their sessions at once.
+
+I decided these on 10 December 2026:
+
+- The MCP endpoint speaks 2026-07-28 and still answers clients that open with the older handshake.
+- Footfall serves MCP with its own handler in Django and not with the MCP Python SDK.
+- The handler is a package of its own, `stdmcp`, in a directory of Footfall's repository. It builds and is tested on its own.
+- The OAuth server stays in phase 4 and uses django-oauth-toolkit 3.4.2.
+- Footfall moves from Django 6.1 to Django 6.0 for that library.
+- Only an OAuth client can approve a costly run through the client. A run started with an agent token is approved on its page.
+- The phase 4 trials test Floodwatch, with the droplet's GitHub App on my personal account.
 
 ## Calls made in this design
 
@@ -497,11 +508,19 @@ I settled these while writing the design. They are listed so they can be revisit
 - Until phase 5 a run's page needs no JavaScript. The person who started a run, or an admin, can stop it.
 - Authenticator codes follow RFC 6238 with SHA-1, six digits, and 30 seconds. The scripted checks sign in once when an app asks for a code.
 - The disk limit is a 32 GiB ext4 file. The memory limits start at 1 GiB for the orchestrator, 512 MiB for the web process, and 256 MiB each for the others.
+- `stdmcp` starts as a copy of Floodwatch's package and keeps its name. It is a uv workspace member in `stdmcp/`.
+- The MCP endpoint reads no cookies and is exempt from Django's CSRF check.
+- Agent tokens start with `footfall_`. The web process sends the orchestrator only a token's digest. OAuth clients, approvals, and token checksums live in the web database.
+- Each caller may make 120 requests a minute in bursts of 30, under 600 a minute in all.
+- `list_apps` keeps GitHub's answer for 10 minutes.
+- A run over its allowance is created at once, awaiting approval. A task's id is its run's id.
+- OAuth access tokens last an hour, refresh tokens lapse after 30 days unused, and codes last 60 seconds. A client's metadata document may be at most 16 KiB.
+- Each address may register 10 OAuth clients an hour. Registration is refused when Settings lists the allowed clients.
+- Phase 4 cuts no release. Its trials use Floodwatch.
 
 ## Left to the builder
 
 - Repository layout and module boundaries.
-- The choice of OAuth library for the authorisation server.
 - How the prepared app is copied for each persona.
 - The exact screenshot and element-list format.
 - The tester's system prompt, the starter briefs, the merge prompt, and the demo app's planted bugs.
