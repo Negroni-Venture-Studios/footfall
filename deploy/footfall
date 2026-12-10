@@ -50,7 +50,10 @@ Usage: footfall <command>
   version                  Show what is installed
   doctor                   Check the disk and memory limits, the certificate, and the sandbox (root)
   setup-code               Print a new setup code for the first-run page
-  <anything else>          Runs in the orchestrator, for example: footfall runs
+  runs                     List the newest fifty runs
+  status <run>             Say how a run is going
+  results <run>            Print a run's results, or with --json as JSON
+  cancel <run>             Cancel a queued run, or stop a running one
 USAGE
     exit 2
 }
@@ -805,7 +808,14 @@ main() {
             shift
             cmd_doctor "$@"
             ;;
-        *) cmd_other "$@" ;;
+        # The orchestrator's other commands start its services or copy a local
+        # folder. Neither means anything typed on the host.
+        setup-code | runs | status | results | cancel) cmd_other "$@" ;;
+        -h | --help) usage ;;
+        *)
+            printf 'footfall has no command called %s.\n\n' "$1" >&2
+            usage
+            ;;
     esac
 }
 
