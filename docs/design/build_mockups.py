@@ -29,6 +29,7 @@ PAGES = [
     ("audit.html", "Audit log"),
     ("signin.html", "Sign in"),
     ("consent.html", "Connect an agent"),
+    ("consent-local.html", "Connect an agent on this computer"),
 ]
 
 
@@ -152,8 +153,19 @@ RUNS = [
         "Full, 12 testers",
         "9 so far",
         "morgan-r",
-        "9 Dec 15:02",
+        "10 Dec 14:40",
         "run.html",
+    ),
+    (
+        "Negroni-Venture-Studios/tiny-tasks",
+        "c4e81a7",
+        "main",
+        "Finished",
+        "Quick",
+        "1",
+        "aallan",
+        "10 Dec 09:12",
+        "run-finished.html",
     ),
     (
         "Negroni-Venture-Studios/footfall-trial",
@@ -495,7 +507,7 @@ def run_page(state: Literal["running", "finished", "awaiting"]) -> str:
         findings_title = "Findings, most severe first"
     elif state == "running":
         head = 'Negroni-Venture-Studios/snug <span class="at">at 41be0d2 (main)</span>'
-        meta = "Started by morgan-r through Claude at 15:02 UTC on 9 December 2026."
+        meta = "Started by morgan-r through Claude at 14:40 UTC on 10 December 2026."
         run_id = "r_7qk2m4xvd3hn5p8tc6wbzfa1je"
         stats = [
             ("Running", "State"),
@@ -524,8 +536,9 @@ def run_page(state: Literal["running", "finished", "awaiting"]) -> str:
         statuses = [("Waiting", 0, 0)] * 6
         stop = ""
         decide = (
-            '<section class="section panel narrow notice" aria-label="Approval">'
-            "<p>Its estimate of $6.00 is above the token's allowance of $5.00. It waits until you approve it.</p>"
+            '<section class="section panel narrow notice" aria-labelledby="approval-h">'
+            '<h2 id="approval-h">Waiting for your approval</h2>'
+            "<p>The run's estimate of $6.00 is above the token's allowance of $5.00. It waits until you approve it.</p>"
             "<p>You have spent $2.40 today.</p>"
             "<p>Footfall cancels it at 15:02 UTC on 11 December if nobody approves it.</p>"
             '<form class="decide" method="post" action="/runs/r/approve">'
@@ -541,9 +554,12 @@ def run_page(state: Literal["running", "finished", "awaiting"]) -> str:
         f'<div class="stat"><div class="value">{v}</div><div class="caption">{c}</div></div>'
         for v, c in stats
     )
+    # The awaiting run asks for 6 testers and the others for all 12, so a status list of the
+    # wrong length fails the build.
+    count = 6 if state == "awaiting" else len(TESTERS)
     testers = "".join(
         tester(pid, desc, st, step, found)
-        for (pid, desc), (st, step, found) in zip(TESTERS[: len(statuses)], statuses, strict=True)
+        for (pid, desc), (st, step, found) in zip(TESTERS[:count], statuses, strict=True)
     )
     return (
         header("Runs") + '<main id="main" class="frame">'
@@ -662,7 +678,7 @@ def settings_page() -> str:
         )
         + "</div>"
         '<div class="field"><label for="allowed_clients">Allowed clients</label>'
-        '<textarea id="allowed_clients" name="allowed_clients" rows="3" aria-describedby="allowed_clients-source">claude.ai</textarea>'
+        '<textarea class="mono-input" id="allowed_clients" name="allowed_clients" rows="3" aria-describedby="allowed_clients-source">claude.ai</textarea>'
         '<p class="source" id="allowed_clients-source">One host on each line. When it lists hosts, Footfall accepts only '
         "clients from them and refuses clients that register themselves. Leave it empty to allow any client.</p></div>"
         + save()
@@ -675,7 +691,7 @@ def settings_page() -> str:
         '<button class="btn" type="submit">Save</button></form></td></tr>'
         for n, (who, today, month, value) in enumerate(
             (
-                ("aallan", "$0.00", "$0.00", ""),
+                ("aallan", "$2.40", "$11.35", ""),
                 ("morgan-r", "$3.68", "$41.20", "40.00"),
                 ("sam-k", "$0.00", "$6.10", ""),
             ),
@@ -724,8 +740,8 @@ def settings_page() -> str:
 
 # ---------------------------------------------------------------------------- Tokens
 
+# The repositories aallan can read, as the Runs form lists them.
 MINE = [
-    "Negroni-Venture-Studios/footfall",
     "Negroni-Venture-Studios/footfall-trial",
     "Negroni-Venture-Studios/snug",
     "Negroni-Venture-Studios/tiny-tasks",
@@ -742,13 +758,28 @@ TOKENS = [
         "1 Mar 2027",
         "10 Dec 06:00",
     ),
-    ("snug-review", "Start and read runs", MINE, "$8.00", "5 Dec 2027", "9 Dec 17:12"),
+    (
+        "snug-review",
+        "Start and read runs",
+        ["Negroni-Venture-Studios/snug"],
+        "$8.00",
+        "5 Dec 2027",
+        "9 Dec 17:12",
+    ),
     ("dashboard", "Read runs", None, "None", "Never", "10 Dec 14:31"),
 ]
 MADE = ("ci-checks", "Start and read runs", None, "$5.00", "9 Jan 2027", "Never")
 # Client, returns to, can, repositories, allowance, approved, last used (UTC).
 CLIENTS = [
-    ("Claude", "claude.ai", "Start and read runs", None, "$5.00", "2 Dec", "10 Dec 11:40"),
+    (
+        "Claude",
+        '<span class="mono">claude.ai</span>',
+        "Start and read runs",
+        None,
+        "$5.00",
+        "2 Dec",
+        "10 Dec 11:40",
+    ),
     (
         "Claude Code",
         "this computer",
@@ -763,7 +794,7 @@ CLIENTS = [
 
 def repositories(which: list[str] | None) -> str:
     if which is None:
-        return "All you can read"
+        return "Every repository you can read"
     return "<br>".join(f'<span class="mono">{r}</span>' for r in which)
 
 
@@ -784,16 +815,15 @@ def scope_choices(legend: str) -> str:
 
 
 def repository_choices() -> str:
-    only = "".join(
-        f'<label class="check"><input type="checkbox" name="only" value="{r}"><span class="mono">{r}</span></label>'
+    # Checkboxes alone, as for the default personas: a radio for every repository beside
+    # them would leave a ticked box live while the radio still said every one.
+    ticks = "".join(
+        f'<label class="check"><input type="checkbox" name="repositories" value="{r}"><span class="mono">{r}</span></label>'
         for r in MINE
     )
     return (
-        '<fieldset class="field"><legend>Repositories</legend><div class="choices">'
-        '<label class="check"><input type="radio" name="repositories" value="all" checked><span>Every repository you can read</span></label>'
-        '<label class="check"><input type="radio" name="repositories" value="some"><span>Only these</span></label>'
-        f'<div class="choices choices-nested">{only}</div>'
-        "</div></fieldset>"
+        f'<fieldset class="field"><legend>Repositories</legend><div class="choices">{ticks}</div>'
+        '<p class="source">None ticked means every repository you can read.</p></fieldset>'
     )
 
 
@@ -870,7 +900,8 @@ def tokens_page(made: bool) -> str:
     )
 
 
-def consent_page() -> str:
+def consent_page(heading: str, name: str) -> str:
+    # The client chooses its own name, so the heading gives where it returns.
     return (
         '<div class="chrome"></div><header class="site-head frame"><div class="header-row">'
         f'<a class="brand" href="runs.html">{TILE}<span class="name">Footfall</span></a>'
@@ -879,13 +910,15 @@ def consent_page() -> str:
         + '<form method="post" action="/signout"><button class="btn btn-quiet" type="submit">'
         + icon("sign-out")
         + "Sign out</button></form></div></div></header>"
-        '<main id="main" class="frame"><div class="card wide"><h1>Connect Claude to Footfall</h1>'
-        '<p>Claude will start and read runs as aallan. It returns you to <span class="mono">claude.ai</span>.</p>'
+        f'<main id="main" class="frame"><div class="card wide"><h1>{heading}</h1>'
+        f"<p>It calls itself {name}. It asks to start and read runs as aallan.</p>"
         '<form class="form" method="post" action="/oauth/authorize">'
         + scope_choices("What it can do")
         + repository_choices()
         + allowance_field("5.00")
-        + '<div class="form-foot"><button class="btn" type="submit" name="allow" value="no">Deny</button>'
+        # Deny sends no allow. django-oauth-toolkit reads allow as a BooleanField, which
+        # takes any string but "false" and "0" as true.
+        + '<div class="form-foot"><button class="btn" type="submit">Deny</button>'
         '<button class="btn btn-primary" type="submit" name="allow" value="yes">Approve</button></div>'
         "</form></div></main>" + FOOTER
     )
@@ -1037,7 +1070,15 @@ def main() -> None:
     page("settings.html", "Settings", settings_page())
     page("audit.html", "Audit log", audit_page())
     page("signin.html", "Sign in to Footfall", signin_page(), signed_out=True)
-    page("consent.html", "Connect Claude to Footfall", consent_page(), signed_out=True)
+    claude_ai = 'Connect <span class="mono">claude.ai</span> to Footfall'
+    page(
+        "consent.html",
+        "Connect claude.ai to Footfall",
+        consent_page(claude_ai, "Claude"),
+        signed_out=True,
+    )
+    local = "Connect an app on this computer to Footfall"
+    page("consent-local.html", local, consent_page(local, "Claude Code"), signed_out=True)
 
 
 if __name__ == "__main__":
