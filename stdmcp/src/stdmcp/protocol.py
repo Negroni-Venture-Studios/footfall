@@ -14,9 +14,10 @@ A request whose ``MCP-Protocol-Version`` header is the modern version, or whose
 import base64
 import json
 import logging
-from collections.abc import Mapping
+from collections.abc import Hashable, Mapping
 from dataclasses import dataclass
 
+from stdmcp.auth import BearerAuth
 from stdmcp.tools import Image, Result, Tool, ToolError, validate
 
 MODERN = "2026-07-28"
@@ -56,6 +57,8 @@ class App:
     max_result_chars: int = 100_000
     # Each image's bytes. In base64 the largest is 5,000,000 characters.
     max_image_bytes: int = 3_750_000
+    # With auth, every request needs a caller and each handler takes it first.
+    auth: BearerAuth | None = None
 
     def server_info(self) -> dict[str, object]:
         """The ``Implementation`` object of the 2026-07-28 schema."""
@@ -140,7 +143,7 @@ def _text_result(text: str, is_error: bool) -> dict[str, object]:
     return {"content": [{"type": "text", "text": text}], "isError": is_error}
 
 
-def _call_tool(app: App, params: Mapping[str, object]) -> dict[str, object]:
+def _call_tool(app: App, params: Mapping[str, object], caller: Hashable) -> dict[str, object]:
     name = params.get("name")
     if not isinstance(name, str):
         raise _Reject(200, INVALID_PARAMS, "Invalid params: name must be a string")
@@ -159,7 +162,10 @@ def _call_tool(app: App, params: Mapping[str, object]) -> dict[str, object]:
     except ValueError as e:
         return _text_result(str(e), True)
     try:
-        returned = tool.handler(**arguments)
+        if app.auth is None:
+            returned = tool.handler(**arguments)
+        else:
+            returned = tool.handler(caller, **arguments)
         result = returned if isinstance(returned, Result) else Result(returned)
         structured = result.structured
         if structured is not None and not isinstance(structured, dict):
@@ -201,7 +207,9 @@ def _call_tool(app: App, params: Mapping[str, object]) -> dict[str, object]:
     return answer
 
 
-def _modern(app: App, method: str, params: Mapping[str, object]) -> dict[str, object]:
+def _modern(
+    app: App, method: str, params: Mapping[str, object], caller: Hashable
+) -> dict[str, object]:
     result: dict[str, object]
     if method == "server/discover":
         result = {
@@ -213,7 +221,7 @@ def _modern(app: App, method: str, params: Mapping[str, object]) -> dict[str, ob
     elif method == "tools/list":
         result = {"tools": [t.listing() for t in app.tools], **_CACHE}
     elif method == "tools/call":
-        result = _call_tool(app, params)
+        result = _call_tool(app, params, caller)
     else:
         raise _Reject(404, METHOD_NOT_FOUND, f"Method not found: {method}")
     # Every result carries resultType, and SHOULD name the server (schema.ts, Result).
@@ -221,7 +229,11 @@ def _modern(app: App, method: str, params: Mapping[str, object]) -> dict[str, ob
 
 
 def _legacy(
-    app: App, headers: Mapping[str, str], method: str, params: Mapping[str, object]
+    app: App,
+    headers: Mapping[str, str],
+    method: str,
+    params: Mapping[str, object],
+    caller: Hashable,
 ) -> dict[str, object]:
     if method == "initialize":
         requested = params.get("protocolVersion")
@@ -241,14 +253,52 @@ def _legacy(
     if method == "tools/list":
         return {"tools": [t.listing() for t in app.tools]}
     if method == "tools/call":
-        return _call_tool(app, params)
+        return _call_tool(app, params, caller)
     raise _Reject(200, METHOD_NOT_FOUND, f"Method not found: {method}")
+
+
+@dataclass(frozen=True)
+class Reply:
+    """An HTTP answer: status, JSON-RPC body or None, and headers such as a challenge."""
+
+    status: int
+    body: dict[str, object] | None
+    headers: Mapping[str, str]
+
+
+def answer(app: App, headers: Mapping[str, str], message: object, *, address: str = "") -> Reply:
+    """Answer one parsed JSON-RPC message from a client at ``address``.
+
+    With ``app.auth``, the token is checked before the message is read. An exception from
+    the host's ``authorise`` reaches the host.
+    """
+    # email.message.Message (from http.server) and dicts both yield items().
+    lowered = {key.lower(): value for key, value in headers.items()}
+    caller: Hashable = None
+    if app.auth is not None:
+        caller, refused = app.auth.caller(lowered)
+        if caller is None:
+            return Reply(401, None, {"WWW-Authenticate": app.auth.challenge(refused)})
+    status, body = _respond(app, lowered, message, caller)
+    return Reply(status, body, {})
 
 
 def dispatch(
     app: App, headers: Mapping[str, str], message: object
 ) -> tuple[int, dict[str, object] | None]:
-    """Answer one parsed JSON-RPC message: ``(HTTP status, response body or None)``."""
+    """Answer one parsed JSON-RPC message: ``(HTTP status, response body or None)``.
+
+    An App with ``auth`` needs ``answer``, whose Reply carries the 401's challenge.
+    """
+    if app.auth is not None:
+        raise ValueError("an App with auth answers through answer(), which returns its headers")
+    reply = answer(app, headers, message)
+    return reply.status, reply.body
+
+
+def _respond(
+    app: App, lowered: Mapping[str, str], message: object, caller: Hashable
+) -> tuple[int, dict[str, object] | None]:
     if not isinstance(message, dict):
         return 400, _error(
             None, INVALID_REQUEST, "Invalid request: expected a single JSON-RPC object"
@@ -275,16 +325,14 @@ def dispatch(
     if not isinstance(params, dict):
         return 400, _error(request_id, INVALID_REQUEST, "Invalid request: params must be an object")
 
-    # email.message.Message (from http.server) and dicts both yield items().
-    lowered = {key.lower(): value for key, value in headers.items()}
     meta = params.get("_meta")
     meta_version = meta.get(_VERSION_KEY) if isinstance(meta, dict) else None
     try:
         if lowered.get("mcp-protocol-version") == MODERN or meta_version is not None:
             _check_modern_headers(lowered, method, params, meta_version)
-            result = _modern(app, method, params)
+            result = _modern(app, method, params, caller)
         else:
-            result = _legacy(app, lowered, method, params)
+            result = _legacy(app, lowered, method, params, caller)
     except _Reject as e:
         return e.status, _error(request_id, e.code, e.message, e.data)
     return 200, {"jsonrpc": "2.0", "id": request_id, "result": result}

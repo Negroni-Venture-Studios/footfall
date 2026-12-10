@@ -1,15 +1,19 @@
 """A Model Context Protocol server's handler, on the Python standard library alone."""
 
-from stdmcp.protocol import SUPPORTED_VERSIONS, App, dispatch
+from stdmcp.auth import BearerAuth
+from stdmcp.protocol import SUPPORTED_VERSIONS, App, Reply, answer, dispatch
 from stdmcp.tools import Hints, Image, Result, Tool, ToolError
 
 __all__ = [
     "SUPPORTED_VERSIONS",
     "App",
+    "BearerAuth",
     "Hints",
     "Image",
+    "Reply",
     "Result",
     "Tool",
     "ToolError",
+    "answer",
     "dispatch",
 ]
