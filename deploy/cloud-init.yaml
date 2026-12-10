@@ -93,12 +93,13 @@ runcmd:
     apt-get install -y runsc
     runsc install
     systemctl restart docker
-  # Footfall. The latest release is found once. Its footfall command runs only
-  # if it matches that release's deploy.sha256. Its update then checks every
-  # file against the same checksums, pins each image by its digest, and
-  # installs the footfall command. The folder goes however the step ends. A
-  # failure here ends cloud-init with status: error. This step holds no secret
-  # either.
+  # Footfall. The step fetches the latest release's footfall command and runs it
+  # only if it matches that release's deploy.sha256. The command's update looks
+  # up the latest release again. A release published in between is the one it
+  # installs. It checks every file against the checksums of the release it
+  # installs, pins each image by its digest, and installs the footfall command.
+  # The folder goes however the step ends. A failure here ends cloud-init with
+  # status: error. This step holds no secret either.
   - |
     set -e
     releases=https://github.com/Negroni-Venture-Studios/footfall/releases
