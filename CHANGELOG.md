@@ -10,6 +10,7 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 
 ### Fixed
 
+- On a server, `footfall` answers a command it does not know with its own usage, which lists every command it takes.
 - A tester's scroll moves most of a phone's screen at any zoom of the page.
 
 ## [0.3.0] - 2026-12-10

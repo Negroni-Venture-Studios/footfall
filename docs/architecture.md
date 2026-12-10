@@ -51,7 +51,8 @@ On the server, `/usr/local/bin/footfall` is a shell script that wraps those comm
 | `footfall version` | For a release it prints the version and each image's pinned digest. It prints `missing` for an image Docker does not have. For a build it prints the branch, the commit, and the id of each of the four images |
 | `footfall doctor` | Checks that `/var/lib/footfall-runs` is an ext4 mount, that `/` has at least 5 GiB free, that each of the five containers has a memory limit, and that `https://<domain>/health` answers `ok` with a valid certificate. It prints a line for each, then runs `footfall doctor` in the orchestrator for the sandbox's six. Once the GitHub App exists it also prints the webhook secret's line. It exits with 1 when any fails |
 | `footfall setup-code` | Runs in the web process's container and prints a new setup code |
-| anything else | Runs in the orchestrator's container, for example `footfall runs` |
+| `footfall runs`, `status`, `results`, and `cancel` | Run in the orchestrator's container |
+| Any other command | Prints the usage, which lists the commands above |
 
 The stack keeps its files in these folders. The data folder holds the run database and is the orchestrator's alone. The web folder holds the web process's database and is the web process's alone. Only the orchestrator mounts the results folder.
 
