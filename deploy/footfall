@@ -1,7 +1,7 @@
 #!/bin/sh
 # The footfall command for the host. Root runs `footfall setup`,
-# `footfall update --build`, `footfall version`, and `footfall doctor` on the
-# droplet. `footfall version` reports what is installed, and `footfall doctor`
+# `footfall update`, `footfall update --build`, `footfall version`, and
+# `footfall doctor` on the droplet. `footfall version` reports what is installed, and `footfall doctor`
 # makes the host's four checks before it asks the orchestrator's container for
 # the sandbox's. `setup-code` goes to the web process's container, which keeps
 # the setup code, and every other command to the orchestrator's.
@@ -18,6 +18,14 @@ FOOTFALL_BIN=${FOOTFALL_BIN:-/usr/local/bin}
 REPOSITORY=https://github.com/Negroni-Venture-Studios/footfall.git
 REGISTRY=ghcr.io/negroni-venture-studios
 METADATA=http://169.254.169.254/metadata/v1
+
+# What a release publishes. The release workflow and scripts/release_files.sh
+# read these four lines with sed, so each stays on one line. RELEASE_FILES are
+# the files update installs, and IMAGES the images it pulls, in this order.
+RELEASES=https://github.com/Negroni-Venture-Studios/footfall/releases
+RELEASE_FILES="compose.yaml Caddyfile footfall"
+IMAGES="footfall footfall-browsers footfall-python3.13 footfall-node26"
+RELEASE_PATTERN='v(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})'
 
 COMMAND=footfall
 
@@ -37,6 +45,7 @@ usage() {
 Usage: footfall <command>
 
   setup                    Set the domain and start Footfall (root)
+  update                   Install the latest release from GitHub (root)
   update --build           Build FOOTFALL_REF from GitHub and install it (root)
   version                  Show what is installed
   doctor                   Check the disk and memory limits, the certificate, and the sandbox (root)
@@ -170,6 +179,7 @@ cmd_setup() {
     [ -f "$FOOTFALL_HOME/version.env" ] ||
         die 1 "Footfall is not installed. Run sudo footfall update first."
     take_lock
+    finish_switch
 
     env_file=$FOOTFALL_HOME/footfall.env
     current=
@@ -305,8 +315,25 @@ valid_ref() {
     return 0
 }
 
-build_image() {
-    docker build --tag "$REGISTRY/$1:$tag" --file "$src_new/images/$2/Dockerfile" "$src_new"
+# The variable in version.env that pins an image, and the folder of its Dockerfile.
+pin_variable() {
+    case $1 in
+        footfall) echo FOOTFALL_IMAGE_PIN ;;
+        footfall-browsers) echo FOOTFALL_BROWSERS_PIN ;;
+        footfall-python3.13) echo FOOTFALL_PYTHON_PIN ;;
+        footfall-node26) echo FOOTFALL_NODE_PIN ;;
+        *) return 1 ;;
+    esac
+}
+
+image_folder() {
+    case $1 in
+        footfall) echo footfall ;;
+        footfall-browsers) echo browsers ;;
+        footfall-python3.13) echo python ;;
+        footfall-node26) echo node ;;
+        *) return 1 ;;
+    esac
 }
 
 # Every step returns 1 on failure by itself, because set -e is off inside a
@@ -321,55 +348,25 @@ fetch_and_build() {
     esac
     [ "${#commit}" -eq 40 ] || return 1
     tag=build-$(printf '%.12s' "$commit")
-    [ -f "$src_new/deploy/compose.yaml" ] || return 1
-    [ -f "$src_new/deploy/Caddyfile" ] || return 1
-    [ -f "$src_new/deploy/footfall" ] || return 1
-    build_image footfall footfall || return 1
-    build_image footfall-browsers browsers || return 1
-    build_image footfall-python3.13 python || return 1
-    build_image footfall-node26 node || return 1
+    for name in $RELEASE_FILES; do
+        [ -f "$src_new/deploy/$name" ] || return 1
+    done
+    for name in $IMAGES; do
+        docker build --tag "$REGISTRY/$name:$tag" \
+            --file "$src_new/images/$(image_folder "$name")/Dockerfile" "$src_new" || return 1
+    done
     return 0
 }
 
-cmd_update() {
-    COMMAND=update
-    build=0
-    for arg in "$@"; do
-        case $arg in
-            --build) build=1 ;;
-            *) die 2 "Unknown option $arg. Set FOOTFALL_REF to a branch and add --build." ;;
-        esac
-    done
-    ref=${FOOTFALL_REF:-}
-    if [ "$build" -ne 1 ] || [ -z "$ref" ]; then
-        die 2 "Set FOOTFALL_REF to a branch and add --build."
-    fi
-    valid_ref "$ref" ||
-        die 2 "FOOTFALL_REF is not a branch or tag name that update accepts."
-    require_root
-
-    # The first update on a new droplet runs before anything exists.
-    if [ ! -d "$FOOTFALL_HOME" ]; then
-        mkdir -p "$FOOTFALL_HOME"
-        chmod 0755 "$FOOTFALL_HOME"
-        chown root:root "$FOOTFALL_HOME"
-    fi
-    take_lock
-
-    src_new=$FOOTFALL_HOME/src.new
-    if ! fetch_and_build; then
-        rm -rf "$src_new"
-        die 1 "The build failed. Nothing was changed."
-    fi
-
-    # Only now does anything change. The files are put beside their places
-    # first and moved in together, so that a failed copy leaves the old set.
+# Stages the three files from the folder in $1, and version.env with the lines
+# in $2, beside their places as .new, with their modes and owners. A failure
+# here leaves the old set.
+stage_files() {
     home=$FOOTFALL_HOME
-    cp "$src_new/deploy/compose.yaml" "$home/compose.yaml.new"
-    cp "$src_new/deploy/Caddyfile" "$home/Caddyfile.new"
-    printf 'FOOTFALL_VERSION=%s\nFOOTFALL_REF=%s\nFOOTFALL_COMMIT=%s\n' \
-        "$tag" "$ref" "$commit" >"$home/version.env.new"
-    cp "$src_new/deploy/footfall" "$FOOTFALL_BIN/footfall.new"
+    cp "$1/compose.yaml" "$home/compose.yaml.new"
+    cp "$1/Caddyfile" "$home/Caddyfile.new"
+    printf '%s\n' "$2" >"$home/version.env.new"
+    cp "$1/footfall" "$FOOTFALL_BIN/footfall.new"
     for name in compose.yaml Caddyfile version.env; do
         chmod 0644 "$home/$name.new"
         chown root:root "$home/$name.new"
@@ -381,24 +378,273 @@ cmd_update() {
     if ! cmp -s "$home/Caddyfile.new" "$home/Caddyfile"; then
         : >"$home/.caddy-changed"
     fi
-    for name in compose.yaml Caddyfile version.env; do
-        mv "$home/$name.new" "$home/$name"
-    done
-    rm -rf "$home/src"
-    mv "$src_new" "$home/src"
-    mv "$FOOTFALL_BIN/footfall.new" "$FOOTFALL_BIN/footfall"
+    # After a power cut the disk can hold a marker whose files were never
+    # written. The staged files reach the disk before the marker, and the
+    # marker before the first move.
+    sync
+    : >"$home/.switching"
+    sync
+}
 
-    if [ -f "$home/footfall.env" ]; then
-        prepare_folders
-        compose up -d --remove-orphans
-        # Caddy bind-mounts the one file, which `mv` replaced with a new inode, and its
-        # Caddyfile turns the admin API off. Only a new container reads the new file.
-        if [ -f "$home/.caddy-changed" ]; then
-            compose up -d --force-recreate caddy
-            rm -f "$home/.caddy-changed"
-        fi
+# Moves each staged file onto its name, then removes the marker. The marker is
+# written only after the last .new file is complete, so a marker always means a
+# whole set is waiting. A stop before the marker leaves .new files that the next
+# run throws away. A stop after it, even between two moves, leaves a set that the
+# next run finishes. Each move replaces one file at once.
+switch_files() {
+    for name in compose.yaml Caddyfile version.env; do
+        [ ! -e "$FOOTFALL_HOME/$name.new" ] || mv "$FOOTFALL_HOME/$name.new" "$FOOTFALL_HOME/$name"
+    done
+    [ ! -e "$FOOTFALL_BIN/footfall.new" ] || mv "$FOOTFALL_BIN/footfall.new" "$FOOTFALL_BIN/footfall"
+    rm -f "$FOOTFALL_HOME/.switching"
+}
+
+# Runs right after the lock is taken. It finishes a switch that a stop left half
+# done, or throws away what an update staged before it stopped. An update that
+# stops after it finished a switch says so with $unchanged in place of "Nothing
+# was changed", since the files did change and the stack still runs the old ones.
+finish_switch() {
+    unchanged="Nothing was changed."
+    if [ -e "$FOOTFALL_HOME/.switching" ]; then
+        say "Finishing the update that was interrupted."
+        switch_files
+        unchanged="The update that was interrupted is finished, but Footfall has not restarted with it. Run sudo footfall setup to restart it."
+    else
+        rm -f "$FOOTFALL_HOME/compose.yaml.new" "$FOOTFALL_HOME/Caddyfile.new" \
+            "$FOOTFALL_HOME/version.env.new" "$FOOTFALL_BIN/footfall.new"
     fi
-    printf 'Footfall %s at %s is installed.\n' "$ref" "$commit"
+    rm -rf "$FOOTFALL_HOME/release.new" "$FOOTFALL_HOME/src.new"
+}
+
+# Starts the stack with the new files, once setup has made footfall.env.
+start_stack() {
+    [ -f "$FOOTFALL_HOME/footfall.env" ] || return 0
+    prepare_folders
+    compose up -d --remove-orphans
+    # Caddy bind-mounts the one file, which `mv` replaced with a new inode, and its
+    # Caddyfile turns the admin API off. Only a new container reads the new file.
+    if [ -f "$FOOTFALL_HOME/.caddy-changed" ]; then
+        compose up -d --force-recreate caddy
+        rm -f "$FOOTFALL_HOME/.caddy-changed"
+    fi
+}
+
+# What https://$1/health answers within $2 seconds, or that it gave no answer.
+health() {
+    answer=$(curl --fail --silent --show-error --max-time "$2" "https://$1/health" 2>&1) ||
+        answer="no answer from https://$1/health"
+    printf '%s' "$answer"
+}
+
+# The web process makes and migrates its database before it answers, which can
+# take a while after an update.
+HEALTH_TRIES=60
+
+# Succeeds once https://$1/health answers ok, within HEALTH_TRIES tries.
+wait_for_health() {
+    tries=0
+    while :; do
+        tries=$((tries + 1))
+        [ "$(health "$1" 5)" != ok ] || return 0
+        [ "$tries" -lt "$HEALTH_TRIES" ] || return 1
+        sleep 2
+    done
+}
+
+# Says that $1 is installed, once Footfall answers at its domain. Before setup
+# has made footfall.env there is nothing to wait for.
+say_installed() {
+    env_file=$FOOTFALL_HOME/footfall.env
+    if [ -f "$env_file" ]; then
+        domain=$(read_var "$env_file" FOOTFALL_DOMAIN)
+        say "Waiting for Footfall to answer at https://$domain/health."
+        wait_for_health "$domain" ||
+            die 1 "$1 is installed, but https://$domain/health did not answer within $HEALTH_TRIES tries, 2 seconds apart. Run sudo footfall doctor to see why."
+    fi
+    printf '%s is installed.\n' "$1"
+}
+
+# The first update on a new droplet runs before anything exists.
+make_home() {
+    if [ ! -d "$FOOTFALL_HOME" ]; then
+        mkdir -p "$FOOTFALL_HOME"
+        chmod 0755 "$FOOTFALL_HOME"
+        chown root:root "$FOOTFALL_HOME"
+    fi
+}
+
+build_update() {
+    valid_ref "$ref" ||
+        die 2 "FOOTFALL_REF is not a branch or tag name that update accepts."
+    require_root
+    make_home
+    take_lock
+    finish_switch
+
+    src_new=$FOOTFALL_HOME/src.new
+    if ! fetch_and_build; then
+        rm -rf "$src_new"
+        die 1 "The build failed. $unchanged"
+    fi
+
+    # Only now does anything change.
+    stage_files "$src_new/deploy" "FOOTFALL_VERSION=$tag
+FOOTFALL_REF=$ref
+FOOTFALL_COMMIT=$commit"
+    switch_files
+    rm -rf "$FOOTFALL_HOME/src"
+    mv "$src_new" "$FOOTFALL_HOME/src"
+    start_stack
+    say_installed "Footfall $ref at $commit"
+}
+
+# A tag that matches RELEASE_PATTERN, on one line.
+valid_release() {
+    case $1 in
+        *'
+'*) return 1 ;;
+    esac
+    printf '%s\n' "$1" | grep -Eqx "$RELEASE_PATTERN"
+}
+
+# Succeeds when version $1 is older than version $2. Each is X.Y.Z, without the
+# v, and compared as three numbers, so 0.3.10 is newer than 0.3.9. It fails when
+# either is not X.Y.Z, so a build is never newer than a release.
+older() {
+    awk -v a="$1" -v b="$2" '
+        function key(v, k,   n, f, i) {
+            n = split(v, f, ".")
+            if (n != 3) return 0
+            for (i = 1; i <= 3; i++) {
+                if (f[i] !~ /^[0-9]+$/) return 0
+                k[i] = f[i] + 0
+            }
+            return 1
+        }
+        BEGIN {
+            if (!key(a, x) || !key(b, y)) exit 1
+            for (i = 1; i <= 3; i++) if (x[i] != y[i]) exit !(x[i] < y[i])
+            exit 1
+        }'
+}
+
+# Exactly sha256: and 64 lower-case hexadecimal digits, with no second line.
+valid_digest() {
+    hex=${1#sha256:}
+    [ "$1" = "sha256:$hex" ] || return 1
+    [ "${#hex}" -eq 64 ] || return 1
+    case $hex in
+        *[!0123456789abcdef]*) return 1 ;;
+    esac
+    return 0
+}
+
+# Says why the release cannot be installed, throws away what was downloaded,
+# and stops.
+refuse() {
+    rm -rf "$new"
+    die 1 "$* $unchanged"
+}
+
+release_update() {
+    require_root
+    make_home
+    take_lock
+    finish_switch
+
+    # GitHub's latest-release address redirects to the latest release's page.
+    # Anything else, or no answer, stops the update: it never falls back to main.
+    latest=$(curl --fail --silent --show-error --location --head --retry 3 --max-time 30 \
+        --output /dev/null --write-out '%{url_effective}' "$RELEASES/latest") || latest=
+    tag=${latest#"$RELEASES"/tag/}
+    case $latest in
+        "$RELEASES"/tag/?*) ;;
+        *) tag=/ ;;
+    esac
+    case $tag in
+        */*) die 1 "Could not find Footfall's latest release on GitHub. $unchanged" ;;
+    esac
+    if ! valid_release "$tag"; then
+        shown=$(printf '%s' "$tag" | tr -cd '[:print:]')
+        die 1 "GitHub's latest release is $(printf '%.64s' "$shown"), which is not a version that update installs. $unchanged"
+    fi
+    version=${tag#v}
+    installed=
+    if [ -f "$FOOTFALL_HOME/version.env" ]; then
+        installed=$(read_var "$FOOTFALL_HOME/version.env" FOOTFALL_VERSION)
+    fi
+    if [ -n "$installed" ] && older "$version" "$installed"; then
+        die 1 "The latest release, $version, is older than the installed $installed. $unchanged To go back to it, build it: sudo env FOOTFALL_REF=v$version footfall update --build"
+    fi
+    # A build is never newer than a release, so a release replaces it. Going
+    # back to releases after trying a branch is the usual way to leave a build.
+    if [ -n "$installed" ] && ! valid_release "v$installed"; then
+        say "Replacing the build of $(read_var "$FOOTFALL_HOME/version.env" FOOTFALL_REF) at $(read_var "$FOOTFALL_HOME/version.env" FOOTFALL_COMMIT) with release $version."
+    fi
+
+    say "Downloading the files of release $tag."
+    new=$FOOTFALL_HOME/release.new
+    rm -rf "$new"
+    mkdir -m 0700 "$new"
+    for name in $RELEASE_FILES deploy.sha256; do
+        curl --fail --silent --show-error --location --retry 3 --max-time 120 \
+            --output "$new/$name" "$RELEASES/download/$tag/$name" ||
+            refuse "Could not download $name from release $tag. Its files may still be on their way, so try again in a few minutes."
+    done
+    for name in $IMAGES; do
+        curl --fail --silent --show-error --location --retry 3 --max-time 120 \
+            --output "$new/$name.digest" "$RELEASES/download/$tag/$name.digest" ||
+            refuse "Could not download $name.digest from release $tag. Its files may still be on their way, so try again in a few minutes."
+    done
+
+    for name in $RELEASE_FILES; do
+        want=$(awk -v f="$name" '$2 == f || $2 == "*" f { print $1; exit }' "$new/deploy.sha256")
+        have=$(sha256sum "$new/$name" | cut -d ' ' -f 1)
+        if [ -z "$want" ] || [ "$want" != "$have" ]; then
+            refuse "$name does not match the checksum published with $tag."
+        fi
+    done
+    lines="FOOTFALL_VERSION=$version"
+    for name in $IMAGES; do
+        digest=$(cat "$new/$name.digest")
+        valid_digest "$digest" ||
+            refuse "What $tag publishes as the digest of $name is not a digest."
+        lines="$lines
+$(pin_variable "$name")=@$digest"
+    done
+
+    # Every image is pulled before any file changes.
+    say "Pulling the images of release $tag."
+    for name in $IMAGES; do
+        docker pull --quiet "$REGISTRY/$name:$version@$(cat "$new/$name.digest")" >/dev/null ||
+            refuse "Could not pull $name for $tag."
+    done
+
+    stage_files "$new" "$lines"
+    switch_files
+    rm -rf "$new" "$FOOTFALL_HOME/src"
+    start_stack
+    say_installed "Footfall $version"
+}
+
+cmd_update() {
+    COMMAND=update
+    build=0
+    for arg in "$@"; do
+        case $arg in
+            --build) build=1 ;;
+            *) die 2 "Unknown option $arg. Run update alone, or set FOOTFALL_REF to a branch and add --build." ;;
+        esac
+    done
+    ref=${FOOTFALL_REF:-}
+    if [ "$build" -eq 1 ]; then
+        [ -n "$ref" ] || die 2 "Set FOOTFALL_REF to a branch and add --build."
+        build_update
+    elif [ -n "$ref" ]; then
+        die 2 "FOOTFALL_REF names a branch to build. Add --build, or unset FOOTFALL_REF to install the latest release."
+    else
+        release_update
+    fi
 }
 
 cmd_version() {
@@ -406,10 +652,23 @@ cmd_version() {
     require_root
     file=$FOOTFALL_HOME/version.env
     [ -f "$file" ] || die 1 "Footfall is not installed."
-    tag=$(read_var "$file" FOOTFALL_VERSION)
+    version=$(read_var "$file" FOOTFALL_VERSION)
+    # A release prints its version and each image's pin. A build prints its
+    # branch and commit, and each image's id.
+    if printf '%s\n' "$version" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+'; then
+        printf 'Footfall %s\n' "$version"
+        for name in $IMAGES; do
+            pin=$(read_var "$file" "$(pin_variable "$name")")
+            shown=${pin#@}
+            docker image inspect --format '{{.Id}}' "$REGISTRY/$name:$version$pin" >/dev/null ||
+                shown=missing
+            printf '%s  %s\n' "$name" "$shown"
+        done
+        return 0
+    fi
     printf 'Footfall %s at %s\n' "$(read_var "$file" FOOTFALL_REF)" "$(read_var "$file" FOOTFALL_COMMIT)"
-    for name in footfall footfall-browsers footfall-python3.13 footfall-node26; do
-        id=$(docker image inspect --format '{{.Id}}' "$REGISTRY/$name:$tag") || id=missing
+    for name in $IMAGES; do
+        id=$(docker image inspect --format '{{.Id}}' "$REGISTRY/$name:$version") || id=missing
         printf '%s  %s\n' "$name" "$id"
     done
 }
@@ -485,8 +744,7 @@ check_memory_limits() {
 
 check_certificate() {
     name='Footfall answers with a valid certificate'
-    answer=$(curl --fail --silent --show-error --max-time 10 "https://$1/health" 2>&1) ||
-        answer="no answer from https://$1/health"
+    answer=$(health "$1" 10)
     if [ "$answer" = ok ]; then
         report ok "$name" "https://$1/health answered ok"
     else

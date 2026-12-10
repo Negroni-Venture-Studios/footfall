@@ -149,12 +149,13 @@ def test_each_service_gets_only_its_own_settings() -> None:
 
 def test_the_runner_names_the_versioned_images() -> None:
     runner = BLOCKS["runner"]
-    for variable, image in {
-        "FOOTFALL_BROWSERS_IMAGE": "footfall-browsers",
-        "FOOTFALL_PYTHON_IMAGE": "footfall-python3.13",
-        "FOOTFALL_NODE_IMAGE": "footfall-node26",
-    }.items():
-        assert f"{variable}: {REGISTRY}/{image}:${{FOOTFALL_VERSION:?}}" in runner
+    for variable, image, pin in (
+        ("FOOTFALL_BROWSERS_IMAGE", "footfall-browsers", "FOOTFALL_BROWSERS_PIN"),
+        ("FOOTFALL_PYTHON_IMAGE", "footfall-python3.13", "FOOTFALL_PYTHON_PIN"),
+        ("FOOTFALL_NODE_IMAGE", "footfall-node26", "FOOTFALL_NODE_PIN"),
+    ):
+        line = f"      {variable}: {REGISTRY}/{image}:${{FOOTFALL_VERSION:?}}${{{pin}:-}}\n"
+        assert line in runner + "\n", variable
 
 
 def test_each_database_is_in_a_folder_only_its_process_mounts() -> None:
@@ -183,9 +184,28 @@ def test_every_image_is_a_release_or_pinned_by_digest() -> None:
     images = re.findall(r"^    image: (\S+)$", COMPOSE, re.MULTILINE)
     assert len(images) == 5
     for name in ("web", "orchestrator", "runner", "proxy"):
-        assert f"    image: {REGISTRY}/footfall:${{FOOTFALL_VERSION:?}}\n" in BLOCKS[name] + "\n"
+        line = f"    image: {REGISTRY}/footfall:${{FOOTFALL_VERSION:?}}${{FOOTFALL_IMAGE_PIN:-}}\n"
+        assert line in BLOCKS[name] + "\n", name
     assert re.fullmatch(r"caddy:2\.\d+\.\d+-alpine@sha256:[0-9a-f]{64}", images[0])
     assert "latest" not in COMPOSE
+
+
+def test_each_image_has_its_own_pin() -> None:
+    """footfall update writes each pin to version.env as @sha256: and the digest a release
+    published. A build writes none, so its references stay a tag.
+    """
+    pins = re.findall(r"\$\{(FOOTFALL_[A-Z]+_PIN):-\}", COMPOSE)
+    # The web process, the orchestrator, the runner and its three images, then the proxy.
+    assert pins == ["FOOTFALL_IMAGE_PIN"] * 3 + [
+        "FOOTFALL_BROWSERS_PIN",
+        "FOOTFALL_PYTHON_PIN",
+        "FOOTFALL_NODE_PIN",
+        "FOOTFALL_IMAGE_PIN",
+    ]
+    for pin in set(pins):
+        assert COMPOSE.count(f"${{{pin}:-}}") == COMPOSE.count(
+            f"${{FOOTFALL_VERSION:?}}${{{pin}:-}}"
+        ), pin
 
 
 def test_the_networks_keep_the_web_process_off_the_internet() -> None:

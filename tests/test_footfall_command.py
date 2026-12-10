@@ -1,9 +1,12 @@
 """The footfall command for the host, run as the droplet runs it.
 
 The script runs under dash when this machine has it, since Ubuntu's sh is dash. Fakes of
-`id`, `docker`, `curl`, `getent`, `git`, `install`, `chown`, `flock`, and `sleep` come first on
-PATH. Each logs its arguments and prints what the real tool prints. FOOTFALL_HOME and
-FOOTFALL_BIN point into tmp_path, so nothing here touches /opt, /usr/local, or /var/lib.
+`id`, `docker`, `curl`, `getent`, `git`, `install`, `chown`, `flock`, `sleep`, `sync`, and
+`sha256sum` come first on PATH. Each logs its arguments and prints what the real tool prints.
+FOOTFALL_HOME and FOOTFALL_BIN point into tmp_path, so nothing here touches /opt, /usr/local, or
+/var/lib.
+A release on GitHub is a folder that scripts/release_files.sh writes, which the `curl` fake
+serves.
 """
 
 import os
@@ -20,6 +23,9 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "deploy" / "footfall"
 SHELL = shutil.which("dash") or "sh"
+# What the fakes run for the real tools. macOS keeps sha256sum in /sbin.
+SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
+REAL_SHA256SUM = shutil.which("sha256sum", path=SYSTEM_PATH) or "sha256sum"
 
 DOMAIN = "footfall.example"
 V4 = "192.0.2.10"
@@ -36,12 +42,57 @@ IMAGES = {
 }
 OLD_COMMIT = "0123456789abcdef0123456789abcdef01234567"
 OLD_TAG = "build-0123456789ab"
+RELEASES = "https://github.com/Negroni-Venture-Studios/footfall/releases"
+VERSION = "0.3.0"
+RELEASE = "v0.3.0"
+LATEST = f"{RELEASES}/tag/{RELEASE}"
+DIGESTS = {
+    "footfall": "sha256:" + "a" * 64,
+    "footfall-browsers": "sha256:" + "b" * 64,
+    "footfall-python3.13": "sha256:" + "c" * 64,
+    "footfall-node26": "sha256:" + "d" * 64,
+}
+# What a later release publishes, so that a test can tell its pins from the installed ones.
+NEWER_DIGESTS = {
+    "footfall": "sha256:" + "e" * 64,
+    "footfall-browsers": "sha256:" + "f" * 64,
+    "footfall-python3.13": "sha256:" + "1" * 64,
+    "footfall-node26": "sha256:" + "2" * 64,
+}
+PINS = {
+    "footfall": "FOOTFALL_IMAGE_PIN",
+    "footfall-browsers": "FOOTFALL_BROWSERS_PIN",
+    "footfall-python3.13": "FOOTFALL_PYTHON_PIN",
+    "footfall-node26": "FOOTFALL_NODE_PIN",
+}
+ASSETS = (
+    "compose.yaml",
+    "Caddyfile",
+    "footfall",
+    "deploy.sha256",
+    *(f"{name}.digest" for name in DIGESTS),
+)
+
+
+BUILD_ENV = f"FOOTFALL_VERSION={OLD_TAG}\nFOOTFALL_REF=main\nFOOTFALL_COMMIT={OLD_COMMIT}\n"
+
+
+def release_env(version: str = VERSION, digests: Mapping[str, str] = DIGESTS) -> str:
+    """version.env as update writes it for a release: the version and each image's pin."""
+    pins = "".join(f"{PINS[name]}=@{digests[name]}\n" for name in IMAGES)
+    return f"FOOTFALL_VERSION={version}\n{pins}"
+
 
 # What each fake does. Each one logs its name and arguments first.
 PRELUDE = '#!/bin/sh\nprintf \'%s %s\\n\' "${0##*/}" "$*" >> "$FAKE_LOG"\n'
 FAKES = {
     "id": '[ "$1" = "-u" ] && echo "${FAKE_UID:-0}"\n',
-    "chown": "exit 0\n",
+    # With FAKE_CHOWN_FAILS, a chown of the new footfall command fails, as a full disk might.
+    "chown": """\
+case "$*" in
+  *footfall.new) [ -z "${FAKE_CHOWN_FAILS:-}" ] || exit 1 ;;
+esac
+""",
     "hostname": 'echo "${FAKE_HOSTNAME:-footfall.example}"\n',
     # The mount of the runs' disk, as `findmnt --noheadings --output FSTYPE,SIZE,AVAIL` prints it.
     "findmnt": """\
@@ -55,13 +106,50 @@ printf '/dev/vda1 62914560 1000 %s 3%% /\\n' "${FAKE_FREE_KIB:-41943040}"
 """,
     "install": "exit 0\n",
     "sleep": "exit 0\n",
+    "sync": "exit 0\n",
+    "sha256sum": 'exec "$REAL_SHA256SUM" "$@"\n',
     "flock": '[ -z "${FAKE_LOCK_HELD:-}" ]\n',
-    # curl without -f exits 0 on any answer and prints the status after the body.
+    # curl without -f exits 0 on any answer and prints the status after the body. GitHub's
+    # latest release is wherever FAKE_LATEST says it redirects. Only a curl that follows the
+    # redirect and writes out the address it ended at learns it. Any other gets back the address
+    # it asked for. A release's files are in FAKE_RELEASES/<tag>/, and a file that is not there
+    # is a 404.
     "curl": """\
-for url; do :; done
+out=
+prev=
+for url; do
+  [ "$prev" != --output ] || out=$url
+  prev=$url
+done
 case $url in
+  */releases/latest)
+    [ -z "${FAKE_LATEST_FAILS:-}" ] || { echo 'curl: (6) Could not resolve host' >&2; exit 6; }
+    ended=$url
+    case " $* " in *" --location "*) ended=$FAKE_LATEST ;; esac
+    case " $* " in *" --write-out %{url_effective} "*) ;; *) ended=$url ;; esac
+    printf '%s' "$ended"
+    exit 0
+    ;;
+  */releases/download/*/*)
+    rest=${url#*/releases/download/}
+    file=$FAKE_RELEASES/${rest%%/*}/${rest#*/}
+    printf 'folder %s\\n' "$(ls -ld "${out%/*}" | cut -c 1-10)" >> "$FAKE_LOG"
+    if [ -f "$file" ]; then
+      cp "$file" "$out"
+      exit 0
+    fi
+    echo 'curl: (22) The requested URL returned error: 404' >&2
+    exit 22
+    ;;
   */health)
     [ -z "${FAKE_CERTIFICATE_BAD:-}" ] || { echo 'curl: (60) certificate problem' >&2; exit 60; }
+    # The web process starts after the stack: FAKE_HEALTH_LATE tries fail first.
+    tries=$(cat "$FAKE_LOG.health-tries" 2>/dev/null || echo 0)
+    echo $((tries + 1)) > "$FAKE_LOG.health-tries"
+    if [ "$tries" -lt "${FAKE_HEALTH_LATE:-0}" ]; then
+      echo 'curl: (7) Failed to connect' >&2
+      exit 7
+    fi
     printf 'ok'
     exit 0
     ;;
@@ -130,8 +218,17 @@ case $1 in
       esac
     done
     ;;
+  pull)
+    for ref; do :; done
+    case $ref in
+      */"$FAKE_FAILING_PULL":*) [ -z "$FAKE_FAILING_PULL" ] || exit 1 ;;
+    esac
+    ;;
   image)
     for ref; do :; done
+    case $ref in
+      */"$FAKE_MISSING_IMAGE":*) [ -z "$FAKE_MISSING_IMAGE" ] || exit 1 ;;
+    esac
     case $ref in
       */footfall:*) id 1 ;;
       */footfall-browsers:*) id 2 ;;
@@ -214,14 +311,35 @@ class Host:
             f"--env-file {home}/version.env {' '.join(words)}"
         )
 
-    def install_previous(self, env: bool = True) -> None:
-        """What an earlier update and setup left: the files, as a set."""
+    def publish(self, tag: str = RELEASE, digests: Mapping[str, str] = DIGESTS) -> Path:
+        """A release on GitHub with this tag, as the release workflow attaches its files."""
+        folder = self.tmp / "releases" / tag
+        result = subprocess.run(
+            [
+                SHELL,
+                str(ROOT / "scripts" / "release_files.sh"),
+                str(folder),
+                *(f"{name}={digest}" for name, digest in digests.items()),
+            ],
+            capture_output=True,
+            text=True,
+            env={"PATH": SYSTEM_PATH, "LC_ALL": "C"},
+            check=False,
+            timeout=30,
+        )
+        assert result.returncode == 0, result.stderr
+        return folder
+
+    def install_previous(self, env: bool = True, release: str | None = None) -> None:
+        """What an earlier update and setup left: the files, as a set. With a release, its
+        version.env is that release's, with the four pins.
+        """
         self.home.mkdir(parents=True, exist_ok=True)
         files = {
             "compose.yaml": ("old compose\n", 0o644),
             "Caddyfile": ("old caddyfile\n", 0o644),
             "version.env": (
-                f"FOOTFALL_VERSION={OLD_TAG}\nFOOTFALL_REF=main\nFOOTFALL_COMMIT={OLD_COMMIT}\n",
+                release_env(release) if release else BUILD_ENV,
                 0o644,
             ),
         }
@@ -267,6 +385,7 @@ class Host:
         orchestrator_down: bool = False,
         clone_fails: bool = False,
         stdin_fd: int | None = None,
+        latest: str = LATEST,
     ) -> subprocess.CompletedProcess[str]:
         domain = stdin.strip().lower() or DOMAIN
         answers = (dns_v4 if dns_v4 is not None else [v4] if v4 else []) + (
@@ -300,6 +419,11 @@ class Host:
             "FAKE_LOCK_HELD": "1" if lock_held else "",
             "FAKE_ORCHESTRATOR_DOWN": "1" if orchestrator_down else "",
             "FAKE_CLONE_FAILS": "1" if clone_fails else "",
+            "FAKE_LATEST": latest,
+            "FAKE_RELEASES": str(self.tmp / "releases"),
+            "FAKE_FAILING_PULL": "",
+            "FAKE_MISSING_IMAGE": "",
+            "REAL_SHA256SUM": REAL_SHA256SUM,
             **(env or {}),
         }
         return subprocess.run(
@@ -568,12 +692,13 @@ def test_setup_refuses_when_footfall_is_not_installed(host: Host) -> None:
 
 def test_setup_and_update_refuse_to_run_without_root(host: Host) -> None:
     host.install_previous(env=False)
+    host.publish()
     setup = host.run("setup", stdin="footfall.example\n", uid=1000)
     update = host.run("update", "--build", env={"FOOTFALL_REF": "main"}, uid=1000)
-    assert setup.returncode == 1
-    assert update.returncode == 1
-    assert "root" in setup.stderr
-    assert "root" in update.stderr
+    release = host.run("update", uid=1000)
+    for result in (setup, update, release):
+        assert result.returncode == 1
+        assert "root" in result.stderr
     assert not host.path("footfall.env").exists()
     for command in ("git", "docker", "curl", "flock"):
         assert host.lines(command) == []
@@ -582,13 +707,15 @@ def test_setup_and_update_refuse_to_run_without_root(host: Host) -> None:
 def test_setup_and_update_refuse_while_another_holds_the_lock(host: Host) -> None:
     host.install_previous(env=False)
     before = host.snapshot()
+    host.publish()
     setup = host.run("setup", stdin="footfall.example\n", lock_held=True)
     update = host.run("update", "--build", env={"FOOTFALL_REF": "main"}, lock_held=True)
-    for result in (setup, update):
+    release = host.run("update", lock_held=True)
+    for result in (setup, update, release):
         assert result.returncode == 1
         assert "Another setup or update is running." in result.stderr
-    assert host.lines("flock")
-    for command in ("git", "docker", "curl", "install", "chown"):
+    assert len(host.lines("flock")) == 3
+    for command in ("git", "docker", "curl", "install", "chown", "sha256sum"):
         assert host.lines(command) == []
     assert host.snapshot() == before
 
@@ -710,7 +837,10 @@ def test_update_needs_a_ref_and_build(host: Host, env: dict[str, str]) -> None:
 def test_update_without_build_exits_2(host: Host) -> None:
     result = host.run("update", env={"FOOTFALL_REF": "main"})
     assert result.returncode == 2
-    assert "Set FOOTFALL_REF to a branch and add --build." in result.stderr
+    assert result.stderr == (
+        "footfall update: FOOTFALL_REF names a branch to build. Add --build, or unset "
+        "FOOTFALL_REF to install the latest release.\n"
+    )
     assert host.log() == ""
 
 
@@ -1042,7 +1172,12 @@ def test_no_command_prints_the_usage(host: Host) -> None:
     assert result.returncode == 2
     assert "Usage: footfall <command>" in result.stderr
     assert "setup" in result.stderr
-    assert "update --build" in result.stderr
+    usage = result.stderr.splitlines()
+    plain = "  update                   Install the latest release from GitHub (root)"
+    assert plain in usage
+    assert usage.index(plain) + 1 == next(
+        i for i, line in enumerate(usage) if line.startswith("  update --build ")
+    )
     assert "setup-code" in result.stderr
     assert host.log() == ""
 
@@ -1165,3 +1300,657 @@ def test_setup_without_the_marker_leaves_caddy_alone(host: Host) -> None:
     result = host.setup()
     assert result.returncode == 0, result.stderr
     assert "--force-recreate" not in host.log()
+
+
+# Releases. A release is a folder that scripts/release_files.sh writes, and FAKE_LATEST is
+# where GitHub's latest-release address redirects.
+
+
+def pulls(host: Host) -> list[str]:
+    return [line for line in host.lines("docker") if line.startswith("docker pull ")]
+
+
+def downloads(host: Host) -> list[str]:
+    return [line for line in host.lines("curl") if "/releases/download/" in line]
+
+
+def leftovers(host: Host) -> list[Path]:
+    return [
+        *host.home.glob("*.new"),
+        *host.bin.glob("*.new"),
+        *host.home.glob("release.new"),
+        *host.home.glob("src"),
+    ]
+
+
+def test_update_installs_the_latest_release(host: Host) -> None:
+    host.publish()
+    host.install_previous()
+    result = host.run("update")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "Footfall 0.3.0 is installed.\n"
+    assert host.path("version.env").read_text() == (
+        "FOOTFALL_VERSION=0.3.0\n"
+        f"FOOTFALL_IMAGE_PIN=@{DIGESTS['footfall']}\n"
+        f"FOOTFALL_BROWSERS_PIN=@{DIGESTS['footfall-browsers']}\n"
+        f"FOOTFALL_PYTHON_PIN=@{DIGESTS['footfall-python3.13']}\n"
+        f"FOOTFALL_NODE_PIN=@{DIGESTS['footfall-node26']}\n"
+    )
+    for name in ("compose.yaml", "Caddyfile"):
+        assert host.path(name).read_bytes() == (ROOT / "deploy" / name).read_bytes()
+    assert (host.bin / "footfall").read_bytes() == SCRIPT.read_bytes()
+    assert pulls(host) == [
+        f"docker pull --quiet {REGISTRY}/{name}:0.3.0@{DIGESTS[name]}" for name in IMAGES
+    ]
+    first = host.lines("curl")[0]
+    assert " --head " in first
+    assert " --location " in first
+    assert " --write-out %{url_effective} " in first
+    assert first.endswith(" https://github.com/Negroni-Venture-Studios/footfall/releases/latest")
+    fetched = downloads(host)
+    assert len(fetched) == len(ASSETS)
+    for name in ASSETS:
+        assert sum(line.endswith(f" {RELEASES}/download/v0.3.0/{name}") for line in fetched) == 1
+    assert host.lines("git") == []
+    assert not [line for line in host.lines("docker") if line.startswith("docker build")]
+    assert leftovers(host) == []
+    log = host.log()
+    assert log.index(pulls(host)[-1]) < log.index(host.compose("up -d --remove-orphans"))
+    assert stat.S_IMODE(host.path("version.env").stat().st_mode) == 0o644
+
+
+def test_update_checks_each_file_it_installs_against_the_checksums(host: Host) -> None:
+    host.publish()
+    host.install_previous()
+    result = host.run("update")
+    assert result.returncode == 0, result.stderr
+    summed = " ".join(host.lines("sha256sum"))
+    for name in ("compose.yaml", "Caddyfile", "footfall"):
+        assert f"/{name}" in summed, name
+
+
+@pytest.mark.parametrize(
+    "latest",
+    [
+        None,
+        RELEASES,
+        "https://github.com/someone/footfall/releases/tag/v0.3.0",
+        f"{RELEASES}/tag/v0.3.0/../v9.9.9",
+        f"{RELEASES}/tag/",
+        "",
+    ],
+)
+def test_update_never_falls_back_to_main(host: Host, latest: str | None) -> None:
+    host.publish()
+    host.install_previous()
+    before = host.snapshot()
+    if latest is None:
+        result = host.run("update", env={"FAKE_LATEST_FAILS": "1"})
+    else:
+        result = host.run("update", latest=latest)
+    assert result.returncode == 1
+    assert (
+        "footfall update: Could not find Footfall's latest release on GitHub. "
+        "Nothing was changed.\n"
+    ) in result.stderr
+    assert host.snapshot() == before
+    assert host.lines("git") == []
+    assert host.lines("docker") == []
+    assert downloads(host) == []
+
+
+@pytest.mark.parametrize(
+    "tag", ["v0.3.0-rc.1", "0.3.0", "v0.3", "v0.3.0.1", "v01.3.0", "v0.3.0;x", "v1.2.3" + "4" * 9]
+)
+def test_update_refuses_a_tag_that_is_not_a_release(host: Host, tag: str) -> None:
+    host.publish()
+    host.install_previous()
+    before = host.snapshot()
+    result = host.run("update", latest=f"{RELEASES}/tag/{tag}")
+    assert result.returncode == 1
+    assert (
+        f"footfall update: GitHub's latest release is {tag}, which is not a version that "
+        "update installs. Nothing was changed.\n"
+    ) in result.stderr
+    assert host.snapshot() == before
+    assert host.lines("docker") == []
+    assert downloads(host) == []
+
+
+def test_a_tag_is_shown_cut_short_and_without_escapes(host: Host) -> None:
+    host.install_previous()
+    tag = "v0.3.0\x1b[31m" + "x" * 100
+    result = host.run("update", latest=f"{RELEASES}/tag/{tag}")
+    assert result.returncode == 1
+    assert "\x1b" not in result.stderr
+    shown = ("v0.3.0[31m" + "x" * 100)[:64]
+    assert f"latest release is {shown}, which" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("installed", "latest", "installs"),
+    [
+        ("0.3.9", "0.3.10", True),
+        ("0.10.0", "0.9.0", False),
+        ("1.0.0", "0.99.99", False),
+        ("0.3.0", "0.3.0", True),
+        ("0.3.0", "0.3.1", True),
+        ("2.0.0", "10.0.0", True),
+        ("build", "0.3.0", True),
+        (None, "0.3.0", True),
+    ],
+)
+def test_update_compares_versions_as_numbers(
+    host: Host, installed: str | None, latest: str, installs: bool
+) -> None:
+    host.publish(f"v{latest}", NEWER_DIGESTS)
+    if installed == "build":
+        host.install_previous()
+    elif installed is not None:
+        host.install_previous(release=installed)
+    before = host.snapshot()
+    result = host.run("update", latest=f"{RELEASES}/tag/v{latest}")
+    if installs:
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == f"Footfall {latest} is installed.\n"
+        assert host.path("version.env").read_text() == release_env(latest, NEWER_DIGESTS)
+        assert pulls(host) == [
+            f"docker pull --quiet {REGISTRY}/{name}:{latest}@{NEWER_DIGESTS[name]}"
+            for name in IMAGES
+        ]
+        return
+    assert result.returncode == 1
+    assert result.stderr.endswith(
+        f"footfall update: The latest release, {latest}, is older than the installed "
+        f"{installed}. Nothing was changed. To go back to it, build it: "
+        f"sudo env FOOTFALL_REF=v{latest} footfall update --build\n"
+    )
+    assert downloads(host) == []
+    assert host.lines("docker") == []
+    assert host.snapshot() == before
+
+
+def changes_nothing(host: Host, before: dict[str, tuple[bytes, int]]) -> None:
+    assert host.snapshot() == before
+    assert pulls(host) == []
+    assert "docker compose" not in host.log()
+    assert not host.path("release.new").exists()
+
+
+@pytest.mark.parametrize("asset", ASSETS)
+def test_a_release_whose_files_are_not_there_yet_changes_nothing(host: Host, asset: str) -> None:
+    (host.publish() / asset).unlink()
+    host.install_previous()
+    before = host.snapshot()
+    result = host.run("update")
+    assert result.returncode == 1
+    assert (
+        f"footfall update: Could not download {asset} from release v0.3.0. Its files may "
+        "still be on their way, so try again in a few minutes. Nothing was changed.\n"
+    ) in result.stderr
+    changes_nothing(host, before)
+
+
+@pytest.mark.parametrize("name", ["compose.yaml", "Caddyfile", "footfall"])
+def test_a_file_that_does_not_match_its_checksum_changes_nothing(host: Host, name: str) -> None:
+    with (host.publish() / name).open("ab") as changed:
+        changed.write(b"#")
+    host.install_previous()
+    before = host.snapshot()
+    result = host.run("update")
+    assert result.returncode == 1
+    assert (
+        f"footfall update: {name} does not match the checksum published with v0.3.0. "
+        "Nothing was changed.\n"
+    ) in result.stderr
+    changes_nothing(host, before)
+
+
+def test_a_file_missing_from_the_checksums_changes_nothing(host: Host) -> None:
+    sums = host.publish() / "deploy.sha256"
+    sums.write_text(
+        "".join(x for x in sums.read_text().splitlines(True) if "  footfall\n" not in x)
+    )
+    host.install_previous()
+    before = host.snapshot()
+    result = host.run("update")
+    assert result.returncode == 1
+    assert (
+        "footfall update: footfall does not match the checksum published with v0.3.0. "
+        "Nothing was changed.\n"
+    ) in result.stderr
+    changes_nothing(host, before)
+
+
+@pytest.mark.parametrize(
+    "digest",
+    [
+        "sha256:" + "A" * 64,
+        "sha256:" + "a" * 63,
+        "a" * 64,
+        "sha256:" + "a" * 64 + "\nsha256:" + "b" * 64,
+        "",
+    ],
+)
+def test_a_published_digest_that_is_not_one_changes_nothing(host: Host, digest: str) -> None:
+    (host.publish() / "footfall-browsers.digest").write_text(digest + "\n")
+    host.install_previous()
+    before = host.snapshot()
+    result = host.run("update")
+    assert result.returncode == 1
+    assert (
+        "footfall update: What v0.3.0 publishes as the digest of footfall-browsers is not a "
+        "digest. Nothing was changed.\n"
+    ) in result.stderr
+    changes_nothing(host, before)
+
+
+def test_a_failed_pull_changes_nothing(host: Host) -> None:
+    host.publish()
+    host.install_previous()
+    before = host.snapshot()
+    result = host.run("update", env={"FAKE_FAILING_PULL": "footfall-node26"})
+    assert result.returncode == 1
+    assert (
+        "footfall update: Could not pull footfall-node26 for v0.3.0. Nothing was changed.\n"
+    ) in result.stderr
+    assert host.snapshot() == before
+    assert "docker compose" not in host.log()
+    assert not host.path("release.new").exists()
+
+
+def test_the_first_update_installs_a_release_without_starting_the_stack(host: Host) -> None:
+    host.publish()
+    assert not host.home.exists()
+    result = host.run("update")
+    assert result.returncode == 0, result.stderr
+    assert stat.S_IMODE(host.home.stat().st_mode) == 0o755
+    assert host.path("version.env").read_text() == release_env()
+    assert len(pulls(host)) == 4
+    assert "docker compose" not in host.log()
+    assert host.lines("install") == []
+    assert (host.bin / "footfall").read_bytes() == SCRIPT.read_bytes()
+
+
+def test_a_release_replaces_a_builds_files_and_a_build_drops_the_pins(host: Host) -> None:
+    host.publish()
+    host.install_previous()
+    released = host.run("update")
+    assert released.returncode == 0, released.stderr
+    text = host.path("version.env").read_text()
+    assert "FOOTFALL_REF" not in text
+    assert "FOOTFALL_COMMIT" not in text
+    assert not (host.home / "src").exists()
+    built = host.run("update", "--build", env={"FOOTFALL_REF": "main"})
+    assert built.returncode == 0, built.stderr
+    assert host.path("version.env").read_text() == (
+        f"FOOTFALL_VERSION={TAG}\nFOOTFALL_REF=main\nFOOTFALL_COMMIT={COMMIT}\n"
+    )
+
+
+def test_a_release_over_a_build_says_it_replaces_the_build(host: Host) -> None:
+    host.publish()
+    host.install_previous()
+    result = host.run("update")
+    assert result.returncode == 0, result.stderr
+    assert (
+        f"footfall update: Replacing the build of main at {OLD_COMMIT} with release 0.3.0.\n"
+        in result.stderr
+    )
+    log = result.stderr
+    assert log.index("Replacing the build") < log.index("Downloading the files")
+
+
+@pytest.mark.parametrize("installed", [VERSION, None])
+def test_a_release_over_a_release_or_nothing_says_nothing_of_a_build(
+    host: Host, installed: str | None
+) -> None:
+    host.publish()
+    if installed:
+        host.install_previous(release=installed)
+    result = host.run("update")
+    assert result.returncode == 0, result.stderr
+    assert "Replacing" not in result.stderr
+
+
+def test_a_release_downloads_into_a_folder_only_root_can_read(host: Host) -> None:
+    host.publish()
+    host.install_previous()
+    # What an update that stopped while it downloaded left behind.
+    stale = host.path("release.new")
+    stale.mkdir(mode=0o755)
+    (stale / "compose.yaml").write_text("from an update that stopped\n")
+    result = host.run("update")
+    assert result.returncode == 0, result.stderr
+    assert host.lines("folder") == ["folder drwx------"] * len(ASSETS)
+    assert host.path("compose.yaml").read_bytes() == (ROOT / "deploy" / "compose.yaml").read_bytes()
+    assert not stale.exists()
+
+
+# Replacing the files as a set. update stages each new file beside the old as .new, then writes
+# the marker .switching, then moves them in. A marker means a whole set is waiting.
+
+
+def stage_interrupted_switch(host: Host, marker: bool) -> None:
+    """What an update left when it stopped between two moves: compose.yaml.new, footfall.new,
+    and version.env.new are waiting. Caddyfile.new has already been moved in.
+    """
+    host.install_previous()
+    host.path("compose.yaml.new").write_text("new compose\n")
+    (host.bin / "footfall.new").write_text("#!/bin/sh\necho new\n")
+    (host.bin / "footfall.new").chmod(0o755)
+    host.path("version.env.new").write_text(release_env())
+    if marker:
+        host.path(".switching").write_text("")
+
+
+def run_after_interruption(host: Host, command: str) -> subprocess.CompletedProcess[str]:
+    """Runs COMMAND, which stops after it has dealt with the interrupted switch: a build whose
+    clone fails, or a plain update that finds no release."""
+    if command == "setup":
+        return host.run("setup", stdin=DOMAIN + "\n")
+    if command == "release":
+        return host.run("update", latest=RELEASES)
+    return host.run("update", "--build", env={"FOOTFALL_REF": "main"}, clone_fails=True)
+
+
+def said_by(command: str) -> str:
+    return "setup" if command == "setup" else "update"
+
+
+# What an update that stops says once it has finished an interrupted switch: the files changed,
+# and the stack still runs the old ones.
+FINISHED = (
+    "The update that was interrupted is finished, but Footfall has not restarted with it. "
+    "Run sudo footfall setup to restart it."
+)
+
+
+def new_files(host: Host) -> list[Path]:
+    return [*host.home.glob("*.new"), *host.bin.glob("*.new")]
+
+
+@pytest.mark.parametrize("command", ["build", "release", "setup"])
+def test_an_interrupted_switch_is_finished_first(host: Host, command: str) -> None:
+    stage_interrupted_switch(host, marker=True)
+    result = run_after_interruption(host, command)
+    assert (
+        f"footfall {said_by(command)}: Finishing the update that was interrupted.\n"
+        in result.stderr
+    )
+    assert host.path("compose.yaml").read_text() == "new compose\n"
+    assert (host.bin / "footfall").read_text() == "#!/bin/sh\necho new\n"
+    assert host.path("version.env").read_text() == release_env()
+    assert host.path("Caddyfile").read_text() == "old caddyfile\n"
+    assert not host.path(".switching").exists()
+    assert new_files(host) == []
+    if command == "build":
+        assert result.returncode == 1
+        assert result.stderr.endswith(f"footfall update: The build failed. {FINISHED}\n")
+    elif command == "release":
+        assert result.returncode == 1
+        assert result.stderr.endswith(
+            f"footfall update: Could not find Footfall's latest release on GitHub. {FINISHED}\n"
+        )
+    else:
+        assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("stop", ["missing file", "older", "pull"])
+def test_a_release_refused_after_finishing_a_switch_says_the_switch_finished(
+    host: Host, stop: str
+) -> None:
+    stage_interrupted_switch(host, marker=True)
+    if stop == "older":
+        host.publish("v0.2.0")
+        result = host.run("update", latest=f"{RELEASES}/tag/v0.2.0")
+        said = (
+            f"The latest release, 0.2.0, is older than the installed 0.3.0. {FINISHED} "
+            "To go back to it, build it: sudo env FOOTFALL_REF=v0.2.0 footfall update --build"
+        )
+    elif stop == "pull":
+        host.publish()
+        result = host.run("update", env={"FAKE_FAILING_PULL": "footfall-node26"})
+        said = f"Could not pull footfall-node26 for v0.3.0. {FINISHED}"
+    else:
+        (host.publish() / "Caddyfile").unlink()
+        result = host.run("update")
+        said = (
+            "Could not download Caddyfile from release v0.3.0. Its files may still be on their "
+            f"way, so try again in a few minutes. {FINISHED}"
+        )
+    assert result.returncode == 1
+    assert result.stderr.endswith(f"footfall update: {said}\n")
+    assert "Nothing was changed" not in result.stderr
+    assert host.path("compose.yaml").read_text() == "new compose\n"
+    assert "docker compose" not in host.log()
+
+
+def test_a_stop_with_no_interrupted_switch_still_says_nothing_changed(host: Host) -> None:
+    host.install_previous()
+    result = host.run("update", latest=RELEASES)
+    assert result.stderr.endswith(
+        "footfall update: Could not find Footfall's latest release on GitHub. "
+        "Nothing was changed.\n"
+    )
+
+
+def test_the_switch_is_finished_before_anything_else(host: Host) -> None:
+    stage_interrupted_switch(host, marker=True)
+    result = host.run("update", "--build", env={"FOOTFALL_REF": "main"})
+    assert result.returncode == 0, result.stderr
+    # The build's files replace the finished set, and nothing is left over.
+    assert host.path("compose.yaml").read_bytes() == (ROOT / "deploy" / "compose.yaml").read_bytes()
+    assert not host.path(".switching").exists()
+    assert new_files(host) == []
+
+
+@pytest.mark.parametrize("command", ["build", "release", "setup"])
+def test_staged_files_without_the_marker_are_thrown_away(host: Host, command: str) -> None:
+    stage_interrupted_switch(host, marker=False)
+    host.path("release.new").mkdir()
+    (host.path("release.new") / "compose.yaml").write_text("half downloaded\n")
+    host.path("src.new").mkdir()
+    result = run_after_interruption(host, command)
+    assert "Finishing" not in result.stderr
+    assert host.path("compose.yaml").read_text() == "old compose\n"
+    assert (host.bin / "footfall").read_text() == "#!/bin/sh\necho old\n"
+    assert host.path("version.env").read_text() == BUILD_ENV
+    assert new_files(host) == []
+    assert not host.path("release.new").exists()
+    assert not host.path("src.new").exists()
+
+
+@pytest.mark.parametrize("path", ["release", "build"])
+def test_a_failure_while_staging_leaves_the_old_set(host: Host, path: str) -> None:
+    host.publish()
+    host.install_previous()
+    env = {"FAKE_CHOWN_FAILS": "1"}
+    if path == "build":
+        result = host.run("update", "--build", env={**env, "FOOTFALL_REF": "main"})
+    else:
+        result = host.run("update", env=env)
+    assert result.returncode != 0
+    assert host.path("compose.yaml").read_text() == "old compose\n"
+    assert host.path("Caddyfile").read_text() == "old caddyfile\n"
+    assert host.path("version.env").read_text() == BUILD_ENV
+    assert (host.bin / "footfall").read_text() == "#!/bin/sh\necho old\n"
+    assert not host.path(".switching").exists()
+    assert "docker compose" not in host.log()
+
+
+@pytest.mark.parametrize("path", ["release", "build"])
+def test_the_marker_is_written_after_the_last_new_file_and_removed_after_the_moves(
+    host: Host, path: str
+) -> None:
+    host.publish()
+    host.install_previous()
+    # Fakes that record, at each call, whether the marker is there.
+    marked = (
+        'if [ -e "$FOOTFALL_HOME/.switching" ]; then echo "marked ${0##*/} $*" >> "$FAKE_LOG"; fi\n'
+    )
+    (host.fakes / "chown").write_text(PRELUDE + marked)
+    (host.fakes / "mv").write_text(PRELUDE + marked + 'exec /bin/mv "$@"\n')
+    (host.fakes / "mv").chmod(0o755)
+    if path == "build":
+        result = host.run("update", "--build", env={"FOOTFALL_REF": "main"})
+    else:
+        result = host.run("update")
+    assert result.returncode == 0, result.stderr
+    # No file is staged once the marker is there, and every one of the set moves under it.
+    assert [line for line in host.lines("marked") if line.startswith("marked chown ")] == []
+    moved = [line for line in host.lines("marked") if line.startswith("marked mv ")]
+    assert sorted(moved) == sorted(
+        [
+            *(
+                f"marked mv {host.home}/{name}.new {host.home}/{name}"
+                for name in ("compose.yaml", "Caddyfile", "version.env")
+            ),
+            f"marked mv {host.bin}/footfall.new {host.bin}/footfall",
+        ]
+    )
+    assert not host.path(".switching").exists()
+
+
+@pytest.mark.parametrize("path", ["release", "build"])
+def test_the_staged_files_and_the_marker_reach_the_disk_before_any_move(
+    host: Host, path: str
+) -> None:
+    """A power cut can keep a marker whose files were never written. A sync before the marker
+    and another after it mean a marker on the disk always has a whole set beside it."""
+    host.publish()
+    host.install_previous()
+    state = (
+        'if [ -e "$FOOTFALL_HOME/.switching" ]; then m=marked; else m=unmarked; fi\n'
+        'echo "$m ${0##*/} $*" >> "$FAKE_LOG"\n'
+    )
+    (host.fakes / "sync").write_text(PRELUDE + state)
+    (host.fakes / "mv").write_text(PRELUDE + state + 'exec /bin/mv "$@"\n')
+    (host.fakes / "mv").chmod(0o755)
+    if path == "build":
+        result = host.run("update", "--build", env={"FOOTFALL_REF": "main"})
+    else:
+        result = host.run("update")
+    assert result.returncode == 0, result.stderr
+    lines = host.log().splitlines()
+    syncs = [line for line in lines if line.endswith(" sync ")]
+    assert syncs == ["unmarked sync ", "marked sync "]
+    last_staged = max(
+        i for i, line in enumerate(lines) if line.startswith("chown ") and "footfall.new" in line
+    )
+    first_move = min(i for i, line in enumerate(lines) if line.startswith("marked mv "))
+    assert last_staged < lines.index("unmarked sync ") < lines.index("marked sync ") < first_move
+
+
+# Waiting for the web process (issue #96). The update says it is done only once Footfall
+# answers at /health.
+
+
+def update_by(host: Host, path: str, **env: str) -> subprocess.CompletedProcess[str]:
+    host.publish()
+    if path == "build":
+        return host.run("update", "--build", env={"FOOTFALL_REF": "main", **env})
+    return host.run("update", env=env)
+
+
+def installed(path: str) -> str:
+    return f"Footfall main at {COMMIT}" if path == "build" else "Footfall 0.3.0"
+
+
+def health_lines(host: Host) -> list[str]:
+    return [line for line in host.lines("curl") if line.endswith(f"https://{DOMAIN}/health")]
+
+
+@pytest.mark.parametrize("path", ["release", "build"])
+def test_update_says_it_is_installed_only_once_the_health_page_answers(
+    host: Host, path: str
+) -> None:
+    host.install_previous()
+    result = update_by(host, path, FAKE_HEALTH_LATE="3")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == f"{installed(path)} is installed.\n"
+    asked = health_lines(host)
+    assert len(asked) == 4
+    assert all(" --max-time 5 " in line for line in asked)
+    assert host.lines("sleep") == ["sleep 2"] * 3
+    log = host.log()
+    first = log.index(asked[0])
+    assert log.index(host.compose("up -d --remove-orphans")) < first
+    assert log.index(host.compose("up -d --force-recreate caddy")) < first
+
+
+@pytest.mark.parametrize("path", ["release", "build"])
+def test_update_gives_up_on_the_health_page_after_60_tries(host: Host, path: str) -> None:
+    host.install_previous()
+    result = update_by(host, path, FAKE_HEALTH_LATE="1000")
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr.endswith(
+        f"footfall update: {installed(path)} is installed, but https://{DOMAIN}/health did not "
+        "answer within 60 tries, 2 seconds apart. Run sudo footfall doctor to see why.\n"
+    )
+    assert len(health_lines(host)) == 60
+    assert host.lines("sleep") == ["sleep 2"] * 59
+    expected = (
+        release_env()
+        if path == "release"
+        else (f"FOOTFALL_VERSION={TAG}\nFOOTFALL_REF=main\nFOOTFALL_COMMIT={COMMIT}\n")
+    )
+    assert host.path("version.env").read_text() == expected
+
+
+@pytest.mark.parametrize("path", ["release", "build"])
+def test_the_first_update_waits_for_nothing(host: Host, path: str) -> None:
+    result = update_by(host, path)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == f"{installed(path)} is installed.\n"
+    assert health_lines(host) == []
+    assert host.lines("sleep") == []
+
+
+def test_doctor_still_gives_the_health_page_10_seconds(host: Host) -> None:
+    host.install_previous()
+    result = host.run("doctor")
+    assert result.returncode == 0, result.stderr
+    assert [" --max-time 10 " in line for line in health_lines(host)] == [True]
+
+
+# footfall version for a release: the version and each image's pin.
+
+
+def test_version_prints_the_release_and_each_pinned_digest(host: Host) -> None:
+    host.publish()
+    host.install_previous()
+    assert host.run("update").returncode == 0
+    result = host.run("version")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        "Footfall 0.3.0",
+        *(f"{name}  {DIGESTS[name]}" for name in IMAGES),
+    ]
+    inspected = [line for line in host.lines("docker") if " image inspect " in line]
+    assert inspected[-4:] == [
+        f"docker image inspect --format {{{{.Id}}}} {REGISTRY}/{name}:0.3.0@{DIGESTS[name]}"
+        for name in IMAGES
+    ]
+
+
+def test_version_says_missing_for_a_pinned_image_docker_lacks(host: Host) -> None:
+    host.install_previous(release=VERSION)
+    result = host.run("version", env={"FAKE_MISSING_IMAGE": "footfall-browsers"})
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        "Footfall 0.3.0",
+        f"footfall  {DIGESTS['footfall']}",
+        "footfall-browsers  missing",
+        f"footfall-python3.13  {DIGESTS['footfall-python3.13']}",
+        f"footfall-node26  {DIGESTS['footfall-node26']}",
+    ]
+
+
+def test_version_of_a_build_says_missing_for_an_image_docker_lacks(host: Host) -> None:
+    host.install_previous()
+    result = host.run("version", env={"FAKE_MISSING_IMAGE": "footfall-node26"})
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[0] == f"Footfall main at {OLD_COMMIT}"
+    assert result.stdout.splitlines()[-1] == "footfall-node26  missing"

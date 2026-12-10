@@ -7,7 +7,7 @@ Instructions for AI coding agents working in this repository. People will find t
 Footfall is a self-hosted service that tests web apps the way strangers would use them. Negroni Venture Studios publishes it as MIT-licensed open source. A coding agent asks Footfall to test a change. Footfall runs the app in a sandbox and sends AI testers at it. Each plays a different person on a different emulated device. Footfall returns what they found as structured findings.
 
 - **[docs/design.md](docs/design.md) is the source of truth.**
-- The repository is at phase 3: the droplet. Its first five pull requests are merged: the security fixes, the droplet behind Caddy, the GitHub App with sign-in, the App's webhook, and Settings with the audit log's page. All three pull requests for runs from GitHub are merged too. The first is the orchestrator's half. The second adds the pages that start, list, show, and stop runs. The third lists the hosts each run reached. The UI pass is merged too. It gave Footfall a logo, tabs, a theme toggle, and wider pages. Authenticator codes are merged too. Footfall types the code when an app asks for one after the password. Release 0.3.0 completes phase 3. Later phases are in the design's build order. Deferred work becomes a GitHub issue rather than a note in docs/design.md.
+- The repository is at phase 3: the droplet. Its first five pull requests are merged: the security fixes, the droplet behind Caddy, the GitHub App with sign-in, the App's webhook, and Settings with the audit log's page. All three pull requests for runs from GitHub are merged too. The first is the orchestrator's half. The second adds the pages that start, list, show, and stop runs. The third lists the hosts each run reached. The UI pass is merged too. It gave Footfall a logo, tabs, a theme toggle, and wider pages. Authenticator codes are merged too. Footfall types the code when an app asks for one after the password. The release workflow, `footfall update` for releases, and the deployment guide are merged too. Cutting release 0.3.0 completes phase 3. Later phases are in the design's build order. Deferred work becomes a GitHub issue rather than a note in docs/design.md.
 - If something you need is missing from docs/design.md or contradicts it, **ask rather than deciding silently.**
 
 ## Commands
@@ -25,6 +25,22 @@ python3 docs/diagrams/build.py     # after changing a diagram in docs/diagrams/
 
 Always use `uv run`. Never install into the system Python.
 
+## Setting Footfall up with someone
+
+Follow this section when you help a person set up a Footfall of their own. [docs/deploy-digitalocean.md](docs/deploy-digitalocean.md) has the same seven steps click by click for them. Take one step at a time and check it with them before the next.
+
+Never read, print, store, or ask for a credential. The credentials are the setup code, the Anthropic key, `footfall.env`, the App's keys, and SSH keys. The person types each one into the server or into GitHub. Never run `footfall setup` or `footfall setup-code` yourself because both print the setup code. If a credential reaches the conversation, say so and ask the person to replace it.
+
+1. **Create the droplet.** The person creates it in DigitalOcean with Footfall's startup script. Its public addresses are not secret. Ask for them once the droplet's page shows them.
+2. **Point a name at it.** The person adds an A record and an AAAA record. Check them with `dig +short A <name>` and `dig +short AAAA <name>` against the droplet's addresses.
+3. **Set Footfall up on the droplet.** The person runs `cloud-init status --wait` and then `sudo footfall setup` in the droplet's console, and types the domain. The setup code it prints stays with them. Check that `curl -s https://<name>/health` answers `ok`.
+4. **Create the GitHub App.** The person opens `https://<name>/setup`, types the code, and follows the first-run page. It creates the App and has them install it on their repositories. Ask them what Footfall showed once GitHub sent them back.
+5. **Add the Anthropic key.** The person signs in and pastes the key into Settings. They then upload Footfall's logo on the App's settings page on GitHub. Ask whether Settings now shows the key's last four characters. Leave the characters with them.
+6. **Check the server.** The person runs `sudo footfall doctor` in the console. They may paste its output to you because it holds no secret. Every line starts with `ok` when Footfall is working.
+7. **Add Footfall to one of their repositories.** Write a `footfall.toml` and a brief in their repository with them, from the example in [docs/manifest.md](docs/manifest.md#an-example). They then start a quick run from the Runs page.
+
+Connecting you to their Footfall over MCP arrives in phase 4.
+
 ## Layout
 
 | Path | What |
@@ -34,8 +50,8 @@ Always use `uv run`. Never install into the system Python.
 | `deploy/` | The server's compose file, `Caddyfile`, `cloud-init.yaml`, and the `footfall` command on the host; `deploy/dev/` the development stack |
 | `images/` | The container images' Dockerfiles |
 | `demo-app/` | Tiny Tasks, the demo app with planted bugs |
-| `scripts/` | CI and maintenance scripts (`check_licences.py`) |
-| `docs/` | `design.md` on how Footfall is designed; `docs/specs/` and `docs/plans/` each phase's design and plans; `docs/diagrams/` holds the diagrams' sources and `build.py`; `docs/design/` the mockups |
+| `scripts/` | CI and maintenance scripts (`check_licences.py`; `release_files.sh` writes a release's files) |
+| `docs/` | `design.md` on how Footfall is designed; `deploy-digitalocean.md` on setting up a server and `configuration.md` on every setting; `docs/specs/` and `docs/plans/` each phase's design and plans; `docs/diagrams/` holds the diagrams' sources and `build.py`; `docs/design/` the mockups |
 | `.github/` | CI workflows, CodeQL, Dependabot, templates |
 
 ## Rules

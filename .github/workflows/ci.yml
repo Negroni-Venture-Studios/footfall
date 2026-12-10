@@ -59,8 +59,10 @@ jobs:
           sudo apt-get install -y cloud-init shellcheck
       - name: The droplet's cloud-init file matches cloud-init's schema
         run: cloud-init schema --config-file deploy/cloud-init.yaml
-      - name: The footfall command passes shellcheck
-        run: shellcheck --shell=sh deploy/footfall
+      - name: The footfall command and the release's script pass shellcheck
+        run: |
+          shellcheck --shell=sh deploy/footfall
+          shellcheck --shell=sh scripts/release_files.sh
 
   typecheck:
     name: typecheck
@@ -245,3 +247,29 @@ jobs:
             --env-file "$RUNNER_TEMP/footfall.env" \
             --env-file "$RUNNER_TEMP/version.env" \
             config --quiet
+      # A release's version.env, as footfall update writes it, pins each image
+      # by digest. Each image and the runner's three must be the version
+      # followed by the pin.
+      - name: Check the production compose file with a release's pins
+        run: |
+          image=sha256:$(printf '%064d' 0 | tr 0 a)
+          browsers=sha256:$(printf '%064d' 0 | tr 0 b)
+          python=sha256:$(printf '%064d' 0 | tr 0 c)
+          node=sha256:$(printf '%064d' 0 | tr 0 d)
+          {
+            echo "FOOTFALL_VERSION=0.3.0"
+            echo "FOOTFALL_IMAGE_PIN=@$image"
+            echo "FOOTFALL_BROWSERS_PIN=@$browsers"
+            echo "FOOTFALL_PYTHON_PIN=@$python"
+            echo "FOOTFALL_NODE_PIN=@$node"
+          } > "$RUNNER_TEMP/release.env"
+          docker compose -f deploy/compose.yaml \
+            --env-file "$RUNNER_TEMP/footfall.env" \
+            --env-file "$RUNNER_TEMP/release.env" \
+            config > "$RUNNER_TEMP/release-compose.yaml"
+          resolved="$RUNNER_TEMP/release-compose.yaml"
+          test "$(grep -c "image: ghcr.io/negroni-venture-studios/footfall:0.3.0@$image$" "$resolved")" = 4
+          grep -F "image: ghcr.io/negroni-venture-studios/footfall:0.3.0@$image" "$resolved"
+          grep -F "FOOTFALL_BROWSERS_IMAGE: ghcr.io/negroni-venture-studios/footfall-browsers:0.3.0@$browsers" "$resolved"
+          grep -F "FOOTFALL_PYTHON_IMAGE: ghcr.io/negroni-venture-studios/footfall-python3.13:0.3.0@$python" "$resolved"
+          grep -F "FOOTFALL_NODE_IMAGE: ghcr.io/negroni-venture-studios/footfall-node26:0.3.0@$node" "$resolved"

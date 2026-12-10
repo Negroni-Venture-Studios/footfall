@@ -68,6 +68,24 @@ The web process's own database has its tables in `footfall/web/models.py`. Its m
 
 Merge with a squash or a merge commit. Branches are deleted after merging.
 
+## Cutting a release
+
+A release is a tag of the form `vX.Y.Z` on `main`. Publishing it on GitHub builds the images and attaches the files a server installs.
+
+1. Make a branch named `release-X.Y.Z`. Set the version in `pyproject.toml`, `footfall/__init__.py`, and `tests/test_package.py`, and run `uv lock`. In CHANGELOG.md turn `[Unreleased]` into `## [X.Y.Z] - YYYY-MM-DD`, with a new empty `[Unreleased]` above it.
+2. Open a pull request and merge it once CI is green.
+3. Open **Releases** on GitHub and click **Draft a new release**.
+4. Create the tag `vX.Y.Z` on `main`. Title the release `Footfall X.Y.Z` and paste the changelog's section as its notes.
+5. Tick **Set as a pre-release** and click **Publish release**. The Release workflow starts and takes about 20 minutes. Its last step makes the release the latest, once its files are attached.
+6. The first time, the workflow stops at its step named `Anyone can pull each image` because the four packages start private. Make each one public on the organisation's **Packages** page. Open the package, then **Package settings**, then **Change visibility**. Then run the workflow again from **Actions** with the tag.
+7. The release then has nine files and is the latest. Run `sudo footfall update` on a server to install it.
+
+While the release is a pre-release, new droplets and `sudo footfall update` install the release before it. If the workflow fails, the release stays a pre-release. Fix the cause and run the workflow again from **Actions** with the tag.
+
+The workflow refuses a tag that is not of the form `vX.Y.Z` or does not match the version in those files and the changelog.
+
+`deploy/cloud-init.yaml` installs the latest release on a new droplet. A change to it must work with the latest release because the guide links the copy on `main`.
+
 ## Standards
 
 - **Test first.** Write the test that proves your change, watch it fail for the reason you expect, then make it pass. A test that passes both before and after a change proves nothing about it.
