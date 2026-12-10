@@ -1,6 +1,6 @@
 # Phase 1: the sandbox and the tester. Implementation plan
 
-**Status:** done on 27 November 2026. The runs on a droplet are in [docs/phase-1-run.md](../phase-1-run.md).
+**Status:** done on 27 November 2026. The runs on a droplet are in [docs/measured-runs.md](../measured-runs.md).
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 

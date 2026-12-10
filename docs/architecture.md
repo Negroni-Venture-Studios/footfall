@@ -417,7 +417,7 @@ The browsers' peak was measured under an earlier limit of 2 GiB.
 
 With the browsers at their 4 GiB limit a run of twelve could use up to 4,864 MiB at its busiest moment. That is phase 1's 2,706 MiB less the browsers' 1,985 MiB, plus 4,096 MiB for the browsers and 47 MiB for the scripted checks' copy of the app. A droplet with 8 GB holds that.
 
-Preparing Tiny Tasks took 22 seconds. The last of the twelve reports came 2 min 24 s after the run started. Both runs are in [docs/phase-1-run.md](phase-1-run.md).
+Preparing Tiny Tasks took 22 seconds. The last of the twelve reports came 2 min 24 s after the run started. [docs/measured-runs.md](measured-runs.md) gives every run measured on a droplet.
 
 ## Tests
 
