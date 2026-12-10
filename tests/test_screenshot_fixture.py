@@ -8,6 +8,7 @@ from tests.screenshot_fixture import FIXTURE, RUN_ID, load
 
 EMAIL = re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+")
 PRIVATE = ("aallan", "footfall-trial")
+KEY_END = re.compile(r"ends in (\w+)")
 
 
 def test_footfall_reads_the_fixture_as_it_reads_a_reply() -> None:
@@ -35,6 +36,7 @@ def test_the_fixture_holds_nothing_private() -> None:
         assert not EMAIL.search(text), path.name
         for word in PRIVATE:
             assert word not in text, f"{word} in {path.name}"
+        assert set(KEY_END.findall(text)) <= {"wxyz"}, path.name
     key = load().settings.key
     assert key is not None and key.last4 == "wxyz"
 
@@ -43,7 +45,7 @@ def test_settings_shows_footfalls_defaults() -> None:
     settings = load().settings
     assert settings.values
     for name, value in settings.values.items():
-        assert value.source != "settings", name
+        assert value.source == "default", name
         assert value.set == "", name
     assert {person.ceiling_set for person in settings.people} == {""}
 
