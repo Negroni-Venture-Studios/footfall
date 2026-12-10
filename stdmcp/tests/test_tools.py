@@ -1,3 +1,4 @@
+import re
 import unittest
 from typing import Any
 
@@ -56,6 +57,99 @@ class ValidateTests(unittest.TestCase):
         for bad in ([], "x", 3, None):
             with self.assertRaises(ValueError, msg=repr(bad)):
                 validate(SCHEMA, bad)
+
+
+PERSONAS = {
+    "type": "array",
+    "items": {"type": "string", "pattern": "^[a-z0-9-]{1,40}$"},
+    "minItems": 1,
+    "maxItems": 3,
+    "uniqueItems": True,
+}
+
+
+def _object(properties: dict[str, Any], **schema: Any) -> dict[str, Any]:
+    return {"type": "object", "properties": properties, **schema}
+
+
+class SchemaTests(unittest.TestCase):
+    """The JSON Schema keywords stdmcp checks. A tool that uses any other fails at start,
+    so no argument ever passes a check that nothing made."""
+
+    def test_an_array_of_strings_is_checked_item_by_item(self) -> None:
+        schema = _object({"personas": PERSONAS})
+        self.assertEqual(
+            validate(schema, {"personas": ["low-vision", "keyboard-only"]}),
+            {"personas": ["low-vision", "keyboard-only"]},
+        )
+        refused = [
+            (["Low Vision"], "personas[0] does not match"),
+            ([], "at least 1 item"),
+            (["a", "b", "c", "d"], "at most 3 items"),
+            (["a", "a"], "must not repeat an item"),
+            ("low-vision", "personas must be an array"),
+            ([1], "personas[0] must be a string"),
+        ]
+        for value, message in refused:
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, re.escape(message)):
+                validate(schema, {"personas": value})
+
+    def test_string_lengths_count_code_points(self) -> None:
+        short = _object({"name": {"type": "string", "maxLength": 5}})
+        self.assertEqual(len("ééééé".encode()), 10)
+        self.assertEqual(validate(short, {"name": "ééééé"}), {"name": "ééééé"})
+        with self.assertRaisesRegex(ValueError, "at most 5 characters"):
+            validate(short, {"name": "123456"})
+        long = _object({"name": {"type": "string", "minLength": 2}})
+        with self.assertRaisesRegex(ValueError, "at least 2 characters"):
+            validate(long, {"name": "a"})
+
+    def test_an_optional_array_may_be_left_out(self) -> None:
+        absent = Tool("t", "T", "T.", _object({"personas": PERSONAS}), lambda **kw: {})
+        self.assertEqual(validate(absent.input_schema, {}), {})
+        given = _object({"personas": {**PERSONAS, "default": []}})
+        Tool("t", "T", "T.", given, lambda **kw: {})
+        self.assertEqual(validate(given, {}), {"personas": []})
+
+    def test_each_call_gets_its_own_copy_of_a_default_list(self) -> None:
+        schema = _object({"personas": {**PERSONAS, "default": []}})
+        first = validate(schema, {})
+        first["personas"].append("low-vision")  # type: ignore[attr-defined]
+        self.assertEqual(validate(schema, {}), {"personas": []})
+
+    def test_an_argument_the_schema_does_not_name_is_refused(self) -> None:
+        schema = _object({"personas": PERSONAS})
+        self.assertNotIn("additionalProperties", schema)
+        with self.assertRaisesRegex(ValueError, "unknown argument: pesonas"):
+            validate(schema, {"pesonas": []})
+
+    def test_a_keyword_stdmcp_does_not_check_is_refused_when_the_tool_is_made(self) -> None:
+        refused: list[tuple[dict[str, Any], str, str]] = [
+            (_object({"site": {"type": "string", "format": "uri"}}), "site", "format"),
+            (_object({"site": {"type": "string", "minimum": 1}}), "site", "minimum"),
+            (_object({"names": {"type": "array"}}), "names", "items"),
+            (_object({"names": {"type": "array", "items": {"type": "integer"}}}), "names", "items"),
+            (
+                _object({"names": {"type": "array", "items": {"type": "array"}}}),
+                "names",
+                "items",
+            ),
+            (_object({"site": {"type": "string"}}, required=["sight"]), "sight", "required"),
+            (
+                _object({"site": {"type": "string"}}, additionalProperties=True),
+                "",
+                "additionalProperties",
+            ),
+            (_object({"site": {"type": "string", "maxLength": -1}}), "site", "maxLength"),
+        ]
+        for schema, argument, keyword in refused:
+            with self.subTest(keyword=keyword, argument=argument):
+                with self.assertRaises(ValueError) as caught:
+                    Tool("start_run", "Start a run", "Starts a run.", schema, lambda **kw: {})
+                message = str(caught.exception)
+                self.assertIn("start_run", message)
+                self.assertIn(argument, message)
+                self.assertIn(keyword, message)
 
 
 class HintsTests(unittest.TestCase):
