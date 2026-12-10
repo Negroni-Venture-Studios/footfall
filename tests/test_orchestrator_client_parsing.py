@@ -1,0 +1,232 @@
+"""The client reads the orchestrator's replies with functions that need no socket, so that a
+saved reply reads exactly as a live one does."""
+
+from typing import Any
+
+import pytest
+
+from footfall.orchestrator.client import (
+    AuditEntry,
+    AuditPage,
+    FindingView,
+    GroupView,
+    HostsView,
+    KeyView,
+    OrchestratorError,
+    PersonaLine,
+    PersonSpend,
+    RunListing,
+    RunPage,
+    RunSummary,
+    SettingsView,
+    SettingValue,
+    parse_audit_page,
+    parse_run_page,
+    parse_runs,
+    parse_settings,
+)
+
+RUN = "r_" + "q" * 26
+
+LISTING_REPLY: list[dict[str, Any]] = [
+    {
+        "id": RUN,
+        "state": "finished",
+        "mode": "full",
+        "app_name": "Little Lists",
+        "repository": "mona/little-lists",
+        "ref": "trunk",
+        "commit": "0123abc",
+        "started_by_login": "mona",
+        "created_at": "2026-12-03T08:01:02+00:00",
+        "finished_at": None,
+        "findings": 17,
+        "testers": 5,
+    }
+]
+LISTING = [
+    RunListing(
+        RUN,
+        "finished",
+        "full",
+        "Little Lists",
+        "mona/little-lists",
+        "trunk",
+        "0123abc",
+        "mona",
+        "2026-12-03T08:01:02+00:00",
+        None,
+        17,
+        5,
+    )
+]
+
+FINDING_REPLY: dict[str, Any] = {
+    "tester": "skims",
+    "source": "tester",
+    "title": "The list forgets its name",
+    "severity": "major",
+    "page": "/lists/7",
+    "steps": ["Open a list", "Rename it"],
+    "expected": "The new name stays",
+    "actual": "The old name comes back",
+    "screenshots": ["skims/step-3.jpg"],
+}
+FINDING = FindingView(
+    "skims",
+    "tester",
+    "The list forgets its name",
+    "major",
+    "/lists/7",
+    ["Open a list", "Rename it"],
+    "The new name stays",
+    "The old name comes back",
+    ["skims/step-3.jpg"],
+)
+
+RUN_PAGE_REPLY: dict[str, Any] = {
+    "run": {
+        "id": RUN,
+        "state": "finished",
+        "reason": "",
+        "mode": "full",
+        "app_name": "Little Lists",
+        "repository": "mona/little-lists",
+        "ref": "trunk",
+        "commit": "0123abc",
+        "started_by_login": "mona",
+        "created_at": "2026-12-03T08:01:02+00:00",
+        "started_at": "2026-12-03T08:01:09+00:00",
+        "finished_at": "2026-12-03T08:04:44+00:00",
+        "place": None,
+        "cost_usd": 0.37,
+        "merge_status": "merged",
+        "may_stop": False,
+        "stopping": False,
+        "max_actions": 23,
+    },
+    "testers": [
+        {
+            "persona": "skims",
+            "description": "Reads quickly",
+            "status": "finished",
+            "step": 9,
+            "findings": 2,
+        }
+    ],
+    "done": 1,
+    "groups": [
+        {
+            "title": "Renaming a list",
+            "kind": "bug",
+            "severity": "major",
+            "pages": ["/lists/7"],
+            "findings": [FINDING_REPLY],
+        }
+    ],
+    "ungrouped": [FINDING_REPLY],
+    "note": "These are the testers' observations.",
+    "hosts": {"reached": ["cdn.example.org"], "refused": ["ads.example.net"], "more_refused": 3},
+}
+RUN_PAGE = RunPage(
+    run=RunSummary(
+        id=RUN,
+        state="finished",
+        reason="",
+        mode="full",
+        app_name="Little Lists",
+        repository="mona/little-lists",
+        ref="trunk",
+        commit="0123abc",
+        started_by_login="mona",
+        created_at="2026-12-03T08:01:02+00:00",
+        started_at="2026-12-03T08:01:09+00:00",
+        finished_at="2026-12-03T08:04:44+00:00",
+        place=None,
+        cost_usd=0.37,
+        merge_status="merged",
+        may_stop=False,
+        stopping=False,
+        max_actions=23,
+    ),
+    testers=[PersonaLine("skims", "Reads quickly", "finished", 9, 2)],
+    done=1,
+    groups=[GroupView("Renaming a list", "bug", "major", ["/lists/7"], [FINDING])],
+    ungrouped=[FINDING],
+    note="These are the testers' observations.",
+    hosts=HostsView(["cdn.example.org"], ["ads.example.net"], 3),
+)
+
+SETTINGS_REPLY: dict[str, Any] = {
+    "values": {"queued_runs": {"value": "9", "set": "9", "source": "settings"}},
+    "key": {"last4": "pqrs", "source": "environment"},
+    "people": [
+        {
+            "id": 61,
+            "login": "mona",
+            "ceiling_usd": "40.00",
+            "ceiling_set": "40.00",
+            "today_usd": "0.37",
+            "month_usd": "3.10",
+        }
+    ],
+    "personas": ["skims", "low-vision"],
+    "organisation": True,
+}
+SETTINGS = SettingsView(
+    values={"queued_runs": SettingValue("9", "9", "settings")},
+    key=KeyView("pqrs", "environment"),
+    people=[PersonSpend(61, "mona", "40.00", "40.00", "0.37", "3.10")],
+    personas=["skims", "low-vision"],
+    organisation=True,
+)
+
+AUDIT_REPLY: dict[str, Any] = {
+    "entries": [
+        {
+            "id": 88,
+            "at": "2026-12-03T08:00:00+00:00",
+            "action": "key_changed",
+            "login": "mona",
+            "detail": "",
+        }
+    ],
+    "more": True,
+}
+AUDIT = AuditPage([AuditEntry(88, "2026-12-03T08:00:00+00:00", "key_changed", "mona", "")], True)
+
+
+def test_a_list_of_runs_parses_without_a_socket() -> None:
+    assert parse_runs(LISTING_REPLY) == LISTING
+
+
+def test_a_garbled_list_of_runs_is_refused() -> None:
+    with pytest.raises(OrchestratorError):
+        parse_runs({"id": RUN})
+
+
+def test_a_run_page_reply_parses_without_a_socket() -> None:
+    assert parse_run_page(RUN_PAGE_REPLY) == RUN_PAGE
+
+
+def test_a_garbled_run_page_reply_is_refused() -> None:
+    with pytest.raises(OrchestratorError):
+        parse_run_page({"run": "not an object"})
+
+
+def test_a_settings_reply_parses_without_a_socket() -> None:
+    assert parse_settings(SETTINGS_REPLY) == SETTINGS
+
+
+def test_a_garbled_settings_reply_is_refused() -> None:
+    with pytest.raises(OrchestratorError):
+        parse_settings({**SETTINGS_REPLY, "people": "mona"})
+
+
+def test_an_audit_page_reply_parses_without_a_socket() -> None:
+    assert parse_audit_page(AUDIT_REPLY) == AUDIT
+
+
+def test_a_garbled_audit_page_reply_is_refused() -> None:
+    with pytest.raises(OrchestratorError):
+        parse_audit_page({"entries": [{"id": "eighty-eight"}], "more": False})
