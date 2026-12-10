@@ -188,6 +188,23 @@ def test_the_consent_page_names_the_client_and_where_it_returns() -> None:
     assert re.search(r'<button class="btn"[^>]*>Deny</button>', text)
 
 
+def test_a_run_awaiting_approval_offers_approve_and_drop() -> None:
+    text = (ROOT / "docs/design/mockups/run-awaiting.html").read_text()
+    assert '<span class="label label-warn">Awaiting approval</span>' in text
+    assert "Its estimate of $6.00 is above the token's allowance of $5.00." in text
+    assert "You have spent $2.40 today." in text
+    assert "Footfall cancels it at 15:02 UTC on 11 December if nobody approves it." in text
+    assert re.search(r'<button class="btn btn-primary"[^>]*>Approve the run</button>', text)
+    assert re.search(r'<button class="btn btn-danger"[^>]*>Drop the run</button>', text)
+
+
+def test_the_runs_list_says_how_each_run_was_started() -> None:
+    text = (ROOT / "docs/design/mockups/runs.html").read_text()
+    assert 'with <span class="mono">ci-checks</span>' in text
+    assert "through Claude" in text
+    assert text.count(">Awaiting approval</span>") == 1
+
+
 IMAGES = sorted((ROOT / "docs/images/mockups").glob("*.png"))
 
 

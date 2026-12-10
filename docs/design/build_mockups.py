@@ -10,6 +10,7 @@ The two mockups for phase 5, the device wall and the report, are not built here.
 import html
 import pathlib
 import re
+from typing import Literal
 
 HERE = pathlib.Path(__file__).resolve().parent
 OUT = HERE / "mockups"
@@ -21,6 +22,7 @@ PAGES = [
     ("runs.html", "Runs"),
     ("run.html", "A run, running"),
     ("run-finished.html", "A run, finished"),
+    ("run-awaiting.html", "A run, awaiting approval"),
     ("tokens.html", "Tokens"),
     ("tokens-made.html", "A new token"),
     ("settings.html", "Settings"),
@@ -122,6 +124,7 @@ def label(state: str) -> str:
         "Failed": "label-danger",
         "Blocker": "label-danger",
         "Major": "label-warn",
+        "Awaiting approval": "label-warn",
     }
     extra = kind.get(state, "")
     return f'<span class="label {extra}">{state}</span>'.replace('class="label "', 'class="label"')
@@ -130,6 +133,17 @@ def label(state: str) -> str:
 # ---------------------------------------------------------------------------- Runs
 
 RUNS = [
+    (
+        "Negroni-Venture-Studios/snug",
+        "e52a1f9",
+        "main",
+        "Awaiting approval",
+        "Full, 6 testers",
+        "None",
+        "aallan",
+        "10 Dec 15:02",
+        "run-awaiting.html",
+    ),
     (
         "Negroni-Venture-Studios/snug",
         "41be0d2",
@@ -221,11 +235,24 @@ RUNS = [
 ]
 
 
+# How a run was started, by its commit, when a token or a client started it.
+HOW = {
+    "e52a1f9": 'with <span class="mono">ci-checks</span>',
+    "41be0d2": "through Claude",
+    "9cf7c66": 'with <span class="mono">release-checks</span>',
+}
+
+
+def started_how(commit: str) -> str:
+    how = HOW.get(commit)
+    return f'<span class="sub">{how}</span>' if how else ""
+
+
 def runs_page() -> str:
     rows = "".join(
         f'<tr><td class="full"><a class="run-link" href="{href}">{repo} <span class="at">at <span class="mono">{commit}</span> ({ref})</span></a>'
         f'<span class="sub">{mode}</span></td>'
-        f'<td>{label(state)}</td><td class="r" data-label="Findings">{found}</td><td class="muted" data-label="By">{who}</td>'
+        f'<td>{label(state)}</td><td class="r" data-label="Findings">{found}</td><td class="muted" data-label="By">{who}{started_how(commit)}</td>'
         f'<td class="when">{when}</td></tr>'
         for repo, commit, ref, state, mode, found, who, when, href in RUNS
     )
@@ -437,10 +464,15 @@ def problem(item: tuple, opened: bool) -> str:
     )
 
 
-def run_page(finished: bool) -> str:
-    if finished:
+def run_page(state: Literal["running", "finished", "awaiting"]) -> str:
+    decide = ""
+    observations = f'<p class="observations">{NOTE}</p>'
+    if state == "finished":
         head = 'Negroni-Venture-Studios/snug <span class="at">at 9cf7c66 (release-1.4.0)</span>'
-        meta = "Started by morgan-r at 16:40 UTC on 8 December 2026. Finished at 16:49."
+        meta = (
+            'Started by morgan-r with the token <span class="mono">release-checks</span> '
+            "at 16:40 UTC on 8 December 2026. Finished at 16:49."
+        )
         run_id = "r_4hd8w2kq7zmx3cv9ptn5bfa6je"
         stats = [
             ("Finished", "State"),
@@ -461,9 +493,9 @@ def run_page(finished: bool) -> str:
             '<p class="source">The code under test chose every name on this list. A refused name may be written to mislead.</p>'
         )
         findings_title = "Findings, most severe first"
-    else:
+    elif state == "running":
         head = 'Negroni-Venture-Studios/snug <span class="at">at 41be0d2 (main)</span>'
-        meta = "Started by morgan-r at 15:02 UTC on 9 December 2026."
+        meta = "Started by morgan-r through Claude at 15:02 UTC on 9 December 2026."
         run_id = "r_7qk2m4xvd3hn5p8tc6wbzfa1je"
         stats = [
             ("Running", "State"),
@@ -476,23 +508,52 @@ def run_page(finished: bool) -> str:
         problems = "".join(problem(p, False) for p in PROBLEMS[:4])
         hosts = '<p class="lede">The hosts appear here when the run ends.</p>'
         findings_title = "Findings so far, most severe first"
+    else:
+        head = 'Negroni-Venture-Studios/snug <span class="at">at e52a1f9 (main)</span>'
+        meta = (
+            'Started by aallan with the token <span class="mono">ci-checks</span> '
+            "at 15:02 UTC on 10 December 2026."
+        )
+        run_id = "r_9tw3k6mq2xd8hf4cn7vpz5bj1a"
+        stats = [
+            (label("Awaiting approval"), "State"),
+            ("0<small>of 6</small>", "Testers done"),
+            ("None", "Findings"),
+            ("$6.00", "Estimate"),
+        ]
+        statuses = [("Waiting", 0, 0)] * 6
+        stop = ""
+        decide = (
+            '<section class="section panel narrow notice" aria-label="Approval">'
+            "<p>Its estimate of $6.00 is above the token's allowance of $5.00. It waits until you approve it.</p>"
+            "<p>You have spent $2.40 today.</p>"
+            "<p>Footfall cancels it at 15:02 UTC on 11 December if nobody approves it.</p>"
+            '<form class="decide" method="post" action="/runs/r/approve">'
+            '<button class="btn btn-primary" type="submit">Approve the run</button>'
+            '<button class="btn btn-danger" type="submit" formaction="/runs/r/drop">Drop the run</button>'
+            "</form></section>"
+        )
+        observations = ""
+        problems = '<p class="lede">Findings appear here once the run starts.</p>'
+        hosts = '<p class="lede">The hosts appear here when the run ends.</p>'
+        findings_title = "Findings"
     figures = "".join(
         f'<div class="stat"><div class="value">{v}</div><div class="caption">{c}</div></div>'
         for v, c in stats
     )
     testers = "".join(
         tester(pid, desc, st, step, found)
-        for (pid, desc), (st, step, found) in zip(TESTERS, statuses, strict=True)
+        for (pid, desc), (st, step, found) in zip(TESTERS[: len(statuses)], statuses, strict=True)
     )
     return (
         header("Runs") + '<main id="main" class="frame">'
         f'<div class="title-row"><div><h1 class="page-title">{head}</h1>'
         f'<p class="page-meta"><span>{meta}</span><span class="mono">{run_id}</span></p></div>{stop}</div>'
-        f'<div class="stats">{figures}</div>'
+        f'{decide}<div class="stats">{figures}</div>'
         '<section class="section" aria-labelledby="testers"><div class="section-head"><h2 id="testers">Testers</h2></div>'
         f'<ul class="testers">{testers}</ul></section>'
         f'<section class="section" aria-labelledby="findings"><div class="section-head"><h2 id="findings">{findings_title}</h2></div>'
-        f'<p class="observations">{NOTE}</p><div class="problems">{problems}</div></section>'
+        f'{observations}<div class="problems">{problems}</div></section>'
         f'<section class="section" aria-labelledby="hosts"><div class="section-head"><h2 id="hosts">Hosts</h2></div>{hosts}</section>'
         "</main>" + FOOTER
     )
@@ -752,8 +813,7 @@ def tokens_page(made: bool) -> str:
         '<input class="mono-input" id="token-name" name="name" type="text"></div>'
         + scope_choices("Can")
         + repository_choices()
-        +
-        '<div class="field"><label for="expires">Expires</label><select id="expires" name="expires">'
+        + '<div class="field"><label for="expires">Expires</label><select id="expires" name="expires">'
         '<option value="30" selected>In 30 days</option><option value="90">In 90 days</option>'
         '<option value="365">In a year</option><option value="never">Never</option></select></div>'
         + allowance_field("")
@@ -933,11 +993,16 @@ def main() -> None:
     for name, body in SHOTS.items():
         (OUT / "shots" / name).write_text(PHONE.format(body) + "\n")
     page("runs.html", "Runs", runs_page())
-    page("run.html", "Negroni-Venture-Studios/snug at 41be0d2 (main)", run_page(finished=False))
+    page("run.html", "Negroni-Venture-Studios/snug at 41be0d2 (main)", run_page("running"))
     page(
         "run-finished.html",
         "Negroni-Venture-Studios/snug at 9cf7c66 (release-1.4.0)",
-        run_page(finished=True),
+        run_page("finished"),
+    )
+    page(
+        "run-awaiting.html",
+        "Negroni-Venture-Studios/snug at e52a1f9 (main)",
+        run_page("awaiting"),
     )
     page("tokens.html", "Tokens", tokens_page(made=False))
     page("tokens-made.html", "Tokens", tokens_page(made=True))
