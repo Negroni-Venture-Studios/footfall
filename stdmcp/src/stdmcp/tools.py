@@ -16,12 +16,27 @@ class ToolError(Exception):
 
 
 @dataclass(frozen=True)
+class Hints:
+    """What a tool does to the world, as ``tools/list`` tells the client."""
+
+    read_only: bool = True
+    destructive: bool = False
+    idempotent: bool = True
+    open_world: bool = False
+
+    def __post_init__(self) -> None:
+        if self.read_only and self.destructive:
+            raise ValueError("a read-only tool cannot be destructive")
+
+
+@dataclass(frozen=True)
 class Tool:
     name: str
     title: str
     description: str
     input_schema: Schema
     handler: Callable[..., Mapping[str, object]]
+    hints: Hints = Hints()
 
     def __post_init__(self) -> None:
         # validate() checks only what it knows, so a schema outside its subset
@@ -41,10 +56,10 @@ class Tool:
     def annotations(self) -> dict[str, object]:
         return {
             "title": self.title,
-            "readOnlyHint": True,
-            "destructiveHint": False,
-            "idempotentHint": True,
-            "openWorldHint": False,
+            "readOnlyHint": self.hints.read_only,
+            "destructiveHint": self.hints.destructive,
+            "idempotentHint": self.hints.idempotent,
+            "openWorldHint": self.hints.open_world,
         }
 
     def listing(self) -> dict[str, object]:

@@ -1,7 +1,7 @@
 import unittest
 from typing import Any
 
-from stdmcp import Tool, ToolError
+from stdmcp import Hints, Tool, ToolError
 from stdmcp.tools import validate
 
 SCHEMA = {
@@ -56,6 +56,37 @@ class ValidateTests(unittest.TestCase):
         for bad in ([], "x", 3, None):
             with self.assertRaises(ValueError, msg=repr(bad)):
                 validate(SCHEMA, bad)
+
+
+class HintsTests(unittest.TestCase):
+    """tools/list hints (server/tools.mdx, "ToolAnnotations"): a tool that changes
+    things says so, so a client can ask its person first."""
+
+    def test_tool_annotations_default_to_read_only_idempotent_and_closed_world(self) -> None:
+        tool = Tool("get_x", "Get X", "Gets X.", SCHEMA, lambda **kw: {})
+        annotations = tool.annotations()
+        self.assertIs(annotations["readOnlyHint"], True)
+        self.assertIs(annotations["destructiveHint"], False)
+        self.assertIs(annotations["idempotentHint"], True)
+        self.assertIs(annotations["openWorldHint"], False)
+
+    def test_a_tool_that_changes_things_lists_its_own_hints(self) -> None:
+        hints = Hints(read_only=False, destructive=True, idempotent=False, open_world=True)
+        tool = Tool("stop_run", "Stop a run", "Stops a run.", SCHEMA, lambda **kw: {}, hints)
+        self.assertEqual(
+            tool.annotations(),
+            {
+                "title": "Stop a run",
+                "readOnlyHint": False,
+                "destructiveHint": True,
+                "idempotentHint": False,
+                "openWorldHint": True,
+            },
+        )
+
+    def test_a_read_only_tool_cannot_be_destructive(self) -> None:
+        with self.assertRaises(ValueError):
+            Hints(read_only=True, destructive=True)
 
 
 class ToolTests(unittest.TestCase):

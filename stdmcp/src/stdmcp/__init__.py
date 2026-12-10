@@ -1,6 +1,6 @@
 """A Model Context Protocol server's handler, on the Python standard library alone."""
 
 from stdmcp.protocol import SUPPORTED_VERSIONS, App, dispatch
-from stdmcp.tools import Tool, ToolError
+from stdmcp.tools import Hints, Tool, ToolError
 
-__all__ = ["SUPPORTED_VERSIONS", "App", "Tool", "ToolError", "dispatch"]
+__all__ = ["SUPPORTED_VERSIONS", "App", "Hints", "Tool", "ToolError", "dispatch"]
