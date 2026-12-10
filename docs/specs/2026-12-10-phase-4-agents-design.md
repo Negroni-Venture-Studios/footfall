@@ -142,7 +142,7 @@ Clients connect in two ways:
 - **Client ID Metadata Documents,** which Claude uses. The orchestrator fetches a client's document because the web container stays on its internal network. The library's fetcher asks it over its socket through a new operation. The orchestrator checks the host with the same public-address check the egress proxy uses (`footfall.hosts`). The fetch follows no redirects, waits at most 5 seconds, and accepts at most the library's limit of 16 KiB.
 - **Dynamic Client Registration** stays for clients that still use it. Each address may register 10 clients an hour. The web process deletes registrations unused for 30 days once an hour.
 
-When an admin lists the allowed clients in Settings, Footfall accepts documents only from their hosts and refuses registration.
+When an admin lists the allowed clients in Settings, Footfall accepts documents only from their hosts and refuses registration. The hint beside the allowed clients in Settings says that `claude.ai` covers Claude Code and Claude's web, desktop, and mobile apps. [Anthropic's documentation for connectors](https://claude.com/docs/connectors/building/authentication) says that Claude Code's metadata document is at `https://claude.ai/oauth/claude-code-client-metadata`. Claude's web, desktop, and mobile apps share one client that returns to `https://claude.ai/api/mcp/auth_callback`. The documentation does not say where that client's document is. The second trial checks that Claude Desktop connects when `claude.ai` is the only allowed client.
 
 The consent page shows the client's name, the host to which it returns, the scope, the repositories, and the allowance. It shows a loopback host as "this computer". The person can lower the scope, limit the repositories, and set the allowance. The allowance starts at the instance's default of $5 and cannot go above the cap. Until an admin sets the cap it is the instance's ceiling for a run. The web process keeps each approval with the client and the person. The Tokens page lists approved clients beside agent tokens. The person can revoke either. Every approval and revocation goes in the audit log.
 
@@ -174,7 +174,9 @@ Footfall asks clients to poll a task every 15 seconds and keeps it as long as th
 
 ### Pages
 
-Phase 4 adds a Tokens tab for everyone. On it a person sees their agent tokens and approved clients and makes new tokens. Phase 4 also adds the consent page and the Approve and Drop buttons on a run's page. Settings gains the default allowance, its cap, and the allowed clients. The Runs list and a run's page say which token or client started each run. Mockups of these pages come first and follow [the design for the pages](2026-12-09-phase-3-ui-design.md). They are [the Tokens page](../design/mockups/tokens.html), [a new token](../design/mockups/tokens-made.html), [the consent page](../design/mockups/consent.html), [the consent page for an app on this computer](../design/mockups/consent-local.html), [a run awaiting approval](../design/mockups/run-awaiting.html), [the Runs list](../design/mockups/runs.html), [a run](../design/mockups/run.html), [a finished run](../design/mockups/run-finished.html), and [Settings](../design/mockups/settings.html). I approve them before the pages are built.
+Phase 4 adds a Tokens tab for everyone. On it a person sees their agent tokens and approved clients and makes new tokens. Phase 4 also adds the consent page and the Approve and Drop buttons on a run's page. Settings gains the default allowance, its cap, and the allowed clients. The Runs list and a run's page say which token or client started each run. Mockups of these pages come first and follow [the design for the pages](2026-12-09-phase-3-ui-design.md). They are [the Tokens page](../design/mockups/tokens.html), [a new token](../design/mockups/tokens-made.html), [the consent page](../design/mockups/consent.html), [the consent page for an app on this computer](../design/mockups/consent-local.html), [a run awaiting approval](../design/mockups/run-awaiting.html), [the Runs list](../design/mockups/runs.html), [a run](../design/mockups/run.html), [a finished run](../design/mockups/run-finished.html), and [Settings](../design/mockups/settings.html). I approved them on 10 December 2026.
+
+A person limits a token's or a client's repositories with checkboxes. None ticked means every repository they can read. Revoking a token or a client takes one click. Stopping a run also takes one click. Deny is the consent form's first button because Enter in a form presses its first button. A stray Enter in the allowance field therefore denies access. Deny sends no `allow` field because django-oauth-toolkit reads `allow` with Django's `BooleanField`. That field reads every value as yes except `false`, `0`, and an empty value. Approve sends `allow=yes`.
 
 ### Skills and the plugin
 
@@ -223,7 +225,7 @@ Pull requests 1, 2, and 4 can be built at the same time. Pull request 3 follows 
 Phase 4 cuts no release. The trials run `main` on Footfall's droplet through `footfall update --build`. During phase 4 the droplet's GitHub App is on my personal account because Floodwatch is there.
 
 1. After pull request 6 Floodwatch's own Claude Code session gets a briefing in Markdown and an agent token. The briefing says how to connect to Footfall, how to write a manifest, and how to start a run and read its findings. The session writes Floodwatch's `footfall.toml` in a pull request to Floodwatch, starts a run, and reads the findings with nobody guiding it. What it gets wrong goes into the skills and `docs/connecting-agents.md`.
-2. After pull request 8 claude.ai adds Footfall as a custom connector and a Claude Code cloud session uses it, with Tasks.
+2. After pull request 8 claude.ai adds Footfall as a custom connector and a Claude Code cloud session uses it, with Tasks. Claude Desktop also connects when `claude.ai` is the only allowed client. If it cannot, the hint about `claude.ai` in Settings changes.
 3. After pull request 10 a cloud session with the connector and Floodwatch's own local session each test a change to Floodwatch and fix something Footfall found. Each fix is a pull request in Floodwatch's repository.
 
 Phase 4 is done when the third trial succeeds.
@@ -253,6 +255,7 @@ Each pull request that makes a line of `AGENTS.md` wrong corrects it. Phase 4 ch
 - The wording of the skills, the server's instructions, and the tool descriptions, within the limits above.
 - The layout of the plugin's directory, within Claude Code's format for a marketplace.
 - Whether `start_run` and `run_status` load before tool search, through `_meta["anthropic/alwaysLoad"]`.
+- What a run awaiting approval shows to anyone but the person who started it. The mockups show that person's view.
 
 ## Calls made in this design
 
