@@ -37,6 +37,15 @@ def test_django_is_6_0_because_django_oauth_toolkit_supports_no_later() -> None:
     assert "django-stubs-ext>=6.0.9,<6.1" in dev
 
 
+def test_dependabot_leaves_django_at_6_0() -> None:
+    """The weekly group would otherwise move Django and its stubs to 6.1 (issue #114)."""
+    text = (ROOT / ".github" / "dependabot.yml").read_text()
+    uv = text.split('package-ecosystem: "uv"', 1)[1].split("package-ecosystem:", 1)[0]
+    for name in ("django", "django-stubs", "django-stubs-ext"):
+        rule = rf'- dependency-name: "{re.escape(name)}"\n\s+versions: \[">=6\.1"\]'
+        assert re.search(rule, uv), name
+
+
 def test_network_is_blocked() -> None:
     with pytest.raises(OSError, match="blocked"):
         socket.create_connection(("192.0.2.1", 80), timeout=1)
