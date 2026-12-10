@@ -197,7 +197,7 @@ The repository is also a Claude Code plugin marketplace with one plugin, `footfa
 
 Phase 4 adds one runtime dependency. I approved [django-oauth-toolkit](https://github.com/django-oauth/django-oauth-toolkit) on 10 December 2026. It brings oauthlib, jwcrypto, and requests with it. jwcrypto is under the LGPL. `scripts/check_licences.py` accepts the LGPL. `THIRD_PARTY_LICENCES.md` gains a row for each new runtime package. AGENTS.md's ninth rule then counts seven runtime dependencies and Footfall's own `stdmcp`.
 
-Django moves to 6.0.11, with django-stubs 6.0. The first pull request proves the move with the full suite.
+Django moves to 6.0.11, with django-stubs 6.0. The first pull request proves the move with the full suite. With `SIGNED_COOKIE_LEGACY_SALT_FALLBACK` set to `True` Django 6.0 checks a signed cookie a second time with its older salt when the first check fails. Django 6.1 sets it to `False`. Footfall keeps its sessions in the database and signs no cookies. Pull request 8 checks whether django-oauth-toolkit signs any. If it does, Footfall sets the setting to `False`.
 
 The official MCP Python SDK joins the development dependencies. I approved it with the handler. Footfall's tests use its client to check the handler against another implementation of revisions 2026-07-28 and 2025-11-25. The SDK never runs in production.
 
