@@ -21,6 +21,15 @@ updates:
       python:
         patterns: ["*"]
         exclude-patterns: ["playwright"]
+    # django-oauth-toolkit supports Django 6.0 and not yet 6.1. Django and its
+    # stubs stay at 6.0 until it does (issue #114).
+    ignore:
+      - dependency-name: "django"
+        versions: [">=6.1"]
+      - dependency-name: "django-stubs"
+        versions: [">=6.1"]
+      - dependency-name: "django-stubs-ext"
+        versions: [">=6.1"]
 
   # GitHub Actions, which CI pins to commit SHAs.
   - package-ecosystem: "github-actions"

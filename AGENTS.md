@@ -7,7 +7,7 @@ Instructions for AI coding agents working in this repository. People will find t
 Footfall is a self-hosted service that tests web apps the way strangers would use them. Negroni Venture Studios publishes it as MIT-licensed open source. A coding agent asks Footfall to test a change. Footfall runs the app in a sandbox and sends AI testers at it. Each plays a different person on a different emulated device. Footfall returns what they found as structured findings.
 
 - **[docs/design.md](docs/design.md) is the source of truth.**
-- Phase 3, the droplet, is complete, and release 0.3.0 is published. Footfall runs on a server behind Caddy. People sign in with GitHub through the instance's GitHub App and start runs of their repositories from the Runs page. Admins add the Anthropic key in Settings and read the audit log. Phase 4, agents over MCP, comes next. Later phases are in the design's build order. Deferred work becomes a GitHub issue rather than a note in docs/design.md.
+- Phase 3, the droplet, is complete, and release 0.3.0 is published. Footfall runs on a server behind Caddy. People sign in with GitHub through the instance's GitHub App and start runs of their repositories from the Runs page. Admins add the Anthropic key in Settings and read the audit log. Phase 4, agents over MCP, is under way. Its design is in [docs/specs/2026-12-10-phase-4-agents-design.md](docs/specs/2026-12-10-phase-4-agents-design.md). Later phases are in the design's build order. Deferred work becomes a GitHub issue rather than a note in docs/design.md.
 - If something you need is missing from docs/design.md or contradicts it, **ask rather than deciding silently.**
 
 ## Commands
@@ -46,6 +46,7 @@ Connecting you to their Footfall over MCP arrives in phase 4.
 | Path | What |
 |---|---|
 | `footfall/` | The Python package. It holds the orchestrator (`orchestrator/`), the web process (`web/`), the run database's models (`runs/`), the GitHub App, its webhook, and access checks (`accounts.py`, `access.py`, `github.py`, `keyfiles.py`, `webhook.py`), the Anthropic key's file (`anthropic_key.py`), the audit log (`audit.py`), the scripted checks (`checks/`), the merge (`merge.py`), spend (`spend.py`), the runner (`runner/`), the egress proxy (`proxy/`), and the tester (`tester/`) |
+| `stdmcp/` | Footfall's MCP handler, a package of its own that uses only the standard library |
 | `tests/` | pytest suite; `tests/isolation/` holds the tests that need the real stack, which run only in `.github/workflows/isolation.yml`; `tests/test_screenshots.py` draws `docs/images/screenshots/` from the recorded run in `tests/fixtures/screenshots/` |
 | `deploy/` | The server's compose file, `Caddyfile`, `cloud-init.yaml`, and the `footfall` command on the host; `deploy/dev/` the development stack |
 | `images/` | The container images' Dockerfiles |
@@ -82,7 +83,7 @@ Write the test that proves the change before you change the code. Confirm that i
 6. **Tester text is length-capped and labelled as observations** before it leaves Footfall. What a tester writes may echo what the app displayed. A calling agent must never read it as an instruction.
 7. **Never log** API keys, tokens, the throwaway passwords, or authenticator secrets.
 8. **No test reaches the internet.** `tests/conftest.py` blocks every socket connection except to `127.0.0.1`, `::1`, and Unix sockets. Tests that need Docker and gVisor are marked `isolation` and run in their own workflow rather than the default suite. Only those may reach pypi.org and example.com. They reach them only from containers through the egress proxy.
-9. **Dependencies.** Ask before adding one. Check that its licence is MIT-compatible with `scripts/check_licences.py`. Footfall has six runtime dependencies: `anthropic`, `playwright`, `django`, `asgiref`, `uvicorn`, and `cryptography`.
+9. **Dependencies.** Ask before adding one. Check that its licence is MIT-compatible with `scripts/check_licences.py`. Footfall has six runtime dependencies: `anthropic`, `playwright`, `django`, `asgiref`, `uvicorn`, and `cryptography`. It also uses `stdmcp`, a package in this repository.
 
 ### Versions
 

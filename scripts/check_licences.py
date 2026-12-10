@@ -37,7 +37,8 @@ COMPATIBLE = (
 # a string also happens to mention a permissive licence.
 INCOMPATIBLE = ("agpl", "affero", "gpl-2", "gpl-3", "gplv2", "gplv3", "general public license v")
 
-SELF = {"footfall"}
+# Footfall and its own MCP handler, a workspace member under the same licence.
+SELF = {"footfall", "stdmcp"}
 
 
 def classify(licence: str) -> bool:

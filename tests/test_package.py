@@ -24,6 +24,39 @@ def test_the_package_and_the_project_have_one_version() -> None:
     assert footfall.__version__ == project["version"]
 
 
+def test_stdmcp_is_a_workspace_member_that_footfall_depends_on() -> None:
+    root = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    assert "stdmcp" in root["project"]["dependencies"]
+    assert root["tool"]["uv"]["workspace"]["members"] == ["stdmcp"]
+    assert root["tool"]["uv"]["sources"]["stdmcp"] == {"workspace": True}
+    member = tomllib.loads((ROOT / "stdmcp" / "pyproject.toml").read_text())["project"]
+    assert member["license"] == "MIT"
+    assert member["requires-python"] == ">=3.12"
+    assert member["dependencies"] == []
+
+
+def test_django_is_6_0_because_django_oauth_toolkit_supports_no_later() -> None:
+    """django-oauth-toolkit 3.4.2 supports Django 6.0 and not yet 6.1."""
+    lock = tomllib.loads((ROOT / "uv.lock").read_text())
+    versions = {p["name"]: p["version"] for p in lock["package"]}
+    for name in ("django", "django-stubs", "django-stubs-ext"):
+        assert versions[name].startswith("6.0."), (name, versions[name])
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    assert "django>=6.0.11,<6.1" in project["project"]["dependencies"]
+    dev = project["dependency-groups"]["dev"]
+    assert "django-stubs>=6.0.9,<6.1" in dev
+    assert "django-stubs-ext>=6.0.9,<6.1" in dev
+
+
+def test_dependabot_leaves_django_at_6_0() -> None:
+    """The weekly group would otherwise move Django and its stubs to 6.1 (issue #114)."""
+    text = (ROOT / ".github" / "dependabot.yml").read_text()
+    uv = text.split('package-ecosystem: "uv"', 1)[1].split("package-ecosystem:", 1)[0]
+    for name in ("django", "django-stubs", "django-stubs-ext"):
+        rule = rf'- dependency-name: "{re.escape(name)}"\n\s+versions: \[">=6\.1"\]'
+        assert re.search(rule, uv), name
+
+
 def test_network_is_blocked() -> None:
     with pytest.raises(OSError, match="blocked"):
         socket.create_connection(("192.0.2.1", 80), timeout=1)
@@ -62,7 +95,7 @@ def runtime_packages() -> set[str]:
         timeout=60,
     )
     names = set(re.findall(r"([a-z0-9][a-z0-9._-]*) v\d", done.stdout))
-    return names - {"footfall"}
+    return names - {"footfall", "stdmcp"}
 
 
 def test_the_runtime_packages_are_read_for_the_image() -> None:

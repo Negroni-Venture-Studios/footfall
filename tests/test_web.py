@@ -754,6 +754,23 @@ def test_a_session_records_whose_it_is(web_database: Path) -> None:
     assert SessionStore(key).get(PERSON) == 583231
 
 
+def test_a_session_that_cannot_be_read_signs_the_person_out(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    """A session written by another Django release may not decode. It reads as signed out."""
+    orchestrator.app = INSTALLED
+    key = "0123456789abcdefghijklmnopqrstuv"
+    PersonSession.objects.create(
+        session_key=key,
+        session_data="not a session",
+        expire_date=timezone.now() + timedelta(days=1),
+        person=583231,
+    )
+    client.cookies[settings.SESSION_COOKIE_NAME] = key
+    response = client.get("/")
+    assert (response.status_code, response["Location"]) == (302, "/signin")
+
+
 def test_a_session_lasts_twelve_hours(web_database: Path) -> None:
     key = make_session(583231)
     left = PersonSession.objects.get(session_key=key).expire_date - timezone.now()
