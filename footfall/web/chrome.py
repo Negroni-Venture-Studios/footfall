@@ -17,7 +17,7 @@ THEME_COOKIE: Final = "__Host-footfall-theme"
 _NEXT: Final = {"dark": "light", "light": "system", "system": "dark"}
 _ICONS: Final = {"dark": "moon", "light": "sun", "system": "circle-half"}
 _YEAR: Final = 365 * 24 * 60 * 60
-_TABS: Final = ("runs", "settings", "audit")
+_TABS: Final = ("runs", "tokens", "settings", "audit")
 # The addresses that act on what GitHub sent once. Drawing one again would act again, and its
 # query holds GitHub's one-use code, which no page shows.
 _ONCE: Final = ("/signin/callback", "/setup/app", "/setup/installed")
