@@ -7,6 +7,7 @@ import pytest
 from django.template import Context, Template, TemplateSyntaxError
 from django.test import Client, RequestFactory
 
+import footfall
 from footfall.orchestrator.client import PersonAccess
 from footfall.web import chrome
 from tests.test_web import DOMAIN, INSTALLED, OCTOCAT, orchestrator, sign_in, the_domain
@@ -100,7 +101,7 @@ def test_a_signed_in_page_has_the_header_and_the_tabs(
     assert '<a href="/audit">Audit log</a>' in body
     assert '<input type="hidden" name="next" value="/runs">' in body
     assert '<main id="main" class="frame">' in body
-    assert "<span>Footfall 0.1.0</span>" in body
+    assert f"<span>Footfall {footfall.__version__}</span>" in body
 
 
 def test_the_tab_follows_the_page(client: Client, orchestrator: FakeOrchestrator) -> None:

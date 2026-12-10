@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parent.parent
 def test_version_is_set() -> None:
     import footfall
 
-    assert footfall.__version__ == "0.1.0"
+    assert footfall.__version__ == "0.3.0"
 
 
 def test_the_package_and_the_project_have_one_version() -> None:
