@@ -32,6 +32,36 @@ class ToolError(Exception):
     """A message for the agent; becomes an ``isError`` tool result."""
 
 
+# The image types an MCP client is sure to draw (server/tools.mdx, "Image Content").
+IMAGE_TYPES = ("image/png", "image/jpeg", "image/gif", "image/webp")
+
+
+@dataclass(frozen=True)
+class Image:
+    """A picture in a tool result. stdmcp sends it as base64."""
+
+    data: bytes
+    mime_type: str
+
+    def __post_init__(self) -> None:
+        if self.mime_type not in IMAGE_TYPES:
+            raise ValueError(
+                f"an image must be one of {', '.join(IMAGE_TYPES)}, not {self.mime_type}"
+            )
+
+
+@dataclass(frozen=True)
+class Result:
+    """What a handler may return in place of a mapping, when it has images to send."""
+
+    structured: Mapping[str, object] | None = None
+    images: tuple[Image, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.structured is None and not self.images:
+            raise ValueError("a result needs structured content, an image, or both")
+
+
 @dataclass(frozen=True)
 class Hints:
     """What a tool does to the world, as ``tools/list`` tells the client."""
@@ -52,7 +82,7 @@ class Tool:
     title: str
     description: str
     input_schema: Schema
-    handler: Callable[..., Mapping[str, object]]
+    handler: Callable[..., Mapping[str, object] | Result]
     hints: Hints = Hints()
 
     def __post_init__(self) -> None:

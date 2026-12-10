@@ -17,7 +17,7 @@ import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from stdmcp.tools import Tool, ToolError, validate
+from stdmcp.tools import Image, Result, Tool, ToolError, validate
 
 MODERN = "2026-07-28"
 SUPPORTED_VERSIONS = ("2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26")
@@ -54,6 +54,8 @@ class App:
     website_url: str | None = None
     repository_url: str | None = None
     max_result_chars: int = 100_000
+    # Each image's bytes. In base64 the largest is 5,000,000 characters.
+    max_image_bytes: int = 3_750_000
 
     def server_info(self) -> dict[str, object]:
         """The ``Implementation`` object of the 2026-07-28 schema."""
@@ -157,25 +159,46 @@ def _call_tool(app: App, params: Mapping[str, object]) -> dict[str, object]:
     except ValueError as e:
         return _text_result(str(e), True)
     try:
-        result = tool.handler(**arguments)
-        if not isinstance(result, dict):
+        returned = tool.handler(**arguments)
+        result = returned if isinstance(returned, Result) else Result(returned)
+        structured = result.structured
+        if structured is not None and not isinstance(structured, dict):
             raise TypeError(
-                f"returned {type(result).__name__}; structuredContent must be an object"
+                f"returned {type(structured).__name__}; structuredContent must be an object"
             )
+        for image in result.images:
+            if not isinstance(image, Image):
+                raise TypeError(f"returned {type(image).__name__} among its images")
         # JSON has no NaN or infinity. allow_nan=False refuses them instead of writing bad JSON.
-        text = json.dumps(result, ensure_ascii=False, allow_nan=False)
+        text = (
+            None
+            if structured is None
+            else json.dumps(structured, ensure_ascii=False, allow_nan=False)
+        )
     except ToolError as e:
         return _text_result(str(e), True)
     except Exception:
         log.exception("tool %s failed", name)
         return _text_result(_CRASHED, True)
-    if len(text) > app.max_result_chars:
+    # Images go as base64, so only the text counts towards max_result_chars.
+    if text is not None and len(text) > app.max_result_chars:
         return _text_result(_TOO_LARGE, True)
-    return {
-        "content": [{"type": "text", "text": text}],
-        "structuredContent": result,
-        "isError": False,
-    }
+    if any(len(image.data) > app.max_image_bytes for image in result.images):
+        return _text_result(_TOO_LARGE, True)
+    content: list[dict[str, object]] = [] if text is None else [{"type": "text", "text": text}]
+    content += [
+        {
+            "type": "image",
+            "data": base64.b64encode(image.data).decode("ascii"),
+            "mimeType": image.mime_type,
+        }
+        for image in result.images
+    ]
+    answer: dict[str, object] = {"content": content}
+    if structured is not None:
+        answer["structuredContent"] = structured
+    answer["isError"] = False
+    return answer
 
 
 def _modern(app: App, method: str, params: Mapping[str, object]) -> dict[str, object]:

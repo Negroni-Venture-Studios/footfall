@@ -6,6 +6,7 @@ another revision is given.
 """
 
 import base64
+import dataclasses
 import email.message
 import json
 import unittest
@@ -13,7 +14,7 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 import stdmcp
-from stdmcp import SUPPORTED_VERSIONS, App, Tool, ToolError
+from stdmcp import SUPPORTED_VERSIONS, App, Image, Result, Tool, ToolError
 from stdmcp.protocol import MODERN
 
 SERVER_INFO_KEY = "io.modelcontextprotocol/serverInfo"
@@ -457,6 +458,89 @@ class ToolsCallTests(unittest.TestCase):
         self.assertEqual(
             body["result"], {"content": [{"type": "text", "text": too_large}], "isError": True}
         )
+
+
+PNG = b"\x89PNG\r\n\x1a\n"
+PNG_CONTENT = {"type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png"}
+NO_ARGUMENTS = {"type": "object"}
+
+
+def _imaging(
+    handler: Callable[[], Any],
+    max_image_bytes: int = APP.max_image_bytes,
+    max_result_chars: int = APP.max_result_chars,
+) -> App:
+    """APP with one tool, "shot", that takes no arguments."""
+    tool = Tool("shot", "Shot", "Takes a screenshot.", NO_ARGUMENTS, handler)
+    return dataclasses.replace(
+        APP, tools=(tool,), max_image_bytes=max_image_bytes, max_result_chars=max_result_chars
+    )
+
+
+def _shot(app: App, version: str = MODERN) -> Any:
+    params = {"name": "shot", "arguments": {}}
+    request = (
+        modern("tools/call", params)
+        if version == MODERN
+        else legacy("tools/call", params, version=version)
+    )
+    status, body = dispatch(app, *request)
+    assert status == 200, body
+    return body["result"]
+
+
+class ImageTests(unittest.TestCase):
+    # server/tools.mdx, "Image Content": a tool result may hold base64 images.
+    def test_a_tool_result_can_hold_an_image(self) -> None:
+        app = _imaging(lambda: Result({"screenshot": "s_7"}, (Image(PNG, "image/png"),)))
+        result = _shot(app)
+        self.assertEqual(
+            result["content"],
+            [{"type": "text", "text": '{"screenshot": "s_7"}'}, PNG_CONTENT],
+        )
+        self.assertEqual(result["structuredContent"], {"screenshot": "s_7"})
+        self.assertIs(result["isError"], False)
+
+    def test_an_image_reaches_a_handshake_client_too(self) -> None:
+        app = _imaging(lambda: Result({"screenshot": "s_7"}, (Image(PNG, "image/png"),)))
+        self.assertEqual(_shot(app, "2025-03-26")["content"], _shot(app)["content"])
+
+    def test_a_result_with_only_an_image_has_no_structured_content(self) -> None:
+        app = _imaging(lambda: Result(images=(Image(PNG, "image/png"),)))
+        result = _shot(app)
+        self.assertEqual(result["content"], [PNG_CONTENT])
+        self.assertNotIn("structuredContent", result)
+        self.assertIs(result["isError"], False)
+
+    def test_an_image_of_another_type_is_a_tool_failure(self) -> None:
+        app = _imaging(lambda: Result(images=(Image(b"<svg/>", "image/svg+xml"),)))
+        with self.assertLogs("stdmcp", "ERROR") as logs:
+            result = _shot(app)
+        self.assertEqual(
+            result["content"],
+            [{"type": "text", "text": "The server couldn't answer that just now."}],
+        )
+        self.assertIs(result["isError"], True)
+        self.assertIn("tool shot failed", "\n".join(logs.output))
+
+    def test_an_image_over_the_limit_is_too_large(self) -> None:
+        app = _imaging(lambda: Result(images=(Image(PNG, "image/png"),)), max_image_bytes=7)
+        result = _shot(app)
+        self.assertEqual(
+            result["content"], [{"type": "text", "text": "The answer was too large; ask for less."}]
+        )
+        self.assertIs(result["isError"], True)
+
+    def test_images_do_not_count_towards_the_text_limit(self) -> None:
+        image = Image(PNG * 10, "image/png")
+        app = _imaging(lambda: Result({"s": "1"}, (image,)), max_result_chars=40)
+        result = _shot(app)
+        self.assertIs(result["isError"], False)
+        self.assertGreater(len(result["content"][1]["data"]), 40)
+
+    def test_an_empty_result_is_refused(self) -> None:
+        with self.assertRaises(ValueError):
+            Result()
 
 
 class UnknownMethodTests(unittest.TestCase):
