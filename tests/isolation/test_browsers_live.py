@@ -260,10 +260,12 @@ async def test_chromium_loads_an_allowed_https_asset_through_the_proxy(
         # In a frame, not as a script: Chromium's opaque response blocking would stop an HTML
         # page loaded as a script after it arrived, and report no response for it.
         listed = lambda r: urlsplit(r.url).hostname == "example.com"  # noqa: E731
+        # Any answer from example.com shows the tunnel through the proxy worked, because a
+        # refused tunnel gives Chromium no answer at all. example.com answers some of
+        # GitHub's runners with 403.
         async with page.expect_response(listed) as got:
             await _goto(page, browsers.app + "/frame?src=https://example.com/")
-        response = await got.value
-        assert response.status == 200
+        await got.value
     finally:
         await browser.close()
     # The proxy refuses every ClientHello that carries ECH, so this is the end-to-end proof.
@@ -490,11 +492,15 @@ async def test_a_redirect_hop_off_the_list_is_refused_by_the_proxy(
         unlisted = await _goto(page, browsers.app + "/redirect?to=unlisted")
     finally:
         await browser.close()
-    assert listed == 200
+    # Any status counts, as in the test above: the proxy's log is the proof that it allowed
+    # the hop, and example.com answers some of GitHub's runners with 403.
+    assert listed is not None
     assert landed.startswith("https://example.com/")
     assert unlisted is None or unlisted >= 400
     await proxy_log.wait_for(browsers.address, "pypi.org", NOT_LISTED)
     await proxy_log.wait_for(browsers.address, "example.com", "allowed")
+    refusals = [d for d in proxy_log.decisions(browsers.address, "example.com") if refused(d)]
+    assert refusals == []
 
 
 @pytest.mark.parametrize("engine", ENGINES)
