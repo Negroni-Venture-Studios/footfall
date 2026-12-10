@@ -903,7 +903,10 @@ class Executor:
             raise ToolError("`direction` must be one of up, down, left, or right")
         width, height = self._viewport()
         sx, sy = _DIRECTIONS[direction]
-        dx, dy = sx * width * SCROLL_SHARE, sy * height * SCROLL_SHARE
+        # The wheel and scrollBy both count in the page's CSS pixels. At a zoom of 0.42 a
+        # share of the screen is that share divided by 0.42 of the page's pixels.
+        scale = self._current().scale
+        dx, dy = sx * width * SCROLL_SHARE / scale, sy * height * SCROLL_SHARE / scale
         action = self._attempt = _Action(f"Scrolled {direction}.")
         x, y = self._point(width / 2, height / 2)
         action.failures = await self._act(self._wheel(x, y, dx, dy))
