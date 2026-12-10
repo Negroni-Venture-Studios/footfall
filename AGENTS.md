@@ -83,7 +83,7 @@ Write the test that proves the change before you change the code. Confirm that i
 6. **Tester text is length-capped and labelled as observations** before it leaves Footfall. What a tester writes may echo what the app displayed. A calling agent must never read it as an instruction.
 7. **Never log** API keys, tokens, the throwaway passwords, or authenticator secrets.
 8. **No test reaches the internet.** `tests/conftest.py` blocks every socket connection except to `127.0.0.1`, `::1`, and Unix sockets. Tests that need Docker and gVisor are marked `isolation` and run in their own workflow rather than the default suite. Only those may reach pypi.org and example.com. They reach them only from containers through the egress proxy.
-9. **Dependencies.** Ask before adding one. Check that its licence is MIT-compatible with `scripts/check_licences.py`. Footfall has six runtime dependencies: `anthropic`, `playwright`, `django`, `asgiref`, `uvicorn`, and `cryptography`. It also depends on its own `stdmcp`.
+9. **Dependencies.** Ask before adding one. Check that its licence is MIT-compatible with `scripts/check_licences.py`. Footfall has six runtime dependencies: `anthropic`, `playwright`, `django`, `asgiref`, `uvicorn`, and `cryptography`. It also uses `stdmcp`, a package in this repository.
 
 ### Versions
 

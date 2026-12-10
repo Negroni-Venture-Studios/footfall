@@ -1,19 +1,19 @@
 # stdmcp
 
-`stdmcp` answers Model Context Protocol requests for a Python server. It uses only the standard library. Footfall's MCP endpoint uses it. A host passes it the headers and the parsed body of each request, and gets back the status, the headers, and the answer to send. The host handles HTTP itself.
+`stdmcp` answers Model Context Protocol (MCP) requests for a Python server. It uses only the standard library and adds no dependencies. It needs Python 3.12 or later. Footfall's MCP endpoint uses it.
 
-It began as a copy of [Floodwatch's `stdmcp`](https://github.com/aallan/floodwatch/tree/090e452512c31c8c3b3260f0bc37040fc47bdb8d/stdmcp) at commit `090e452`.
+The host is the program that serves HTTP. It passes `stdmcp` each request's headers and parsed JSON body. `answer` returns the status, the headers, and the body to send back.
 
 ## What it does
 
 - **Revisions.** It answers 2026-07-28 and the handshake revisions 2025-11-25, 2025-06-18, and 2025-03-26. It negotiates the version, checks the headers against the body, and answers with plain JSON.
 - **Tools.** Each `Tool` has a name, a title, a description, a schema for its arguments, and a handler. Its `Hints` say whether it is read-only, destructive, idempotent, and open-world. A tool is read-only, idempotent, and closed-world unless its hints say otherwise.
-- **Arguments.** It checks each call's arguments against the tool's schema. A property is a string, an integer, a boolean, or an array of strings. The schema may use `enum`, `pattern`, `minLength`, `maxLength`, `minimum`, `maximum`, `minItems`, `maxItems`, and `uniqueItems`. A tool whose schema uses any other keyword fails when it is made.
+- **Arguments.** It checks each call's arguments against the tool's schema. A property is a string, an integer, a boolean, or an array of strings. The schema may use `enum`, `pattern`, `minLength`, `maxLength`, `minimum`, `maximum`, `minItems`, `maxItems`, and `uniqueItems`. A tool whose schema uses any other keyword raises `ValueError` when it is made. Arguments that break the schema become a message the agent can read and correct.
 - **Results.** A handler returns a mapping. `stdmcp` sends it as structured content and as JSON text. A handler may instead return a `Result` that holds structured content, images, or both. An image is PNG, JPEG, GIF, or WebP. A `ToolError` becomes a message the agent can read. `stdmcp` logs any other exception and tells the agent only that the server couldn't answer.
-- **Bearer tokens.** With `BearerAuth` each request needs a bearer token that the host's `authorise` function accepts. A request without one gets `401` with the address of the resource's metadata, as RFC 9728 describes. Each handler then takes the caller before its arguments.
-- **Limits.** With a `Limiter` it counts each caller's requests and every caller's together. Requests without a caller count by the client's address.
+- **Bearer tokens.** `BearerAuth` takes the address of the resource's metadata and an `authorise` function. That function turns a token into a caller, or returns `None` to refuse it. With `BearerAuth` a request without an accepted token gets `401` with the metadata's address, as in [RFC 9728](https://www.rfc-editor.org/rfc/rfc9728). A handler then takes the caller as its first argument. Without `BearerAuth` a handler takes its arguments alone.
+- **Limits.** With a `Limiter` it counts requests for each caller and for all callers together. Requests without a caller count by the client's address. A request over a limit gets `429` with `Retry-After`.
 
-It leaves out HTTP itself, streams, sessions, sampling, and prompts. It does not yet ask questions mid-call, run Tasks, or serve skills.
+It leaves out HTTP itself, streams, sessions, sampling, and prompts. Questions mid-call, the Tasks extension, and skills are still to come.
 
 ## Using it
 
@@ -57,7 +57,11 @@ app = App(
 reply = answer(app, headers, message, address=client_address)
 ```
 
-The host sends back `reply.status` and `reply.headers`. It sends `reply.body` as JSON unless it is `None`. A `Limiter` takes each bucket's rate a minute and its burst. An `App` without `auth` or a limiter can use `dispatch` instead. It returns the status and the body.
+Here `headers` holds the request's headers and `message` its parsed JSON body. `client_address` is the client's IP address. The host sends back `reply.status` and `reply.headers`, and `reply.body` as JSON. A `202` or a `401` has no body.
+
+This `Limiter` lets each caller make 60 requests a minute, in bursts of up to 10. All callers together may make 600 a minute, in bursts of up to 100.
+
+An `App` with no `auth` and no `limiter` can call `dispatch` instead. `dispatch` returns only the status and the body.
 
 ## Running its tests alone
 
@@ -70,8 +74,8 @@ uv pip install --python /tmp/stdmcp-alone --no-index --find-links /tmp/stdmcp-di
 cd stdmcp && /tmp/stdmcp-alone/bin/python -m unittest discover -s tests -v
 ```
 
-CI runs the same commands. `uv run pytest stdmcp/tests` runs them with Footfall installed.
+CI runs the same commands. `uv run pytest stdmcp/tests` runs the same tests with Footfall installed.
 
-## Licence
+## Origin and licence
 
-The [MIT licence](LICENSE) covers `stdmcp`.
+`stdmcp` began as a copy of [Floodwatch's `stdmcp`](https://github.com/aallan/floodwatch/tree/090e452512c31c8c3b3260f0bc37040fc47bdb8d/stdmcp) at commit `090e452`. Floodwatch is a flood monitoring dashboard for the River Taw, with an MCP endpoint. `stdmcp` is under the [MIT licence](LICENSE).
