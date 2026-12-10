@@ -3,6 +3,7 @@ the orchestrator's replies, it holds only those replies, and it holds nothing pr
 
 import re
 
+from footfall.orchestrator.instance_settings import LABELS
 from tests.screenshot_fixture import FIXTURE, RUN_ID, load
 
 EMAIL = re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+")
@@ -45,6 +46,21 @@ def test_settings_shows_footfalls_defaults() -> None:
         assert value.source != "settings", name
         assert value.set == "", name
     assert {person.ceiling_set for person in settings.people} == {""}
+
+
+def test_the_audit_log_agrees_with_settings() -> None:
+    """The newest change the audit log shows to each value ends where Settings shows it."""
+    recorded = load()
+    shown = {LABELS[name]: value.value for name, value in recorded.settings.values.items()}
+    shown |= {f"ceiling for {p.login}": f"${p.ceiling_usd}" for p in recorded.settings.people}
+    newest: dict[str, str] = {}
+    for entry in sorted(recorded.audit.entries, key=lambda entry: entry.id):
+        if entry.action == "setting_changed":
+            label, change = entry.detail.split(": ", 1)
+            newest[label] = change.rsplit(" to ", 1)[1]
+    assert newest
+    for label, value in newest.items():
+        assert value == shown[label], label
 
 
 def test_the_fixture_is_small() -> None:

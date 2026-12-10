@@ -3,7 +3,8 @@
 A full run of Tiny Tasks on the droplet on 10 December 2026. The files in
 `tests/fixtures/screenshots/` are the orchestrator's replies to `runs_for`, `run_page`,
 `settings`, and `audit_log`. The repository, the logins, and the App's name are replaced.
-Settings holds Footfall's defaults. The testers' own screenshots are left out because the
+Settings holds Footfall's defaults, and the audit log leaves out the two setting changes
+that would contradict them. The testers' own screenshots are left out because the
 framed run page shows none of them. Footfall's client reads each reply with its own
 parsing, so the screenshots show what Footfall shows.
 """

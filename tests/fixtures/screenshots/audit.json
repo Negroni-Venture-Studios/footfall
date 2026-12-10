@@ -36,20 +36,6 @@
    "detail": ""
   },
   {
-   "id": 13,
-   "at": "2026-12-09T18:48:45.174176+00:00",
-   "action": "setting_changed",
-   "login": "octocat",
-   "detail": "ceiling for octocat: $25.00 to $5.00"
-  },
-  {
-   "id": 12,
-   "at": "2026-12-09T18:48:10.154242+00:00",
-   "action": "setting_changed",
-   "login": "octocat",
-   "detail": "Days runs are kept: 14 to 15"
-  },
-  {
    "id": 11,
    "at": "2026-12-09T18:44:22.160677+00:00",
    "action": "run_started",
