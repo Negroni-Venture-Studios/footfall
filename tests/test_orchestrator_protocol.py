@@ -2651,6 +2651,63 @@ async def test_a_failing_prune_still_logs_what_the_sweep_deleted(
     assert "secret-path-marker" not in caplog.text
 
 
+async def test_the_sweep_drops_expired_tokens(
+    tmp_path: Path,
+    async_database: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    now = timezone.now()
+    await Person.objects.acreate(github_id=2, login="octocat", allowed=True, checked_at=now)
+    for name, expires_at in (
+        ("expired", now - timedelta(minutes=1)),
+        ("kept", now + timedelta(days=1)),
+        ("forever", None),
+    ):
+        await AgentToken.objects.acreate(
+            person_id=2,
+            name=name,
+            digest=name.ljust(64, "0").encode().hex()[:64],
+            scope="read",
+            made_at=now - timedelta(days=31),
+            expires_at=expires_at,
+        )
+
+    async def sweep(retention_days: int, results: Path, now: datetime) -> int:
+        return 0
+
+    monkeypatch.setattr(server, "sweep", sweep)
+    with caplog.at_level(logging.INFO):
+        await server._sweep_once(load_limits({}), tmp_path / "results")
+    names = [
+        name async for name in AgentToken.objects.order_by("name").values_list("name", flat=True)
+    ]
+    assert names == ["forever", "kept"]
+    assert "the token sweep deleted 1 expired agent tokens" in caplog.text
+    assert not await AuditEvent.objects.aexists()
+
+
+async def test_a_failing_token_sweep_still_sweeps_and_prunes(
+    tmp_path: Path,
+    async_database: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def sweep(retention_days: int, results: Path, now: datetime) -> int:
+        return 4
+
+    def drop_expired(now: datetime) -> int:
+        raise OperationalError("database is locked at /var/lib/secret-path-marker")
+
+    monkeypatch.setattr(server, "sweep", sweep)
+    monkeypatch.setattr(server, "drop_expired", drop_expired)
+    with caplog.at_level(logging.INFO):
+        await server._sweep_once(load_limits({}), tmp_path / "results")
+    assert "the sweep deleted 4 old runs" in caplog.text
+    assert "the token sweep failed (OperationalError)" in caplog.text
+    assert "secret-path-marker" not in caplog.text
+
+
 # ---------------------------------------------------------------- Settings and the audit log
 
 ADMIN_ONLY = {"ok": False, "error": "Only an admin can do that."}

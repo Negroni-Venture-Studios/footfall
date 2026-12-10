@@ -23,7 +23,7 @@ from footfall.accounts import (
     _end_access,
 )
 from footfall.keyfiles import read_key, write_key
-from footfall.runs.models import AuditEvent, Instance, Person, Readable
+from footfall.runs.models import AgentToken, AuditEvent, Instance, Person, Readable
 from footfall.webhook import Throttle
 from tests.github_fake import FakeGitHub, client_for, github_fake, new_app, test_key
 
@@ -894,7 +894,7 @@ async def test_a_check_that_began_before_a_revocation_does_not_undo_it(tmp_path:
 async def test_a_check_cannot_restore_someone_revoked_after_it_read_the_list(
     tmp_path: Path,
 ) -> None:
-    real = accounts_module._open_sessions
+    real = accounts_module._to_check
     with github_fake() as fake:
         subject, clock = await members_signed_in(fake, tmp_path, (1001, "mona", "member"))
         clock[0] = NOW + timedelta(hours=1)
@@ -905,7 +905,7 @@ async def test_a_check_cannot_restore_someone_revoked_after_it_read_the_list(
             return people
 
         with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(accounts_module, "_open_sessions", read_then_revoke)
+            patch.setattr(accounts_module, "_to_check", read_then_revoke)
             await subject.check_open_sessions()
     mona = await Person.objects.aget(github_id=1001)
     assert mona.allowed is False
@@ -1498,3 +1498,162 @@ async def test_a_check_with_a_kept_token_github_refuses_asks_for_a_new_one(
         assert token_requests(fake) == before + 1
     person = await Person.objects.aget()
     assert (person.allowed, person.checked_at) == (True, clock[0])
+
+
+# ---------------------------------------------------------------- agent tokens
+
+
+async def token_for(
+    person_id: int, name: str = "ci-checks", expires_at: datetime | None = None
+) -> AgentToken:
+    digest = f"{person_id:032x}{sum(name.encode()):032x}"
+    return await AgentToken.objects.acreate(
+        person_id=person_id,
+        name=name,
+        digest=digest,
+        scope="runs",
+        allowance_usd=5,
+        made_at=NOW,
+        expires_at=expires_at,
+    )
+
+
+async def tokens_of(person_id: int) -> list[str]:
+    return [t.name async for t in AgentToken.objects.filter(person_id=person_id).order_by("id")]
+
+
+async def revocations() -> list[tuple[int | None, str, str]]:
+    found = AuditEvent.objects.filter(action="token_revoked").order_by("id")
+    return [(e.person_id, e.login, e.detail) async for e in found]
+
+
+async def test_the_check_asks_about_a_token_holder_without_a_session(tmp_path: Path) -> None:
+    with github_fake() as fake:
+        subject, clock = await members_signed_in(fake, tmp_path, (1001, "mona", "member"))
+        await Person.objects.filter(github_id=1001).aupdate(session_until=None)
+        await token_for(1001)
+        fake.permissions[(REPOS[1], "mona")] = "read"
+        fake.requests.clear()
+        clock[0] = NOW + timedelta(hours=1)
+        await subject.check_open_sessions()
+        assert asked_about(fake, "mona") != []
+    mona = await Person.objects.aget(github_id=1001)
+    assert (mona.allowed, mona.checked_at, mona.session_until) == (True, clock[0], None)
+    assert {r.repository async for r in Readable.objects.filter(person=mona)} == set(REPOS)
+    assert await tokens_of(1001) == ["ci-checks"]
+
+
+async def test_the_check_skips_people_with_neither(tmp_path: Path) -> None:
+    with github_fake() as fake:
+        subject, clock = await members_signed_in(
+            fake,
+            tmp_path,
+            (1001, "mona", "member"),
+            (2002, "hubot", "member"),
+            (3003, "lisa", "member"),
+        )
+        await Person.objects.filter(github_id__in=[1001, 2002]).aupdate(session_until=None)
+        await token_for(2002, expires_at=NOW + timedelta(minutes=30))
+        fake.requests.clear()
+        clock[0] = NOW + timedelta(hours=1)
+        await subject.check_open_sessions()
+        assert asked_about(fake, "mona") == []
+        assert asked_about(fake, "hubot") == []
+        assert asked_about(fake, "lisa") != []
+    for github_id in (1001, 2002):
+        assert (await Person.objects.aget(github_id=github_id)).checked_at == NOW
+
+
+async def test_a_refusal_revokes_the_holders_tokens(tmp_path: Path) -> None:
+    with github_fake() as fake:
+        subject, clock = await members_signed_in(
+            fake, tmp_path, (1001, "mona", "member"), (2002, "hubot", "member")
+        )
+        await Person.objects.filter(github_id=1001).aupdate(session_until=None)
+        await token_for(1001, "ci-checks")
+        await token_for(1001, "nightly", expires_at=NOW + timedelta(days=30))
+        await token_for(2002, "kept")
+        del fake.members[(OWNER, "mona")]
+        clock[0] = NOW + timedelta(hours=1)
+        await subject.check_open_sessions()
+    mona = await Person.objects.aget(github_id=1001)
+    assert mona.allowed is False
+    assert await tokens_of(1001) == []
+    assert await tokens_of(2002) == ["kept"]
+    assert (await events())[-3:] == ["access_lost", "token_revoked", "token_revoked"]
+    assert await revocations() == [
+        (1001, "mona", "ci-checks, when access ended"),
+        (1001, "mona", "nightly, when access ended"),
+    ]
+
+
+async def test_a_refused_sign_in_revokes_tokens(tmp_path: Path) -> None:
+    with github_fake() as fake:
+        subject, clock = await members_signed_in(fake, tmp_path, (1001, "mona", "member"))
+        await token_for(1001)
+        del fake.members[(OWNER, "mona")]
+        clock[0] = NOW + timedelta(minutes=20)
+        fake.users["again"] = (1001, "mona")
+        assert (await subject.sign_in("again", VERIFIER, CALLBACK))["allowed"] is False
+    assert await tokens_of(1001) == []
+    assert (await events())[-2:] == ["sign_in_refused", "token_revoked"]
+    assert await revocations() == [(1001, "mona", "ci-checks, when access ended")]
+
+
+async def test_revoking_the_apps_authorisation_revokes_tokens(tmp_path: Path) -> None:
+    with github_fake() as fake:
+        subject, _ = await members_signed_in(
+            fake, tmp_path, (1001, "mona", "member"), (2002, "hubot", "member")
+        )
+        await token_for(1001)
+        await token_for(2002, "kept")
+        assert await subject.revoke(1001) is True
+    assert await tokens_of(1001) == []
+    assert await tokens_of(2002) == ["kept"]
+    assert (await events())[-2:] == ["access_lost", "token_revoked"]
+
+
+async def test_the_apps_removal_revokes_every_token(tmp_path: Path) -> None:
+    with github_fake() as fake:
+        subject, clock = await members_signed_in(
+            fake, tmp_path, (1001, "mona", "member"), (2002, "hubot", "admin")
+        )
+        await Person.objects.filter(github_id=2002).aupdate(session_until=None)
+        await token_for(1001)
+        await token_for(2002)
+        fake.fail[TOKENS] = (404, {})
+        clock[0] = NOW + timedelta(minutes=6)
+        await subject.check_open_sessions()
+    assert not await AgentToken.objects.aexists()
+    async for person in Person.objects.all():
+        assert (person.allowed, person.reason) == (False, GONE)
+    assert sorted(await revocations()) == [
+        (1001, "mona", "ci-checks, when access ended"),
+        (2002, "hubot", "ci-checks, when access ended"),
+    ]
+
+
+async def test_a_check_cannot_restore_a_token_holder_revoked_after_it_read_the_list(
+    tmp_path: Path,
+) -> None:
+    real = accounts_module._to_check
+    with github_fake() as fake:
+        subject, clock = await members_signed_in(fake, tmp_path, (1001, "mona", "member"))
+        await Person.objects.filter(github_id=1001).aupdate(session_until=None)
+        await token_for(1001)
+        clock[0] = NOW + timedelta(hours=1)
+
+        def read_then_revoke(now: datetime) -> list[tuple[int, str]]:
+            people = real(now)
+            accounts_module._revoke(1001, clock[0])
+            return people
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(accounts_module, "_to_check", read_then_revoke)
+            await subject.check_open_sessions()
+        assert asked_about(fake, "mona") != []
+    mona = await Person.objects.aget(github_id=1001)
+    assert mona.allowed is False
+    assert not await Readable.objects.filter(person=mona).aexists()
+    assert await AuditEvent.objects.filter(action="access_lost").acount() == 1
+    assert await tokens_of(1001) == []

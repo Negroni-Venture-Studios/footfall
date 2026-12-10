@@ -97,7 +97,7 @@ from django.utils import timezone
 from footfall import agent_tokens, anthropic_key, audit, db
 from footfall.access import InstallationGone
 from footfall.accounts import Accounts, AccountsError
-from footfall.agent_tokens import TokenRefused
+from footfall.agent_tokens import TokenRefused, drop_expired
 from footfall.audit import prune
 from footfall.github import GitHub, GitHubError
 from footfall.keyfiles import KeyFileError
@@ -1867,8 +1867,9 @@ class PersonSpends:
 
 async def _sweep_once(limits: Limits, results: Path) -> None:
     """Sweep the old runs, keeping them for the days Settings says, else `limits` says, then
-    prune the audit entries past their year. Each step that fails is logged by its error's
-    class and never stops the other; the next sweep tries again."""
+    prune the audit entries past their year, then delete the agent tokens past their expiry.
+    Each step that fails is logged by its error's class and never stops the others; the next
+    sweep tries again."""
     try:
         found = await sync_to_async(load)(limits)
         deleted = await sweep(found.retention_days, results, timezone.now())
@@ -1884,6 +1885,13 @@ async def _sweep_once(limits: Limits, results: Path) -> None:
     else:
         if pruned:
             LOG.info("the audit prune deleted %d old entries", pruned)
+    try:
+        dropped = await sync_to_async(drop_expired)(timezone.now())
+    except DatabaseError as error:
+        LOG.warning("the token sweep failed (%s); the next one tries again", type(error).__name__)
+    else:
+        if dropped:
+            LOG.info("the token sweep deleted %d expired agent tokens", dropped)
 
 
 async def _sweep_hourly(limits: Limits, results: Path) -> None:
