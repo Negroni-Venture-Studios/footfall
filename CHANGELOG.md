@@ -11,6 +11,7 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 ### Changed
 
 - The documentation has an index in `docs/README.md`, a guide to Footfall's pages with screenshots, and one document of measured runs.
+- Footfall runs on Django 6.0, which django-oauth-toolkit supports. Everyone keeps their session through the update.
 
 ### Fixed
 
