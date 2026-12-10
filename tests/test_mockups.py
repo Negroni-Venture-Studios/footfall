@@ -5,8 +5,10 @@ PNG in docs/images/mockups/. The pages are drawn 1440 and 390 pixels wide; the t
 mockups for phase 5 keep their one width of 1044. Run it after changing a mockup.
 """
 
+import html.parser
 import importlib.util
 import pathlib
+import re
 import struct
 
 import pytest
@@ -130,6 +132,46 @@ async def test_no_page_mockup_scrolls_sideways_on_a_phone() -> None:
         finally:
             await browser.close()
     assert wide == {}
+
+
+class Inputs(html.parser.HTMLParser):
+    """Every input, select, and textarea in a page, with its attributes."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.fields: list[dict[str, str | None]] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in ("input", "select", "textarea"):
+            self.fields.append(dict(attrs))
+
+
+def fields_of(text: str) -> list[dict[str, str | None]]:
+    parser = Inputs()
+    parser.feed(text)
+    return parser.fields
+
+
+def test_the_tokens_page_lists_tokens_and_clients_and_makes_tokens() -> None:
+    text = (ROOT / "docs/design/mockups/tokens.html").read_text()
+    for heading in ("Agent tokens", "Approved clients", "Make a token"):
+        assert re.search(rf"<h2[^>]*>{heading}</h2>", text), heading
+    form = text.split('<form class="form" method="post" action="/tokens">', 1)[1].split("</form>", 1)[0]
+    names = {f.get("name") for f in fields_of(form)}
+    assert {"name", "scope", "repositories", "expires", "allowance"} <= names
+    assert text.count(">Revoke</button>") == 5
+
+
+def test_a_new_token_is_shown_once_in_a_field_a_person_can_copy() -> None:
+    text = (ROOT / "docs/design/mockups/tokens-made.html").read_text()
+    shown = [f for f in fields_of(text) if "readonly" in f]
+    assert len(shown) == 1
+    assert "mono-input" in (shown[0].get("class") or "").split()
+    value = shown[0].get("value") or ""
+    assert re.fullmatch(r"footfall_[A-Za-z0-9_-]{43}", value)
+    body = value.removeprefix("footfall_")
+    assert any(body == (body[:n] * 43)[:43] for n in range(3, 11))
+    assert "Copy it now. Footfall keeps only a digest and cannot show it again." in text
 
 
 IMAGES = sorted((ROOT / "docs/images/mockups").glob("*.png"))

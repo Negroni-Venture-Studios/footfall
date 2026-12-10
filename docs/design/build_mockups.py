@@ -21,6 +21,8 @@ PAGES = [
     ("runs.html", "Runs"),
     ("run.html", "A run, running"),
     ("run-finished.html", "A run, finished"),
+    ("tokens.html", "Tokens"),
+    ("tokens-made.html", "A new token"),
     ("settings.html", "Settings"),
     ("audit.html", "Audit log"),
     ("signin.html", "Sign in"),
@@ -630,6 +632,136 @@ def settings_page() -> str:
     )
 
 
+# ---------------------------------------------------------------------------- Tokens
+
+MINE = [
+    "Negroni-Venture-Studios/footfall",
+    "Negroni-Venture-Studios/footfall-trial",
+    "Negroni-Venture-Studios/snug",
+    "Negroni-Venture-Studios/tiny-tasks",
+]
+# The mockup's token repeats one word, so the secret scan does not take it for a real one.
+NEW_TOKEN = "footfall_" + ("mockup" * 8)[:43]
+# Name, can, repositories (None for every one), allowance, expires, last used (UTC).
+TOKENS = [
+    (
+        "nightly-regression-checks-for-the-release-branch",
+        "Start and read runs",
+        None,
+        "$5.00",
+        "1 Mar 2027",
+        "10 Dec 06:00",
+    ),
+    ("snug-review", "Start and read runs", MINE, "$8.00", "5 Dec 2027", "9 Dec 17:12"),
+    ("dashboard", "Read runs", None, "None", "Never", "10 Dec 14:31"),
+]
+MADE = ("ci-checks", "Start and read runs", None, "$5.00", "9 Jan 2027", "Never")
+# Client, returns to, can, repositories, allowance, approved, last used (UTC).
+CLIENTS = [
+    ("Claude", "claude.ai", "Start and read runs", None, "$5.00", "2 Dec", "10 Dec 11:40"),
+    (
+        "Claude Code",
+        "this computer",
+        "Start and read runs",
+        ["Negroni-Venture-Studios/snug"],
+        "$10.00",
+        "8 Dec",
+        "9 Dec 16:05",
+    ),
+]
+
+
+def repositories(which: list[str] | None) -> str:
+    if which is None:
+        return "All you can read"
+    return "<br>".join(f'<span class="mono">{r}</span>' for r in which)
+
+
+def revoke(action: str, name: str) -> str:
+    return (
+        f'<td><form class="inline-form" method="post" action="{action}">'
+        f'<button class="btn" type="submit" aria-label="Revoke {name}">Revoke</button></form></td>'
+    )
+
+
+def tokens_page(made: bool) -> str:
+    tokens = [MADE, *TOKENS] if made else TOKENS
+    token_rows = "".join(
+        f'<tr><th scope="row" class="full mono">{name}</th><td data-label="Can">{can}</td>'
+        f'<td class="full" data-label="Repositories">{repositories(repos)}</td>'
+        f'<td class="r" data-label="Allowance">{allowance}</td><td data-label="Expires">{expires}</td>'
+        f'<td class="when" data-label="Last used">{used}</td>'
+        + revoke(f"/tokens/{n}/revoke", name)
+        + "</tr>"
+        for n, (name, can, repos, allowance, expires, used) in enumerate(tokens, start=1)
+    )
+    client_rows = "".join(
+        f'<tr><th scope="row" class="full">{name}</th><td data-label="Returns to">{host}</td>'
+        f'<td data-label="Can">{can}</td><td class="full" data-label="Repositories">{repositories(repos)}</td>'
+        f'<td class="r" data-label="Allowance">{allowance}</td><td data-label="Approved">{approved}</td>'
+        f'<td class="when" data-label="Last used">{used}</td>'
+        + revoke(f"/tokens/clients/{n}/revoke", name)
+        + "</tr>"
+        for n, (name, host, can, repos, allowance, approved, used) in enumerate(CLIENTS, start=1)
+    )
+    shown = (
+        '<div class="section"><div class="panel narrow" role="status" aria-labelledby="made-h">'
+        '<h2 id="made-h">Your new token, <span class="mono">ci-checks</span></h2>'
+        '<div class="field"><label for="new-token">Token</label>'
+        f'<input class="mono-input" id="new-token" type="text" readonly value="{NEW_TOKEN}" aria-describedby="new-token-hint">'
+        '<p class="hint" id="new-token-hint">Copy it now. Footfall keeps only a digest and cannot show it again.</p>'
+        "</div></div></div>"
+        if made
+        else ""
+    )
+    only = "".join(
+        f'<label class="check"><input type="checkbox" name="only" value="{r}"><span class="mono">{r}</span></label>'
+        for r in MINE
+    )
+    form = (
+        '<form class="form" method="post" action="/tokens">'
+        '<div class="field"><label for="token-name">Name</label>'
+        '<input class="mono-input" id="token-name" name="name" type="text"></div>'
+        '<fieldset class="field"><legend>Can</legend><div class="choices">'
+        '<label class="check"><input type="radio" name="scope" value="runs" checked><span>Start and read runs</span></label>'
+        '<label class="check"><input type="radio" name="scope" value="read"><span>Read runs</span></label>'
+        "</div></fieldset>"
+        '<fieldset class="field"><legend>Repositories</legend><div class="choices">'
+        '<label class="check"><input type="radio" name="repositories" value="all" checked><span>Every repository you can read</span></label>'
+        '<label class="check"><input type="radio" name="repositories" value="some"><span>Only these</span></label>'
+        f'<div class="choices choices-nested">{only}</div>'
+        "</div></fieldset>"
+        '<div class="field"><label for="expires">Expires</label><select id="expires" name="expires">'
+        '<option value="30" selected>In 30 days</option><option value="90">In 90 days</option>'
+        '<option value="365">In a year</option><option value="never">Never</option></select></div>'
+        '<div class="field"><label for="allowance">Allowance, in dollars</label>'
+        '<input id="allowance" name="allowance" type="text" inputmode="decimal" placeholder="5.00" aria-describedby="allowance-hint">'
+        '<p class="hint" id="allowance-hint">Runs estimated above this wait until you approve them. At most $10.00.</p></div>'
+        '<div class="form-foot"><button class="btn btn-primary" type="submit">Make the token</button></div>'
+        "</form>"
+    )
+    return (
+        header("Tokens")
+        + '<main id="main" class="frame"><div class="title-row"><h1 class="page-title">Tokens</h1></div>'
+        + shown
+        + '<section class="section" aria-labelledby="tokens-h"><div class="section-head"><h2 id="tokens-h">Agent tokens</h2>'
+        "<p>An agent token lets a coding agent start and read runs as you. Footfall shows a token once, when you make it.</p></div>"
+        '<div class="table-wrap"><table class="data stack"><thead><tr><th scope="col">Name</th><th scope="col">Can</th>'
+        '<th scope="col">Repositories</th><th scope="col" class="r">Allowance</th><th scope="col">Expires</th>'
+        '<th scope="col">Last used (UTC)</th><th scope="col"><span class="visually-hidden">Revoke</span></th></tr></thead>'
+        f"<tbody>{token_rows}</tbody></table></div></section>"
+        '<section class="section" aria-labelledby="clients-h"><div class="section-head"><h2 id="clients-h">Approved clients</h2>'
+        "<p>Agents you approved when they asked to sign in, such as Claude.</p></div>"
+        '<div class="table-wrap"><table class="data stack"><thead><tr><th scope="col">Client</th><th scope="col">Returns to</th>'
+        '<th scope="col">Can</th><th scope="col">Repositories</th><th scope="col" class="r">Allowance</th>'
+        '<th scope="col">Approved</th><th scope="col">Last used (UTC)</th>'
+        '<th scope="col"><span class="visually-hidden">Revoke</span></th></tr></thead>'
+        f"<tbody>{client_rows}</tbody></table></div></section>"
+        '<section class="section narrow" aria-labelledby="make-h"><div class="section-head"><h2 id="make-h">Make a token</h2></div>'
+        f"{form}</section></main>" + FOOTER
+    )
+
+
 # ---------------------------------------------------------------------------- Audit log
 
 AUDIT = [
@@ -766,6 +898,8 @@ def main() -> None:
         "Negroni-Venture-Studios/snug at 9cf7c66 (release-1.4.0)",
         run_page(finished=True),
     )
+    page("tokens.html", "Tokens", tokens_page(made=False))
+    page("tokens-made.html", "Tokens", tokens_page(made=True))
     page("settings.html", "Settings", settings_page())
     page("audit.html", "Audit log", audit_page())
     page("signin.html", "Sign in to Footfall", signin_page(), signed_out=True)
