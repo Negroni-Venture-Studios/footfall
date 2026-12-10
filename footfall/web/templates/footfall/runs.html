@@ -4,7 +4,7 @@
 <div class="title-row"><h1 class="page-title">Runs</h1></div>
 <div class="runs-layout">
 <section aria-labelledby="recent">
-<div class="section-head"><h2 id="recent">Recent runs</h2></div>
+<div class="section-head"><h2 id="recent">Recent runs</h2><p>Footfall keeps each run for {{ kept_days }} day{{ kept_days|pluralize }}.</p></div>
 {% if rows %}<div class="table-wrap"><table class="data stack">
 <thead><tr><th scope="col">Run</th><th scope="col">State</th><th scope="col" class="r">Findings</th><th scope="col">Started by</th><th scope="col">Started (UTC)</th></tr></thead>
 <tbody>

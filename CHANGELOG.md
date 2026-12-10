@@ -13,6 +13,7 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 - `footfall version` prints a release's version and each image's digest.
 - `docs/deploy-digitalocean.md` sets up Footfall on a DigitalOcean droplet for an organisation or for your own account. `docs/configuration.md` describes every setting.
 - AGENTS.md has a section that an agent can follow to set Footfall up with someone.
+- The Runs page says how many days Footfall keeps each run.
 - Footfall signs in to an app that asks for a code from an authenticator app after the password. The manifest's `[login]` section takes `code_label` and `code_submit`.
 - Footfall has a logo, two footprints on a Campari tile. A modified version you distribute as your own product needs a different icon as well as a different name.
 - The pages have a header with tabs, a theme toggle, and room to 1440 pixels wide. Signing in leads to Runs.

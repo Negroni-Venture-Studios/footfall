@@ -77,7 +77,7 @@ The username is `tester-` and eight more characters. The password has 32 charact
 
 To sign in, Footfall opens `login.page` and fills the two fields whose labels match `username_label` and `password_label` exactly. It then presses the button whose name matches `submit` exactly. The app must then take the browser to another of its pages. A sign-in that leaves the browser on the sign-in page has failed.
 
-Some apps ask for a code from an authenticator app after the password. Give the label of the field for the code. Give the text of its button too if it differs from `submit`.
+Some apps ask for a code from an authenticator app after the password. Give the label of the field for the code. Give the text of its button too if it differs from `submit`. If the field for the code appears on the same page as the password, the two buttons need different text. Footfall cannot tell two buttons with the same text apart, and the sign-in fails.
 
 ```toml
 [login]
@@ -89,7 +89,9 @@ code_label = "Authenticator code"
 code_submit = "Verify"
 ```
 
-Footfall then makes a throwaway authenticator secret for each run as well. It is 20 random bytes in base32. Your seed step gets it as `FOOTFALL_TOTP_SECRET` and sets up the account with it. Only the seed step gets the secret. Footfall works out each code by [RFC 6238](https://datatracker.ietf.org/doc/html/rfc6238) with SHA-1, six digits, and 30 seconds. After pressing `submit` it waits for the field labelled `code_label`, types the current code, and presses `code_submit`. With fewer than 5 seconds of a code left it waits for the next one. The sign-in has failed if the browser is still where the code was typed or is back on the sign-in page.
+Footfall then makes a throwaway authenticator secret for each run as well. It is 20 random bytes in base32. Your seed step gets it as `FOOTFALL_TOTP_SECRET` and sets up the account with it. Only the seed step gets the secret. Footfall works out each code by [RFC 6238](https://datatracker.ietf.org/doc/html/rfc6238) with SHA-1, six digits, and 30 seconds. After pressing `submit` it waits for the field labelled `code_label`, types the current code, and presses `code_submit`. With fewer than 5 seconds of a code left it waits for the next one. A slow sandbox can still make the code a few seconds old by the time your app checks it. Let your app accept the code for the step before the current one as well, as RFC 6238 advises. The sign-in has failed if the browser is still where the code was typed or is back on the sign-in page.
+
+Footfall types a code only when it signs in. If your app asks for a code again later in a session, before a payment for example, the persona that meets it reports it as a finding. Each copy of the app signs in on its own. If your app signs in through an outside service it reaches through `app.egress`, copies that sign in at once can show that service the same code. The service may refuse all but the first. Each refused sign-in gives a finding.
 
 The scripted checks sign in for each persona before they load the pages. If a sign-in fails, Footfall records a blocker finding for that persona and its device. It skips the rest of that persona's checks and carries on with the run. The personas meet the same failure when they sign in. An app that asks for a code takes each code once. The scripted checks then sign in once on the first persona's device. Every persona's checks start from that session. If that one sign-in fails, the checks load no pages and give one finding for the first persona's device. A device has lost the session when its first page goes back to the sign-in page. Its checks then give the finding.
 

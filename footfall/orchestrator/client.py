@@ -659,6 +659,10 @@ class OrchestratorClient:
             for line in map(_object, _list(await self._call("runs")))
         ]
 
+    async def kept_days(self, by: int) -> int:
+        """The days Footfall keeps a run, for the person `by`'s Runs page."""
+        return _whole(_object(await self._call("kept_days", by=by)), "days")
+
     async def runs_for(self, by: int) -> list[RunListing]:
         """The newest runs the person `by` may see, newest first."""
         return [

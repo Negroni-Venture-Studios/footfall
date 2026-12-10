@@ -139,6 +139,7 @@ Each of these operations takes the signed-in person's id. The orchestrator check
 |---|---|
 | `start_from_github` | Checks a run of a repository on GitHub as above, queues it for the person, and answers its id and place in the queue |
 | `runs_for` | Answers the 50 newest runs the person may see, newest first, each with the login of the person who started it |
+| `kept_days` | Answers how many days Footfall keeps a run, as Settings or the environment says, for the Runs page |
 | `run_page` | Answers what a run's page shows: the run and whether it is stopping, its testers, its groups of findings, the findings no group holds, the note that they are the testers' observations, and the run's hosts |
 | `stop` | Stops a run the person started, or any run for an admin, and answers its state |
 | `screenshot` | Answers one of a run's findings' screenshots, in base64 |
@@ -203,7 +204,7 @@ The scripted checks find what a script can see without a model. They run against
 
 The checks take one screenshot of each page for each persona. They stop reading the page's console and requests before they take it. Each finding's step says which device and persona the checks used, such as `Open / on Pixel 7 as low-vision`. The checks often find the same problem for two personas on one device. Footfall merges two findings into one when their title, page, device, and description of what happened are the same. It keeps the first persona's finding and its screenshot.
 
-A sign-in that fails is a blocker finding for that persona's device. The checks for that persona stop there. The run goes on. The personas meet the same failure when they sign in. When the one sign-in for an app with codes fails, the checks load no pages and give one finding for the first persona's device. The shared session holds the app's cookies, local storage, and IndexedDB. Each device's checks first load a page that should be signed in. If it goes to the sign-in page, that device's checks give the finding.
+A sign-in that fails is a blocker finding for that persona's device. The checks for that persona stop there. The run goes on. The personas meet the same failure when they sign in. When the one sign-in for an app with codes fails, the checks load no pages and give one finding for the first persona's device. The shared session holds the app's cookies, local storage, and IndexedDB. Each device's checks first load a page that should be signed in. If it goes to the sign-in page, that device's checks give the finding. An app that rotates its session tokens and refuses one it has seen before sends a device there too. An app that shows signed-out pages in place, without sending people to its sign-in page, goes on to its checks as before. Footfall cannot tell preference cookies from session cookies. The shared session carries the first persona's preferences to every persona's checks as well.
 
 Footfall fails the run when the checks for one persona take longer than 90 seconds for each page plus 10 minutes. For the two pages of Tiny Tasks that limit is 13 minutes.
 
