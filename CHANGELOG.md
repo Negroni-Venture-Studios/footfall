@@ -4,6 +4,10 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+### Added
+
+- `stdmcp`, the MCP handler for Footfall's endpoint, is a package of its own in `stdmcp/` that uses only the standard library.
+
 ### Changed
 
 - The documentation has an index in `docs/README.md`, a guide to Footfall's pages with screenshots, and one document of measured runs.

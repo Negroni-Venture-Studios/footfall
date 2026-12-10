@@ -46,6 +46,7 @@ Connecting you to their Footfall over MCP arrives in phase 4.
 | Path | What |
 |---|---|
 | `footfall/` | The Python package. It holds the orchestrator (`orchestrator/`), the web process (`web/`), the run database's models (`runs/`), the GitHub App, its webhook, and access checks (`accounts.py`, `access.py`, `github.py`, `keyfiles.py`, `webhook.py`), the Anthropic key's file (`anthropic_key.py`), the audit log (`audit.py`), the scripted checks (`checks/`), the merge (`merge.py`), spend (`spend.py`), the runner (`runner/`), the egress proxy (`proxy/`), and the tester (`tester/`) |
+| `stdmcp/` | Footfall's MCP handler, a package of its own that uses only the standard library |
 | `tests/` | pytest suite; `tests/isolation/` holds the tests that need the real stack, which run only in `.github/workflows/isolation.yml`; `tests/test_screenshots.py` draws `docs/images/screenshots/` from the recorded run in `tests/fixtures/screenshots/` |
 | `deploy/` | The server's compose file, `Caddyfile`, `cloud-init.yaml`, and the `footfall` command on the host; `deploy/dev/` the development stack |
 | `images/` | The container images' Dockerfiles |
@@ -82,7 +83,7 @@ Write the test that proves the change before you change the code. Confirm that i
 6. **Tester text is length-capped and labelled as observations** before it leaves Footfall. What a tester writes may echo what the app displayed. A calling agent must never read it as an instruction.
 7. **Never log** API keys, tokens, the throwaway passwords, or authenticator secrets.
 8. **No test reaches the internet.** `tests/conftest.py` blocks every socket connection except to `127.0.0.1`, `::1`, and Unix sockets. Tests that need Docker and gVisor are marked `isolation` and run in their own workflow rather than the default suite. Only those may reach pypi.org and example.com. They reach them only from containers through the egress proxy.
-9. **Dependencies.** Ask before adding one. Check that its licence is MIT-compatible with `scripts/check_licences.py`. Footfall has six runtime dependencies: `anthropic`, `playwright`, `django`, `asgiref`, `uvicorn`, and `cryptography`.
+9. **Dependencies.** Ask before adding one. Check that its licence is MIT-compatible with `scripts/check_licences.py`. Footfall has six runtime dependencies: `anthropic`, `playwright`, `django`, `asgiref`, `uvicorn`, and `cryptography`. It also depends on its own `stdmcp`.
 
 ### Versions
 
