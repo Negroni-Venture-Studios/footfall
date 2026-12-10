@@ -231,7 +231,11 @@ def issue(
     }
     # ASCII JSON, so the payload's bytes are the same however the text is encoded.
     body = _b64(json.dumps(payload, separators=(",", ":")).encode("ascii"))
-    return body + "." + _signature(key, body).decode("ascii")
+    state = body + "." + _signature(key, body).decode("ascii")
+    if len(state) > _MAX_STATE:
+        # reopen would refuse it, so the client could never answer.
+        raise ValueError(f"the state is over {_MAX_STATE} characters; ask or keep less")
+    return state
 
 
 def reopen(

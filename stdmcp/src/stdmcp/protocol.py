@@ -15,10 +15,21 @@ import base64
 import json
 import logging
 import math
-from collections.abc import Hashable, Mapping
-from dataclasses import dataclass
+import time
+from collections.abc import Callable, Hashable, Mapping
+from dataclasses import dataclass, field
+from types import MappingProxyType
 
-from stdmcp.asking import Call, Questions
+from stdmcp.asking import (
+    _OTHER_CALL,
+    Answer,
+    Call,
+    Questions,
+    StateRefused,
+    answers_from,
+    issue,
+    reopen,
+)
 from stdmcp.auth import BearerAuth
 from stdmcp.ratelimit import Limiter
 from stdmcp.tools import Image, Result, Tool, ToolError, validate
@@ -44,6 +55,10 @@ UNSUPPORTED_PROTOCOL_VERSION = -32022
 
 _CRASHED = "The server couldn't answer that just now."
 _TOO_LARGE = "The answer was too large; ask for less."
+# Claude's documentation asks for at most nine rounds of questions in a tool call.
+MAX_ROUNDS = 9
+_NO_ANSWERS = "No answers came back after nine rounds of questions."
+_MIN_SEAL_KEY = 32
 
 log = logging.getLogger("stdmcp")
 
@@ -66,6 +81,17 @@ class App:
     auth: BearerAuth | None = None
     # Counts each caller, and every caller together, before the message is read.
     limiter: Limiter | None = None
+    # Seals the state of a tool's questions with HMAC-SHA256. Never in the App's repr.
+    seal_key: bytes | None = field(default=None, repr=False)
+    # How long a person has to answer a round of questions.
+    question_seconds: int = 600
+    clock: Callable[[], float] = time.time
+
+    def __post_init__(self) -> None:
+        if any(tool.asks for tool in self.tools) and (
+            self.seal_key is None or len(self.seal_key) < _MIN_SEAL_KEY
+        ):
+            raise ValueError(f"a tool that asks needs a seal_key of at least {_MIN_SEAL_KEY} bytes")
 
     def server_info(self) -> dict[str, object]:
         """The ``Implementation`` object of the 2026-07-28 schema."""
@@ -190,13 +216,52 @@ def _call_tool(
         arguments = validate(tool.input_schema, arguments)
     except ValueError as e:
         return _text_result(str(e), True)
+    # Only a tool that asks has a key: App refuses one that asks without it.
+    key = app.seal_key if tool.asks else None
+    call = Call(can_ask, can_task)
+    state = params.get("requestState")
+    if state is not None:
+        if key is None:
+            raise _Reject(200, INVALID_PARAMS, f"Invalid params: {_OTHER_CALL}")
+        try:
+            reopened = reopen(
+                key, state, tool=name, arguments=arguments, caller=caller, now=app.clock()
+            )
+        except StateRefused as e:
+            raise _Reject(200, INVALID_PARAMS, f"Invalid params: {e}") from None
+        answers: Mapping[str, Answer] = answers_from(
+            params.get("inputResponses"), reopened.questions
+        )
+        call = Call(can_ask, can_task, reopened.round, MappingProxyType(answers), reopened.kept)
+    elif params.get("inputResponses") is not None:
+        raise _Reject(
+            200, INVALID_PARAMS, "Invalid params: inputResponses need the requestState they answer"
+        )
     first: tuple[object, ...] = () if app.auth is None else (caller,)
     if tool.asks or tool.tasks:
-        first += (Call(can_ask, can_task),)
+        first += (call,)
     try:
         returned = tool.handler(*first, **arguments)
         if isinstance(returned, Questions):
-            raise TypeError("returned questions, which this call cannot ask")
+            if key is None or not can_ask:
+                raise TypeError("returned questions, which this call cannot ask")
+            if call.round >= MAX_ROUNDS:
+                return _text_result(_NO_ANSWERS, True)
+            expires = int(app.clock()) + app.question_seconds
+            sealed = issue(
+                key,
+                tool=name,
+                arguments=arguments,
+                caller=caller,
+                expires=expires,
+                round=call.round + 1,
+                questions=returned,
+            )
+            return {
+                "resultType": "input_required",
+                "inputRequests": {q.key: q.request() for q in returned.questions},
+                "requestState": sealed,
+            }
         result = returned if isinstance(returned, Result) else Result(returned)
         structured = result.structured
         if structured is not None and not isinstance(structured, dict):

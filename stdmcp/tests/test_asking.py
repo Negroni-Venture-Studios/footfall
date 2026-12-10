@@ -7,13 +7,27 @@ modelcontextprotocol/modelcontextprotocol, revision ``2026-07-28``:
 """
 
 import base64
+import dataclasses
 import hashlib
 import hmac
 import json
+import logging
 import unittest
+from collections.abc import Hashable
 from typing import Any
 
-from stdmcp import Answer, Question, Questions
+from stdmcp import (
+    Answer,
+    App,
+    BearerAuth,
+    Call,
+    Hints,
+    Question,
+    Questions,
+    Reply,
+    Tool,
+    answer,
+)
 from stdmcp.asking import Reopened, StateRefused, answers_from, issue, reopen
 
 QUESTION = Question(
@@ -30,6 +44,25 @@ OTHER_KEY = b"o" * 32
 CALLER = ("person", 583231)
 EXPIRES = 1_800_000_000
 NOT_OURS = "requestState is not one this server issued"
+MODERN = "2026-07-28"
+FORMS: dict[str, object] = {"elicitation": {}}
+METADATA = "https://f.test/.well-known/oauth-protected-resource/mcp"
+TOKENS: dict[str, Hashable] = {"tok-42": CALLER, "tok-43": ("person", 2)}
+CRASHED = "The server couldn't answer that just now."
+SERVER_INFO = {
+    "name": "example",
+    "title": "Example",
+    "version": "1.0.0",
+    "description": "A server for tests.",
+}
+START_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "app": {"type": "string"},
+        "personas": {"type": "integer", "minimum": 1, "maximum": 32, "default": 3},
+    },
+    "required": ["app"],
+}
 
 
 def _form(**properties: Any) -> dict[str, Any]:
@@ -210,6 +243,12 @@ class SealTests(unittest.TestCase):
                 _reopen(state)
             self.assertEqual(str(refused.exception), NOT_OURS)
 
+    def test_a_state_too_long_to_come_back_is_never_issued(self) -> None:
+        """reopen refuses a state over 16,384 characters, so issue refuses to make one."""
+        with self.assertRaises(ValueError):
+            _issue(questions=Questions((QUESTION,), keep={"notes": "n" * 12_300}))
+        _reopen(_issue(questions=Questions((QUESTION,), keep={"notes": "n" * 11_000})))
+
     # basic/patterns/mrtr.mdx, "Security": the state carries a short expiry.
     def test_a_state_is_refused_after_it_expires(self) -> None:
         with self.assertRaises(StateRefused) as refused:
@@ -232,6 +271,284 @@ class SealTests(unittest.TestCase):
             with self.subTest(**overrides), self.assertRaises(StateRefused) as refused:
                 _reopen(_issue(), **overrides)
             self.assertEqual(str(refused.exception), "requestState belongs to another tool call")
+
+
+def modern(
+    name: str,
+    arguments: dict[str, Any],
+    *,
+    capabilities: object = FORMS,
+    token: str | None = None,
+    **extra: Any,
+) -> tuple[dict[str, str], dict[str, Any]]:
+    """A 2026-07-28 ``tools/call`` whose ``_meta`` declares ``capabilities``."""
+    meta: dict[str, Any] = {
+        "io.modelcontextprotocol/protocolVersion": MODERN,
+        "io.modelcontextprotocol/clientInfo": {"name": "test", "version": "0"},
+        "io.modelcontextprotocol/clientCapabilities": capabilities,
+    }
+    headers = {"MCP-Protocol-Version": MODERN, "Mcp-Method": "tools/call", "Mcp-Name": name}
+    if token is not None:
+        headers["Authorization"] = f"Bearer {token}"
+    params = {"name": name, "arguments": arguments, **extra, "_meta": meta}
+    return headers, {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = 1_765_000_000.25
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class Host:
+    """The host's side: ``start`` asks until it has its answer, then says what it got."""
+
+    def __init__(self, *, always_ask: bool = False, crash_on_round: int | None = None) -> None:
+        self.calls: list[Call] = []
+        self.always_ask = always_ask
+        self.crash_on_round = crash_on_round
+        self.clock = Clock()
+
+    def start(self, *positional: Any, **arguments: Any) -> object:
+        call = positional[-1]
+        assert isinstance(call, Call), call
+        self.calls.append(call)
+        if call.round == self.crash_on_round:
+            raise RuntimeError("the queue is full")
+        if self.always_ask or "approve" not in call.answers:
+            return Questions((QUESTION,), keep={"run": "r-7"})
+        return {"approved": call.answers["approve"].content["approve"], "run": call.kept["run"]}
+
+    def plain(self, *positional: Any, **arguments: Any) -> dict[str, object]:
+        return {"ok": True}
+
+    def app(self, *, authorised: bool = False, seal_key: bytes | None = KEY) -> App:
+        def tool(name: str, handler: Any, asks: bool) -> Tool:
+            return Tool(name, name.title(), "A tool.", START_SCHEMA, handler, Hints(), asks=asks)
+
+        return App(
+            name="example",
+            version="1.0.0",
+            title="Example",
+            description="A server for tests.",
+            instructions="Ask about runs.",
+            url="https://f.test/mcp",
+            tools=(
+                tool("start", self.start, True),
+                tool("restart", self.start, True),
+                tool("plain", self.plain, False),
+            ),
+            auth=BearerAuth(METADATA, TOKENS.get) if authorised else None,
+            seal_key=seal_key,
+            clock=self.clock,
+        )
+
+
+def send(app: App, request: tuple[dict[str, str], dict[str, Any]]) -> tuple[int, Any]:
+    reply = answer(app, *request)
+    return reply.status, reply.body
+
+
+def asked(body: Any) -> str:
+    """The state of an ``input_required`` result, once its shape is checked."""
+    result = body["result"]
+    assert result["resultType"] == "input_required", result
+    state = result["requestState"]
+    assert isinstance(state, str), state
+    return state
+
+
+APPROVED = {"approve": {"action": "accept", "content": {"approve": True}}}
+KEPT = {"run": "r-7"}
+
+
+class InputRequiredTests(unittest.TestCase):
+    def test_an_app_with_a_tool_that_asks_needs_a_seal_key(self) -> None:
+        for seal_key in (None, b"k" * 31):
+            with self.subTest(seal_key=seal_key), self.assertRaises(ValueError) as refused:
+                Host().app(seal_key=seal_key)
+            self.assertEqual(
+                str(refused.exception), "a tool that asks needs a seal_key of at least 32 bytes"
+            )
+        app = Host().app()
+        dataclasses.replace(app, tools=app.tools[2:], seal_key=None)
+
+    # basic/patterns/mrtr.mdx, "Input Required Result".
+    def test_a_tool_that_asks_answers_input_required(self) -> None:
+        status, body = send(Host().app(), modern("start", {"app": "floodwatch"}))
+        self.assertEqual(status, 200)
+        result = body["result"]
+        self.assertEqual(
+            set(result), {"resultType", "inputRequests", "requestState", "_meta"}, result
+        )
+        self.assertEqual(result["resultType"], "input_required")
+        self.assertEqual(result["inputRequests"], {"approve": QUESTION.request()})
+        self.assertIsInstance(result["requestState"], str)
+        self.assertEqual(result["_meta"], {"io.modelcontextprotocol/serverInfo": SERVER_INFO})
+
+    # basic/patterns/mrtr.mdx: the client calls again with the answers and the same state.
+    def test_the_answers_reach_the_handler_with_what_it_kept(self) -> None:
+        host = Host()
+        app = host.app()
+        state = asked(send(app, modern("start", {"app": "floodwatch"}))[1])
+        status, body = send(
+            app,
+            modern("start", {"app": "floodwatch"}, inputResponses=APPROVED, requestState=state),
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body["result"]["resultType"], "complete")
+        self.assertEqual(body["result"]["structuredContent"], {"approved": True, "run": "r-7"})
+        self.assertEqual([call.round for call in host.calls], [0, 1])
+        self.assertEqual(host.calls[0], Call(can_ask=True, can_task=False))
+
+    # basic/patterns/mrtr.mdx, "Security": a state that fails the check is refused.
+    def test_a_state_must_belong_to_the_call(self) -> None:
+        def clock_moved(host: Host) -> None:
+            host.clock.now += 600
+
+        cases: list[tuple[str, dict[str, Any], str, Any, str]] = [
+            ("start", {"app": "floodwatch", "personas": 4}, "tok-42", None,
+             "requestState belongs to another tool call"),
+            ("restart", {"app": "floodwatch"}, "tok-42", None,
+             "requestState belongs to another tool call"),
+            ("start", {"app": "floodwatch"}, "tok-43", None,
+             "requestState belongs to another caller"),
+            ("start", {"app": "floodwatch"}, "tok-42", clock_moved,
+             "requestState has expired; call the tool again"),
+        ]  # fmt: skip
+        for tool, arguments, token, before, reason in cases:
+            with self.subTest(reason=reason, tool=tool, arguments=arguments):
+                host = Host()
+                app = host.app(authorised=True)
+                state = asked(send(app, modern("start", {"app": "floodwatch"}, token="tok-42"))[1])
+                if before is not None:
+                    before(host)
+                status, body = send(
+                    app,
+                    modern(
+                        tool, arguments, token=token, inputResponses=APPROVED, requestState=state
+                    ),
+                )
+                self.assertEqual(status, 200)
+                self.assertEqual(
+                    body["error"], {"code": -32602, "message": f"Invalid params: {reason}"}
+                )
+                self.assertEqual(len(host.calls), 1)
+
+    def test_a_state_sent_to_a_tool_that_never_asks_is_refused(self) -> None:
+        app = Host().app()
+        state = asked(send(app, modern("start", {"app": "floodwatch"}))[1])
+        status, body = send(
+            app,
+            modern("plain", {"app": "floodwatch"}, inputResponses=APPROVED, requestState=state),
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            body["error"],
+            {
+                "code": -32602,
+                "message": "Invalid params: requestState belongs to another tool call",
+            },
+        )
+
+    def test_answers_without_a_state_are_refused(self) -> None:
+        host = Host()
+        for tool in ("start", "plain"):
+            with self.subTest(tool=tool):
+                status, body = send(
+                    host.app(), modern(tool, {"app": "floodwatch"}, inputResponses=APPROVED)
+                )
+                self.assertEqual(status, 200)
+                self.assertEqual(
+                    body["error"],
+                    {
+                        "code": -32602,
+                        "message": "Invalid params: inputResponses need the requestState they "
+                        "answer",
+                    },
+                )
+        self.assertEqual(host.calls, [])
+
+    # basic/patterns/mrtr.mdx: the server asks again for what is missing.
+    def test_a_missing_answer_makes_the_handler_ask_again(self) -> None:
+        host = Host()
+        app = host.app()
+        first = asked(send(app, modern("start", {"app": "floodwatch"}))[1])
+        status, body = send(
+            app, modern("start", {"app": "floodwatch"}, inputResponses={}, requestState=first)
+        )
+        self.assertEqual(status, 200)
+        self.assertNotEqual(asked(body), first)
+        self.assertEqual(host.calls[1], Call(can_ask=True, can_task=False, round=1, kept=KEPT))
+
+    # Claude's documentation asks for at most nine rounds of questions in a tool call.
+    def test_the_tenth_round_ends_the_call(self) -> None:
+        host = Host(always_ask=True)
+        app = host.app()
+        state = None
+        for _ in range(9):
+            extra: dict[str, Any] = (
+                {} if state is None else {"inputResponses": APPROVED, "requestState": state}
+            )
+            state = asked(send(app, modern("start", {"app": "floodwatch"}, **extra))[1])
+        status, body = send(
+            app,
+            modern("start", {"app": "floodwatch"}, inputResponses=APPROVED, requestState=state),
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            body["result"]["content"],
+            [{"type": "text", "text": "No answers came back after nine rounds of questions."}],
+        )
+        self.assertIs(body["result"]["isError"], True)
+        self.assertEqual([call.round for call in host.calls], list(range(10)))
+
+    def test_questions_to_a_client_that_cannot_answer_are_a_fault(self) -> None:
+        unable: tuple[dict[str, object], ...] = ({}, {"elicitation": {"url": {}}})
+        for capabilities in unable:
+            with self.subTest(capabilities=capabilities):
+                host = Host()
+                with self.assertLogs("stdmcp", "ERROR") as logs:
+                    status, body = send(
+                        host.app(), modern("start", {"app": "x"}, capabilities=capabilities)
+                    )
+                self.assertEqual(status, 200)
+                self.assertEqual(
+                    body["result"],
+                    {
+                        "resultType": "complete",
+                        "content": [{"type": "text", "text": CRASHED}],
+                        "isError": True,
+                        "_meta": {"io.modelcontextprotocol/serverInfo": SERVER_INFO},
+                    },
+                )
+                self.assertEqual(len(logs.records), 1)
+                self.assertEqual(host.calls, [Call(can_ask=False, can_task=False)])
+
+    def test_a_state_is_never_logged(self) -> None:
+        host = Host(crash_on_round=1)
+        app = host.app(authorised=True)
+        state = asked(send(app, modern("start", {"app": "floodwatch"}, token="tok-42"))[1])
+        with self.assertLogs("stdmcp", "ERROR") as logs:
+            reply: Reply = answer(
+                app,
+                *modern(
+                    "start",
+                    {"app": "floodwatch"},
+                    token="tok-42",
+                    inputResponses=APPROVED,
+                    requestState=state,
+                ),
+            )
+        self.assertEqual(reply.status, 200)
+        self.assertEqual(len(logs.records), 1)
+        written = "\n".join(logging.Formatter().format(record) for record in logs.records)
+        self.assertIn("the queue is full", written)
+        self.assertNotIn(state, written)
+        self.assertNotIn(state.split(".")[1], written)
+        self.assertNotIn("tok-42", written)
 
 
 if __name__ == "__main__":

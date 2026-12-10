@@ -67,6 +67,7 @@ class Recorder:
                 Tool("plain", "Plain", "Neither asks nor tasks.", SCHEMA, self.handler, Hints()),
             ),
             auth=BearerAuth(METADATA, self.authorise) if authorised else None,
+            seal_key=b"k" * 32,
         )
 
     def call_for(self, tool: str, capabilities: object) -> Call:
