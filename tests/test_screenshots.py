@@ -20,6 +20,7 @@ from asgiref.sync import sync_to_async
 from django.conf import settings
 from django.test import Client, override_settings
 from playwright.async_api import Browser, BrowserContext, Route, async_playwright
+from playwright.async_api import Error as PlaywrightError
 
 from footfall.orchestrator.client import App
 from footfall.web import orchestrator as web_orchestrator
@@ -95,15 +96,30 @@ async def _context(browser: Browser, theme: str, session: str | None) -> Browser
     return context
 
 
+async def _files_only(route: Route) -> None:
+    if urlparse(route.request.url).scheme in ("file", "data"):
+        await route.continue_()
+    else:
+        await route.abort()
+
+
+async def _window_context(browser: Browser) -> BrowserContext:
+    """A context for the window's page, which loads its stylesheet and fonts from disk and
+    nothing from any server."""
+    context = await browser.new_context(
+        viewport={"width": WIDTH + 2 * MARGIN, "height": HEIGHT + 2 * MARGIN},
+        device_scale_factor=SCALE,
+    )
+    await context.route("**/*", _files_only)
+    return context
+
+
 async def _framed(browser: Browser, shot: bytes, theme: str, tmp_path: Path, name: str) -> None:
     """Draw `shot` in the window and write it to the screenshots' folder. The window's page
     is opened from a file, since only a page from a file may load the stylesheet from disk."""
     page_file = tmp_path / f"{name}-{theme}.html"
     page_file.write_text(window_html(shot, theme), encoding="utf-8")
-    context = await browser.new_context(
-        viewport={"width": WIDTH + 2 * MARGIN, "height": HEIGHT + 2 * MARGIN},
-        device_scale_factor=SCALE,
-    )
+    context = await _window_context(browser)
     page = await context.new_page()
     await page.goto(page_file.as_uri())
     await page.evaluate("document.fonts.ready")
@@ -128,6 +144,11 @@ async def test_draw_the_screenshots(
         base = f"http://{HOST}:{web_serving}"
         async with async_playwright() as playwright:
             browser = await playwright.chromium.launch()
+            # The window's context reaches no server, not even the web process here.
+            window = await _window_context(browser)
+            with pytest.raises(PlaywrightError):
+                await (await window.new_page()).goto(f"{base}/health")
+            await window.close()
             for name in NAMES:
                 path, heading, signed_in = PAGES[name]
                 if name == "setup":
