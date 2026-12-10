@@ -16,7 +16,7 @@ Each service has a memory limit: 1 GiB for the orchestrator, 512 MiB for the web
 
 ## The commands
 
-You run Footfall's commands in the orchestrator's container with `docker compose exec orchestrator footfall`. They run as the orchestrator's own user. They reach the service over its Unix socket. Without a shared group the socket's mode is 0600, so only that user can reach it. On a server the socket is 0660 in the shared group 10003, so that the web process (user 10002) can connect too. The orchestrator asks the kernel which user is calling and refuses any user it does not know. It answers the web process's user only the eighteen operations in `WEB_OPERATIONS`: `start_from_github`, `runs_for`, `kept_days`, `run_page`, `stop`, `screenshot`, `github`, `create_app`, `install`, `sign_in`, `person`, `audit`, `deliver`, `settings`, `change_settings`, `set_key`, `set_person_ceiling`, and `audit_log`. [Runs from GitHub](#runs-from-github) says what the first six do. [Signing in](#signing-in) and [Changes on GitHub](#changes-on-github) say what the seven after `screenshot` do. [Settings](#settings) says what the last five do. `footfall setup-code` runs in the web process's container instead. It runs as the web process's user and writes to the web process's own database.
+You run Footfall's commands in the orchestrator's container with `docker compose exec orchestrator footfall`. They run as the orchestrator's own user. They reach the service over its Unix socket. Without a shared group the socket's mode is 0600, so only that user can reach it. On a server the socket is 0660 in the shared group 10003, so that the web process (user 10002) can connect too. The orchestrator asks the kernel which user is calling and refuses any user it does not know. It answers the web process's user only the twenty-two operations in `WEB_OPERATIONS`: `start_from_github`, `runs_for`, `kept_days`, `run_page`, `stop`, `screenshot`, `github`, `create_app`, `install`, `sign_in`, `person`, `audit`, `deliver`, `settings`, `change_settings`, `set_key`, `set_person_ceiling`, `audit_log`, `tokens`, `make_token`, `revoke_token`, and `agent_token`. [Runs from GitHub](#runs-from-github) says what the first six do. [Signing in](#signing-in) and [Changes on GitHub](#changes-on-github) say what the seven after `screenshot` do. [Settings](#settings) says what the five from `settings` to `audit_log` do. [Agent tokens](#agent-tokens) says what the last four do. `footfall setup-code` runs in the web process's container instead. It runs as the web process's user and writes to the web process's own database.
 
 | Command | What it does |
 |---|---|
@@ -390,6 +390,23 @@ The web process asks the orchestrator for the five operations that serve Setting
 | `FOOTFALL_RUNTIME` | `runsc` | The runtime for the containers under test. `runc` runs them without gVisor | No |
 
 The orchestrator takes each value in Settings from the database and each of the others from its environment. The runner reads the disk budget and the lifetime. The orchestrator reads the disk budget too. The proxy reads its connection cap.
+
+## Agent tokens
+
+Each person makes their own agent tokens on the Tokens page, at `/tokens`. A token's value is `footfall_` followed by 32 random bytes in base64url, 52 characters in all. The web process makes the value and shows it once, in the answer to the form. It sends the orchestrator only the value's SHA-256 digest, as 64 lowercase hexadecimal characters. The value never crosses the socket. The orchestrator keeps the digest in the run database with the token's name, scope, expiry, and allowance. It also keeps the repositories the token is limited to and when the token was last used. Nothing logs a value or a digest.
+
+A token's scope is to start and read runs, or to read runs only. It expires after 30 days, 90 days, or a year, or never. A token limited to no repositories reaches every repository its person can read. A limited token reaches only those of its repositories that its person can still read. When its person can read none of them, it reaches none. Its allowance is the most a run it starts may cost without the person's approval. It is from $0 to the cap, in dollars with at most two decimal places. Blank text gives $5, or the cap when that is lower. The cap is the run ceiling in Settings. A read-only token has no allowance. Making and revoking a token go in the audit log.
+
+The web process asks the orchestrator for four operations. The first three take the signed-in person's id. The orchestrator checks that the person is allowed before it does anything. Each touches only that person's own tokens.
+
+| Operation | What it does |
+|---|---|
+| `tokens` | Answers the person's unexpired tokens, newest first, with the most and the default for a new token's allowance |
+| `make_token` | Checks the form's name, scope, repositories, expiry, and allowance, keeps the token's digest, and records it in the audit log |
+| `revoke_token` | Deletes one of the person's own tokens and records it. Another person's token is refused as one that does not exist |
+| `agent_token` | Takes a token's digest and answers its person, scope, repositories, and allowance |
+
+`agent_token` gives one message for an unknown digest, an expired token, and a token whose person is not allowed. A caller then learns nothing about whose token it held. It records a token's use at most once a minute. A caller may make 120 requests a minute. Each would otherwise write a row. The hourly sweep deletes expired tokens without an entry in the audit log.
 
 ## Memory and time
 

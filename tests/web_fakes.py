@@ -1,4 +1,4 @@
-"""A stand-in for the orchestrator, for the web process's tests: it answers the seventeen calls
+"""A stand-in for the orchestrator, for the web process's tests: it answers the twenty-two calls
 the web process makes from state a test sets, and records each call."""
 
 import asyncio
@@ -18,6 +18,9 @@ from footfall.orchestrator.client import (
     SettingsView,
     SignIn,
     Started,
+    TokenHolder,
+    TokenRow,
+    TokensView,
 )
 from footfall.orchestrator.run_page import NO_SUCH_SCREENSHOT
 from footfall.orchestrator.visible import NO_SUCH_RUN
@@ -55,6 +58,10 @@ class FakeOrchestrator:
     kept: int = 14  # what `kept_days` gives
     pages: dict[str, RunPage] = field(default_factory=dict)  # what `run_page` gives, by run id
     screenshots: dict[tuple[str, str], bytes] = field(default_factory=dict)  # by run id and path
+    tokens_made: dict[int, TokenRow] = field(default_factory=dict)  # what `tokens` lists, by id
+    allowance_most: str = "12.00"  # what `tokens` gives as the most a new allowance may be
+    allowance_default: str = "5.00"  # what `tokens` gives as a new allowance's default
+    holders: dict[str, TokenHolder] = field(default_factory=dict)  # what `agent_token` gives
     taken: bool = True  # what `deliver` gives: whether the orchestrator took the delivery
     stalls: bool = False  # makes `deliver` wait for ever, as an orchestrator that never answers
     down: bool = False
@@ -165,3 +172,52 @@ class FakeOrchestrator:
         if (run_id, path) not in self.screenshots:
             raise OrchestratorRefused(NO_SUCH_SCREENSHOT.format(run_id=run_id))
         return self.screenshots[(run_id, path)]
+
+    async def tokens(self, by: int) -> TokensView:
+        self._call("tokens", by=by)
+        listed = sorted(self.tokens_made.values(), key=lambda row: row.id, reverse=True)
+        return TokensView(tuple(listed), self.allowance_most, self.allowance_default)
+
+    async def make_token(
+        self,
+        by: int,
+        *,
+        name: str,
+        scope: str,
+        repositories: list[str],
+        expires: str,
+        allowance: str,
+        digest: str,
+    ) -> int:
+        self._call(
+            "make_token",
+            by=by,
+            name=name,
+            scope=scope,
+            repositories=list(repositories),
+            expires=expires,
+            allowance=allowance,
+            digest=digest,
+        )
+        made = max(self.tokens_made, default=0) + 1
+        self.tokens_made[made] = TokenRow(
+            id=made,
+            name=name,
+            scope=scope,
+            repositories=tuple(sorted(repositories)),
+            allowance_usd=None if scope == "read" else (allowance or self.allowance_default),
+            expires_at=None,
+            last_used_at=None,
+        )
+        return made
+
+    async def revoke_token(self, by: int, token: int) -> None:
+        self._call("revoke_token", by=by, token=token)
+        if self.tokens_made.pop(token, None) is None:
+            raise OrchestratorRefused("There is no such token.")
+
+    async def agent_token(self, digest: str) -> TokenHolder:
+        self._call("agent_token", digest=digest)
+        if digest not in self.holders:
+            raise OrchestratorRefused("That token is not valid.")
+        return self.holders[digest]

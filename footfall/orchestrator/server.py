@@ -35,6 +35,11 @@ and lets each ask only for its own ops.
     {"op": "set_key", "by": 583231, "key": "..."}
     {"op": "set_person_ceiling", "by": 583231, "person": 12, "usd": "10"}
     {"op": "audit_log", "by": 583231, "before": null}
+    {"op": "tokens", "by": 583231}
+    {"op": "make_token", "by": 583231, "name": "ci-checks", "scope": "runs",
+     "repositories": ["owner/name"], "expires": "30", "allowance": "5", "digest": "..."}
+    {"op": "revoke_token", "by": 583231, "token": 7}
+    {"op": "agent_token", "digest": "..."}
 
     {"ok": true, "result": ...}
     {"ok": false, "error": "..."}
@@ -50,8 +55,14 @@ read from the workspace, all before the run's row exists. Then the run waits in 
 them. `screenshot` sends one of a run's findings' screenshots in base64, as `{"jpeg": "..."}`,
 since the web process cannot open a run's folder of results.
 
-The last five serve Settings and the audit log. Each names the person `by` who asks, and is
-refused unless they are an allowed admin, which is checked in the transaction of the work.
+The five from `settings` to `audit_log` serve Settings and the audit log. Each names the person
+`by` who asks, and is refused unless they are an allowed admin, which is checked in the
+transaction of the work.
+
+The last four serve agent tokens (see `footfall.agent_tokens`). `tokens`, `make_token` and
+`revoke_token` serve the Tokens page. Each names the person `by` who asks, is refused unless
+they are allowed, and touches only their own tokens. `agent_token` finds whom a token speaks
+for. Each carries a token's SHA-256 digest and never its value, and no digest is logged.
 """
 
 import asyncio
@@ -83,9 +94,10 @@ from django.db.models import Count
 from django.utils import timezone
 
 # Importing footfall.db configures Django, which the models need before they are imported.
-from footfall import anthropic_key, audit, db
+from footfall import agent_tokens, anthropic_key, audit, db
 from footfall.access import InstallationGone
 from footfall.accounts import Accounts, AccountsError
+from footfall.agent_tokens import TokenRefused
 from footfall.audit import prune
 from footfall.github import GitHub, GitHubError
 from footfall.keyfiles import KeyFileError
@@ -169,6 +181,7 @@ from footfall.spend import MOST_DOLLARS, DaySpend, is_cost_ceiling
 from footfall.tarball import UNREADABLE, TarballError, extract
 from footfall.tester.loop import Budget
 from footfall.tester.model import ModelSpecError, model_from_spec
+from footfall.token_value import DIGEST_PATTERN
 from footfall.webhook import BODY_MOST, DELIVERY, ENCODED_MOST, EVENT, SIGNATURE
 
 __all__ = [
@@ -222,6 +235,7 @@ WEB_ACTIONS: Final = frozenset({"setup_code_used", "setup_code_wrong"})
 _VALUE_MOST: Final = 2000
 _KEY_MOST: Final = 300
 _AUDIT_PAGE: Final = 50
+_REPOSITORIES_MOST: Final = 100  # the most repositories a request may name
 _SOCKET_MODE: Final = 0o600
 _FOLDER_MODE: Final = 0o700
 _SHARED_SOCKET_MODE: Final = 0o660
@@ -319,6 +333,18 @@ def _is_repository(value: object) -> bool:
     return isinstance(value, str) and _REPOSITORY_PATTERN.fullmatch(value) is not None
 
 
+def _is_repositories(value: object) -> bool:
+    return (
+        isinstance(value, list)
+        and len(value) <= _REPOSITORIES_MOST
+        and all(_is_repository(one) for one in value)
+    )
+
+
+def _is_digest(value: object) -> bool:
+    return isinstance(value, str) and DIGEST_PATTERN.fullmatch(value) is not None
+
+
 def _is_brief_name(value: object) -> bool:
     return isinstance(value, str) and _BRIEF_PATTERN.fullmatch(value) is not None
 
@@ -359,6 +385,11 @@ _VALUES = (
 )
 _KEY = (_is_key, f"must be a string of at most {_KEY_MOST} characters")
 _REPOSITORY = (_is_repository, "must be a repository's owner and name, as owner/name")
+_REPOSITORIES = (
+    _is_repositories,
+    f"must be a list of at most {_REPOSITORIES_MOST} repositories, each as owner/name",
+)
+_DIGEST = (_is_digest, "must be a SHA-256 digest, 64 lower-case hexadecimal digits")
 _BRIEF = (_is_brief_name, "must be lower-case letters, digits and -, up to 64 of them")
 _REF = (_is_ref, f"must be a string of at most {_REF_MOST} characters")
 _WEB_ACTION = (_is_web_action, f"must be one of {', '.join(sorted(WEB_ACTIONS))}")
@@ -415,6 +446,18 @@ _OPS: Final[Mapping[str, Mapping[str, tuple[Callable[[object], bool], str]]]] = 
     "set_key": {"by": _ID, "key": _KEY},
     "set_person_ceiling": {"by": _ID, "person": _ID, "usd": _TEXT},
     "audit_log": {"by": _ID, "before": _BEFORE},
+    "tokens": {"by": _ID},
+    "make_token": {
+        "by": _ID,
+        "name": _TEXT,
+        "scope": _TEXT,
+        "repositories": _REPOSITORIES,
+        "expires": _TEXT,
+        "allowance": _TEXT,
+        "digest": _DIGEST,
+    },
+    "revoke_token": {"by": _ID, "token": _ID},
+    "agent_token": {"digest": _DIGEST},
 }
 
 OPERATIONS: Final = frozenset(_OPS)
@@ -438,6 +481,10 @@ WEB_OPERATIONS: Final = frozenset(
         "set_key",
         "set_person_ceiling",
         "audit_log",
+        "tokens",
+        "make_token",
+        "revoke_token",
+        "agent_token",
     }
 )
 
@@ -446,8 +493,8 @@ def default_callers() -> dict[int, frozenset[str]]:
     """Who may ask for what: the orchestrator's own user for every operation, and the web
     process's user for those that start runs of GitHub repositories, list, show and stop the
     runs a person may see and send their screenshots, set up the GitHub App, sign people in,
-    add the web process's own audit events, pass on GitHub's deliveries, and serve Settings
-    and the audit log to admins."""
+    add the web process's own audit events, pass on GitHub's deliveries, serve Settings and
+    the audit log to admins, and make, list, revoke, and look up agent tokens."""
     # The orchestrator's own user comes last, so that it keeps every operation even if it
     # shares the web user's id.
     return {WEB_UID: WEB_OPERATIONS, os.geteuid(): OPERATIONS}
@@ -663,6 +710,14 @@ class Orchestrator:
                 )
             case "audit_log":
                 return await sync_to_async(_audit_page)(fields["by"], fields["before"])
+            case "tokens":
+                return await sync_to_async(self._tokens)(fields["by"])
+            case "make_token":
+                return await sync_to_async(self._make_token)(fields)
+            case "revoke_token":
+                return await sync_to_async(self._revoke_token)(fields["by"], fields["token"])
+            case "agent_token":
+                return await sync_to_async(self._agent_token)(fields["digest"])
             case _:
                 raise AssertionError(op)
 
@@ -769,6 +824,51 @@ class Orchestrator:
                 )
                 raise
         return {"last4": last4}
+
+    def _tokens(self, by: int) -> dict[str, Any]:
+        with transaction.atomic():
+            person = _viewer(by)
+            cap = load(self._base).run_ceiling_usd
+            return {
+                "tokens": agent_tokens.listing(person, self._clock()),
+                "allowance_most": _text_of(cap),
+                "allowance_default": _text_of(min(agent_tokens.DEFAULT_ALLOWANCE, cap)),
+            }
+
+    def _make_token(self, fields: Mapping[str, Any]) -> dict[str, int]:
+        with transaction.atomic():
+            person = _viewer(fields["by"])
+            try:
+                made = agent_tokens.make(
+                    person,
+                    name=fields["name"],
+                    scope=fields["scope"],
+                    repositories=fields["repositories"],
+                    expires=fields["expires"],
+                    allowance=fields["allowance"],
+                    digest=fields["digest"],
+                    cap=load(self._base).run_ceiling_usd,
+                    now=self._clock(),
+                )
+            except TokenRefused as refused:
+                raise Refused(str(refused)) from None
+        return {"id": made}
+
+    def _revoke_token(self, by: int, token: int) -> dict[str, Any]:
+        with transaction.atomic():
+            person = _viewer(by)
+            try:
+                agent_tokens.revoke(person, token, self._clock())
+            except TokenRefused as refused:
+                raise Refused(str(refused)) from None
+        return {}
+
+    def _agent_token(self, digest: str) -> dict[str, object]:
+        with transaction.atomic():
+            try:
+                return agent_tokens.look_up(digest, self._clock())
+            except TokenRefused as refused:
+                raise Refused(str(refused)) from None
 
     def _set_person_ceiling(self, by: int, person_id: int, usd: str) -> dict[str, Any]:
         with transaction.atomic():
