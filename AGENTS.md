@@ -46,7 +46,7 @@ Connecting you to their Footfall over MCP arrives in phase 4.
 | Path | What |
 |---|---|
 | `footfall/` | The Python package. It holds the orchestrator (`orchestrator/`), the web process (`web/`), the run database's models (`runs/`), the GitHub App, its webhook, and access checks (`accounts.py`, `access.py`, `github.py`, `keyfiles.py`, `webhook.py`), the Anthropic key's file (`anthropic_key.py`), the audit log (`audit.py`), the scripted checks (`checks/`), the merge (`merge.py`), spend (`spend.py`), the runner (`runner/`), the egress proxy (`proxy/`), and the tester (`tester/`) |
-| `tests/` | pytest suite; `tests/isolation/` holds the tests that need the real stack, which run only in `.github/workflows/isolation.yml` |
+| `tests/` | pytest suite; `tests/isolation/` holds the tests that need the real stack, which run only in `.github/workflows/isolation.yml`; `tests/test_screenshots.py` draws `docs/images/screenshots/` from the recorded run in `tests/fixtures/screenshots/` |
 | `deploy/` | The server's compose file, `Caddyfile`, `cloud-init.yaml`, and the `footfall` command on the host; `deploy/dev/` the development stack |
 | `images/` | The container images' Dockerfiles |
 | `demo-app/` | Tiny Tasks, the demo app with planted bugs |

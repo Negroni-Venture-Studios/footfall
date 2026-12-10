@@ -1,5 +1,6 @@
 """Shared fixtures."""
 
+import asyncio
 import ipaddress
 import os
 import socket
@@ -9,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import uvicorn
 from asgiref.sync import sync_to_async
 from playwright.async_api import Browser, ProxySettings, async_playwright
 
@@ -207,6 +209,34 @@ def web_database(tmp_path: Path) -> Iterator[Path]:
         yield file
     finally:
         forget_the_database()
+
+
+@pytest.fixture
+async def web_serving(web_database: Path) -> AsyncIterator[int]:
+    """`web_config()` served on a loopback socket, and its port. Loading the application sets
+    the database's name from the environment, which is then pointed at the test's own file."""
+    import footfall.web.asgi  # noqa: F401  # sets the name, as the server's load would
+    from footfall.web.server import web_config
+
+    # Only the name: the async ORM's thread, not this one, serves the requests, and its
+    # connections are closed here so that it opens the test's own file.
+    await sync_to_async(connections.close_all)()
+    connections["default"].settings_dict["NAME"] = db.read_write_uri(web_database)
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    server = uvicorn.Server(web_config(host="127.0.0.1", port=0))
+    task = asyncio.create_task(server.serve(sockets=[sock]))
+    try:
+        while not server.started:
+            assert not task.done(), "the server stopped before it started"
+            await asyncio.sleep(0.01)
+        yield int(sock.getsockname()[1])
+    finally:
+        server.should_exit = True
+        await task
+        sock.close()
+        await sync_to_async(connections.close_all)()
+        connections["default"].settings_dict["NAME"] = str(UNUSED_DATABASE)
 
 
 @pytest.fixture

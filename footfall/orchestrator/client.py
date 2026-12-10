@@ -532,6 +532,83 @@ def _decode(line: bytes) -> object:
     return reply.get("result")
 
 
+def parse_runs(value: object) -> list[RunListing]:
+    """A reply to `runs_for`: the runs a person may see, newest first."""
+    return [
+        RunListing(
+            id=_text(line, "id"),
+            state=_text(line, "state"),
+            mode=_text(line, "mode"),
+            app_name=_text(line, "app_name"),
+            repository=_text(line, "repository"),
+            ref=_text(line, "ref"),
+            commit=_text(line, "commit"),
+            started_by_login=_text(line, "started_by_login"),
+            created_at=_text(line, "created_at"),
+            finished_at=_optional_text(line, "finished_at"),
+            findings=_whole(line, "findings"),
+            testers=_whole(line, "testers"),
+        )
+        for line in map(_object, _list(value))
+    ]
+
+
+def parse_run_page(value: object) -> RunPage:
+    """A reply to `run_page`: what a run's page shows."""
+    data = _object(value)
+    run = _object(data.get("run"))
+    place = run.get("place")
+    return RunPage(
+        run=RunSummary(
+            id=_text(run, "id"),
+            state=_text(run, "state"),
+            reason=_text(run, "reason"),
+            mode=_text(run, "mode"),
+            app_name=_text(run, "app_name"),
+            repository=_text(run, "repository"),
+            ref=_text(run, "ref"),
+            commit=_text(run, "commit"),
+            started_by_login=_text(run, "started_by_login"),
+            created_at=_text(run, "created_at"),
+            started_at=_optional_text(run, "started_at"),
+            finished_at=_optional_text(run, "finished_at"),
+            place=None if place is None else _whole(run, "place"),
+            cost_usd=_number(run, "cost_usd"),
+            merge_status=_text(run, "merge_status"),
+            may_stop=_bool(run, "may_stop"),
+            stopping=_bool(run, "stopping"),
+            max_actions=_whole(run, "max_actions"),
+        ),
+        testers=[_persona_line(one) for one in _list(data.get("testers"))],
+        done=_whole(data, "done"),
+        groups=[_group_view(one) for one in _list(data.get("groups"))],
+        ungrouped=[_finding_view(one) for one in _list(data.get("ungrouped"))],
+        note=_text(data, "note"),
+        hosts=_hosts_view(data.get("hosts")),
+    )
+
+
+def parse_settings(value: object) -> SettingsView:
+    """A reply to `settings`: what Settings shows an admin."""
+    data = _object(value)
+    return SettingsView(
+        values={name: _setting(one) for name, one in _object(data.get("values")).items()},
+        key=_key(data.get("key")),
+        people=[_person_spend(one) for one in _list(data.get("people"))],
+        personas=_texts(data.get("personas")),
+        organisation=_bool(data, "organisation"),
+    )
+
+
+def parse_audit_page(value: object) -> AuditPage:
+    """A reply to `audit_log`: up to 50 entries and whether older ones remain."""
+    data = _object(value)
+    return AuditPage(
+        entries=[_audit_entry(one) for one in _list(data.get("entries"))],
+        more=_bool(data, "more"),
+    )
+
+
 class OrchestratorClient:
     """Asks the orchestrator, over its Unix socket, to start, report on and cancel runs."""
 
@@ -665,57 +742,11 @@ class OrchestratorClient:
 
     async def runs_for(self, by: int) -> list[RunListing]:
         """The newest runs the person `by` may see, newest first."""
-        return [
-            RunListing(
-                id=_text(line, "id"),
-                state=_text(line, "state"),
-                mode=_text(line, "mode"),
-                app_name=_text(line, "app_name"),
-                repository=_text(line, "repository"),
-                ref=_text(line, "ref"),
-                commit=_text(line, "commit"),
-                started_by_login=_text(line, "started_by_login"),
-                created_at=_text(line, "created_at"),
-                finished_at=_optional_text(line, "finished_at"),
-                findings=_whole(line, "findings"),
-                testers=_whole(line, "testers"),
-            )
-            for line in map(_object, _list(await self._call("runs_for", by=by)))
-        ]
+        return parse_runs(await self._call("runs_for", by=by))
 
     async def run_page(self, by: int, run_id: str) -> RunPage:
         """What the run's page shows the person `by`."""
-        data = _object(await self._call("run_page", by=by, run_id=run_id))
-        run = _object(data.get("run"))
-        place = run.get("place")
-        return RunPage(
-            run=RunSummary(
-                id=_text(run, "id"),
-                state=_text(run, "state"),
-                reason=_text(run, "reason"),
-                mode=_text(run, "mode"),
-                app_name=_text(run, "app_name"),
-                repository=_text(run, "repository"),
-                ref=_text(run, "ref"),
-                commit=_text(run, "commit"),
-                started_by_login=_text(run, "started_by_login"),
-                created_at=_text(run, "created_at"),
-                started_at=_optional_text(run, "started_at"),
-                finished_at=_optional_text(run, "finished_at"),
-                place=None if place is None else _whole(run, "place"),
-                cost_usd=_number(run, "cost_usd"),
-                merge_status=_text(run, "merge_status"),
-                may_stop=_bool(run, "may_stop"),
-                stopping=_bool(run, "stopping"),
-                max_actions=_whole(run, "max_actions"),
-            ),
-            testers=[_persona_line(one) for one in _list(data.get("testers"))],
-            done=_whole(data, "done"),
-            groups=[_group_view(one) for one in _list(data.get("groups"))],
-            ungrouped=[_finding_view(one) for one in _list(data.get("ungrouped"))],
-            note=_text(data, "note"),
-            hosts=_hosts_view(data.get("hosts")),
-        )
+        return parse_run_page(await self._call("run_page", by=by, run_id=run_id))
 
     async def stop(self, by: int, run_id: str) -> str:
         """Stop the run for the person `by`, and return its state as it stands."""
@@ -792,14 +823,7 @@ class OrchestratorClient:
     async def settings(self, by: int) -> SettingsView:
         """What Settings shows an admin, `by` their id: each value and where it comes from, the
         key's last four characters, each person's spend, and the personas there are."""
-        data = _object(await self._call("settings", by=by))
-        return SettingsView(
-            values={name: _setting(one) for name, one in _object(data.get("values")).items()},
-            key=_key(data.get("key")),
-            people=[_person_spend(one) for one in _list(data.get("people"))],
-            personas=_texts(data.get("personas")),
-            organisation=_bool(data, "organisation"),
-        )
+        return parse_settings(await self._call("settings", by=by))
 
     async def change_settings(self, by: int, values: Mapping[str, str]) -> list[str]:
         """Set each named value from its text, blank to clear it. Returns the names changed."""
@@ -816,11 +840,7 @@ class OrchestratorClient:
 
     async def audit_log(self, by: int, before: int | None = None) -> AuditPage:
         """A page of the audit log: the 50 newest entries, or the 50 before the entry `before`."""
-        data = _object(await self._call("audit_log", by=by, before=before))
-        return AuditPage(
-            entries=[_audit_entry(one) for one in _list(data.get("entries"))],
-            more=_bool(data, "more"),
-        )
+        return parse_audit_page(await self._call("audit_log", by=by, before=before))
 
     async def doctor(self) -> list[Check]:
         """Run the sandbox's checks, which take up to a minute or two, and return them."""

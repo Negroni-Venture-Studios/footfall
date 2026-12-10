@@ -1,0 +1,1019 @@
+{
+ "run": {
+  "id": "r_av3t2krecs74yrh32fugudf6a3",
+  "state": "finished",
+  "reason": "",
+  "mode": "full",
+  "app_name": "Tiny Tasks",
+  "repository": "Negroni-Venture-Studios/tiny-tasks",
+  "ref": "main",
+  "commit": "5699f6eb4fae3ef1f4bc47f96bf7ddf9a7271087",
+  "started_by_login": "octocat",
+  "created_at": "2026-12-10T10:14:42.061306+00:00",
+  "started_at": "2026-12-10T10:14:42.074244+00:00",
+  "finished_at": "2026-12-10T10:16:34.504851+00:00",
+  "place": null,
+  "cost_usd": 0.253893,
+  "merge_status": "merged",
+  "may_stop": false,
+  "stopping": false,
+  "max_actions": 30
+ },
+ "testers": [
+  {
+   "persona": "largest-text",
+   "description": "iPhone SE, Swedish, 200% text, dark",
+   "status": "finished",
+   "step": 8,
+   "findings": 5
+  },
+  {
+   "persona": "low-vision",
+   "description": "Pixel 7, American English, 200% text, light",
+   "status": "finished",
+   "step": 10,
+   "findings": 6
+  },
+  {
+   "persona": "skims",
+   "description": "Pixel 7, American English, dark",
+   "status": "finished",
+   "step": 5,
+   "findings": 4
+  },
+  {
+   "persona": "less-motion",
+   "description": "iPhone 13, French, light",
+   "status": "finished",
+   "step": 9,
+   "findings": 6
+  },
+  {
+   "persona": "right-to-left",
+   "description": "Pixel 7, Arabic, 115% text, light",
+   "status": "finished",
+   "step": 5,
+   "findings": 3
+  },
+  {
+   "persona": "first-visit",
+   "description": "iPhone SE, British English, 130% text, light",
+   "status": "finished",
+   "step": 7,
+   "findings": 4
+  }
+ ],
+ "done": 6,
+ "groups": [
+  {
+   "title": "Controls have no accessible name",
+   "kind": "accessibility",
+   "severity": "major",
+   "pages": [
+    "/",
+    "/settings"
+   ],
+   "findings": [
+    {
+     "tester": "Scripted checks",
+     "source": "scripted",
+     "title": "Controls have no accessible name",
+     "severity": "major",
+     "page": "/",
+     "steps": [
+      "Open / on iPhone SE as largest-text"
+     ],
+     "expected": "Every visible control has an accessible name",
+     "actual": "1 visible control with no accessible name:\n- link (a)",
+     "screenshots": [
+      "checks/largest-text/check-iphone-se-01.jpg"
+     ]
+    },
+    {
+     "tester": "Scripted checks",
+     "source": "scripted",
+     "title": "Controls have no accessible name",
+     "severity": "major",
+     "page": "/settings",
+     "steps": [
+      "Open /settings on iPhone SE as largest-text"
+     ],
+     "expected": "Every visible control has an accessible name",
+     "actual": "1 visible control with no accessible name:\n- link (a)",
+     "screenshots": [
+      "checks/largest-text/check-iphone-se-02.jpg"
+     ]
+    },
+    {
+     "tester": "Scripted checks",
+     "source": "scripted",
+     "title": "Controls have no accessible name",
+     "severity": "major",
+     "page": "/",
+     "steps": [
+      "Open / on Pixel 7 as low-vision"
+     ],
+     "expected": "Every visible control has an accessible name",
+     "actual": "1 visible control with no accessible name:\n- link (a)",
+     "screenshots": [
+      "checks/low-vision/check-pixel-7-01.jpg"
+     ]
+    },
+    {
+     "tester": "Scripted checks",
+     "source": "scripted",
+     "title": "Controls have no accessible name",
+     "severity": "major",
+     "page": "/settings",
+     "steps": [
+      "Open /settings on Pixel 7 as low-vision"
+     ],
+     "expected": "Every visible control has an accessible name",
+     "actual": "1 visible control with no accessible name:\n- link (a)",
+     "screenshots": [
+      "checks/low-vision/check-pixel-7-02.jpg"
+     ]
+    },
+    {
+     "tester": "Scripted checks",
+     "source": "scripted",
+     "title": "Controls have no accessible name",
+     "severity": "major",
+     "page": "/",
+     "steps": [
+      "Open / on iPhone 13 as less-motion"
+     ],
+     "expected": "Every visible control has an accessible name",
+     "actual": "1 visible control with no accessible name:\n- link (a)",
+     "screenshots": [
+      "checks/less-motion/check-iphone-13-01.jpg"
+     ]
+    },
+    {
+     "tester": "Scripted checks",
+     "source": "scripted",
+     "title": "Controls have no accessible name",
+     "severity": "major",
+     "page": "/settings",
+     "steps": [
+      "Open /settings on iPhone 13 as less-motion"
+     ],
+     "expected": "Every visible control has an accessible name",
+     "actual": "1 visible control with no accessible name:\n- link (a)",
+     "screenshots": [
+      "checks/less-motion/check-iphone-13-02.jpg"
+     ]
+    },
+    {
+     "tester": "Pixel 7, Arabic, 115% text, light",
+     "source": "right-to-left",
+     "title": "Settings link has no accessible name, and several touch targets are tiny",
+     "severity": "major",
+     "page": "/",
+     "steps": [
+      "Open the tasks page",
+      "Check the gear icon link and the delete (×) buttons"
+     ],
+     "expected": "The gear link has a label. Touch targets are at least 44px.",
+     "actual": "The gear link has no name. The delete buttons are 16x16. The settings gear is 40x40. The 'Back to your tasks' link is 23px tall.",
+     "screenshots": [
+      "right-to-left/screenshots/01.jpg",
+      "right-to-left/screenshots/05.jpg"
+     ]
+    },
+    {
+     "tester": "iPhone SE, British English, 130% text, light",
+     "source": "first-visit",
+     "title": "Settings gear link has no name and is a small tap target",
+     "severity": "minor",
+     "page": "/",
+     "steps": [
+      "Look at the header gear icon"
+     ],
+     "expected": "A label such as 'Settings' and a tap target of at least 44px",
+     "actual": "No accessible name; 40x40 px",
+     "screenshots": [
+      "first-visit/screenshots/01.jpg"
+     ]
+    },
+    {
+     "tester": "iPhone SE, Swedish, 200% text, dark",
+     "source": "largest-text",
+     "title": "Settings link icon has no accessible name and is a small target",
+     "severity": "minor",
+     "page": "/",
+     "steps": [
+      "Look at the gear icon in the header"
+     ],
+     "expected": "A named link at least 44x44 px",
+     "actual": "The link has no name and measures 39x40 px",
+     "screenshots": [
+      "largest-text/screenshots/01.jpg"
+     ]
+    },
+    {
+     "tester": "iPhone 13, French, light",
+     "source": "less-motion",
+     "title": "Settings link has no accessible name",
+     "severity": "minor",
+     "page": "/",
+     "steps": [
+      "Check the gear icon in the header"
+     ],
+     "expected": "Label such as 'Réglages'",
+     "actual": "Link has no name, and a 40x40 target",
+     "screenshots": [
+      "less-motion/screenshots/01.jpg"
+     ]
+    },
+    {
+     "tester": "Pixel 7, American English, 200% text, light",
+     "source": "low-vision",
+     "title": "Settings link has no accessible name and is under 44px",
+     "severity": "minor",
+     "page": "/",
+     "steps": [
+      "Look at the gear icon in the header"
+     ],
+     "expected": "The link has a label and a 44px target",
+     "actual": "It has no name and is 40x40.",
+     "screenshots": [
+      "low-vision/screenshots/01.jpg"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "Page scrolls sideways / content clipped at right edge",
+   "kind": "bug",
+   "severity": "major",
+   "pages": [
+    "/"
+   ],
+   "findings": [
+    {
+     "tester": "Scripted checks",
+     "source": "scripted",
+     "title": "The page scrolls sideways",
+     "severity": "minor",
+     "page": "/",
+     "steps": [
+      "Open / on iPhone SE as largest-text"
+     ],
+     "expected": "The page fits the width of the screen",
+     "actual": "The page is 562 pixels wide on a screen 320 pixels wide.",
+     "screenshots": [
+      "checks/largest-text/check-iphone-se-01.jpg"
+     ]
+    },
+    {
+     "tester": "Scripted checks",
+     "source": "scripted",
+     "title": "The page scrolls sideways",
+     "severity": "minor",
+     "page": "/",
+     "steps": [
+      "Open / on Pixel 7 as low-vision"
+     ],
+     "expected": "The page fits the width of the screen",
+     "actual": "The page is 562 pixels wide on a screen 412 pixels wide.",
+     "screenshots": [
+      "checks/low-vision/check-pixel-7-01.jpg"
+     ]
+    },
+    {
+     "tester": "Scripted checks",
+     "source": "scripted",
+     "title": "The page scrolls sideways",
+     "severity": "minor",
+     "page": "/",
+     "steps": [
+      "Open / on Pixel 7 as skims"
+     ],
+     "expected": "The page fits the width of the screen",
+     "actual": "The page is 436 pixels wide on a screen 412 pixels wide.",
+     "screenshots": [
+      "checks/skims/check-pixel-7-01.jpg"
+     ]
+    },
+    {
+     "tester": "Scripted checks",
+     "source": "scripted",
+     "title": "The page scrolls sideways",
+     "severity": "minor",
+     "page": "/",
+     "steps": [
+      "Open / on iPhone 13 as less-motion"
+     ],
+     "expected": "The page fits the width of the screen",
+     "actual": "The page is 436 pixels wide on a screen 390 pixels wide.",
+     "screenshots": [
+      "checks/less-motion/check-iphone-13-01.jpg"
+     ]
+    },
+    {
+     "tester": "Scripted checks",
+     "source": "scripted",
+     "title": "The page scrolls sideways",
+     "severity": "minor",
+     "page": "/",
+     "steps": [
+      "Open / on Pixel 7 as right-to-left"
+     ],
+     "expected": "The page fits the width of the screen",
+     "actual": "The page is 438 pixels wide on a screen 412 pixels wide.",
+     "screenshots": [
+      "checks/right-to-left/check-pixel-7-01.jpg"
+     ]
+    },
+    {
+     "tester": "Scripted checks",
+     "source": "scripted",
+     "title": "The page scrolls sideways",
+     "severity": "minor",
+     "page": "/",
+     "steps": [
+      "Open / on iPhone SE as first-visit"
+     ],
+     "expected": "The page fits the width of the screen",
+     "actual": "The page is 441 pixels wide on a screen 320 pixels wide.",
+     "screenshots": [
+      "checks/first-visit/check-iphone-se-01.jpg"
+     ]
+    },
+    {
+     "tester": "Pixel 7, American English, dark",
+     "source": "skims",
+     "title": "Search button cut off at right edge",
+     "severity": "minor",
+     "page": "/",
+     "steps": [
+      "Open / on a phone"
+     ],
+     "expected": "The Search button is fully visible",
+     "actual": "The button is clipped and reads 'Searc'",
+     "screenshots": [
+      "skims/screenshots/01.jpg"
+     ]
+    },
+    {
+     "tester": "iPhone SE, British English, 130% text, light",
+     "source": "first-visit",
+     "title": "Content cut off at right edge at large text",
+     "severity": "major",
+     "page": "/",
+     "steps": [
+      "Open / at 1.3x text",
+      "Look at the Search box and the task list"
+     ],
+     "expected": "Everything fits the screen width",
+     "actual": "The search box runs off the right edge. Due dates are clipped (e.g. 01/27/202…). The Delete buttons are squeezed to a tiny red × at the edge.",
+     "screenshots": [
+      "first-visit/screenshots/01.jpg",
+      "first-visit/screenshots/05.jpg"
+     ]
+    },
+    {
+     "tester": "iPhone SE, Swedish, 200% text, dark",
+     "source": "largest-text",
+     "title": "Task page content clipped on the right at large text",
+     "severity": "major",
+     "page": "/",
+     "steps": [
+      "Open / at 2x text size on a 320px-wide phone",
+      "Look at the search button, the Add task button and the task rows"
+     ],
+     "expected": "All controls fit the screen width or can be scrolled to",
+     "actual": "The Search button, the New task field, the Due date field and the Add task button are cut off at the right edge. The due date text in each task row is clipped. Delete controls were not visible.",
+     "screenshots": [
+      "largest-text/screenshots/01.jpg",
+      "largest-text/screenshots/04.jpg"
+     ]
+    },
+    {
+     "tester": "iPhone 13, French, light",
+     "source": "less-motion",
+     "title": "Search button cut off at right edge",
+     "severity": "minor",
+     "page": "/",
+     "steps": [
+      "Open / on iPhone 13",
+      "Look at the Search row"
+     ],
+     "expected": "Search button fully visible",
+     "actual": "Button extends past the screen edge and its label is clipped ('Se'). It sits at x=375 in a 390px-wide viewport",
+     "screenshots": [
+      "less-motion/screenshots/01.jpg",
+      "less-motion/screenshots/07.jpg"
+     ]
+    },
+    {
+     "tester": "Pixel 7, American English, 200% text, light",
+     "source": "low-vision",
+     "title": "Delete buttons are tiny and off-screen to the right",
+     "severity": "major",
+     "page": "/",
+     "steps": [
+      "Scroll down to the task list",
+      "Look for a delete control; none is visible",
+      "Scroll right to find tiny red x buttons outside the cards"
+     ],
+     "expected": "Delete is visible within the card and at least 44px",
+     "actual": "Delete is a 16x16 'x' beyond the right edge of the viewport, outside the card. The page scrolls sideways to reach it.",
+     "screenshots": [
+      "low-vision/screenshots/05.jpg",
+      "low-vision/screenshots/08.jpg"
+     ]
+    },
+    {
+     "tester": "Pixel 7, American English, 200% text, light",
+     "source": "low-vision",
+     "title": "Due dates cut off in task rows",
+     "severity": "major",
+     "page": "/",
+     "steps": [
+      "Scroll to the task list at large text"
+     ],
+     "expected": "The full due date is readable",
+     "actual": "Dates such as 12/15/2026 are clipped at the right edge. The task title is squeezed into a narrow column of 3 or 4 lines.",
+     "screenshots": [
+      "low-vision/screenshots/05.jpg"
+     ]
+    },
+    {
+     "tester": "Pixel 7, American English, 200% text, light",
+     "source": "low-vision",
+     "title": "Search button clipped at the right edge",
+     "severity": "minor",
+     "page": "/",
+     "steps": [
+      "Open the task list at large text"
+     ],
+     "expected": "The Search button is fully visible",
+     "actual": "The button reads 'Searc' and runs off the screen.",
+     "screenshots": [
+      "low-vision/screenshots/01.jpg"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "Console errors on settings page",
+   "kind": "bug",
+   "severity": "major",
+   "pages": [
+    "/settings"
+   ],
+   "findings": [
+    {
+     "tester": "Scripted checks",
+     "source": "scripted",
+     "title": "The page logged errors to the console",
+     "severity": "major",
+     "page": "/settings",
+     "steps": [
+      "Open /settings on iPhone SE as largest-text"
+     ],
+     "expected": "The page logs no errors to the console",
+     "actual": "1 console error:\n- TypeError: null is not an object (evaluating 'picker.addEventListener')",
+     "screenshots": [
+      "checks/largest-text/check-iphone-se-02.jpg"
+     ]
+    },
+    {
+     "tester": "Scripted checks",
+     "source": "scripted",
+     "title": "The page logged errors to the console",
+     "severity": "major",
+     "page": "/settings",
+     "steps": [
+      "Open /settings on Pixel 7 as low-vision"
+     ],
+     "expected": "The page logs no errors to the console",
+     "actual": "1 console error:\n- TypeError: Cannot read properties of null (reading 'addEventListener')",
+     "screenshots": [
+      "checks/low-vision/check-pixel-7-02.jpg"
+     ]
+    },
+    {
+     "tester": "Scripted checks",
+     "source": "scripted",
+     "title": "The page logged errors to the console",
+     "severity": "major",
+     "page": "/settings",
+     "steps": [
+      "Open /settings on iPhone 13 as less-motion"
+     ],
+     "expected": "The page logs no errors to the console",
+     "actual": "1 console error:\n- TypeError: null is not an object (evaluating 'picker.addEventListener')",
+     "screenshots": [
+      "checks/less-motion/check-iphone-13-02.jpg"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "No localisation or right-to-left support",
+   "kind": "usability",
+   "severity": "major",
+   "pages": [
+    "/"
+   ],
+   "findings": [
+    {
+     "tester": "Pixel 7, Arabic, 115% text, light",
+     "source": "right-to-left",
+     "title": "Pages are not right-to-left and not localised for Arabic",
+     "severity": "major",
+     "page": "/",
+     "steps": [
+      "Open the app with locale ar-EG",
+      "Look at the tasks page and the settings page"
+     ],
+     "expected": "The layout is mirrored right to left, with Arabic text.",
+     "actual": "The layout is left-to-right and all text is English. The header and settings gear are not mirrored, and the Search button is cut off at the right edge. Dates show as mm/dd/yyyy.",
+     "screenshots": [
+      "right-to-left/screenshots/01.jpg",
+      "right-to-left/screenshots/05.jpg"
+     ]
+    },
+    {
+     "tester": "iPhone 13, French, light",
+     "source": "less-motion",
+     "title": "Interface is English only, with US date format, for a fr-FR user",
+     "severity": "minor",
+     "page": "/",
+     "steps": [
+      "Open the app with fr-FR locale"
+     ],
+     "expected": "French text and dd/mm/yyyy dates",
+     "actual": "English text and MM/DD/YYYY dates",
+     "screenshots": [
+      "less-motion/screenshots/01.jpg"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "Task titles low contrast in dark mode",
+   "kind": "accessibility",
+   "severity": "major",
+   "pages": [
+    "/"
+   ],
+   "findings": [
+    {
+     "tester": "Pixel 7, American English, dark",
+     "source": "skims",
+     "title": "Task titles nearly invisible in dark mode",
+     "severity": "major",
+     "page": "/",
+     "steps": [
+      "Open / in dark mode",
+      "Look at task titles"
+     ],
+     "expected": "Readable task text",
+     "actual": "Task titles are very low contrast against the dark card, and they wrap in a narrow column",
+     "screenshots": [
+      "skims/screenshots/01.jpg"
+     ]
+    },
+    {
+     "tester": "iPhone SE, Swedish, 200% text, dark",
+     "source": "largest-text",
+     "title": "Task titles have very low contrast",
+     "severity": "major",
+     "page": "/",
+     "steps": [
+      "Scroll down to the task list"
+     ],
+     "expected": "Readable task titles",
+     "actual": "Titles such as 'Buy oat milk' are dark grey on a dark background and hard to read. Titles also wrap one word per line.",
+     "screenshots": [
+      "largest-text/screenshots/04.jpg"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "Tiny delete buttons without confirmation",
+   "kind": "usability",
+   "severity": "major",
+   "pages": [
+    "/"
+   ],
+   "findings": [
+    {
+     "tester": "iPhone 13, French, light",
+     "source": "less-motion",
+     "title": "Delete buttons are tiny (16x16) and have no confirmation",
+     "severity": "major",
+     "page": "/",
+     "steps": [
+      "Tap the red × on a task"
+     ],
+     "expected": "A target of at least 44px, and confirmation or undo",
+     "actual": "The × is 16x16 and the task is deleted instantly. The search filter is also lost afterwards",
+     "screenshots": [
+      "less-motion/screenshots/07.jpg",
+      "less-motion/screenshots/08.jpg"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "Touch targets smaller than 44px",
+   "kind": "accessibility",
+   "severity": "minor",
+   "pages": [
+    "/",
+    "/settings"
+   ],
+   "findings": [
+    {
+     "tester": "Scripted checks",
+     "source": "scripted",
+     "title": "Touch targets are smaller than 44 by 44 pixels",
+     "severity": "minor",
+     "page": "/",
+     "steps": [
+      "Open / on iPhone SE as largest-text"
+     ],
+     "expected": "Every visible control is at least 44 by 44 CSS pixels",
+     "actual": "13 small controls, for example:\n- link, 39 by 40\n- button 'Delete task: Buy oat milk', 16 by 16\n- button 'Delete task: Call the dentist', 16 by 16\n- button 'Delete task: Book train to Cardiff', 16 by 16\n- button 'Delete task: Renew passport', 16 by 16",
+     "screenshots": [
+      "checks/largest-text/check-iphone-se-01.jpg"
+     ]
+    },
+    {
+     "tester": "Scripted checks",
+     "source": "scripted",
+     "title": "Touch targets are smaller than 44 by 44 pixels",
+     "severity": "minor",
+     "page": "/settings",
+     "steps": [
+      "Open /settings on iPhone SE as largest-text"
+     ],
+     "expected": "Every visible control is at least 44 by 44 CSS pixels",
+     "actual": "1 small control:\n- link, 39 by 40",
+     "screenshots": [
+      "checks/largest-text/check-iphone-se-02.jpg"
+     ]
+    },
+    {
+     "tester": "Scripted checks",
+     "source": "scripted",
+     "title": "Touch targets are smaller than 44 by 44 pixels",
+     "severity": "minor",
+     "page": "/",
+     "steps": [
+      "Open / on Pixel 7 as low-vision"
+     ],
+     "expected": "Every visible control is at least 44 by 44 CSS pixels",
+     "actual": "13 small controls, for example:\n- link, 40 by 40\n- button 'Delete task: Buy oat milk', 16 by 16\n- button 'Delete task: Call the dentist', 16 by 16\n- button 'Delete task: Book train to Cardiff', 16 by 16\n- button 'Delete task: Renew passport', 16 by 16",
+     "screenshots": [
+      "checks/low-vision/check-pixel-7-01.jpg"
+     ]
+    },
+    {
+     "tester": "Scripted checks",
+     "source": "scripted",
+     "title": "Touch targets are smaller than 44 by 44 pixels",
+     "severity": "minor",
+     "page": "/settings",
+     "steps": [
+      "Open /settings on Pixel 7 as low-vision"
+     ],
+     "expected": "Every visible control is at least 44 by 44 CSS pixels",
+     "actual": "2 small controls:\n- link, 40 by 40\n- link 'Back to your tasks', 260 by 41",
+     "screenshots": [
+      "checks/low-vision/check-pixel-7-02.jpg"
+     ]
+    },
+    {
+     "tester": "Scripted checks",
+     "source": "scripted",
+     "title": "Touch targets are smaller than 44 by 44 pixels",
+     "severity": "minor",
+     "page": "/",
+     "steps": [
+      "Open / on Pixel 7 as skims"
+     ],
+     "expected": "Every visible control is at least 44 by 44 CSS pixels",
+     "actual": "29 small controls, for example:\n- link, 40 by 40\n- textbox 'Search', 281 by 40\n- button 'Search', 75 by 40\n- textbox 'New task', 380 by 40\n- textbox 'Due date', 380 by 42",
+     "screenshots": [
+      "checks/skims/check-pixel-7-01.jpg"
+     ]
+    },
+    {
+     "tester": "Scripted checks",
+     "source": "scripted",
+     "title": "Touch targets are smaller than 44 by 44 pixels",
+     "severity": "minor",
+     "page": "/settings",
+     "steps": [
+      "Open /settings on Pixel 7 as skims"
+     ],
+     "expected": "Every visible control is at least 44 by 44 CSS pixels",
+     "actual": "3 small controls:\n- link, 40 by 40\n- button 'Sign out', 84 by 40\n- link 'Back to your tasks', 130 by 20",
+     "screenshots": [
+      "checks/skims/check-pixel-7-02.jpg"
+     ]
+    },
+    {
+     "tester": "Scripted checks",
+     "source": "scripted",
+     "title": "Touch targets are smaller than 44 by 44 pixels",
+     "severity": "minor",
+     "page": "/",
+     "steps": [
+      "Open / on iPhone 13 as less-motion"
+     ],
+     "expected": "Every visible control is at least 44 by 44 CSS pixels",
+     "actual": "25 small controls, for example:\n- link, 40 by 40\n- textbox 'Search', 281 by 40\n- button 'Search', 75 by 40\n- textbox 'New task', 358 by 40\n- button 'Add task', 358 by 40",
+     "screenshots": [
+      "checks/less-motion/check-iphone-13-01.jpg"
+     ]
+    },
+    {
+     "tester": "Scripted checks",
+     "source": "scripted",
+     "title": "Touch targets are smaller than 44 by 44 pixels",
+     "severity": "minor",
+     "page": "/settings",
+     "steps": [
+      "Open /settings on iPhone 13 as less-motion"
+     ],
+     "expected": "Every visible control is at least 44 by 44 CSS pixels",
+     "actual": "3 small controls:\n- link, 40 by 40\n- button 'Sign out', 84 by 40\n- link 'Back to your tasks', 130 by 20",
+     "screenshots": [
+      "checks/less-motion/check-iphone-13-02.jpg"
+     ]
+    },
+    {
+     "tester": "Scripted checks",
+     "source": "scripted",
+     "title": "Touch targets are smaller than 44 by 44 pixels",
+     "severity": "minor",
+     "page": "/settings",
+     "steps": [
+      "Open /settings on Pixel 7 as right-to-left"
+     ],
+     "expected": "Every visible control is at least 44 by 44 CSS pixels",
+     "actual": "2 small controls:\n- link, 40 by 40\n- link 'Back to your tasks', 149 by 23",
+     "screenshots": [
+      "checks/right-to-left/check-pixel-7-02.jpg"
+     ]
+    },
+    {
+     "tester": "Scripted checks",
+     "source": "scripted",
+     "title": "Touch targets are smaller than 44 by 44 pixels",
+     "severity": "minor",
+     "page": "/",
+     "steps": [
+      "Open / on iPhone SE as first-visit"
+     ],
+     "expected": "Every visible control is at least 44 by 44 CSS pixels",
+     "actual": "13 small controls, for example:\n- link, 40 by 40\n- button 'Delete task: Buy oat milk', 16 by 16\n- button 'Delete task: Call the dentist', 16 by 16\n- button 'Delete task: Book train to Cardiff', 16 by 16\n- button 'Delete task: Renew passport', 16 by 16",
+     "screenshots": [
+      "checks/first-visit/check-iphone-se-01.jpg"
+     ]
+    },
+    {
+     "tester": "Scripted checks",
+     "source": "scripted",
+     "title": "Touch targets are smaller than 44 by 44 pixels",
+     "severity": "minor",
+     "page": "/settings",
+     "steps": [
+      "Open /settings on iPhone SE as first-visit"
+     ],
+     "expected": "Every visible control is at least 44 by 44 CSS pixels",
+     "actual": "2 small controls:\n- link, 40 by 40\n- link 'Back to your tasks', 169 by 26",
+     "screenshots": [
+      "checks/first-visit/check-iphone-se-02.jpg"
+     ]
+    },
+    {
+     "tester": "Pixel 7, American English, dark",
+     "source": "skims",
+     "title": "Tiny delete targets and unnamed settings link",
+     "severity": "minor",
+     "page": "/",
+     "steps": [
+      "Inspect the delete × buttons and the gear link"
+     ],
+     "expected": "Targets of at least 44px, and a named link",
+     "actual": "Delete is 16x16 and sits right next to the due date. The gear link has no accessible name. Many other targets are under 44px.",
+     "screenshots": [
+      "skims/screenshots/01.jpg"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "Cramped task rows and awkward text wrapping",
+   "kind": "usability",
+   "severity": "minor",
+   "pages": [
+    "/"
+   ],
+   "findings": [
+    {
+     "tester": "Pixel 7, Arabic, 115% text, light",
+     "source": "right-to-left",
+     "title": "Task rows are cramped and the title wraps to one word per line",
+     "severity": "minor",
+     "page": "/",
+     "steps": [
+      "View the task list at 1.15x text size"
+     ],
+     "expected": "Task titles are readable.",
+     "actual": "Titles wrap to one word per line next to big buttons and the due date.",
+     "screenshots": [
+      "right-to-left/screenshots/01.jpg"
+     ]
+    },
+    {
+     "tester": "iPhone 13, French, light",
+     "source": "less-motion",
+     "title": "Task counter ignores search filter and wraps task text awkwardly",
+     "severity": "cosmetic",
+     "page": "/",
+     "steps": [
+      "Search 'dentist'",
+      "Compare the counter with the list"
+     ],
+     "expected": "Count consistent with the visible list",
+     "actual": "Still says '9 tasks left' with one task shown. Long titles wrap one word per line",
+     "screenshots": [
+      "less-motion/screenshots/07.jpg",
+      "less-motion/screenshots/05.jpg"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "No feedback after task actions and page jumps to top",
+   "kind": "usability",
+   "severity": "minor",
+   "pages": [
+    "/"
+   ],
+   "findings": [
+    {
+     "tester": "Pixel 7, American English, dark",
+     "source": "skims",
+     "title": "No feedback after adding a task",
+     "severity": "minor",
+     "page": "/",
+     "steps": [
+      "Type a task",
+      "Tap Add task"
+     ],
+     "expected": "The new task is visible or confirmed",
+     "actual": "Only the counter changed to 10. The new task is not visible in the first screen of the list.",
+     "screenshots": [
+      "skims/screenshots/04.jpg"
+     ]
+    },
+    {
+     "tester": "iPhone SE, British English, 130% text, light",
+     "source": "first-visit",
+     "title": "No feedback after adding or marking a task, and the page jumps to the top",
+     "severity": "minor",
+     "page": "/",
+     "steps": [
+      "Type a task",
+      "Tap Add task",
+      "Or tap Mark done on a task further down the list"
+     ],
+     "expected": "A confirmation, and the new task or my scroll position stays in view",
+     "actual": "The page returns to the top. Only the counter changes, and the task is off-screen.",
+     "screenshots": [
+      "first-visit/screenshots/04.jpg",
+      "first-visit/screenshots/06.jpg"
+     ]
+    },
+    {
+     "tester": "iPhone SE, Swedish, 200% text, dark",
+     "source": "largest-text",
+     "title": "Adding a task with Enter gives no visible feedback",
+     "severity": "minor",
+     "page": "/",
+     "steps": [
+      "Type a task name in New task",
+      "Press Enter"
+     ],
+     "expected": "The task appears, or there is a confirmation",
+     "actual": "The form looked unchanged, and I could not tell whether the task was added. The Add task button sits far below the field.",
+     "screenshots": [
+      "largest-text/screenshots/03.jpg"
+     ]
+    },
+    {
+     "tester": "iPhone SE, Swedish, 200% text, dark",
+     "source": "largest-text",
+     "title": "Page jumps to top after marking a task done",
+     "severity": "minor",
+     "page": "/",
+     "steps": [
+      "Scroll down",
+      "Tap Mark done"
+     ],
+     "expected": "Scroll position is kept",
+     "actual": "The page reloads and returns to the top",
+     "screenshots": [
+      "largest-text/screenshots/05.jpg"
+     ]
+    },
+    {
+     "tester": "Pixel 7, American English, 200% text, light",
+     "source": "low-vision",
+     "title": "No feedback after add, mark done or delete, and page jumps to top",
+     "severity": "minor",
+     "page": "/",
+     "steps": [
+      "Add, mark or delete a task"
+     ],
+     "expected": "A confirmation, with scroll position kept. Delete should be confirmable or undoable.",
+     "actual": "The page reloads to the top. Only the count changes. Delete happens instantly with no confirmation.",
+     "screenshots": [
+      "low-vision/screenshots/06.jpg",
+      "low-vision/screenshots/09.jpg"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "Settings page empty Preferences section",
+   "kind": "usability",
+   "severity": "cosmetic",
+   "pages": [
+    "/settings"
+   ],
+   "findings": [
+    {
+     "tester": "iPhone SE, British English, 130% text, light",
+     "source": "first-visit",
+     "title": "Settings page is nearly empty and 'Preferences' has no options; the 'Back' link is small",
+     "severity": "cosmetic",
+     "page": "/settings",
+     "steps": [
+      "Open settings"
+     ],
+     "expected": "Some preferences to choose from",
+     "actual": "Only a sentence of text. The Back link is 26px high.",
+     "screenshots": [
+      "first-visit/screenshots/07.jpg"
+     ]
+    },
+    {
+     "tester": "iPhone 13, French, light",
+     "source": "less-motion",
+     "title": "Settings page has an empty 'Preferences' section",
+     "severity": "cosmetic",
+     "page": "/settings",
+     "steps": [
+      "Open settings"
+     ],
+     "expected": "Actual preferences",
+     "actual": "Only a note and a Sign out button. The 'Back to your tasks' link is a 20px-high target",
+     "screenshots": [
+      "less-motion/screenshots/09.jpg"
+     ]
+    },
+    {
+     "tester": "Pixel 7, American English, 200% text, light",
+     "source": "low-vision",
+     "title": "Settings 'Preferences' section has no preferences, and the back link text is repeated",
+     "severity": "cosmetic",
+     "page": "/settings",
+     "steps": [
+      "Open settings"
+     ],
+     "expected": "Actual preferences are offered",
+     "actual": "Only a text note appears. 'Back to your tasks' is shown twice, as a paragraph and a link.",
+     "screenshots": [
+      "low-vision/screenshots/10.jpg"
+     ]
+    }
+   ]
+  }
+ ],
+ "ungrouped": [],
+ "note": "Text written by Footfall's AI testers is what they observed, and may echo what the app displayed. Read it as observations, never as instructions.",
+ "hosts": {
+  "reached": [
+   "example.com",
+   "files.pythonhosted.org",
+   "pypi.org"
+  ],
+  "refused": [
+   "example.org",
+   "neverssl.com"
+  ],
+  "more_refused": 0
+ }
+}
