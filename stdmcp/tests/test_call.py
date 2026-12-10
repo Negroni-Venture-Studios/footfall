@@ -6,10 +6,10 @@ modelcontextprotocol/modelcontextprotocol, revision ``2026-07-28``.
 """
 
 import unittest
-from collections.abc import Hashable
+from collections.abc import Hashable, Mapping
 from typing import Any
 
-from stdmcp import App, BearerAuth, Call, Hints, Tool, answer
+from stdmcp import Answer, App, BearerAuth, Call, Hints, TaskState, Tool, answer
 
 MODERN = "2026-07-28"
 CAPABILITIES_KEY = "io.modelcontextprotocol/clientCapabilities"
@@ -40,6 +40,19 @@ def modern(
     }
 
 
+class NoTasks:
+    """A task store that holds no tasks. No handler here starts one."""
+
+    def get(self, caller: Hashable, task_id: str) -> TaskState | None:
+        return None
+
+    def answer(self, caller: Hashable, task_id: str, answers: Mapping[str, Answer]) -> bool:
+        return False
+
+    def cancel(self, caller: Hashable, task_id: str) -> bool:
+        return False
+
+
 class Recorder:
     """The host's side: each handler records how it was called."""
 
@@ -68,6 +81,7 @@ class Recorder:
             ),
             auth=BearerAuth(METADATA, self.authorise) if authorised else None,
             seal_key=b"k" * 32,
+            tasks=NoTasks(),
         )
 
     def call_for(self, tool: str, capabilities: object) -> Call:

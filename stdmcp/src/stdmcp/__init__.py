@@ -4,6 +4,7 @@ from stdmcp.asking import Answer, Call, Question, Questions
 from stdmcp.auth import BearerAuth
 from stdmcp.protocol import SUPPORTED_VERSIONS, App, Reply, answer, dispatch
 from stdmcp.ratelimit import Limiter
+from stdmcp.tasks import Started, TaskState, TaskStore
 from stdmcp.tools import Hints, Image, Result, Tool, ToolError
 
 __all__ = [
@@ -19,6 +20,9 @@ __all__ = [
     "Questions",
     "Reply",
     "Result",
+    "Started",
+    "TaskState",
+    "TaskStore",
     "Tool",
     "ToolError",
     "answer",

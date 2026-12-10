@@ -32,6 +32,7 @@ from stdmcp.asking import (
 )
 from stdmcp.auth import BearerAuth
 from stdmcp.ratelimit import Limiter
+from stdmcp.tasks import Started, TaskState, TaskStore
 from stdmcp.tools import Image, Result, Tool, ToolError, validate
 
 MODERN = "2026-07-28"
@@ -50,7 +51,9 @@ _CACHE = {"ttlMs": 3_600_000, "cacheScope": "public"}
 INVALID_REQUEST = -32600
 METHOD_NOT_FOUND = -32601
 INVALID_PARAMS = -32602
+INTERNAL_ERROR = -32603
 HEADER_MISMATCH = -32020
+MISSING_CAPABILITY = -32021
 UNSUPPORTED_PROTOCOL_VERSION = -32022
 
 _CRASHED = "The server couldn't answer that just now."
@@ -59,6 +62,10 @@ _TOO_LARGE = "The answer was too large; ask for less."
 MAX_ROUNDS = 9
 _NO_ANSWERS = "No answers came back after nine rounds of questions."
 _MIN_SEAL_KEY = 32
+_TASK_METHODS = ("tasks/get", "tasks/update", "tasks/cancel")
+# The parameter that Mcp-Name mirrors, by method. Only tools/call must send the header.
+_NAMED = {"tools/call": "name", **dict.fromkeys(_TASK_METHODS, "taskId")}
+_NAME_REQUIRED = ("tools/call",)
 
 log = logging.getLogger("stdmcp")
 
@@ -86,12 +93,16 @@ class App:
     # How long a person has to answer a round of questions.
     question_seconds: int = 600
     clock: Callable[[], float] = time.time
+    # Reads, answers, and cancels the tasks that handlers start.
+    tasks: TaskStore | None = None
 
     def __post_init__(self) -> None:
         if any(tool.asks for tool in self.tools) and (
             self.seal_key is None or len(self.seal_key) < _MIN_SEAL_KEY
         ):
             raise ValueError(f"a tool that asks needs a seal_key of at least {_MIN_SEAL_KEY} bytes")
+        if any(tool.tasks for tool in self.tools) and self.tasks is None:
+            raise ValueError("a tool that answers with tasks needs a task store")
 
     def server_info(self) -> dict[str, object]:
         """The ``Implementation`` object of the 2026-07-28 schema."""
@@ -162,13 +173,15 @@ def _check_modern_headers(
             f"Mcp-Method header value {headers.get('mcp-method')!r} "
             f"does not match body value {method!r}"
         )
-    if method == "tools/call":
+    named = _NAMED.get(method)
+    if named is not None:
         name = headers.get("mcp-name")
         if name is None:
-            raise _mismatch("Mcp-Name header is missing")
-        if _decode_header(name) != params.get("name"):
+            if method in _NAME_REQUIRED:
+                raise _mismatch("Mcp-Name header is missing")
+        elif _decode_header(name) != params.get(named):
             raise _mismatch(
-                f"Mcp-Name header value {name!r} does not match body value {params.get('name')!r}"
+                f"Mcp-Name header value {name!r} does not match body value {params.get(named)!r}"
             )
 
 
@@ -240,8 +253,16 @@ def _call_tool(
     first: tuple[object, ...] = () if app.auth is None else (caller,)
     if tool.asks or tool.tasks:
         first += (call,)
+    store = app.tasks if tool.tasks else None
     try:
         returned = tool.handler(*first, **arguments)
+        if isinstance(returned, Started):
+            if store is None or not can_task:
+                raise TypeError("started a task, which this call cannot answer with")
+            started = store.get(caller, returned.task_id)
+            if started is None:
+                raise LookupError(f"started task {returned.task_id!r}, which its store lacks")
+            return {"resultType": "task", **started.task()}
         if isinstance(returned, Questions):
             if key is None or not can_ask:
                 raise TypeError("returned questions, which this call cannot ask")
@@ -263,6 +284,20 @@ def _call_tool(
                 "requestState": sealed,
             }
         result = returned if isinstance(returned, Result) else Result(returned)
+    except ToolError as e:
+        return _text_result(str(e), True)
+    except Exception:
+        log.exception("tool %s failed", name)
+        return _text_result(_CRASHED, True)
+    return _result_of(app, f"tool {name}", result)
+
+
+def _result_of(app: App, where: str, result: Result) -> dict[str, object]:
+    """``result`` as a tool's result, or the message for a crash when it cannot be sent.
+
+    ``where`` names the tool or the task in the log.
+    """
+    try:
         structured = result.structured
         if structured is not None and not isinstance(structured, dict):
             raise TypeError(
@@ -277,10 +312,8 @@ def _call_tool(
             if structured is None
             else json.dumps(structured, ensure_ascii=False, allow_nan=False)
         )
-    except ToolError as e:
-        return _text_result(str(e), True)
     except Exception:
-        log.exception("tool %s failed", name)
+        log.exception("%s failed", where)
         return _text_result(_CRASHED, True)
     # Images go as base64, so only the text counts towards max_result_chars.
     if text is not None and len(text) > app.max_result_chars:
@@ -303,6 +336,67 @@ def _call_tool(
     return answer
 
 
+def _no_such_task() -> _Reject:
+    return _Reject(200, INVALID_PARAMS, "Invalid params: no such task")
+
+
+def _task_result(app: App, state: TaskState) -> dict[str, object]:
+    """The task and what its status carries, as ``tasks/get`` answers."""
+    result = state.task()
+    if state.status == "input_required":
+        result["inputRequests"] = {q.key: q.request() for q in state.questions}
+    elif state.status == "completed":
+        # A tool's own failure is a completed task with an error result, as a tool call's is.
+        result["result"] = (
+            _text_result(str(state.error), True)
+            if state.result is None
+            else _result_of(app, f"task {state.task_id}", state.result)
+        )
+    elif state.status == "failed":
+        result["error"] = {"code": INTERNAL_ERROR, "message": str(state.error)}
+    return result
+
+
+def _task_method(
+    app: App, store: TaskStore, method: str, params: Mapping[str, object], caller: Hashable
+) -> dict[str, object]:
+    """``tasks/get``, ``tasks/update``, or ``tasks/cancel``, answered from the store.
+
+    A task the store does not find for this caller is no such task, whoever it belongs to.
+    """
+    if not _capabilities(params.get("_meta"))[1]:
+        data: dict[str, object] = {"requiredCapabilities": {"extensions": {TASKS_EXTENSION: {}}}}
+        raise _Reject(400, MISSING_CAPABILITY, "Missing required client capability", data)
+    task_id = params.get("taskId")
+    if not isinstance(task_id, str):
+        raise _Reject(200, INVALID_PARAMS, "Invalid params: taskId must be a string")
+    if method == "tasks/cancel":
+        if not store.cancel(caller, task_id):
+            raise _no_such_task()
+        return {}
+    state = store.get(caller, task_id)
+    if state is None:
+        raise _no_such_task()
+    if method == "tasks/get":
+        return _task_result(app, state)
+    # A task that asks nothing has no questions, so no answer to it is valid.
+    answers = answers_from(params.get("inputResponses"), state.questions)
+    if answers and not store.answer(caller, task_id, answers):
+        raise _no_such_task()
+    return {}
+
+
+def _capability_list(app: App) -> dict[str, object]:
+    """The server's capabilities, as ``server/discover`` declares them."""
+    capabilities: dict[str, object] = {"tools": {}}
+    extensions: dict[str, object] = {}
+    if app.tasks is not None:
+        extensions[TASKS_EXTENSION] = {}
+    if extensions:
+        capabilities["extensions"] = extensions
+    return capabilities
+
+
 def _modern(
     app: App, method: str, params: Mapping[str, object], caller: Hashable
 ) -> dict[str, object]:
@@ -310,7 +404,7 @@ def _modern(
     if method == "server/discover":
         result = {
             "supportedVersions": list(SUPPORTED_VERSIONS),
-            "capabilities": {"tools": {}},
+            "capabilities": _capability_list(app),
             "instructions": app.instructions,
             **_CACHE,
         }
@@ -319,6 +413,8 @@ def _modern(
     elif method == "tools/call":
         can_ask, can_task = _capabilities(params.get("_meta"))
         result = _call_tool(app, params, caller, can_ask=can_ask, can_task=can_task)
+    elif method in _TASK_METHODS and app.tasks is not None:
+        result = _task_method(app, app.tasks, method, params, caller)
     else:
         raise _Reject(404, METHOD_NOT_FOUND, f"Method not found: {method}")
     # Every result carries resultType, and SHOULD name the server (schema.ts, Result).
