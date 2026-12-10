@@ -214,7 +214,8 @@ jobs:
     needs: isolation
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    # Up to 10 minutes for the log and 5 for the annotations.
+    timeout-minutes: 20
     permissions:
       actions: read
     steps:
@@ -224,8 +225,14 @@ jobs:
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
         run: |
-          job=$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs" \
-            --jq '.jobs[] | select(.name == "isolation") | .id')
+          # The jobs of every attempt, because an attempt that re-runs only this job lists
+          # no isolation job of its own. GitHub gives that attempt a copy of the passed one,
+          # with a new id, the same start, and none of its annotations. The isolation job
+          # that ran is the oldest of those that started last.
+          job=$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?filter=all&per_page=100" \
+            --jq '[.jobs[] | select(.name == "isolation")]
+              | (map(.started_at) | max) as $last
+              | map(select(.started_at == $last)) | min_by(.id) | .id // empty')
           if [ -z "$job" ]; then
             echo "::error::This run has no job called isolation."
             exit 1
@@ -253,10 +260,19 @@ jobs:
           # Audit F-03: an app's output, printed by footfall test, forged no annotation,
           # and its forged commands are in the log as text.
           # Each annotation's title and message, one to a line, kept in a file and only counted.
+          # The annotations can be served minutes after the log, and until then the list is
+          # empty. The control annotation is always there, so the list counts as read once it
+          # holds it.
           annotations="$RUNNER_TEMP/annotations.txt"
-          gh api --paginate "repos/$REPO/check-runs/$job/annotations?per_page=100" \
-            --jq '.[] | ((.title // "") + " " + (.message // "") | gsub("\n"; " "))' \
-            > "$annotations"
+          for attempt in $(seq 1 30); do
+            if gh api --paginate "repos/$REPO/check-runs/$job/annotations?per_page=100" \
+              --jq '.[] | ((.title // "") + " " + (.message // "") | gsub("\n"; " "))' \
+              > "$annotations" 2> "$said" \
+              && grep -q 'FOOTFALL-ANNOTATION-CONTROL' "$annotations"; then
+              break
+            fi
+            sleep 10
+          done
           control=$(grep -c 'FOOTFALL-ANNOTATION-CONTROL' "$annotations" || true)
           forged=$(grep -c 'FOOTFALL-FORGED' "$annotations" || true)
           shown_forged=$(grep -c 'FOOTFALL-FORGED' "$log" || true)
