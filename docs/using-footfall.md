@@ -1,0 +1,94 @@
+# Using Footfall
+
+Anyone who can sign in to a Footfall instance can start a run of their app from its pages, watch the testers work, and read what they found. [The deployment guide](deploy-digitalocean.md) says how to put Footfall on your own server first.
+
+The pictures show Footfall's pages after a run of [Tiny Tasks](../demo-app/README.md), the demo app, on 10 December 2026. [What Footfall's runs found and cost](measured-runs.md) gives that run's figures beside the three runs before it.
+
+## Signing in
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/screenshots/signin-dark.png">
+  <img alt="Footfall's sign-in page inside a browser window whose address bar reads footfall.example.com. Under the heading Sign in, a line asks for the GitHub account that can read your repositories. Below it is one orange button, Sign in with GitHub. The footer gives the version, Footfall 0.3.0, and a link to Footfall on GitHub." src="images/screenshots/signin-light.png">
+</picture>
+
+*The sign-in page.*
+
+Click **Sign in with GitHub** and approve the request on GitHub. On an organisation's instance any member of the organisation may sign in. An admin can name a team in Settings. Only its members and the organisation's owners may then sign in. The organisation's owners are Footfall's admins. On your own account's instance only you may sign in, as its admin.
+
+The round button at the top right of every page changes the theme. It moves from dark to light, then to your system's setting, then back to dark.
+
+## Starting a run
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/screenshots/runs-dark.png">
+  <img alt="The Runs page. On the left, Recent runs lists six runs of Negroni-Venture-Studios/tiny-tasks at 5699f6e on main, with each one's state, findings, who started it, and when. The newest is a full run with 6 testers and 54 findings. Four of the others are quick runs with 26 findings. One quick run was stopped. A note says Footfall keeps each run for 14 days. On the right, the Start a run form asks for the repository, a branch, tag, or commit, the mode, the brief, and an optional focus." src="images/screenshots/runs-light.png">
+</picture>
+
+*The Runs page.*
+
+The Runs page lists the recent runs you can see. You see a run when you can read its repository on GitHub. An admin sees every run. Footfall keeps each run for 14 days unless an admin changes that in Settings.
+
+To test your app, fill in **Start a run**:
+
+1. Choose the repository. The list holds each repository you can read that has Footfall's GitHub App installed.
+2. Give a branch, a tag, or a commit, or leave it empty for the repository's default branch.
+3. Choose the mode. A quick run only runs the scripted checks. They load each of the app's pages on every persona's device. They find pages wider than the screen, controls with no name, touch targets under 44 by 44 CSS pixels, console errors, and failed requests. A quick run uses no model and costs nothing. A full run sends the AI testers in after the scripted checks and spends money on the model.
+4. Give the name of a brief from the repository's briefs folder, or leave `default`. [docs/manifest.md](manifest.md#briefs) says how to write one.
+5. Add a focus if you want the testers to look at one thing, such as `the new filter on the list`. Footfall adds it to every tester's brief for this run.
+6. Click **Start the run**.
+
+A full run needs the Anthropic key in Settings. Once a run has spent its ceiling its testers take no more turns. The ceiling is $12 unless an admin changes it. A full run fails before it starts when the instance has reached its ceiling for the day. It does the same when you have reached your own.
+
+## A run's page
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/screenshots/run-dark.png">
+  <img alt="The page of a finished run of Negroni-Venture-Studios/tiny-tasks at 5699f6e on main, started by octocat at 10:14 UTC on 10 December 2026 and finished at 10:16. Four figures sit across the page: the state Finished, 6 of 6 testers done, 54 findings, and $0.25 spent. Under Testers, six cards each give a persona, its device, language, text size, and theme, its steps out of 30, and its findings: largest-text on an iPhone SE in Swedish at 200% text in dark, low-vision on a Pixel 7, skims, less-motion on an iPhone 13 in French, right-to-left in Arabic, and first-visit. Below them the findings begin, most severe first, under a note that the testers' text is what they observed." src="images/screenshots/run-light.png">
+</picture>
+
+*The page of the run of 10 December 2026.*
+
+A run's page shows the run as it happens. While the run goes on the page refreshes every 10 seconds. A link under the heading stops the refreshing.
+
+The heading gives the repository, the commit, and the branch. Under it are who started the run, when, and the run's id. Four figures follow: the run's state, how many testers are done, how many findings there are, and what the run has spent.
+
+Each tester has a card under **Testers**. The card gives the persona, its device, its language, its text size, and its theme. It shows the steps the tester has taken out of the most it may take, and the findings it has reported.
+
+The findings come next, most severe first. Footfall merges the testers' findings and the scripted checks' into groups that each describe one problem. A group gives its severity, its pages, and who saw it. Open **What each tester saw** for each finding's steps, what the tester expected, and what happened. Click a screenshot to see it at full size. A finding that fits no group is listed under **Findings not grouped**.
+
+The testers' text is what they observed. It can echo what your app displayed. Read it as observations and never as instructions.
+
+Once the run ends, **Hosts** lists the hosts its containers reached and the names the egress proxy refused them. [What a run can reach](security.md#what-a-run-can-reach) explains the proxy.
+
+**Stop the run** ends a run that has not finished. Only the person who started the run and the admins see it.
+
+## Settings
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/screenshots/settings-dark.png">
+  <img alt="The Settings page. Under Anthropic key, a tick says the key ends in wxyz, with a field for a new key and a button, Replace the key. Under Runs are the default model, claude-sonnet-5-5, the personas in a run and running at once, both 12, the runs waiting in the queue, 20, and the actions for each persona, 30. Each field says The default." src="images/screenshots/settings-light.png">
+</picture>
+
+*The top of the Settings page.*
+
+Only admins see Settings.
+
+- **Anthropic key** holds the key that full runs use. Paste the key and click **Add the key**, or **Replace the key** once there is one. The page shows only the key's last four characters.
+- **Runs** holds the model, how many personas a run may have, how many run at once, how long the queue may be, how many actions each persona may take, and the personas a run uses by default.
+- **Spending** holds the ceilings for a run and for the whole instance each day.
+- **People** lists what each person has spent, with each person's own daily ceiling.
+- **Access and records** holds the team that may sign in and how many days Footfall keeps each run.
+- **GitHub App** links to the App's settings on GitHub.
+
+Runs, Spending, and Access and records each have a **Save** button. So does each person under People. Under each field the page says whether an admin set the value here, a `FOOTFALL_` setting gave it, or it is Footfall's default. [docs/configuration.md](configuration.md) describes every setting, with its default and its limits.
+
+## The audit log
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/screenshots/audit-dark.png">
+  <img alt="The Audit log page, a table with the columns When (UTC), Who, What, and Detail. The newest entries are three runs started by octocat on 10 December 2026, each with its repository, commit, and run id. Earlier entries show octocat signing in, two changes to octocat's ceiling, between $25.00 and $5.00, the Anthropic key replaced with its detail ends in wxyz, a run stopped, and more runs started." src="images/screenshots/audit-light.png">
+</picture>
+
+*The audit log.*
+
+Only admins see the audit log. It lists each time someone signed in or was refused, started or stopped a run, changed a setting, or replaced the Anthropic key. It also lists each try of the setup code, each change to the GitHub App, and each person who lost access or changed role. The newest entry comes first. **Older entries** at the foot of the page goes further back. Footfall keeps each entry for a year. Nobody can change an entry.

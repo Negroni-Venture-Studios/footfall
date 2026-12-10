@@ -64,3 +64,31 @@ def test_security_says_where_gvisor_differs_and_no_note_is_left() -> None:
     for path in (ROOT / "tests").rglob("*.py"):
         if path != pathlib.Path(__file__):
             assert "gvisor-differences" not in path.read_text(), path.name
+
+
+SHOTS = ("run", "runs", "settings", "audit", "signin", "setup")
+PICTURE = re.compile(
+    r'<source media="\(prefers-color-scheme: dark\)" srcset="([^"]+)">\s*'
+    r'<img alt="([^"]+)" src="([^"]+)">'
+)
+
+
+def test_every_screenshot_is_shown_with_its_dark_copy_and_alt_text() -> None:
+    shown = {}
+    for path in [ROOT / "README.md", *DOCS.glob("*.md")]:
+        for dark, alt, light in PICTURE.findall(path.read_text()):
+            if "/screenshots/" in light:
+                assert dark == light.replace("-light.png", "-dark.png"), path.name
+                assert len(alt) > 40, path.name
+                shown[light.rsplit("/", 1)[1]] = path.name
+    assert {f"{name}-light.png" for name in SHOTS} <= set(shown)
+
+
+def test_every_label_using_footfall_quotes_is_on_a_page() -> None:
+    templates = (ROOT / "footfall" / "web" / "templates").rglob("*.html")
+    pages = "\n".join(path.read_text() for path in templates)
+    labels = re.findall(r"\*\*([^*]+)\*\*", read("docs/using-footfall.md"))
+    assert labels
+    for label in labels:
+        # The whole text of an element, as test_deploy_guide.py checks the guide's labels.
+        assert re.search(rf"(?:>|%\}}){re.escape(label)}(?:<|\{{%)", pages), label

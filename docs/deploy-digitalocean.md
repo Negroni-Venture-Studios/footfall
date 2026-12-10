@@ -92,6 +92,13 @@ Your own code will be different. Leave the console open because step 6 uses it a
 
 Footfall signs people in through a GitHub App. It creates the App for you.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/screenshots/setup-dark.png">
+  <img alt="The first page of a new Footfall instance, headed Set up Footfall. A line asks for the setup code that sudo footfall setup printed on your server. Below it are a field labelled Setup code and an orange button, Continue." src="images/screenshots/setup-light.png">
+</picture>
+
+*The first page of a new instance.*
+
 1. In your browser, open your Footfall address followed by `/setup`, such as `https://footfall.yourcompany.com/setup`. If the browser says the connection is not private, wait a minute and reload the page.
 2. Type the setup code into **Setup code** and click **Continue**.
 3. Choose who owns the App.
