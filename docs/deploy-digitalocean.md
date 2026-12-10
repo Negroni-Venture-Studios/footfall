@@ -2,6 +2,13 @@
 
 Footfall runs on one DigitalOcean droplet, for a GitHub organisation or for your own GitHub account. Every step happens in your web browser. DigitalOcean's website has a window onto the droplet called the console. You type the few commands Footfall needs there.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/diagrams/setup-dark.svg">
+  <img alt="A DigitalOcean droplet with 4 vCPUs and 8 GB runs Footfall on Ubuntu 24.04. Footfall is Caddy, the web process, the orchestrator, the runner, and the egress proxy. Docker and gVisor run each test in a sandbox. Your domain's DNS has an A and an AAAA record that point your Footfall address, such as footfall.yourcompany.com, at the droplet. People sign in from their browsers at that address over HTTPS. Footfall's GitHub App belongs to your organisation or your own account. Footfall signs people in through it, hears from GitHub through its webhook, and reads code through it. The App is installed on the repositories Footfall may test. An admin adds the Anthropic key in Settings. Full runs use it to call Anthropic's API, and the key's workspace has a spend limit." src="images/diagrams/setup-light.svg">
+</picture>
+
+*What you set up, and how the parts connect.*
+
 ## Before you start
 
 You need:

@@ -1,0 +1,118 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 480" width="1000" height="480" role="img" aria-labelledby="t d">
+<style id="preview">svg { --bg: #fdfbf9; --surface: #ffffff; --tint: #f7efe8; --border: #ece3db; --border-strong: #d8cabe; --text: #1A0B00; --text-2: #6a5141; --text-3: #7a6253; --link: #B24400; --action: #FF6200; --on-action: #1A0B00; --ok: #127D47; --warn: #8a5a00; --danger: #a8322b; }
+svg { background: var(--bg); }
+text { font-family: Geist, sans-serif; font-size: 14px; fill: var(--text); }
+.bg { fill: var(--bg); }
+.box { fill: var(--surface); stroke: var(--border-strong); stroke-width: 1.25; }
+.zone { fill: var(--tint); stroke: var(--border); stroke-width: 1; }
+.zone-dashed {
+  fill: none; stroke: var(--border-strong); stroke-width: 1.25; stroke-dasharray: 6 5;
+}
+.box-dashed {
+  fill: var(--surface); stroke: var(--border-strong); stroke-width: 1.25; stroke-dasharray: 6 5;
+}
+.key { fill: var(--surface); stroke: var(--link); stroke-width: 1.75; }
+.solid-action { fill: var(--action); }
+.solid-ok { fill: var(--ok); }
+.solid-warn { fill: var(--warn); }
+.solid-danger { fill: var(--danger); }
+.line { fill: none; stroke: var(--text-3); stroke-width: 1.5; }
+.line-accent { fill: none; stroke: var(--link); stroke-width: 1.75; }
+.line-ok { fill: none; stroke: var(--ok); stroke-width: 1.5; }
+.line-danger { fill: none; stroke: var(--danger); stroke-width: 1.5; }
+.line-dashed { fill: none; stroke: var(--text-3); stroke-width: 1.25; stroke-dasharray: 4 4; }
+.arrow { fill: var(--text-3); }
+.arrow-accent { fill: var(--link); }
+.arrow-ok { fill: var(--ok); }
+.arrow-danger { fill: var(--danger); }
+.title { font-size: 15px; font-weight: 600; }
+.label { font-size: 13px; fill: var(--text-2); }
+.small { font-size: 12px; fill: var(--text-3); }
+.heading { font-size: 12px; font-weight: 600; letter-spacing: 0.06em; fill: var(--text-3); }
+.mono {
+  font-family: "Geist Mono", monospace; font-size: 12.5px; fill: var(--text-2);
+  font-variant-ligatures: none;
+}
+.accent { fill: var(--link); }
+.ok { fill: var(--ok); }
+.warn { fill: var(--warn); }
+.danger { fill: var(--danger); }
+.on-action { fill: var(--on-action); font-weight: 600; }
+</style>
+<title id="t">What you set up for Footfall: a droplet, a DNS name, a GitHub App, and an Anthropic key.</title>
+<desc id="d">A DigitalOcean droplet with 4 vCPUs and 8 GB runs Footfall on Ubuntu 24.04. Footfall is Caddy, the web process, the orchestrator, the runner, and the egress proxy. Docker and gVisor run each test in a sandbox. Your domain's DNS has an A and an AAAA record that point your Footfall address, such as footfall.yourcompany.com, at the droplet. People sign in from their browsers at that address over HTTPS. Footfall's GitHub App belongs to your organisation or your own account. Footfall signs people in through it, hears from GitHub through its webhook, and reads code through it. The App is installed on the repositories Footfall may test. An admin adds the Anthropic key in Settings. Full runs use it to call Anthropic's API, and the key's workspace has a spend limit.</desc>
+<defs>
+  <marker id="tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="arrow"/></marker>
+  <marker id="tip-accent" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="arrow-accent"/></marker>
+</defs>
+<rect class="bg" width="1000" height="480"/>
+
+<!-- What sits outside the droplet, on the left -->
+<rect class="box" x="20" y="70" width="220" height="80" rx="8"/>
+<text class="title" x="36" y="100">Browsers</text>
+<text class="label" x="36" y="122">of the people who sign in</text>
+
+<rect class="box" x="20" y="200" width="220" height="110" rx="8"/>
+<text class="title" x="36" y="230">Your domain's DNS</text>
+<text class="mono" x="36" y="256">footfall.yourcompany.com</text>
+<text class="label" x="36" y="282">an A and an AAAA record</text>
+
+<rect class="box" x="20" y="340" width="220" height="90" rx="8"/>
+<text class="title" x="36" y="370">Anthropic</text>
+<text class="label" x="36" y="392">the API, with a spend limit</text>
+<text class="label" x="36" y="412">on the key's workspace</text>
+
+<!-- The droplet -->
+<rect class="zone" x="300" y="30" width="330" height="420" rx="10"/>
+<text class="heading" x="316" y="56">DIGITALOCEAN DROPLET</text>
+<text class="small" x="316" y="76">4 vCPUs, 8 GB, Ubuntu 24.04</text>
+
+<rect class="box" x="320" y="96" width="290" height="124" rx="8"/>
+<text class="title" x="336" y="126">Footfall</text>
+<text class="label" x="336" y="150">Caddy, the web process,</text>
+<text class="label" x="336" y="170">the orchestrator, the runner,</text>
+<text class="label" x="336" y="190">and the egress proxy</text>
+
+<rect class="box" x="320" y="240" width="290" height="80" rx="8"/>
+<text class="title" x="336" y="270">Docker and gVisor</text>
+<text class="label" x="336" y="292">run each test in a sandbox</text>
+
+<rect class="key" x="320" y="340" width="290" height="90" rx="8"/>
+<text class="title" x="336" y="370">Settings</text>
+<text class="label" x="336" y="392">the Anthropic key, which an</text>
+<text class="label" x="336" y="412">admin adds once Footfall runs</text>
+
+<!-- GitHub -->
+<rect class="zone" x="730" y="30" width="250" height="420" rx="10"/>
+<text class="heading" x="746" y="56">GITHUB</text>
+
+<rect class="box" x="750" y="96" width="210" height="90" rx="8"/>
+<text class="title" x="766" y="126">Footfall's GitHub App</text>
+<text class="label" x="766" y="150">on your organisation</text>
+<text class="label" x="766" y="170">or your own account</text>
+
+<rect class="box" x="770" y="270" width="190" height="90" rx="8"/>
+<rect class="box" x="760" y="280" width="190" height="90" rx="8"/>
+<rect class="box" x="750" y="290" width="190" height="90" rx="8"/>
+<text class="title" x="766" y="322">Repositories</text>
+<text class="label" x="766" y="344">with the App installed,</text>
+<text class="label" x="766" y="364">which Footfall may test</text>
+
+<!-- How they connect -->
+<path class="line-accent" d="M240,110 L320,140" marker-end="url(#tip-accent)"/>
+<text class="small" x="252" y="108">HTTPS</text>
+
+<path class="line" d="M240,255 L300,255" marker-end="url(#tip)"/>
+<text class="small" x="248" y="246">points at</text>
+
+<path class="line" d="M320,385 L240,385" marker-end="url(#tip)"/>
+<text class="small" x="248" y="376">full runs</text>
+
+<path class="line" d="M610,141 L750,141" marker-start="url(#tip)" marker-end="url(#tip)"/>
+<text class="small" x="644" y="96">sign-in,</text>
+<text class="small" x="644" y="113">webhooks,</text>
+<text class="small" x="644" y="130">and code</text>
+
+<path class="line" d="M855,186 L855,270" marker-end="url(#tip)"/>
+<text class="small" x="866" y="232">installed on</text>
+</svg>
