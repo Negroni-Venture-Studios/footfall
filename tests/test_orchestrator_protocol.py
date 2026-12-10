@@ -955,6 +955,7 @@ def test_the_default_callers_are_the_orchestrators_own_user_and_the_web_process(
         "cancel",
         "runs",
         "runs_for",
+        "kept_days",
         "run_page",
         "stop",
         "screenshot",
@@ -975,6 +976,7 @@ def test_the_default_callers_are_the_orchestrators_own_user_and_the_web_process(
     assert {
         "start_from_github",
         "runs_for",
+        "kept_days",
         "run_page",
         "stop",
         "screenshot",
@@ -4227,6 +4229,22 @@ async def test_a_local_run_is_listed_for_admins_only(people_live: Live, world: W
     assert world.local not in [line.id for line in await people_live.client.runs_for(WALKER)]
     assert world.local not in [line.id for line in await people_live.client.runs_for(HOPPER)]
     assert world.local in [line.id for line in await people_live.client.runs_for(ROOT)]
+
+
+async def test_the_days_runs_are_kept_are_the_ones_settings_holds(
+    people_live: Live, world: World
+) -> None:
+    await InstanceSettings.objects.acreate(retention_days=23)
+    assert await people_live.client.kept_days(WALKER) == 23
+
+
+async def test_the_days_runs_are_kept_are_refused_to_a_person_without_access(
+    people_live: Live, world: World
+) -> None:
+    await Person.objects.filter(github_id=WALKER).aupdate(allowed=False)
+    for by in (WALKER, 4040):
+        reply = await request(people_live.socket, "kept_days", by=by)
+        assert reply == {"ok": False, "error": NO_ACCESS}
 
 
 async def test_runs_for_a_person_without_access_is_refused(people_live: Live, world: World) -> None:

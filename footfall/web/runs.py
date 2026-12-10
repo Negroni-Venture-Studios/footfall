@@ -286,6 +286,7 @@ def _render(
     sent, so that nothing is lost."""
     try:
         runs = async_to_sync(orchestrator.connect().runs_for)(person.id)
+        kept = async_to_sync(orchestrator.connect().kept_days)(person.id)
     except OrchestratorRefused as refusal:
         return turned_away(request, refusal, {NO_ACCESS: _SIGN_IN_AGAIN})
     context = {
@@ -294,6 +295,7 @@ def _render(
         "typed": typed or _BLANK,
         "message": message,
         "rows": [_row(one) for one in runs],
+        "kept_days": kept,
     }
     return page(request, "footfall/runs.html", context, status=status)
 

@@ -398,6 +398,7 @@ _OPS: Final[Mapping[str, Mapping[str, tuple[Callable[[object], bool], str]]]] = 
     "cancel": {"run_id": _RUN},
     "runs": {},
     "runs_for": {"by": _ID},
+    "kept_days": {"by": _ID},
     "run_page": {"by": _ID, "run_id": _RUN},
     "stop": {"by": _ID, "run_id": _RUN},
     "screenshot": {"by": _ID, "run_id": _RUN, "path": _SCREENSHOT},
@@ -421,6 +422,7 @@ WEB_OPERATIONS: Final = frozenset(
     {
         "start_from_github",
         "runs_for",
+        "kept_days",
         "run_page",
         "stop",
         "screenshot",
@@ -622,6 +624,8 @@ class Orchestrator:
                 return await sync_to_async(_newest)()
             case "runs_for":
                 return await sync_to_async(_runs_for)(fields["by"])
+            case "kept_days":
+                return await self.kept_days(fields["by"])
             case "run_page":
                 return await self.run_page(fields["by"], fields["run_id"])
             case "stop":
@@ -1131,6 +1135,13 @@ class Orchestrator:
         """Whether something has asked the run to stop and it has not yet ended."""
         event = self._cancels.get(run_id)
         return event is not None and event.is_set()
+
+    async def kept_days(self, by: int) -> dict[str, int]:
+        """The days Footfall keeps a run, as Settings or else the environment says, for the
+        Runs page of the allowed person `by`."""
+        await sync_to_async(_viewer)(by)
+        found = await sync_to_async(load)(self._base)
+        return {"days": found.retention_days}
 
     async def run_page(self, by: int, run_id: str) -> dict[str, object]:
         """What the run's page shows the person `by`, when they may see the run. Its place in

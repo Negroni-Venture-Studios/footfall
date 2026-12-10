@@ -125,6 +125,7 @@ Each of these operations takes the signed-in person's id. The orchestrator check
 |---|---|
 | `start_from_github` | Checks a run of a repository on GitHub as above, queues it for the person, and answers its id and place in the queue |
 | `runs_for` | Answers the 50 newest runs the person may see, newest first, each with the login of the person who started it |
+| `kept_days` | Answers how many days Footfall keeps a run, as Settings or the environment says, for the Runs page |
 | `run_page` | Answers what a run's page shows: the run and whether it is stopping, its testers, its groups of findings, the findings no group holds, the note that they are the testers' observations, and the run's hosts |
 | `stop` | Stops a run the person started, or any run for an admin, and answers its state |
 | `screenshot` | Answers one of a run's findings' screenshots, in base64 |
