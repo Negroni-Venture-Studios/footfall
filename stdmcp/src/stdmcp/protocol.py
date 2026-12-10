@@ -18,6 +18,7 @@ import math
 from collections.abc import Hashable, Mapping
 from dataclasses import dataclass
 
+from stdmcp.asking import Call, Questions
 from stdmcp.auth import BearerAuth
 from stdmcp.ratelimit import Limiter
 from stdmcp.tools import Image, Result, Tool, ToolError, validate
@@ -31,6 +32,8 @@ _HEADERLESS_VERSION = "2025-03-26"
 
 _VERSION_KEY = "io.modelcontextprotocol/protocolVersion"
 _SERVER_INFO_KEY = "io.modelcontextprotocol/serverInfo"
+_CAPABILITIES_KEY = "io.modelcontextprotocol/clientCapabilities"
+TASKS_EXTENSION = "io.modelcontextprotocol/tasks"
 _CACHE = {"ttlMs": 3_600_000, "cacheScope": "public"}
 
 INVALID_REQUEST = -32600
@@ -143,11 +146,33 @@ def _check_modern_headers(
             )
 
 
+def _capabilities(meta: object) -> tuple[bool, bool]:
+    """Whether a 2026-07-28 client can answer a form, and whether it declared Tasks."""
+    declared = meta.get(_CAPABILITIES_KEY) if isinstance(meta, dict) else None
+    if not isinstance(declared, dict):
+        return False, False
+    elicitation = declared.get("elicitation")
+    # An empty elicitation object means form mode (client/elicitation.mdx, "Capabilities").
+    can_ask = isinstance(elicitation, dict) and (
+        not elicitation or isinstance(elicitation.get("form"), dict)
+    )
+    extensions = declared.get("extensions")
+    can_task = isinstance(extensions, dict) and isinstance(extensions.get(TASKS_EXTENSION), dict)
+    return can_ask, can_task
+
+
 def _text_result(text: str, is_error: bool) -> dict[str, object]:
     return {"content": [{"type": "text", "text": text}], "isError": is_error}
 
 
-def _call_tool(app: App, params: Mapping[str, object], caller: Hashable) -> dict[str, object]:
+def _call_tool(
+    app: App,
+    params: Mapping[str, object],
+    caller: Hashable,
+    *,
+    can_ask: bool = False,
+    can_task: bool = False,
+) -> dict[str, object]:
     name = params.get("name")
     if not isinstance(name, str):
         raise _Reject(200, INVALID_PARAMS, "Invalid params: name must be a string")
@@ -165,11 +190,13 @@ def _call_tool(app: App, params: Mapping[str, object], caller: Hashable) -> dict
         arguments = validate(tool.input_schema, arguments)
     except ValueError as e:
         return _text_result(str(e), True)
+    first: tuple[object, ...] = () if app.auth is None else (caller,)
+    if tool.asks or tool.tasks:
+        first += (Call(can_ask, can_task),)
     try:
-        if app.auth is None:
-            returned = tool.handler(**arguments)
-        else:
-            returned = tool.handler(caller, **arguments)
+        returned = tool.handler(*first, **arguments)
+        if isinstance(returned, Questions):
+            raise TypeError("returned questions, which this call cannot ask")
         result = returned if isinstance(returned, Result) else Result(returned)
         structured = result.structured
         if structured is not None and not isinstance(structured, dict):
@@ -225,7 +252,8 @@ def _modern(
     elif method == "tools/list":
         result = {"tools": [t.listing() for t in app.tools], **_CACHE}
     elif method == "tools/call":
-        result = _call_tool(app, params, caller)
+        can_ask, can_task = _capabilities(params.get("_meta"))
+        result = _call_tool(app, params, caller, can_ask=can_ask, can_task=can_task)
     else:
         raise _Reject(404, METHOD_NOT_FOUND, f"Method not found: {method}")
     # Every result carries resultType, and SHOULD name the server (schema.ts, Result).
