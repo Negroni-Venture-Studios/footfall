@@ -10,6 +10,7 @@ The two mockups for phase 5, the device wall and the report, are not built here.
 import html
 import pathlib
 import re
+from typing import Literal
 
 HERE = pathlib.Path(__file__).resolve().parent
 OUT = HERE / "mockups"
@@ -21,9 +22,14 @@ PAGES = [
     ("runs.html", "Runs"),
     ("run.html", "A run, running"),
     ("run-finished.html", "A run, finished"),
+    ("run-awaiting.html", "A run, awaiting approval"),
+    ("tokens.html", "Tokens"),
+    ("tokens-made.html", "A new token"),
     ("settings.html", "Settings"),
     ("audit.html", "Audit log"),
     ("signin.html", "Sign in"),
+    ("consent.html", "Connect an agent"),
+    ("consent-local.html", "Connect an agent on this computer"),
 ]
 
 
@@ -71,7 +77,7 @@ def toggle() -> str:
 
 
 def header(tab: str, admin: bool = True) -> str:
-    tabs = [("runs.html", "Runs")]
+    tabs = [("runs.html", "Runs"), ("tokens.html", "Tokens")]
     if admin:
         tabs += [("settings.html", "Settings"), ("audit.html", "Audit log")]
     nav = "".join(
@@ -119,6 +125,7 @@ def label(state: str) -> str:
         "Failed": "label-danger",
         "Blocker": "label-danger",
         "Major": "label-warn",
+        "Awaiting approval": "label-warn",
     }
     extra = kind.get(state, "")
     return f'<span class="label {extra}">{state}</span>'.replace('class="label "', 'class="label"')
@@ -129,14 +136,36 @@ def label(state: str) -> str:
 RUNS = [
     (
         "Negroni-Venture-Studios/snug",
+        "e52a1f9",
+        "main",
+        "Awaiting approval",
+        "Full, 6 testers",
+        "None",
+        "aallan",
+        "10 Dec 15:02",
+        "run-awaiting.html",
+    ),
+    (
+        "Negroni-Venture-Studios/snug",
         "41be0d2",
         "main",
         "Running",
         "Full, 12 testers",
         "9 so far",
         "morgan-r",
-        "9 Dec 15:02",
+        "10 Dec 14:40",
         "run.html",
+    ),
+    (
+        "Negroni-Venture-Studios/tiny-tasks",
+        "c4e81a7",
+        "main",
+        "Finished",
+        "Quick",
+        "1",
+        "aallan",
+        "10 Dec 09:12",
+        "run-finished.html",
     ),
     (
         "Negroni-Venture-Studios/footfall-trial",
@@ -218,11 +247,24 @@ RUNS = [
 ]
 
 
+# How a run was started, by its commit, when a token or a client started it.
+HOW = {
+    "e52a1f9": 'with <span class="mono">ci-checks</span>',
+    "41be0d2": "through Claude",
+    "9cf7c66": 'with <span class="mono">release-checks</span>',
+}
+
+
+def started_how(commit: str) -> str:
+    how = HOW.get(commit)
+    return f'<span class="sub">{how}</span>' if how else ""
+
+
 def runs_page() -> str:
     rows = "".join(
         f'<tr><td class="full"><a class="run-link" href="{href}">{repo} <span class="at">at <span class="mono">{commit}</span> ({ref})</span></a>'
         f'<span class="sub">{mode}</span></td>'
-        f'<td>{label(state)}</td><td class="r" data-label="Findings">{found}</td><td class="muted" data-label="By">{who}</td>'
+        f'<td>{label(state)}</td><td class="r" data-label="Findings">{found}</td><td class="muted" data-label="By">{who}{started_how(commit)}</td>'
         f'<td class="when">{when}</td></tr>'
         for repo, commit, ref, state, mode, found, who, when, href in RUNS
     )
@@ -434,10 +476,15 @@ def problem(item: tuple, opened: bool) -> str:
     )
 
 
-def run_page(finished: bool) -> str:
-    if finished:
+def run_page(state: Literal["running", "finished", "awaiting"]) -> str:
+    decide = ""
+    observations = f'<p class="observations">{NOTE}</p>'
+    if state == "finished":
         head = 'Negroni-Venture-Studios/snug <span class="at">at 9cf7c66 (release-1.4.0)</span>'
-        meta = "Started by morgan-r at 16:40 UTC on 8 December 2026. Finished at 16:49."
+        meta = (
+            'Started by morgan-r with the token <span class="mono">release-checks</span> '
+            "at 16:40 UTC on 8 December 2026. Finished at 16:49."
+        )
         run_id = "r_4hd8w2kq7zmx3cv9ptn5bfa6je"
         stats = [
             ("Finished", "State"),
@@ -458,9 +505,9 @@ def run_page(finished: bool) -> str:
             '<p class="source">The code under test chose every name on this list. A refused name may be written to mislead.</p>'
         )
         findings_title = "Findings, most severe first"
-    else:
+    elif state == "running":
         head = 'Negroni-Venture-Studios/snug <span class="at">at 41be0d2 (main)</span>'
-        meta = "Started by morgan-r at 15:02 UTC on 9 December 2026."
+        meta = "Started by morgan-r through Claude at 14:40 UTC on 10 December 2026."
         run_id = "r_7qk2m4xvd3hn5p8tc6wbzfa1je"
         stats = [
             ("Running", "State"),
@@ -473,23 +520,56 @@ def run_page(finished: bool) -> str:
         problems = "".join(problem(p, False) for p in PROBLEMS[:4])
         hosts = '<p class="lede">The hosts appear here when the run ends.</p>'
         findings_title = "Findings so far, most severe first"
+    else:
+        head = 'Negroni-Venture-Studios/snug <span class="at">at e52a1f9 (main)</span>'
+        meta = (
+            'Started by aallan with the token <span class="mono">ci-checks</span> '
+            "at 15:02 UTC on 10 December 2026."
+        )
+        run_id = "r_9tw3k6mq2xd8hf4cn7vpz5bj1a"
+        stats = [
+            (label("Awaiting approval"), "State"),
+            ("0<small>of 6</small>", "Testers done"),
+            ("None", "Findings"),
+            ("$6.00", "Estimate"),
+        ]
+        statuses = [("Waiting", 0, 0)] * 6
+        stop = ""
+        decide = (
+            '<section class="section panel narrow notice" aria-labelledby="approval-h">'
+            '<h2 id="approval-h">Waiting for your approval</h2>'
+            "<p>The run's estimate of $6.00 is above the token's allowance of $5.00. It waits until you approve it.</p>"
+            "<p>You have spent $2.40 today.</p>"
+            "<p>Footfall cancels it at 15:02 UTC on 11 December if nobody approves it.</p>"
+            '<form class="decide" method="post" action="/runs/r/approve">'
+            '<button class="btn btn-primary" type="submit">Approve the run</button>'
+            '<button class="btn btn-danger" type="submit" formaction="/runs/r/drop">Drop the run</button>'
+            "</form></section>"
+        )
+        observations = ""
+        problems = '<p class="lede">Findings appear here once the run starts.</p>'
+        hosts = '<p class="lede">The hosts appear here when the run ends.</p>'
+        findings_title = "Findings"
     figures = "".join(
         f'<div class="stat"><div class="value">{v}</div><div class="caption">{c}</div></div>'
         for v, c in stats
     )
+    # The awaiting run asks for 6 testers and the others for all 12, so a status list of the
+    # wrong length fails the build.
+    count = 6 if state == "awaiting" else len(TESTERS)
     testers = "".join(
         tester(pid, desc, st, step, found)
-        for (pid, desc), (st, step, found) in zip(TESTERS, statuses, strict=True)
+        for (pid, desc), (st, step, found) in zip(TESTERS[:count], statuses, strict=True)
     )
     return (
         header("Runs") + '<main id="main" class="frame">'
         f'<div class="title-row"><div><h1 class="page-title">{head}</h1>'
         f'<p class="page-meta"><span>{meta}</span><span class="mono">{run_id}</span></p></div>{stop}</div>'
-        f'<div class="stats">{figures}</div>'
+        f'{decide}<div class="stats">{figures}</div>'
         '<section class="section" aria-labelledby="testers"><div class="section-head"><h2 id="testers">Testers</h2></div>'
         f'<ul class="testers">{testers}</ul></section>'
         f'<section class="section" aria-labelledby="findings"><div class="section-head"><h2 id="findings">{findings_title}</h2></div>'
-        f'<p class="observations">{NOTE}</p><div class="problems">{problems}</div></section>'
+        f'{observations}<div class="problems">{problems}</div></section>'
         f'<section class="section" aria-labelledby="hosts"><div class="section-head"><h2 id="hosts">Hosts</h2></div>{hosts}</section>'
         "</main>" + FOOTER
     )
@@ -563,7 +643,7 @@ def settings_page() -> str:
         '<form class="form" method="post" action="/settings"><input type="hidden" name="section" value="spending">'
         '<div class="field-row">'
         + text_field(
-            "run_ceiling_usd", "Cost ceiling for a run, in dollars", "5.00", "12.00", "Set here."
+            "run_ceiling_usd", "Cost ceiling for a run, in dollars", "10.00", "12.00", "Set here."
         )
         + text_field(
             "day_ceiling_usd",
@@ -576,6 +656,35 @@ def settings_page() -> str:
         + save(saved=True)
         + "</form>",
     )
+    agents = section(
+        "agents",
+        "Agents",
+        "Limits for the runs that coding agents start.",
+        '<form class="form" method="post" action="/settings"><input type="hidden" name="section" value="agents">'
+        '<div class="field-row">'
+        + text_field(
+            "default_allowance_usd",
+            "Default allowance, in dollars",
+            "",
+            "5.00",
+            "Runs estimated above a token's or a client's allowance wait for approval. The default.",
+        )
+        + text_field(
+            "allowance_cap_usd",
+            "Highest allowance, in dollars",
+            "",
+            "10.00",
+            "The default is the ceiling for a run.",
+        )
+        + "</div>"
+        '<div class="field"><label for="allowed_clients">Allowed clients</label>'
+        '<textarea class="mono-input" id="allowed_clients" name="allowed_clients" rows="3" aria-describedby="allowed_clients-source">claude.ai</textarea>'
+        '<p class="source" id="allowed_clients-source">One host on each line. When it lists hosts, Footfall accepts only '
+        "clients from them and refuses clients that register themselves. Leave it empty to allow any client. "
+        '<span class="mono">claude.ai</span> covers Claude Code and Claude\'s web, desktop, and mobile apps.</p></div>'
+        + save()
+        + "</form>",
+    )
     people_rows = "".join(
         f'<tr><th scope="row" class="full">{who}</th><td class="r" data-label="Today">{today}</td><td class="r" data-label="This month">{month}</td>'
         f'<td class="full"><form class="inline-form" method="post" action="/settings/people/{n}">'
@@ -583,7 +692,7 @@ def settings_page() -> str:
         '<button class="btn" type="submit">Save</button></form></td></tr>'
         for n, (who, today, month, value) in enumerate(
             (
-                ("aallan", "$0.00", "$0.00", ""),
+                ("aallan", "$2.40", "$11.35", ""),
                 ("morgan-r", "$3.68", "$41.20", "40.00"),
                 ("sam-k", "$0.00", "$6.10", ""),
             ),
@@ -626,14 +735,200 @@ def settings_page() -> str:
     return (
         header("Settings")
         + '<main id="main" class="frame"><div class="title-row"><h1 class="page-title">Settings</h1></div>'
-        f"{key}{runs}{spending}{people}{records}{app}</main>" + FOOTER
+        f"{key}{runs}{spending}{agents}{people}{records}{app}</main>" + FOOTER
+    )
+
+
+# ---------------------------------------------------------------------------- Tokens
+
+# The repositories aallan can read, as the Runs form lists them.
+MINE = [
+    "Negroni-Venture-Studios/footfall-trial",
+    "Negroni-Venture-Studios/snug",
+    "Negroni-Venture-Studios/tiny-tasks",
+]
+# The mockup's token repeats one word, so the secret scan does not take it for a real one.
+NEW_TOKEN = "footfall_" + ("mockup" * 8)[:43]
+# Name, can, repositories (None for every one), allowance, expires, last used (UTC).
+TOKENS = [
+    (
+        "nightly-regression-checks-for-the-release-branch",
+        "Start and read runs",
+        None,
+        "$5.00",
+        "1 Mar 2027",
+        "10 Dec 06:00",
+    ),
+    (
+        "snug-review",
+        "Start and read runs",
+        ["Negroni-Venture-Studios/snug"],
+        "$8.00",
+        "5 Dec 2027",
+        "9 Dec 17:12",
+    ),
+    ("dashboard", "Read runs", None, "None", "Never", "10 Dec 14:31"),
+]
+MADE = ("ci-checks", "Start and read runs", None, "$5.00", "9 Jan 2027", "Never")
+# Client, returns to, can, repositories, allowance, approved, last used (UTC).
+CLIENTS = [
+    (
+        "Claude",
+        '<span class="mono">claude.ai</span>',
+        "Start and read runs",
+        None,
+        "$5.00",
+        "2 Dec",
+        "10 Dec 11:40",
+    ),
+    (
+        "Claude Code",
+        "this computer",
+        "Start and read runs",
+        ["Negroni-Venture-Studios/snug"],
+        "$10.00",
+        "8 Dec",
+        "9 Dec 16:05",
+    ),
+]
+
+
+def repositories(which: list[str] | None) -> str:
+    if which is None:
+        return "Every repository you can read"
+    return "<br>".join(f'<span class="mono">{r}</span>' for r in which)
+
+
+def revoke(action: str, name: str) -> str:
+    return (
+        f'<td><form class="inline-form" method="post" action="{action}">'
+        f'<button class="btn" type="submit" aria-label="Revoke {name}">Revoke</button></form></td>'
+    )
+
+
+def scope_choices(legend: str) -> str:
+    return (
+        f'<fieldset class="field"><legend>{legend}</legend><div class="choices">'
+        '<label class="check"><input type="radio" name="scope" value="runs" checked><span>Start and read runs</span></label>'
+        '<label class="check"><input type="radio" name="scope" value="read"><span>Read runs</span></label>'
+        "</div></fieldset>"
+    )
+
+
+def repository_choices() -> str:
+    # Checkboxes alone, as for the default personas: a radio for every repository beside
+    # them would leave a ticked box live while the radio still said every one.
+    ticks = "".join(
+        f'<label class="check"><input type="checkbox" name="repositories" value="{r}"><span class="mono">{r}</span></label>'
+        for r in MINE
+    )
+    return (
+        f'<fieldset class="field"><legend>Repositories</legend><div class="choices">{ticks}</div>'
+        '<p class="source">None ticked means every repository you can read.</p></fieldset>'
+    )
+
+
+def allowance_field(value: str) -> str:
+    return (
+        '<div class="field"><label for="allowance">Allowance, in dollars</label>'
+        f'<input id="allowance" name="allowance" type="text" inputmode="decimal" value="{value}" placeholder="5.00" aria-describedby="allowance-hint">'
+        '<p class="hint" id="allowance-hint">Runs estimated above this wait until you approve them. At most $10.00.</p></div>'
+    )
+
+
+def tokens_page(made: bool) -> str:
+    tokens = [MADE, *TOKENS] if made else TOKENS
+    token_rows = "".join(
+        f'<tr><th scope="row" class="full mono">{name}</th><td data-label="Can">{can}</td>'
+        f'<td class="full" data-label="Repositories">{repositories(repos)}</td>'
+        f'<td class="r" data-label="Allowance">{allowance}</td><td data-label="Expires">{expires}</td>'
+        f'<td class="when" data-label="Last used">{used}</td>'
+        + revoke(f"/tokens/{n}/revoke", name)
+        + "</tr>"
+        for n, (name, can, repos, allowance, expires, used) in enumerate(tokens, start=1)
+    )
+    client_rows = "".join(
+        f'<tr><th scope="row" class="full">{name}</th><td data-label="Returns to">{host}</td>'
+        f'<td data-label="Can">{can}</td><td class="full" data-label="Repositories">{repositories(repos)}</td>'
+        f'<td class="r" data-label="Allowance">{allowance}</td><td data-label="Approved">{approved}</td>'
+        f'<td class="when" data-label="Last used">{used}</td>'
+        + revoke(f"/tokens/clients/{n}/revoke", name)
+        + "</tr>"
+        for n, (name, host, can, repos, allowance, approved, used) in enumerate(CLIENTS, start=1)
+    )
+    shown = (
+        '<div class="section"><div class="panel narrow" role="status" aria-labelledby="made-h">'
+        '<h2 id="made-h">Your new token, <span class="mono">ci-checks</span></h2>'
+        '<div class="field"><label for="new-token">Token</label>'
+        f'<input class="mono-input" id="new-token" type="text" readonly value="{NEW_TOKEN}" aria-describedby="new-token-hint">'
+        '<p class="hint" id="new-token-hint">Copy it now. Footfall keeps only a digest and cannot show it again.</p>'
+        "</div></div></div>"
+        if made
+        else ""
+    )
+    form = (
+        '<form class="form" method="post" action="/tokens">'
+        '<div class="field"><label for="token-name">Name</label>'
+        '<input class="mono-input" id="token-name" name="name" type="text"></div>'
+        + scope_choices("Can")
+        + repository_choices()
+        + '<div class="field"><label for="expires">Expires</label><select id="expires" name="expires">'
+        '<option value="30" selected>In 30 days</option><option value="90">In 90 days</option>'
+        '<option value="365">In a year</option><option value="never">Never</option></select></div>'
+        + allowance_field("")
+        + '<div class="form-foot"><button class="btn btn-primary" type="submit">Make the token</button></div>'
+        "</form>"
+    )
+    return (
+        header("Tokens")
+        + '<main id="main" class="frame"><div class="title-row"><h1 class="page-title">Tokens</h1></div>'
+        + shown
+        + '<section class="section" aria-labelledby="tokens-h"><div class="section-head"><h2 id="tokens-h">Agent tokens</h2>'
+        "<p>An agent token lets a coding agent start and read runs as you. Footfall shows a token once, when you make it.</p></div>"
+        '<div class="table-wrap"><table class="data stack"><thead><tr><th scope="col">Name</th><th scope="col">Can</th>'
+        '<th scope="col">Repositories</th><th scope="col" class="r">Allowance</th><th scope="col">Expires</th>'
+        '<th scope="col">Last used (UTC)</th><th scope="col"><span class="visually-hidden">Revoke</span></th></tr></thead>'
+        f"<tbody>{token_rows}</tbody></table></div></section>"
+        '<section class="section" aria-labelledby="clients-h"><div class="section-head"><h2 id="clients-h">Approved clients</h2>'
+        "<p>Agents you approved when they asked to sign in, such as Claude.</p></div>"
+        '<div class="table-wrap"><table class="data stack"><thead><tr><th scope="col">Client</th><th scope="col">Returns to</th>'
+        '<th scope="col">Can</th><th scope="col">Repositories</th><th scope="col" class="r">Allowance</th>'
+        '<th scope="col">Approved</th><th scope="col">Last used (UTC)</th>'
+        '<th scope="col"><span class="visually-hidden">Revoke</span></th></tr></thead>'
+        f"<tbody>{client_rows}</tbody></table></div></section>"
+        '<section class="section narrow" aria-labelledby="make-h"><div class="section-head"><h2 id="make-h">Make a token</h2></div>'
+        f"{form}</section></main>" + FOOTER
+    )
+
+
+def consent_page(heading: str, name: str) -> str:
+    # The client chooses its own name, so the heading gives where it returns.
+    return (
+        '<div class="chrome"></div><header class="site-head frame"><div class="header-row">'
+        f'<a class="brand" href="runs.html">{TILE}<span class="name">Footfall</span></a>'
+        '<div class="header-tools"><span class="who-am-i">aallan</span>'
+        + toggle()
+        + '<form method="post" action="/signout"><button class="btn btn-quiet" type="submit">'
+        + icon("sign-out")
+        + "Sign out</button></form></div></div></header>"
+        f'<main id="main" class="frame"><div class="card wide"><h1>{heading}</h1>'
+        f"<p>It calls itself {name}. It asks to start and read runs as aallan.</p>"
+        '<form class="form" method="post" action="/oauth/authorize">'
+        + scope_choices("What it can do")
+        + repository_choices()
+        + allowance_field("5.00")
+        # Deny sends no allow. django-oauth-toolkit reads allow as a BooleanField, which
+        # takes any string but "false" and "0" as true.
+        + '<div class="form-foot"><button class="btn" type="submit">Deny</button>'
+        '<button class="btn btn-primary" type="submit" name="allow" value="yes">Approve</button></div>'
+        "</form></div></main>" + FOOTER
     )
 
 
 # ---------------------------------------------------------------------------- Audit log
 
 AUDIT = [
-    ("2026-12-09 14:55", "aallan", "Setting changed", "Cost ceiling for a run: $12.00 to $5.00"),
+    ("2026-12-09 14:55", "aallan", "Setting changed", "Cost ceiling for a run: $12.00 to $10.00"),
     ("2026-12-09 14:52", "aallan", "Anthropic key replaced", "Ends in 7Q2x"),
     (
         "2026-12-09 14:51",
@@ -760,15 +1055,31 @@ def main() -> None:
     for name, body in SHOTS.items():
         (OUT / "shots" / name).write_text(PHONE.format(body) + "\n")
     page("runs.html", "Runs", runs_page())
-    page("run.html", "Negroni-Venture-Studios/snug at 41be0d2 (main)", run_page(finished=False))
+    page("run.html", "Negroni-Venture-Studios/snug at 41be0d2 (main)", run_page("running"))
     page(
         "run-finished.html",
         "Negroni-Venture-Studios/snug at 9cf7c66 (release-1.4.0)",
-        run_page(finished=True),
+        run_page("finished"),
     )
+    page(
+        "run-awaiting.html",
+        "Negroni-Venture-Studios/snug at e52a1f9 (main)",
+        run_page("awaiting"),
+    )
+    page("tokens.html", "Tokens", tokens_page(made=False))
+    page("tokens-made.html", "Tokens", tokens_page(made=True))
     page("settings.html", "Settings", settings_page())
     page("audit.html", "Audit log", audit_page())
     page("signin.html", "Sign in to Footfall", signin_page(), signed_out=True)
+    claude_ai = 'Connect <span class="mono">claude.ai</span> to Footfall'
+    page(
+        "consent.html",
+        "Connect claude.ai to Footfall",
+        consent_page(claude_ai, "Claude"),
+        signed_out=True,
+    )
+    local = "Connect an app on this computer to Footfall"
+    page("consent-local.html", local, consent_page(local, "Claude Code"), signed_out=True)
 
 
 if __name__ == "__main__":

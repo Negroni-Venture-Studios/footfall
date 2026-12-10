@@ -9,3 +9,5 @@ e03494caf3c9fb39511e73573feda078877bf0d3:tests/test_browser_gate.py:generic-api-
 132edb7291d41e34d17746c98058149ed787d1be:tests/test_github.py:private-key:52
 # A made-up throwaway password in mixed case, in the orchestrator's run tests of redacting host names (9 December 2026).
 f6ab28d8404983d2d920a8d7a2f5ee4b773688c4:tests/test_orchestrator_run.py:generic-api-key:3310
+# A made-up session key in the test that a session Django cannot read signs the person out (10 December 2026).
+8763e4b257b575583325c28bde98090f893383fc:tests/test_web.py:generic-api-key:762
