@@ -138,6 +138,8 @@ async def test_draw_the_screenshots(
     ):
         client = Client(HTTP_HOST=HOST, HTTP_X_FORWARDED_PROTO="https")
         await sync_to_async(sign_in)(client, fake)
+        # sign_in leaves the test fakes' own App and repositories. Without these two lines the
+        # Runs page offers Negroni-Venture-Studios/snug beside the fixture's runs of tiny-tasks.
         fake.app = APP
         fake.people[OCTOCAT] = replace(fake.people[OCTOCAT], repositories=[REPOSITORY])
         session = client.cookies[settings.SESSION_COOKIE_NAME].value
