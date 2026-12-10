@@ -680,7 +680,8 @@ def settings_page() -> str:
         '<div class="field"><label for="allowed_clients">Allowed clients</label>'
         '<textarea class="mono-input" id="allowed_clients" name="allowed_clients" rows="3" aria-describedby="allowed_clients-source">claude.ai</textarea>'
         '<p class="source" id="allowed_clients-source">One host on each line. When it lists hosts, Footfall accepts only '
-        "clients from them and refuses clients that register themselves. Leave it empty to allow any client.</p></div>"
+        "clients from them and refuses clients that register themselves. Leave it empty to allow any client. "
+        '<span class="mono">claude.ai</span> covers Claude Code and Claude\'s web, desktop, and mobile apps.</p></div>'
         + save()
         + "</form>",
     )

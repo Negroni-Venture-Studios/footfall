@@ -366,6 +366,14 @@ def test_settings_has_the_agents_section() -> None:
     assert [f.get("value") for f in ceiling] == ["10.00"]
 
 
+def test_the_allowed_clients_hint_says_which_apps_claude_ai_covers() -> None:
+    """An admin who lists claude.ai should know it lets in Claude Desktop and Claude Code too."""
+    text = (ROOT / "docs/design/mockups/settings.html").read_text()
+    hint = text.split('id="allowed_clients-source">', 1)[1].split("</p>", 1)[0]
+    words = re.sub(r"<[^>]+>", "", hint)
+    assert "claude.ai covers Claude Code and Claude's web, desktop, and mobile apps." in words
+
+
 IMAGES = sorted((ROOT / "docs/images/mockups").glob("*.png"))
 
 
