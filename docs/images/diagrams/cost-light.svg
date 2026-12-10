@@ -48,6 +48,8 @@ text { font-family: Geist, sans-serif; font-size: 14px; fill: var(--text); }
 <text class="heading" x="20" y="36">COST OF EACH FULL RUN</text>
 
 <!-- Gridlines at $0 to $0.60: 10 px a cent from x=240 -->
+<!-- The $12 ceiling has no line. At 10 px a cent it would sit 12,000 px to the right of $0.
+     A scale that fitted it would shrink the bars of $0.25 to $0.61 to slivers. The note gives the ceiling. -->
 <path class="zone" d="M240,60 V270"/>
 <path class="zone" d="M440,60 V270"/>
 <path class="zone" d="M640,60 V270"/>
