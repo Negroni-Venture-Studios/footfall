@@ -1,0 +1,83 @@
+{
+ "values": {
+  "model": {
+   "value": "claude-sonnet-5-5",
+   "set": "",
+   "source": "default"
+  },
+  "personas_per_run": {
+   "value": "12",
+   "set": "",
+   "source": "default"
+  },
+  "personas_at_once": {
+   "value": "12",
+   "set": "",
+   "source": "default"
+  },
+  "queued_runs": {
+   "value": "20",
+   "set": "",
+   "source": "default"
+  },
+  "run_ceiling_usd": {
+   "value": "12.00",
+   "set": "",
+   "source": "default"
+  },
+  "day_ceiling_usd": {
+   "value": "50.00",
+   "set": "",
+   "source": "default"
+  },
+  "team": {
+   "value": "",
+   "set": "",
+   "source": "default"
+  },
+  "retention_days": {
+   "value": "14",
+   "set": "",
+   "source": "default"
+  },
+  "default_personas": {
+   "value": "largest-text, low-vision, edge-cases, right-to-left, in-a-hurry, first-visit, one-handed, tablet-layout, skims, less-motion, long-labels, unusual-text",
+   "set": "",
+   "source": "default"
+  },
+  "max_actions": {
+   "value": "30",
+   "set": "",
+   "source": "default"
+  }
+ },
+ "key": {
+  "last4": "wxyz",
+  "source": "settings"
+ },
+ "people": [
+  {
+   "id": 583231,
+   "login": "octocat",
+   "ceiling_usd": "25.00",
+   "ceiling_set": "",
+   "today_usd": "0.25",
+   "month_usd": "0.25"
+  }
+ ],
+ "personas": [
+  "largest-text",
+  "low-vision",
+  "edge-cases",
+  "right-to-left",
+  "in-a-hurry",
+  "first-visit",
+  "one-handed",
+  "tablet-layout",
+  "skims",
+  "less-motion",
+  "long-labels",
+  "unusual-text"
+ ],
+ "organisation": false
+}
