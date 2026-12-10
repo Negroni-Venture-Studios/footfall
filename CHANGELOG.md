@@ -4,6 +4,8 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-10
+
 ### Added
 
 - `footfall update` installs the latest release from GitHub. It checks every file against the release's `deploy.sha256`, pins each image by its published digest, and refuses a release older than the one installed.
