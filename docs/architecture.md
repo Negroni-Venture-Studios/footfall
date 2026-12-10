@@ -392,32 +392,32 @@ The orchestrator takes each value in Settings from the database and each of the 
 
 ## Memory and time
 
-A run of twelve personas against [Tiny Tasks](../demo-app/README.md), the demo app, used at most 2,706 MiB of memory in phase 1. Most of it was the browsers container. These figures are from the first of two runs on a droplet with 4 vCPUs and 8 GB. `scripts/measure_memory.py` read each container's peak from its cgroup.
+A run of twelve personas against [Tiny Tasks](../demo-app/README.md), the demo app, used at most 3,061 MiB of memory. Most of it was the browsers container. These figures are from two runs on a droplet with 4 vCPUs and 8 GB, on 27 November and 2 December 2026. `scripts/measure_memory.py` read each container's peak from its cgroup.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/diagrams/memory-dark.svg">
-  <img alt="A bar chart of the first run of twelve personas on a droplet with 4 vCPUs and 8 GB. One browsers container served all twelve personas. It peaked at 1,985 MiB under an earlier limit of 2 GiB. Its limit is now 4 GiB. Each of the twelve app copies peaked at 47 MiB of its 512 MiB limit, 564 MiB in all. The orchestrator peaked at 200 MiB, the egress proxy at 96, and the runner at 96. None of them had a limit then. They now have 1 GiB, 256 MiB, and 256 MiB. The seed step runs once before the copies start. It peaked at 31 MiB of 512. At its busiest moment the whole stack used 2,706 MiB. Each container peaked at its own moment. Counting all twelve copies, their peaks add up to 2,972 MiB." src="images/diagrams/memory-light.svg">
+  <img alt="A bar chart of two runs of twelve personas on a droplet with 4 vCPUs and 8 GB, on 27 November and 2 December 2026. One browsers container served all twelve personas. It peaked at 1,985 MiB under the 2 GiB limit it had then, and at 2,098 MiB under its limit now of 4 GiB. Each app copy peaked at 47 and then 67 MiB of 512. The orchestrator peaked at 200 and 392 MiB of the 1,024 it now has. The egress proxy peaked at 96 and 110 MiB of 256, and the runner at 96 and 113 of 256. The seed step peaked at 31 and 28 MiB of 512." src="images/diagrams/memory-light.svg">
 </picture>
 
 <details>
 <summary>The chart's figures</summary>
 
-| Container | Peak (MiB) | Limit (MiB) |
-|---|---|---|
-| Browsers, one for the run | 1,985 | 4,096 |
-| Each of 12 app copies | 47 | 512 |
-| Orchestrator | 200 | None |
-| Egress proxy | 96 | None |
-| Runner | 96 | None |
-| Seed | 31 | 512 |
+| Container | 27 November (MiB) | 2 December (MiB) | Limit now (MiB) |
+|---|---|---|---|
+| Browsers, one for the run | 1,985 | 2,098 | 4,096 |
+| Each of 12 app copies | 47 | 67 | 512 |
+| Orchestrator | 200 | 392 | 1,024 |
+| Egress proxy | 96 | 110 | 256 |
+| Runner | 96 | 113 | 256 |
+| Seed | 31 | 28 | 512 |
 
-The browsers' peak was measured under an earlier limit of 2 GiB.
+On 27 November the browsers had 2 GiB. The orchestrator, the proxy, and the runner had no limit.
 
 </details>
 
-With the browsers at their 4 GiB limit a run of twelve could use up to 4,864 MiB at its busiest moment. That is phase 1's 2,706 MiB less the browsers' 1,985 MiB, plus 4,096 MiB for the browsers and 47 MiB for the scripted checks' copy of the app. A droplet with 8 GB holds that.
+With the browsers at their 4 GiB limit a run of twelve could use about 5,100 MiB at its busiest moment. That is 2 December's 3,061 MiB less the browsers' sampled 2,083 MiB, plus 4,096 MiB. A droplet with 8 GB holds that.
 
-Preparing Tiny Tasks took 22 seconds. The last of the twelve reports came 2 min 24 s after the run started. [docs/measured-runs.md](measured-runs.md) gives every run measured on a droplet.
+A run of twelve personas took 2 min 24 s to 2 min 33 s. [docs/measured-runs.md](measured-runs.md) gives every run measured on a droplet.
 
 ## Tests
 

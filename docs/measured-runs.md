@@ -20,6 +20,13 @@ All four runs used the model `claude-sonnet-5-5`. Phase 2 added the scripted che
 
 Tiny Tasks has twelve planted bugs. Each is a problem that a person on a particular device would meet. [demo-app/BUGS.md](../demo-app/BUGS.md) describes them. The default brief mentions none of them.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/diagrams/bugs-found-dark.svg">
+  <img alt="A bar chart of the planted bugs that each full run of Tiny Tasks found, of twelve. On 27 November twelve personas found 8 and then 9. On 2 December the testers found 8 and the scripted checks found bug 12, for 9. On 10 December six personas found 5 and the scripted checks found bug 12, for 6." src="images/diagrams/bugs-found-light.svg">
+</picture>
+
+*Planted bugs found by each full run.*
+
 | Bug | 27 November, first run | 27 November, second run | 2 December | 10 December |
 |---|---|---|---|---|
 | 1. Every sign-in error says "Something went wrong" | No | one-handed | No | No |
@@ -35,7 +42,7 @@ Tiny Tasks has twelve planted bugs. Each is a problem that a person on a particu
 | 11. Due dates always show the month first | Yes | Six personas | Four personas | less-motion and right-to-left |
 | 12. The settings page throws a JavaScript error | No | No | The scripted checks | The scripted checks |
 
-The 10 December run found fewer because it ran half the personas. Where the reports say who found them, only edge-cases, in-a-hurry, one-handed, and unusual-text found bugs 1, 2, and 6. None of those four ran that day. low-vision ran and reported the page cut off at its right edge, but not the header of bug 4.
+On 10 December the testers found bugs 7 to 11, and the scripted checks found bug 12. The run found fewer because it ran half the personas. Where the reports say who found them, only edge-cases, in-a-hurry, one-handed, and unusual-text found bugs 1, 2, and 6. None of those four ran that day. low-vision ran and reported the page cut off at its right edge, but not the header of bug 4.
 
 Bug 2 counts narrowly. In phase 1 edge-cases searched for "istanbul" and missed the task that begins "İstanbul". On 2 December in-a-hurry searched for "Istanbul" and edge-cases for "istanbul". The Turkish dotted İ is a different letter from I. Neither search tested case on its own. Without bug 2 the testers found 7 and 8 of the first eleven bugs in phase 1 and 7 on 2 December.
 
@@ -115,9 +122,23 @@ The four runs cost $0.58, $0.61, $0.61, and $0.25. Each ran under the default ce
 
 The most any persona cost was $0.11 in phase 1 and $0.09 on 2 December. The merge's one model call cost $0.02 of the 2 December run. A quick run uses no model and costs nothing. [docs/configuration.md](configuration.md) says how to change the ceilings.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/diagrams/cost-dark.svg">
+  <img alt="A bar chart of the cost of each full run of Tiny Tasks. The two runs of 27 November cost $0.58 and $0.61 with twelve personas. The run of 2 December cost $0.61 with twelve personas. The run of 10 December cost $0.25 with six personas." src="images/diagrams/cost-light.svg">
+</picture>
+
+*The cost of each full run.*
+
 ## Memory
 
 All the personas in a run share one browsers container. It uses the most memory. In phase 1 twelve personas peaked at 1,985 MiB, 97% of the 2 GiB that the browsers had then. The browsers now get 1 GiB and 256 MiB for each persona. That makes 4 GiB for twelve. On 2 December twelve personas peaked at 2,098 MiB, 51% of that.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/diagrams/memory-dark.svg">
+  <img alt="A bar chart of two runs of twelve personas on a droplet with 4 vCPUs and 8 GB, on 27 November and 2 December 2026. One browsers container served all twelve personas. It peaked at 1,985 MiB under the 2 GiB limit it had then, and at 2,098 MiB under its limit now of 4 GiB. Each app copy peaked at 47 and then 67 MiB of 512. The orchestrator peaked at 200 and 392 MiB of the 1,024 it now has. The egress proxy peaked at 96 and 110 MiB of 256, and the runner at 96 and 113 of 256. The seed step peaked at 31 and 28 MiB of 512." src="images/diagrams/memory-light.svg">
+</picture>
+
+*Peak memory of each container in two runs of twelve personas.*
 
 | Role | Containers | Limit on a server (MiB) | 2 personas (MiB) | 27 November, first run (MiB) | 27 November, second run (MiB) | 2 December (MiB) |
 |---|---|---|---|---|---|---|

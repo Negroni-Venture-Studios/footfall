@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 330" width="1000" height="330" role="img" aria-labelledby="t d">
+<style id="preview">svg { --bg: #fdfbf9; --surface: #ffffff; --tint: #f7efe8; --border: #ece3db; --border-strong: #d8cabe; --text: #1A0B00; --text-2: #6a5141; --text-3: #7a6253; --link: #B24400; --action: #FF6200; --on-action: #1A0B00; --ok: #127D47; --warn: #8a5a00; --danger: #a8322b; }
+svg { background: var(--bg); }
+text { font-family: Geist, sans-serif; font-size: 14px; fill: var(--text); }
+.bg { fill: var(--bg); }
+.box { fill: var(--surface); stroke: var(--border-strong); stroke-width: 1.25; }
+.zone { fill: var(--tint); stroke: var(--border); stroke-width: 1; }
+.zone-dashed {
+  fill: none; stroke: var(--border-strong); stroke-width: 1.25; stroke-dasharray: 6 5;
+}
+.box-dashed {
+  fill: var(--surface); stroke: var(--border-strong); stroke-width: 1.25; stroke-dasharray: 6 5;
+}
+.key { fill: var(--surface); stroke: var(--link); stroke-width: 1.75; }
+.solid-action { fill: var(--action); }
+.solid-ok { fill: var(--ok); }
+.solid-warn { fill: var(--warn); }
+.solid-danger { fill: var(--danger); }
+.line { fill: none; stroke: var(--text-3); stroke-width: 1.5; }
+.line-accent { fill: none; stroke: var(--link); stroke-width: 1.75; }
+.line-ok { fill: none; stroke: var(--ok); stroke-width: 1.5; }
+.line-danger { fill: none; stroke: var(--danger); stroke-width: 1.5; }
+.line-dashed { fill: none; stroke: var(--text-3); stroke-width: 1.25; stroke-dasharray: 4 4; }
+.arrow { fill: var(--text-3); }
+.arrow-accent { fill: var(--link); }
+.arrow-ok { fill: var(--ok); }
+.arrow-danger { fill: var(--danger); }
+.title { font-size: 15px; font-weight: 600; }
+.label { font-size: 13px; fill: var(--text-2); }
+.small { font-size: 12px; fill: var(--text-3); }
+.heading { font-size: 12px; font-weight: 600; letter-spacing: 0.06em; fill: var(--text-3); }
+.mono {
+  font-family: "Geist Mono", monospace; font-size: 12.5px; fill: var(--text-2);
+  font-variant-ligatures: none;
+}
+.accent { fill: var(--link); }
+.ok { fill: var(--ok); }
+.warn { fill: var(--warn); }
+.danger { fill: var(--danger); }
+.on-action { fill: var(--on-action); font-weight: 600; }
+</style>
+
+<title id="t">Planted bugs found by each full run of Tiny Tasks, of twelve: 8 and 9 on 27 November, 9 on 2 December, and 6 on 10 December 2026.</title>
+<desc id="d">A bar chart of the planted bugs that each full run of Tiny Tasks found, of the twelve planted. On 27 November 2026 twelve personas found 8 and then 9. On 2 December 2026 the testers found 8 and the scripted checks found bug 12, for 9. On 10 December 2026 six personas found 5 and the scripted checks found bug 12, for 6.</desc>
+<rect class="bg" width="1000" height="330"/>
+
+<text class="heading" x="20" y="36">PLANTED BUGS FOUND, OF TWELVE</text>
+
+<!-- Key -->
+<rect class="accent" x="470" y="25" width="22" height="12" rx="3"/>
+<text class="small" x="500" y="36">found by the testers</text>
+<rect class="solid-ok" x="684" y="25" width="22" height="12" rx="3"/>
+<text class="small" x="714" y="36">found only by the scripted checks</text>
+
+<!-- Gridlines at 0, 3, 6, 9 and 12 bugs: 50 px a bug from x=240 -->
+<path class="zone" d="M240,60 V270"/>
+<path class="zone" d="M390,60 V270"/>
+<path class="zone" d="M540,60 V270"/>
+<path class="zone" d="M690,60 V270"/>
+<path class="zone" d="M840,60 V270"/>
+<text class="small" x="240" y="290" text-anchor="middle">0</text>
+<text class="small" x="390" y="290" text-anchor="middle">3</text>
+<text class="small" x="540" y="290" text-anchor="middle">6</text>
+<text class="small" x="690" y="290" text-anchor="middle">9</text>
+<text class="small" x="840" y="290" text-anchor="middle">12</text>
+
+<!-- 27 November, first run: 8 by the testers, 0 more by the scripted checks -->
+<text class="title" x="20" y="89">27 November, first run</text>
+<text class="small" x="20" y="105">12 personas</text>
+<rect class="zone" x="240" y="74" width="600" height="20" rx="4"/>
+<path class="accent" d="M240,74 H636 a4,4 0 0 1 4,4 V90 a4,4 0 0 1 -4,4 H240 Z"/>
+<text class="label" x="654" y="89">8</text>
+
+<!-- 27 November, second run: 9 by the testers, 0 more by the scripted checks -->
+<text class="title" x="20" y="139">27 November, second run</text>
+<text class="small" x="20" y="155">12 personas</text>
+<rect class="zone" x="240" y="124" width="600" height="20" rx="4"/>
+<path class="accent" d="M240,124 H686 a4,4 0 0 1 4,4 V140 a4,4 0 0 1 -4,4 H240 Z"/>
+<text class="label" x="704" y="139">9</text>
+
+<!-- 2 December: 8 by the testers, 1 more by the scripted checks -->
+<text class="title" x="20" y="189">2 December</text>
+<text class="small" x="20" y="205">12 personas</text>
+<rect class="zone" x="240" y="174" width="600" height="20" rx="4"/>
+<path class="solid-ok" d="M240,174 H686 a4,4 0 0 1 4,4 V190 a4,4 0 0 1 -4,4 H240 Z"/>
+<rect class="accent" x="240" y="174" width="400" height="20"/>
+<text class="label" x="704" y="189">9</text>
+
+<!-- 10 December: 5 by the testers, 1 more by the scripted checks -->
+<text class="title" x="20" y="239">10 December</text>
+<text class="small" x="20" y="255">6 personas</text>
+<rect class="zone" x="240" y="224" width="600" height="20" rx="4"/>
+<path class="solid-ok" d="M240,224 H536 a4,4 0 0 1 4,4 V240 a4,4 0 0 1 -4,4 H240 Z"/>
+<rect class="accent" x="240" y="224" width="250" height="20"/>
+<text class="label" x="554" y="239">6</text>
+
+<!-- Notes -->
+<text class="small" x="20" y="316">Bug 12 shows only in the browser's console. Phase 1 had no scripted checks to find it.</text>
+</svg>
