@@ -16,7 +16,7 @@ Each service has a memory limit: 1 GiB for the orchestrator, 512 MiB for the web
 
 ## The commands
 
-You run Footfall's commands in the orchestrator's container with `docker compose exec orchestrator footfall`. They run as the orchestrator's own user. They reach the service over its Unix socket. Without a shared group the socket's mode is 0600, so only that user can reach it. On a server the socket is 0660 in the shared group 10003, so that the web process (user 10002) can connect too. The orchestrator asks the kernel which user is calling and refuses any user it does not know. It answers the web process's user only the seventeen operations in `WEB_OPERATIONS`: `start_from_github`, `runs_for`, `run_page`, `stop`, `screenshot`, `github`, `create_app`, `install`, `sign_in`, `person`, `audit`, `deliver`, `settings`, `change_settings`, `set_key`, `set_person_ceiling`, and `audit_log`. [Runs from GitHub](#runs-from-github) says what the first five do. [Signing in](#signing-in) and [Changes on GitHub](#changes-on-github) say what the seven after `screenshot` do. [Settings](#settings) says what the last five do. `footfall setup-code` runs in the web process's container instead. It runs as the web process's user and writes to the web process's own database.
+You run Footfall's commands in the orchestrator's container with `docker compose exec orchestrator footfall`. They run as the orchestrator's own user. They reach the service over its Unix socket. Without a shared group the socket's mode is 0600, so only that user can reach it. On a server the socket is 0660 in the shared group 10003, so that the web process (user 10002) can connect too. The orchestrator asks the kernel which user is calling and refuses any user it does not know. It answers the web process's user only the eighteen operations in `WEB_OPERATIONS`: `start_from_github`, `runs_for`, `kept_days`, `run_page`, `stop`, `screenshot`, `github`, `create_app`, `install`, `sign_in`, `person`, `audit`, `deliver`, `settings`, `change_settings`, `set_key`, `set_person_ceiling`, and `audit_log`. [Runs from GitHub](#runs-from-github) says what the first six do. [Signing in](#signing-in) and [Changes on GitHub](#changes-on-github) say what the seven after `screenshot` do. [Settings](#settings) says what the last five do. `footfall setup-code` runs in the web process's container instead. It runs as the web process's user and writes to the web process's own database.
 
 | Command | What it does |
 |---|---|
@@ -270,7 +270,7 @@ The first-run page at `/setup` creates the App and has the deployer install it.
 
 GitHub creates the App before it sends the browser back to `/setup/app`. If step 4 fails, the App stays on GitHub and Footfall cannot use it. The deployer deletes it in the developer settings of its account on GitHub before starting again. The page says so when the orchestrator cannot write the key files or the setup's hour has passed.
 
-Every setup address answers 404 once the App is installed. `footfall setup` and `footfall setup-code` then give no code. They say where to change the App's addresses on GitHub.
+`footfall setup` and `footfall setup-code` give no code once the App exists, installed or not. They say where to change the App's addresses on GitHub. Every setup address answers 404 once the App is installed.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/diagrams/sign-in-dark.svg">

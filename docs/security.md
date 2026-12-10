@@ -2,7 +2,7 @@
 
 Footfall runs an app it has never seen and sends AI testers through its pages. It treats the app, its pages, and everything a tester writes as hostile. It keeps your API key, your server, and your other runs away from them. It cannot protect against anyone with root on the server or anyone who can use Docker there.
 
-Footfall runs on one Linux server as the development stack in [`deploy/dev/compose.yaml`](../deploy/dev/compose.yaml). You run its commands in the orchestrator's container. The detail behind each part is in [How Footfall works](architecture.md).
+Footfall runs on one Linux server as five services: Caddy, the web process, the orchestrator, the runner, and the egress proxy. [`deploy/compose.yaml`](../deploy/compose.yaml) sets each one up. The detail behind each part is in [How Footfall works](architecture.md).
 
 ## The app under test
 
@@ -76,7 +76,7 @@ The commands reach the orchestrator over a Unix socket. The socket has mode 0660
 
 Only the orchestrator opens the run database. The file has mode 0600 and belongs to the orchestrator's user. On a server it is in a folder of mode 0700 that only the orchestrator's container mounts. The orchestrator refuses to open a link, a file of another user, or anything but a regular file at the database's path. The orchestrator checks each queued run's id before it uses the id as a folder name. It fails a row whose id Footfall did not make. The runner also checks the id of every run it is asked to stop. It accepts only an id that Footfall made.
 
-The web process runs as user 10002 in group 10003. It reaches the orchestrator's data only through the socket. It keeps the setup code's hash and the sessions in a database of its own, in a folder of mode 0700 that only its container mounts. It makes that file with the same mode and checks as the run database. The web process cannot make a workspace. Workspaces belong to user 10001, have mode 0750, and are not mounted into its container. It cannot read a key. The orchestrator answers it only the seventeen operations in `WEB_OPERATIONS`.
+The web process runs as user 10002 in group 10003. It reaches the orchestrator's data only through the socket. It keeps the setup code's hash and the sessions in a database of its own, in a folder of mode 0700 that only its container mounts. It makes that file with the same mode and checks as the run database. The web process cannot make a workspace. Workspaces belong to user 10001, have mode 0750, and are not mounted into its container. It cannot read a key. The orchestrator answers it only the eighteen operations in `WEB_OPERATIONS`.
 
 ## GitHub's webhook
 
@@ -164,7 +164,7 @@ On a server, each of Footfall's five services has a memory limit, and its swap l
 
 Footfall removes the throwaway password and any authenticator secret wherever either appears whole in what it keeps or prints. It removes them from the reports, the step traces, the run database, the results, and the app's output in a failed run's reason. The isolation tests run a seed step that prints the password and the secret. They check that the commands' error output and the results show a marker in place of each. The isolation workflow then checks the logs of the proxy, the runner, and the orchestrator the same way. A screenshot can still show the password when the app shows what was typed. Hiding it in screenshots is [issue #7](https://github.com/Negroni-Venture-Studios/footfall/issues/7).
 
-Someone with the webhook secret can end a person's sessions and start checks. A check costs one call to GitHub for each person on each repository. They can start at most 12 an hour beyond the hourly one. Deleting the App and making it again replaces the secret.
+Someone with the webhook secret can end a person's sessions and start checks. A check costs one call to GitHub for each person on each repository. Checks start at least five minutes apart. That limits them to 12 an hour in all. Deleting the App and making it again replaces the secret.
 
 A tester can be wrong. A page can also mislead it. Footfall keeps every screenshot and every step so that you can check a finding.
 
