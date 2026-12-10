@@ -21,7 +21,8 @@ dependencies = [
     "anthropic>=2.13,<3",
     # Must move together with images/browsers/Dockerfile, and only to a version MCR has published.
     "playwright==1.65.3",
-    "django>=6.1.3,<6.2",
+    # django-oauth-toolkit 3.4.2 supports Django 6.0 and not yet 6.1.
+    "django>=6.0.11,<6.1",
     # Django's own, declared because Footfall imports sync_to_async from it.
     "asgiref>=3.13,<4",
     # Serves the web process. Without its `standard` extra, so no uvloop or httptools.
@@ -39,7 +40,9 @@ Issues = "https://github.com/Negroni-Venture-Studios/footfall/issues"
 
 [dependency-groups]
 dev = [
-    "django-stubs>=6.1.2,<6.2",
+    "django-stubs>=6.0.9,<6.1",
+    # django-stubs sets only a floor on its runtime half, which would otherwise stay at 6.1.
+    "django-stubs-ext>=6.0.9,<6.1",
     "mypy>=2.4.1",
     "pip-audit>=2.10.1",
     "pip-licenses>=5.5.5",
