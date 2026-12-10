@@ -627,7 +627,7 @@ def settings_page() -> str:
         '<form class="form" method="post" action="/settings"><input type="hidden" name="section" value="spending">'
         '<div class="field-row">'
         + text_field(
-            "run_ceiling_usd", "Cost ceiling for a run, in dollars", "5.00", "12.00", "Set here."
+            "run_ceiling_usd", "Cost ceiling for a run, in dollars", "10.00", "12.00", "Set here."
         )
         + text_field(
             "day_ceiling_usd",
@@ -638,6 +638,34 @@ def settings_page() -> str:
         )
         + "</div>"
         + save(saved=True)
+        + "</form>",
+    )
+    agents = section(
+        "agents",
+        "Agents",
+        "Limits for the runs that coding agents start.",
+        '<form class="form" method="post" action="/settings"><input type="hidden" name="section" value="agents">'
+        '<div class="field-row">'
+        + text_field(
+            "default_allowance_usd",
+            "Default allowance, in dollars",
+            "",
+            "5.00",
+            "Runs estimated above a token's or a client's allowance wait for approval. The default.",
+        )
+        + text_field(
+            "allowance_cap_usd",
+            "Highest allowance, in dollars",
+            "",
+            "10.00",
+            "The default is the ceiling for a run.",
+        )
+        + "</div>"
+        '<div class="field"><label for="allowed_clients">Allowed clients</label>'
+        '<textarea id="allowed_clients" name="allowed_clients" rows="3" aria-describedby="allowed_clients-source">claude.ai</textarea>'
+        '<p class="source" id="allowed_clients-source">One host on each line. When it lists hosts, Footfall accepts only '
+        "clients from them and refuses clients that register themselves. Leave it empty to allow any client.</p></div>"
+        + save()
         + "</form>",
     )
     people_rows = "".join(
@@ -690,7 +718,7 @@ def settings_page() -> str:
     return (
         header("Settings")
         + '<main id="main" class="frame"><div class="title-row"><h1 class="page-title">Settings</h1></div>'
-        f"{key}{runs}{spending}{people}{records}{app}</main>" + FOOTER
+        f"{key}{runs}{spending}{agents}{people}{records}{app}</main>" + FOOTER
     )
 
 
@@ -866,7 +894,7 @@ def consent_page() -> str:
 # ---------------------------------------------------------------------------- Audit log
 
 AUDIT = [
-    ("2026-12-09 14:55", "aallan", "Setting changed", "Cost ceiling for a run: $12.00 to $5.00"),
+    ("2026-12-09 14:55", "aallan", "Setting changed", "Cost ceiling for a run: $12.00 to $10.00"),
     ("2026-12-09 14:52", "aallan", "Anthropic key replaced", "Ends in 7Q2x"),
     (
         "2026-12-09 14:51",

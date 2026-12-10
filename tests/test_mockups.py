@@ -205,6 +205,17 @@ def test_the_runs_list_says_how_each_run_was_started() -> None:
     assert text.count(">Awaiting approval</span>") == 1
 
 
+def test_settings_has_the_agents_section() -> None:
+    text = (ROOT / "docs/design/mockups/settings.html").read_text()
+    assert text.index('id="spending"') < text.index('id="agents"')
+    agents = text.split('id="agents"', 1)[1].split("</section>", 1)[0]
+    fields = {f.get("name"): f for f in fields_of(agents)}
+    assert {"default_allowance_usd", "allowance_cap_usd", "allowed_clients"} <= set(fields)
+    assert '<textarea id="allowed_clients" name="allowed_clients"' in agents
+    ceiling = [f for f in fields_of(text) if f.get("name") == "run_ceiling_usd"]
+    assert [f.get("value") for f in ceiling] == ["10.00"]
+
+
 IMAGES = sorted((ROOT / "docs/images/mockups").glob("*.png"))
 
 
