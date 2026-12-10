@@ -29,6 +29,8 @@ dependencies = [
     "uvicorn>=0.55,<1",
     # Signs the GitHub App's tokens with RS256.
     "cryptography>=51.0.1,<52",
+    # Footfall's own MCP handler, a workspace member in stdmcp/.
+    "stdmcp",
 ]
 
 [project.scripts]
@@ -60,9 +62,16 @@ build-backend = "uv_build"
 [tool.uv.build-backend]
 module-root = ""
 
+[tool.uv.workspace]
+members = ["stdmcp"]
+
+[tool.uv.sources]
+stdmcp = { workspace = true }
+
 # ---------------------------------------------------------------- ruff
 [tool.ruff]
 target-version = "py312"
+src = [".", "stdmcp/src"]
 line-length = 100
 force-exclude = true
 # The plan's code blocks are sketches of later tasks, not code; migrations are generated.
@@ -89,6 +98,7 @@ select = [
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["S101", "S105", "S106", "S603"]  # pytest asserts; test passwords; fixed commands
+"stdmcp/tests/**" = ["S101", "S105", "S106", "S603"]
 "scripts/**" = ["S603"] # scripts run fixed, trusted commands
 "docs/diagrams/**" = ["E501", "S101"]  # diagram generator: long SVG paths, build-time asserts
 "docs/design/build_mockups.py" = ["E501"]  # mockup builder: long lines of HTML and made-up data
@@ -105,14 +115,14 @@ python_version = "3.12"
 strict = true
 warn_unreachable = true
 plugins = ["mypy_django_plugin.main"]
-files = ["footfall", "tests", "scripts"]
+files = ["conftest.py", "footfall", "tests", "scripts", "stdmcp/src", "stdmcp/tests"]
 
 [tool.django-stubs]
 django_settings_module = "footfall.settings"
 
 # ---------------------------------------------------------------- pytest
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "stdmcp/tests"]
 pythonpath = ["."]
 addopts = "-ra --strict-markers --strict-config -m 'not isolation'"
 markers = ["isolation: needs Docker, gVisor and the dev stack"]
@@ -122,7 +132,7 @@ xfail_strict = true
 filterwarnings = ["error"]
 
 [tool.coverage.run]
-source = ["footfall"]
+source = ["footfall", "stdmcp/src"]
 branch = true
 
 [tool.coverage.report]

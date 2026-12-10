@@ -1,12 +1,13 @@
-# Only what the images need: pyproject.toml, uv.lock, README.md, LICENSE and footfall/ for
-# the footfall image, tests/ for its test stage, and the browser image's gate and Chromium
-# policy.
+# Only what the images need: pyproject.toml, uv.lock, README.md, LICENSE, footfall/ and
+# stdmcp/ for the footfall image, tests/ for its test stage, and the browser image's
+# gate and Chromium policy.
 *
 !pyproject.toml
 !uv.lock
 !README.md
 !LICENSE
 !footfall/
+!stdmcp/
 !tests/
 !images/browsers/gate.js
 !images/browsers/chromium-policy.json

@@ -35,7 +35,24 @@ def test_ci_sets_up_the_uv_the_footfall_image_copies_in() -> None:
             assert before.endswith(READ_UV + "      "), f"{workflow.name}: read uv's version first"
             step = after.split("\n      - ", 1)[0]
             assert "          version: ${{ steps.uv.outputs.version }}\n" in step, workflow.name
-    assert setups == 6
+    assert setups == 7
+
+
+def test_stdmcp_is_built_and_tested_without_footfall() -> None:
+    """stdmcp's own job installs its wheel alone, so a test that imports Footfall or a
+    dependency fails there."""
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+    job = re.split(r"\n  [a-z-]+:\n", ci.split("\n  stdmcp:\n", 1)[1], maxsplit=1)[0]
+    assert 'uv build --package stdmcp --out-dir "$RUNNER_TEMP/dist"' in job
+    assert 'uv venv "$RUNNER_TEMP/alone"' in job
+    assert (
+        'uv pip install --python "$RUNNER_TEMP/alone" --no-index '
+        '--find-links "$RUNNER_TEMP/dist" stdmcp'
+    ) in job
+    assert '"$RUNNER_TEMP/alone/bin/python" -m unittest discover -s tests -v' in job
+    assert "working-directory: stdmcp" in job
+    assert "uv sync" not in job
+    assert "persist-credentials: false" in job
 
 
 def test_a_slow_browser_install_leaves_the_tests_their_time() -> None:

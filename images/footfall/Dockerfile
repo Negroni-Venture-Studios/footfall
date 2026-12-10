@@ -18,13 +18,16 @@ ENV UV_COMPILE_BYTECODE=1 \
 WORKDIR /app
 # Dependencies first, so a code change does not reinstall them.
 COPY pyproject.toml uv.lock README.md LICENSE ./
-RUN uv sync --locked --no-dev --no-install-project
+COPY stdmcp/pyproject.toml stdmcp/README.md stdmcp/LICENSE ./stdmcp/
+# stdmcp's code is not here yet, so neither it nor Footfall is installed.
+RUN uv sync --locked --no-dev --no-install-workspace
+COPY stdmcp/src ./stdmcp/src
 COPY footfall ./footfall
-# uv compiles the dependencies; Footfall itself is installed from /app/footfall,
-# so it is compiled here. The root file system is read-only, so without this
-# every start would compile Footfall's code again.
+# uv compiles the dependencies; Footfall and stdmcp are installed from /app/footfall
+# and /app/stdmcp/src, so they are compiled here. The root file system is
+# read-only, so without this every start would compile their code again.
 RUN uv sync --locked --no-dev \
- && /app/.venv/bin/python -m compileall -q --invalidation-mode unchecked-hash /app/footfall
+ && /app/.venv/bin/python -m compileall -q --invalidation-mode unchecked-hash /app/footfall /app/stdmcp/src
 
 # ---------------------------------------------------------------- runtime
 FROM python:3.14.10-slim-trixie@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604 AS runtime

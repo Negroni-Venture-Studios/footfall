@@ -1,0 +1,375 @@
+"""JSON-RPC dispatch for MCP, both the stateless and the handshake versions.
+
+``dispatch`` is a pure function of the server description, the request headers
+and one parsed JSON-RPC message. It returns the HTTP status and the response
+body. Reading the request, Origin checks, CORS and limits belong to the HTTP
+layer.
+
+A request whose ``MCP-Protocol-Version`` header is the modern version, or whose
+``_meta`` names a protocol version, follows the stateless rules of revision
+2026-07-28. Anything else follows the handshake revisions (2025-03-26 to
+2025-11-25), without ever issuing a session.
+"""
+
+import base64
+import json
+import logging
+import math
+from collections.abc import Hashable, Mapping
+from dataclasses import dataclass
+
+from stdmcp.auth import BearerAuth
+from stdmcp.ratelimit import Limiter
+from stdmcp.tools import Image, Result, Tool, ToolError, validate
+
+MODERN = "2026-07-28"
+SUPPORTED_VERSIONS = ("2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26")
+_HANDSHAKE_VERSIONS = SUPPORTED_VERSIONS[1:]
+_NEGOTIATED_FALLBACK = "2025-11-25"
+# The spec lets a server treat a request without the header as this version.
+_HEADERLESS_VERSION = "2025-03-26"
+
+_VERSION_KEY = "io.modelcontextprotocol/protocolVersion"
+_SERVER_INFO_KEY = "io.modelcontextprotocol/serverInfo"
+_CACHE = {"ttlMs": 3_600_000, "cacheScope": "public"}
+
+INVALID_REQUEST = -32600
+METHOD_NOT_FOUND = -32601
+INVALID_PARAMS = -32602
+HEADER_MISMATCH = -32020
+UNSUPPORTED_PROTOCOL_VERSION = -32022
+
+_CRASHED = "The server couldn't answer that just now."
+_TOO_LARGE = "The answer was too large; ask for less."
+
+log = logging.getLogger("stdmcp")
+
+
+@dataclass(frozen=True)
+class App:
+    name: str
+    version: str
+    title: str
+    description: str
+    instructions: str
+    url: str
+    tools: tuple[Tool, ...]
+    website_url: str | None = None
+    repository_url: str | None = None
+    max_result_chars: int = 100_000
+    # Each image's bytes. In base64 the largest is 5,000,000 characters.
+    max_image_bytes: int = 3_750_000
+    # With auth, every request needs a caller and each handler takes it first.
+    auth: BearerAuth | None = None
+    # Counts each caller, and every caller together, before the message is read.
+    limiter: Limiter | None = None
+
+    def server_info(self) -> dict[str, object]:
+        """The ``Implementation`` object of the 2026-07-28 schema."""
+        info: dict[str, object] = {
+            "name": self.name,
+            "title": self.title,
+            "version": self.version,
+            "description": self.description,
+        }
+        if self.website_url:
+            info["websiteUrl"] = self.website_url
+        return info
+
+
+class _Reject(Exception):
+    """A JSON-RPC error, with the HTTP status to send it under."""
+
+    def __init__(self, status: int, code: int, message: str, data: object = None) -> None:
+        super().__init__(message)
+        self.status, self.code, self.message, self.data = status, code, message, data
+
+
+def _error(request_id: object, code: int, message: str, data: object = None) -> dict[str, object]:
+    error: dict[str, object] = {"code": code, "message": message}
+    if data is not None:
+        error["data"] = data
+    return {"jsonrpc": "2.0", "id": request_id, "error": error}
+
+
+def _unsupported(requested: object) -> _Reject:
+    data = {"supported": list(SUPPORTED_VERSIONS), "requested": requested}
+    return _Reject(400, UNSUPPORTED_PROTOCOL_VERSION, "Unsupported protocol version", data)
+
+
+def _mismatch(message: str) -> _Reject:
+    return _Reject(400, HEADER_MISMATCH, f"Header mismatch: {message}")
+
+
+def _decode_header(value: str) -> str:
+    """Undo the Base64 sentinel encoding of ``Mcp-Name``, if it is used."""
+    if value.startswith("=?base64?") and value.endswith("?=") and len(value) >= len("=?base64??="):
+        try:
+            return base64.b64decode(value[len("=?base64?") : -len("?=")], validate=True).decode(
+                "utf-8"
+            )
+        # ValueError covers binascii.Error, UnicodeDecodeError and non-ASCII input.
+        except ValueError:
+            raise _mismatch("Mcp-Name is not valid Base64 UTF-8") from None
+    return value
+
+
+def _check_modern_headers(
+    headers: Mapping[str, str], method: str, params: Mapping[str, object], meta_version: object
+) -> None:
+    """Raise unless the headers mirror the body and name a supported version."""
+    header_version = headers.get("mcp-protocol-version")
+    if header_version is None:
+        raise _mismatch("MCP-Protocol-Version header is missing")
+    if header_version != meta_version:
+        raise _mismatch(
+            f"MCP-Protocol-Version header value {header_version!r} "
+            f"does not match body value {meta_version!r}"
+        )
+    if header_version not in SUPPORTED_VERSIONS:
+        raise _unsupported(header_version)
+    if headers.get("mcp-method") != method:
+        raise _mismatch(
+            f"Mcp-Method header value {headers.get('mcp-method')!r} "
+            f"does not match body value {method!r}"
+        )
+    if method == "tools/call":
+        name = headers.get("mcp-name")
+        if name is None:
+            raise _mismatch("Mcp-Name header is missing")
+        if _decode_header(name) != params.get("name"):
+            raise _mismatch(
+                f"Mcp-Name header value {name!r} does not match body value {params.get('name')!r}"
+            )
+
+
+def _text_result(text: str, is_error: bool) -> dict[str, object]:
+    return {"content": [{"type": "text", "text": text}], "isError": is_error}
+
+
+def _call_tool(app: App, params: Mapping[str, object], caller: Hashable) -> dict[str, object]:
+    name = params.get("name")
+    if not isinstance(name, str):
+        raise _Reject(200, INVALID_PARAMS, "Invalid params: name must be a string")
+    tool = next((t for t in app.tools if t.name == name), None)
+    if tool is None:
+        raise _Reject(200, INVALID_PARAMS, f"Unknown tool: {name}")
+    arguments = params.get("arguments")
+    if arguments is None:
+        arguments = {}
+    if not isinstance(arguments, dict):
+        raise _Reject(200, INVALID_PARAMS, "Invalid params: arguments must be an object")
+    # Input validation errors are tool execution errors, so the model can
+    # correct itself (server/tools.mdx, "Error Handling").
+    try:
+        arguments = validate(tool.input_schema, arguments)
+    except ValueError as e:
+        return _text_result(str(e), True)
+    try:
+        if app.auth is None:
+            returned = tool.handler(**arguments)
+        else:
+            returned = tool.handler(caller, **arguments)
+        result = returned if isinstance(returned, Result) else Result(returned)
+        structured = result.structured
+        if structured is not None and not isinstance(structured, dict):
+            raise TypeError(
+                f"returned {type(structured).__name__}; structuredContent must be an object"
+            )
+        for image in result.images:
+            if not isinstance(image, Image):
+                raise TypeError(f"returned {type(image).__name__} among its images")
+        # JSON has no NaN or infinity. allow_nan=False refuses them instead of writing bad JSON.
+        text = (
+            None
+            if structured is None
+            else json.dumps(structured, ensure_ascii=False, allow_nan=False)
+        )
+    except ToolError as e:
+        return _text_result(str(e), True)
+    except Exception:
+        log.exception("tool %s failed", name)
+        return _text_result(_CRASHED, True)
+    # Images go as base64, so only the text counts towards max_result_chars.
+    if text is not None and len(text) > app.max_result_chars:
+        return _text_result(_TOO_LARGE, True)
+    if any(len(image.data) > app.max_image_bytes for image in result.images):
+        return _text_result(_TOO_LARGE, True)
+    content: list[dict[str, object]] = [] if text is None else [{"type": "text", "text": text}]
+    content += [
+        {
+            "type": "image",
+            "data": base64.b64encode(image.data).decode("ascii"),
+            "mimeType": image.mime_type,
+        }
+        for image in result.images
+    ]
+    answer: dict[str, object] = {"content": content}
+    if structured is not None:
+        answer["structuredContent"] = structured
+    answer["isError"] = False
+    return answer
+
+
+def _modern(
+    app: App, method: str, params: Mapping[str, object], caller: Hashable
+) -> dict[str, object]:
+    result: dict[str, object]
+    if method == "server/discover":
+        result = {
+            "supportedVersions": list(SUPPORTED_VERSIONS),
+            "capabilities": {"tools": {}},
+            "instructions": app.instructions,
+            **_CACHE,
+        }
+    elif method == "tools/list":
+        result = {"tools": [t.listing() for t in app.tools], **_CACHE}
+    elif method == "tools/call":
+        result = _call_tool(app, params, caller)
+    else:
+        raise _Reject(404, METHOD_NOT_FOUND, f"Method not found: {method}")
+    # Every result carries resultType, and SHOULD name the server (schema.ts, Result).
+    return {"resultType": "complete", **result, "_meta": {_SERVER_INFO_KEY: app.server_info()}}
+
+
+def _legacy(
+    app: App,
+    headers: Mapping[str, str],
+    method: str,
+    params: Mapping[str, object],
+    caller: Hashable,
+) -> dict[str, object]:
+    if method == "initialize":
+        requested = params.get("protocolVersion")
+        return {
+            "protocolVersion": requested
+            if requested in _HANDSHAKE_VERSIONS
+            else _NEGOTIATED_FALLBACK,
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": app.name, "title": app.title, "version": app.version},
+            "instructions": app.instructions,
+        }
+    version = headers.get("mcp-protocol-version", _HEADERLESS_VERSION)
+    if version not in SUPPORTED_VERSIONS:
+        raise _unsupported(version)
+    if method == "ping":
+        return {}
+    if method == "tools/list":
+        return {"tools": [t.listing() for t in app.tools]}
+    if method == "tools/call":
+        return _call_tool(app, params, caller)
+    raise _Reject(200, METHOD_NOT_FOUND, f"Method not found: {method}")
+
+
+@dataclass(frozen=True)
+class _Address:
+    """The bucket of requests with no caller. No caller the host returns is equal to it."""
+
+    address: str
+
+
+def _limited(delay: float) -> "Reply":
+    # A fresh body each time, so a host that changes one cannot change the next.
+    body: dict[str, object] = {
+        "jsonrpc": "2.0",
+        "id": None,
+        "error": {"code": -32000, "message": "Rate limited"},
+    }
+    return Reply(429, body, {"Retry-After": str(max(1, math.ceil(delay)))})
+
+
+@dataclass(frozen=True)
+class Reply:
+    """An HTTP answer: status, JSON-RPC body or None, and headers such as a challenge."""
+
+    status: int
+    body: dict[str, object] | None
+    headers: Mapping[str, str]
+
+
+def answer(app: App, headers: Mapping[str, str], message: object, *, address: str = "") -> Reply:
+    """Answer one parsed JSON-RPC message from a client at ``address``.
+
+    With ``app.auth``, the token is checked before the message is read. An exception from
+    the host's ``authorise`` reaches the host.
+    """
+    # email.message.Message (from http.server) and dicts both yield items().
+    if app.limiter is not None and not address:
+        raise ValueError("an App with a limiter needs the client's address")
+    lowered = {key.lower(): value for key, value in headers.items()}
+    caller: Hashable = None
+    if app.auth is not None:
+        caller, refused = app.auth.caller(lowered)
+        if caller is None:
+            # Requests with no caller count by address and stay out of the overall limit,
+            # so a flood of bad tokens cannot use up what real callers share. authorise has
+            # already run: a real caller is never refused for its neighbours' traffic, and
+            # the address's bucket turns 401 into 429 but saves the host no lookups.
+            if app.limiter is not None:
+                delay = app.limiter.check(_Address(address), overall=False)
+                if delay > 0:
+                    return _limited(delay)
+            return Reply(401, None, {"WWW-Authenticate": app.auth.challenge(refused)})
+    if app.limiter is not None:
+        delay = app.limiter.check(_Address(address) if app.auth is None else caller)
+        if delay > 0:
+            return _limited(delay)
+    status, body = _respond(app, lowered, message, caller)
+    return Reply(status, body, {})
+
+
+def dispatch(
+    app: App, headers: Mapping[str, str], message: object
+) -> tuple[int, dict[str, object] | None]:
+    """Answer one parsed JSON-RPC message: ``(HTTP status, response body or None)``.
+
+    An App with ``auth`` needs ``answer``, whose Reply carries the 401's challenge.
+    """
+    if app.auth is not None or app.limiter is not None:
+        raise ValueError(
+            "an App with auth or a limiter answers through answer(), which returns its headers"
+        )
+    reply = answer(app, headers, message)
+    return reply.status, reply.body
+
+
+def _respond(
+    app: App, lowered: Mapping[str, str], message: object, caller: Hashable
+) -> tuple[int, dict[str, object] | None]:
+    if not isinstance(message, dict):
+        return 400, _error(
+            None, INVALID_REQUEST, "Invalid request: expected a single JSON-RPC object"
+        )
+    request_id = message.get("id")
+    # MCP request IDs are strings or integers, never null (bool is an int subclass).
+    valid_id = isinstance(request_id, (str, int)) and not isinstance(request_id, bool)
+    method = message.get("method")
+    if message.get("jsonrpc") != "2.0" or not isinstance(method, str):
+        return 400, _error(
+            request_id if valid_id else None,
+            INVALID_REQUEST,
+            "Invalid request: not a JSON-RPC 2.0 request",
+        )
+    if "id" not in message:
+        return 202, None
+    if not valid_id:
+        return 400, _error(
+            None, INVALID_REQUEST, "Invalid request: id must be a string or an integer"
+        )
+    params = message.get("params")
+    if params is None:
+        params = {}
+    if not isinstance(params, dict):
+        return 400, _error(request_id, INVALID_REQUEST, "Invalid request: params must be an object")
+
+    meta = params.get("_meta")
+    meta_version = meta.get(_VERSION_KEY) if isinstance(meta, dict) else None
+    try:
+        if lowered.get("mcp-protocol-version") == MODERN or meta_version is not None:
+            _check_modern_headers(lowered, method, params, meta_version)
+            result = _modern(app, method, params, caller)
+        else:
+            result = _legacy(app, lowered, method, params, caller)
+    except _Reject as e:
+        return e.status, _error(request_id, e.code, e.message, e.data)
+    return 200, {"jsonrpc": "2.0", "id": request_id, "result": result}
