@@ -90,6 +90,48 @@ async def test_render_logo_draws_a_tile_as_a_square_png(tmp_path: pathlib.Path) 
     assert png_size(drawn) == (300, 300)
 
 
+PAGE_MOCKUPS = [p for p in MOCKUPS if p.stem not in PHASE_5]
+SIGNED_OUT = ("signin", "consent")
+
+
+@pytest.mark.parametrize(
+    "source", [p for p in PAGE_MOCKUPS if p.stem not in SIGNED_OUT], ids=lambda p: p.stem
+)
+def test_every_signed_in_mockup_has_the_tokens_tab(source: pathlib.Path) -> None:
+    text = source.read_text()
+    nav = text.split('<nav class="tabs"', 1)[1].split("</nav>", 1)[0]
+    runs = nav.index('<a href="runs.html"')
+    tokens = nav.index('<a href="tokens.html"')
+    settings = nav.find('<a href="settings.html"')
+    assert runs < tokens
+    assert settings == -1 or tokens < settings
+
+
+@pytest.mark.parametrize("source", PAGE_MOCKUPS, ids=lambda p: p.stem)
+def test_no_mockup_has_a_script_or_a_style_attribute(source: pathlib.Path) -> None:
+    text = source.read_text()
+    assert "<script" not in text
+    assert ' style="' not in text
+
+
+async def test_no_page_mockup_scrolls_sideways_on_a_phone() -> None:
+    wide: dict[str, int] = {}
+    async with render.async_playwright() as playwright:
+        browser = await playwright.chromium.launch()
+        try:
+            for source in PAGE_MOCKUPS:
+                page = await browser.new_page(viewport={"width": 390, "height": 800})
+                await page.route("**/*", render._local_only)
+                await page.goto(source.resolve().as_uri())
+                width = await page.evaluate("document.documentElement.scrollWidth")
+                await page.close()
+                if width > 390:
+                    wide[source.stem] = width
+        finally:
+            await browser.close()
+    assert wide == {}
+
+
 IMAGES = sorted((ROOT / "docs/images/mockups").glob("*.png"))
 
 

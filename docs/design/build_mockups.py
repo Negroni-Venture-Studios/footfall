@@ -71,7 +71,7 @@ def toggle() -> str:
 
 
 def header(tab: str, admin: bool = True) -> str:
-    tabs = [("runs.html", "Runs")]
+    tabs = [("runs.html", "Runs"), ("tokens.html", "Tokens")]
     if admin:
         tabs += [("settings.html", "Settings"), ("audit.html", "Audit log")]
     nav = "".join(
