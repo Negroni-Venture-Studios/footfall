@@ -156,7 +156,9 @@ def test_the_tokens_page_lists_tokens_and_clients_and_makes_tokens() -> None:
     text = (ROOT / "docs/design/mockups/tokens.html").read_text()
     for heading in ("Agent tokens", "Approved clients", "Make a token"):
         assert re.search(rf"<h2[^>]*>{heading}</h2>", text), heading
-    form = text.split('<form class="form" method="post" action="/tokens">', 1)[1].split("</form>", 1)[0]
+    form = text.split('<form class="form" method="post" action="/tokens">', 1)[1].split(
+        "</form>", 1
+    )[0]
     names = {f.get("name") for f in fields_of(form)}
     assert {"name", "scope", "repositories", "expires", "allowance"} <= names
     assert text.count(">Revoke</button>") == 5
@@ -172,6 +174,18 @@ def test_a_new_token_is_shown_once_in_a_field_a_person_can_copy() -> None:
     body = value.removeprefix("footfall_")
     assert any(body == (body[:n] * 43)[:43] for n in range(3, 11))
     assert "Copy it now. Footfall keeps only a digest and cannot show it again." in text
+
+
+def test_the_consent_page_names_the_client_and_where_it_returns() -> None:
+    text = (ROOT / "docs/design/mockups/consent.html").read_text()
+    assert "Connect Claude to Footfall" in text
+    assert '<span class="mono">claude.ai</span>' in text
+    assert '<nav class="tabs"' not in text
+    fields = fields_of(text)
+    assert {"scope", "repositories", "allowance"} <= {f.get("name") for f in fields}
+    assert [f.get("value") for f in fields if f.get("name") == "allowance"] == ["5.00"]
+    assert re.search(r'<button class="btn btn-primary"[^>]*>Approve</button>', text)
+    assert re.search(r'<button class="btn"[^>]*>Deny</button>', text)
 
 
 IMAGES = sorted((ROOT / "docs/images/mockups").glob("*.png"))

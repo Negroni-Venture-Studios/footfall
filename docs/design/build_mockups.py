@@ -26,6 +26,7 @@ PAGES = [
     ("settings.html", "Settings"),
     ("audit.html", "Audit log"),
     ("signin.html", "Sign in"),
+    ("consent.html", "Connect an agent"),
 ]
 
 
@@ -684,6 +685,37 @@ def revoke(action: str, name: str) -> str:
     )
 
 
+def scope_choices(legend: str) -> str:
+    return (
+        f'<fieldset class="field"><legend>{legend}</legend><div class="choices">'
+        '<label class="check"><input type="radio" name="scope" value="runs" checked><span>Start and read runs</span></label>'
+        '<label class="check"><input type="radio" name="scope" value="read"><span>Read runs</span></label>'
+        "</div></fieldset>"
+    )
+
+
+def repository_choices() -> str:
+    only = "".join(
+        f'<label class="check"><input type="checkbox" name="only" value="{r}"><span class="mono">{r}</span></label>'
+        for r in MINE
+    )
+    return (
+        '<fieldset class="field"><legend>Repositories</legend><div class="choices">'
+        '<label class="check"><input type="radio" name="repositories" value="all" checked><span>Every repository you can read</span></label>'
+        '<label class="check"><input type="radio" name="repositories" value="some"><span>Only these</span></label>'
+        f'<div class="choices choices-nested">{only}</div>'
+        "</div></fieldset>"
+    )
+
+
+def allowance_field(value: str) -> str:
+    return (
+        '<div class="field"><label for="allowance">Allowance, in dollars</label>'
+        f'<input id="allowance" name="allowance" type="text" inputmode="decimal" value="{value}" placeholder="5.00" aria-describedby="allowance-hint">'
+        '<p class="hint" id="allowance-hint">Runs estimated above this wait until you approve them. At most $10.00.</p></div>'
+    )
+
+
 def tokens_page(made: bool) -> str:
     tokens = [MADE, *TOKENS] if made else TOKENS
     token_rows = "".join(
@@ -714,30 +746,18 @@ def tokens_page(made: bool) -> str:
         if made
         else ""
     )
-    only = "".join(
-        f'<label class="check"><input type="checkbox" name="only" value="{r}"><span class="mono">{r}</span></label>'
-        for r in MINE
-    )
     form = (
         '<form class="form" method="post" action="/tokens">'
         '<div class="field"><label for="token-name">Name</label>'
         '<input class="mono-input" id="token-name" name="name" type="text"></div>'
-        '<fieldset class="field"><legend>Can</legend><div class="choices">'
-        '<label class="check"><input type="radio" name="scope" value="runs" checked><span>Start and read runs</span></label>'
-        '<label class="check"><input type="radio" name="scope" value="read"><span>Read runs</span></label>'
-        "</div></fieldset>"
-        '<fieldset class="field"><legend>Repositories</legend><div class="choices">'
-        '<label class="check"><input type="radio" name="repositories" value="all" checked><span>Every repository you can read</span></label>'
-        '<label class="check"><input type="radio" name="repositories" value="some"><span>Only these</span></label>'
-        f'<div class="choices choices-nested">{only}</div>'
-        "</div></fieldset>"
+        + scope_choices("Can")
+        + repository_choices()
+        +
         '<div class="field"><label for="expires">Expires</label><select id="expires" name="expires">'
         '<option value="30" selected>In 30 days</option><option value="90">In 90 days</option>'
         '<option value="365">In a year</option><option value="never">Never</option></select></div>'
-        '<div class="field"><label for="allowance">Allowance, in dollars</label>'
-        '<input id="allowance" name="allowance" type="text" inputmode="decimal" placeholder="5.00" aria-describedby="allowance-hint">'
-        '<p class="hint" id="allowance-hint">Runs estimated above this wait until you approve them. At most $10.00.</p></div>'
-        '<div class="form-foot"><button class="btn btn-primary" type="submit">Make the token</button></div>'
+        + allowance_field("")
+        + '<div class="form-foot"><button class="btn btn-primary" type="submit">Make the token</button></div>'
         "</form>"
     )
     return (
@@ -759,6 +779,27 @@ def tokens_page(made: bool) -> str:
         f"<tbody>{client_rows}</tbody></table></div></section>"
         '<section class="section narrow" aria-labelledby="make-h"><div class="section-head"><h2 id="make-h">Make a token</h2></div>'
         f"{form}</section></main>" + FOOTER
+    )
+
+
+def consent_page() -> str:
+    return (
+        '<div class="chrome"></div><header class="site-head frame"><div class="header-row">'
+        f'<a class="brand" href="runs.html">{TILE}<span class="name">Footfall</span></a>'
+        '<div class="header-tools"><span class="who-am-i">aallan</span>'
+        + toggle()
+        + '<form method="post" action="/signout"><button class="btn btn-quiet" type="submit">'
+        + icon("sign-out")
+        + "Sign out</button></form></div></div></header>"
+        '<main id="main" class="frame"><div class="card wide"><h1>Connect Claude to Footfall</h1>'
+        '<p>Claude will start and read runs as aallan. It returns you to <span class="mono">claude.ai</span>.</p>'
+        '<form class="form" method="post" action="/oauth/authorize">'
+        + scope_choices("What it can do")
+        + repository_choices()
+        + allowance_field("5.00")
+        + '<div class="form-foot"><button class="btn" type="submit" name="allow" value="no">Deny</button>'
+        '<button class="btn btn-primary" type="submit" name="allow" value="yes">Approve</button></div>'
+        "</form></div></main>" + FOOTER
     )
 
 
@@ -903,6 +944,7 @@ def main() -> None:
     page("settings.html", "Settings", settings_page())
     page("audit.html", "Audit log", audit_page())
     page("signin.html", "Sign in to Footfall", signin_page(), signed_out=True)
+    page("consent.html", "Connect Claude to Footfall", consent_page(), signed_out=True)
 
 
 if __name__ == "__main__":
