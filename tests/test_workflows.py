@@ -61,7 +61,7 @@ def test_stdmcp_is_installed_from_the_wheel_just_built() -> None:
     ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
     job = re.split(r"\n  [a-z-]+:\n", ci.split("\n  stdmcp:\n", 1)[1], maxsplit=1)[0]
     setup = job.split(SETUP_UV, 1)[1].split("\n      - ", 1)[0]
-    assert "          enable-cache: false\n" in setup
+    assert "          enable-cache: false" in setup.split("\n")
 
 
 def test_a_slow_browser_install_leaves_the_tests_their_time() -> None:
