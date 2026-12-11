@@ -107,6 +107,9 @@ jobs:
         with:
           version: ${{ steps.uv.outputs.version }}
           python-version: "3.12"
+          # A cache from an earlier run holds a stdmcp wheel of the same version, which uv
+          # would install in place of the one just built.
+          enable-cache: false
       - name: Build the wheel
         run: uv build --package stdmcp --out-dir "$RUNNER_TEMP/dist"
       - name: Install it alone

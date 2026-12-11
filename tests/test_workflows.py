@@ -55,6 +55,15 @@ def test_stdmcp_is_built_and_tested_without_footfall() -> None:
     assert "persist-credentials: false" in job
 
 
+def test_stdmcp_is_installed_from_the_wheel_just_built() -> None:
+    """uv takes a wheel of the same name and version for the same file. A cache restored
+    from an earlier run would then install the old stdmcp in place of the one just built."""
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+    job = re.split(r"\n  [a-z-]+:\n", ci.split("\n  stdmcp:\n", 1)[1], maxsplit=1)[0]
+    setup = job.split(SETUP_UV, 1)[1].split("\n      - ", 1)[0]
+    assert "          enable-cache: false" in setup.split("\n")
+
+
 def test_a_slow_browser_install_leaves_the_tests_their_time() -> None:
     """The browsers' install has a limit of its own because a slow Ubuntu mirror can stall it.
     Even if the install uses its whole limit, the job's limit leaves the tests at least 20 minutes.

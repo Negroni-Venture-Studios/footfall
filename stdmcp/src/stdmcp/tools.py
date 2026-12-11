@@ -4,7 +4,12 @@ import copy
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    # Only for the handler's type: asking and tasks import this module.
+    from stdmcp.asking import Questions
+    from stdmcp.tasks import Started
 
 # JSON Schema, as a tool declares it. Its values are compared as JSON, so they stay Any.
 Schema = Mapping[str, Any]
@@ -85,9 +90,12 @@ class Tool:
     title: str
     description: str
     input_schema: Schema
-    handler: Callable[..., Mapping[str, object] | Result]
+    handler: Callable[..., "Mapping[str, object] | Result | Questions | Started"]
     # No default: a tool that changes things must never be listed as read-only by omission.
     hints: Hints
+    # A tool that asks questions or answers with tasks takes a Call after the caller.
+    asks: bool = False
+    tasks: bool = False
 
     def __post_init__(self) -> None:
         # validate() checks only what it knows, so a schema outside its subset
