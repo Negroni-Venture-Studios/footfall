@@ -32,6 +32,7 @@ from stdmcp.asking import (
 )
 from stdmcp.auth import BearerAuth
 from stdmcp.ratelimit import Limiter
+from stdmcp.skills import SCHEME, Skills
 from stdmcp.tasks import Started, TaskState, TaskStore
 from stdmcp.tools import Image, Result, Tool, ToolError, validate
 
@@ -46,6 +47,7 @@ _VERSION_KEY = "io.modelcontextprotocol/protocolVersion"
 _SERVER_INFO_KEY = "io.modelcontextprotocol/serverInfo"
 _CAPABILITIES_KEY = "io.modelcontextprotocol/clientCapabilities"
 TASKS_EXTENSION = "io.modelcontextprotocol/tasks"
+SKILLS_EXTENSION = "io.modelcontextprotocol/skills"
 _CACHE = {"ttlMs": 3_600_000, "cacheScope": "public"}
 
 INVALID_REQUEST = -32600
@@ -63,9 +65,10 @@ MAX_ROUNDS = 9
 _NO_ANSWERS = "No answers came back after nine rounds of questions."
 _MIN_SEAL_KEY = 32
 _TASK_METHODS = ("tasks/get", "tasks/update", "tasks/cancel")
-# The parameter that Mcp-Name mirrors, by method. Only tools/call must send the header.
-_NAMED = {"tools/call": "name", **dict.fromkeys(_TASK_METHODS, "taskId")}
-_NAME_REQUIRED = ("tools/call",)
+_SKILL_METHODS = ("skills/list", "skills/get", "resources/list", "resources/read")
+# The parameter that Mcp-Name mirrors, by method. A task's request may leave the header out.
+_NAMED = {"tools/call": "name", "resources/read": "uri", **dict.fromkeys(_TASK_METHODS, "taskId")}
+_NAME_REQUIRED = ("tools/call", "resources/read")
 
 log = logging.getLogger("stdmcp")
 
@@ -95,6 +98,8 @@ class App:
     clock: Callable[[], float] = time.time
     # Reads, answers, and cancels the tasks that handlers start.
     tasks: TaskStore | None = None
+    # Served through the skills extension, each file also a resource.
+    skills: Skills | None = None
 
     def __post_init__(self) -> None:
         if any(tool.asks for tool in self.tools) and (
@@ -386,12 +391,50 @@ def _task_method(
     return {}
 
 
+def _skill_method(skills: Skills, method: str, params: Mapping[str, object]) -> dict[str, object]:
+    """``skills/list``, ``skills/get``, ``resources/list``, or ``resources/read``.
+
+    An address is matched exactly against the addresses the skills were loaded under.
+    """
+    if method in ("skills/list", "resources/list") and params.get("cursor") is not None:
+        # Every list fits in one page, so stdmcp never issues a cursor.
+        raise _Reject(200, INVALID_PARAMS, "Invalid params: unknown cursor")
+    uri = params.get("uri")
+    if method == "skills/list":
+        return {"skills": [skill.entry() for skill in skills.skills], **_CACHE}
+    if method == "resources/list":
+        listed = [
+            {
+                "uri": file.uri,
+                "name": file.uri.removeprefix(SCHEME),
+                "mimeType": file.mime_type,
+                "size": len(file.data),
+            }
+            for skill in skills.skills
+            for file in skill.files
+        ]
+        return {"resources": listed, **_CACHE}
+    if method == "skills/get":
+        skill = skills.skill(uri) if isinstance(uri, str) else None
+        if skill is None:
+            raise _Reject(200, INVALID_PARAMS, "Invalid params: no such skill")
+        return {"skill": skill.entry(), **_CACHE}
+    file = skills.file(uri) if isinstance(uri, str) else None
+    if file is None:
+        raise _Reject(200, INVALID_PARAMS, "Invalid params: no such resource")
+    return {"contents": [file.contents()], **_CACHE}
+
+
 def _capability_list(app: App) -> dict[str, object]:
     """The server's capabilities, as ``server/discover`` declares them."""
     capabilities: dict[str, object] = {"tools": {}}
     extensions: dict[str, object] = {}
     if app.tasks is not None:
         extensions[TASKS_EXTENSION] = {}
+    if app.skills is not None:
+        # The skills extension serves each file through resources/read.
+        capabilities["resources"] = {}
+        extensions[SKILLS_EXTENSION] = {}
     if extensions:
         capabilities["extensions"] = extensions
     return capabilities
@@ -415,6 +458,8 @@ def _modern(
         result = _call_tool(app, params, caller, can_ask=can_ask, can_task=can_task)
     elif method in _TASK_METHODS and app.tasks is not None:
         result = _task_method(app, app.tasks, method, params, caller)
+    elif method in _SKILL_METHODS and app.skills is not None:
+        result = _skill_method(app.skills, method, params)
     else:
         raise _Reject(404, METHOD_NOT_FOUND, f"Method not found: {method}")
     # Every result carries resultType, and SHOULD name the server (schema.ts, Result).
