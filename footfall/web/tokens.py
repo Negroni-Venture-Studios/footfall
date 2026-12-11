@@ -13,7 +13,13 @@ from asgiref.sync import async_to_sync
 from django.http import HttpRequest, HttpResponse
 from django.views.decorators.http import require_http_methods
 
-from footfall.orchestrator.client import OrchestratorRefused, PersonAccess, TokenRow
+from footfall.orchestrator.client import (
+    OrchestratorError,
+    OrchestratorRefused,
+    PersonAccess,
+    TokenRow,
+    TokensView,
+)
 from footfall.orchestrator.visible import NO_ACCESS
 from footfall.token_value import digest, new_value
 from footfall.web import orchestrator
@@ -116,18 +122,25 @@ def _render(
 ) -> HttpResponse:
     """The list and the form. `message` says why the form was refused and `gone` why a
     revocation was. `typed` is what the person sent, so nothing is lost. `made` is the token
-    just made."""
+    just made. Its value is shown even when the list cannot be read. The token exists, and no
+    other answer can hold the value."""
+    view: TokensView | None
     try:
         view = async_to_sync(orchestrator.connect().tokens)(person.id)
-    except OrchestratorRefused as refusal:
-        return turned_away(request, refusal, _SIGN_IN_AGAIN)
+    except OrchestratorError as error:
+        if made is None and isinstance(error, OrchestratorRefused):
+            return turned_away(request, error, _SIGN_IN_AGAIN)
+        if made is None:
+            raise
+        view = None
     context = {
-        "rows": [_row(token) for token in view.tokens],
+        "listed": view is not None,
+        "rows": [] if view is None else [_row(token) for token in view.tokens],
         "repositories": person.repositories,
         "typed": typed or _BLANK,
         "expiries": _EXPIRIES,
-        "allowance_most": view.allowance_most,
-        "allowance_default": view.allowance_default,
+        "allowance_most": "" if view is None else view.allowance_most,
+        "allowance_default": "" if view is None else view.allowance_default,
         "message": message,
         "gone": gone,
         "made": made,

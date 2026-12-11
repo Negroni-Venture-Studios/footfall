@@ -15,7 +15,8 @@
 {% endif %}<section class="section" aria-labelledby="tokens-h">
 <div class="section-head"><h2 id="tokens-h">Agent tokens</h2><p>An agent token lets a coding agent start and read runs as you. Footfall shows a token once, when you make it.</p></div>
 {% if gone %}<p class="error" role="alert">{{ gone }}</p>{% endif %}
-{% if rows %}<div class="table-wrap"><table class="data stack">
+{% if not listed %}<p>Footfall could not list your tokens. Load the page again to see them.</p>
+{% elif rows %}<div class="table-wrap"><table class="data stack">
 <thead><tr><th scope="col">Name</th><th scope="col">Can</th><th scope="col">Repositories</th><th scope="col" class="r">Allowance</th><th scope="col">Expires</th><th scope="col">Last used (UTC)</th><th scope="col"><span class="visually-hidden">Revoke</span></th></tr></thead>
 <tbody>
 {% for token in rows %}<tr>
@@ -31,7 +32,7 @@
 </table></div>
 {% else %}<p>No tokens yet.</p>
 {% endif %}</section>
-<section class="section narrow" aria-labelledby="make-h">
+{% if listed %}<section class="section narrow" aria-labelledby="make-h">
 <div class="section-head"><h2 id="make-h">Make a token</h2></div>
 {% if message %}<p class="error" role="alert">{{ message }}</p>{% endif %}
 <form class="form" method="post" action="/tokens">
@@ -69,4 +70,4 @@
 <div class="form-foot"><button class="btn btn-primary" type="submit">Make the token</button></div>
 </form>
 </section>
-{% endblock %}
+{% endif %}{% endblock %}

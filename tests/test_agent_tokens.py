@@ -4,6 +4,8 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import pytest
+
+from footfall import agent_tokens
 from footfall.agent_tokens import (
     TokenRefused,
     drop_expired,
@@ -14,7 +16,7 @@ from footfall.agent_tokens import (
     revoke,
     revoke_all,
 )
-
+from footfall.orchestrator import settings
 from footfall.runs.models import AgentToken, AgentTokenRepository, AuditEvent, Person, Readable
 from footfall.token_value import digest, new_value
 
@@ -106,7 +108,7 @@ def test_the_allowance_is_from_0_to_the_cap(text: str) -> None:
     assert Decimal(str(token["allowance_usd"])) == Decimal(text)
 
 
-@pytest.mark.parametrize("text", ["12.01", "-1", "1.005", "five", "nan", "1e3"])
+@pytest.mark.parametrize("text", ["12.01", "-1", "1.005", "five", "nan", "1e3", "1" * 27, "1" * 40])
 def test_an_allowance_outside_0_to_the_cap_is_refused(text: str) -> None:
     person = _person()
     with pytest.raises(TokenRefused) as refused:
@@ -144,6 +146,25 @@ def test_a_name_is_used_once_by_each_person() -> None:
         _make(person, name="ci-checks")
     assert str(refused.value) == "You already have a token called ci-checks."
     assert AgentToken.objects.filter(person=person).count() == 3
+
+
+def test_an_expired_tokens_name_can_be_used_again() -> None:
+    person = _person()
+    hubot = _person(9919, "hubot")
+    old = _make(person, name="ci-checks", expires="30", repositories=["acme/shop"])
+    theirs = _make(hubot, name="ci-checks", expires="30")
+    later = NOW + timedelta(days=30)
+    new = _make(person, name="ci-checks", now=later)
+    assert new != old
+    assert set(AgentToken.objects.values_list("id", flat=True)) == {new, theirs}
+    assert not AgentTokenRepository.objects.exists()
+    assert [one["name"] for one in listing(person, later)] == ["ci-checks"]
+    assert [action for action, *_ in _audit()] == ["token_made"] * 3
+
+
+def test_the_allowance_uses_the_public_dollars_pattern() -> None:
+    assert vars(agent_tokens)["DOLLARS"] is settings.DOLLARS
+    assert not hasattr(settings, "_DOLLARS")
 
 
 @pytest.mark.parametrize(

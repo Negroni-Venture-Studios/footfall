@@ -20,7 +20,7 @@ from typing import Final
 from django.db.models import Q
 
 from footfall import audit, db  # noqa: F401  # db configures Django before the models import
-from footfall.orchestrator.settings import _DOLLARS
+from footfall.orchestrator.settings import DOLLARS
 from footfall.runs.models import AgentToken, AgentTokenRepository, AuditEvent, Person, Readable
 
 __all__ = [
@@ -94,14 +94,22 @@ def listing(person: Person, now: datetime) -> list[dict[str, object]]:
     ]
 
 
+def _cents(amount: Decimal) -> bool:
+    """Whether the amount has at most two decimal places as written."""
+    exponent = amount.as_tuple().exponent
+    return isinstance(exponent, int) and exponent >= -2
+
+
 def _allowance(text: str, cap: Decimal) -> Decimal:
     """Dollars from 0 to `cap` with at most two decimal places, or the default for blank text,
     or the cap when that is lower."""
     text = text.strip()
     if not text:
         return min(DEFAULT_ALLOWANCE, cap)
-    amount = Decimal(text) if _DOLLARS.fullmatch(text) else None
-    if amount is None or amount != amount.quantize(_CENT) or amount > cap:
+    amount = Decimal(text) if DOLLARS.fullmatch(text) else None
+    # Neither check rounds. No amount can overflow the context's 28 digits before the cap
+    # refuses it.
+    if amount is None or not _cents(amount) or amount > cap:
         raise TokenRefused(
             f"The allowance must be dollars from 0 to {cap:.2f}, with at most two decimal "
             f"places, not {text!r}."
@@ -125,6 +133,9 @@ def make(
     may be. Raises `TokenRefused`, and makes nothing, for a value it cannot take."""
     if not NAME_PATTERN.fullmatch(name):
         raise TokenRefused(_BAD_NAME)
+    # An expired token is hidden from the list but kept until the hourly sweep. Deleting it
+    # here frees its name.
+    AgentToken.objects.filter(person=person, name=name, expires_at__lte=now).delete()
     if AgentToken.objects.filter(person=person, name=name).exists():
         raise TokenRefused(f"You already have a token called {name}.")
     if scope not in SCOPES:

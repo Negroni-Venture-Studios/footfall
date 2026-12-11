@@ -17,7 +17,8 @@ from footfall.spend import is_cost_ceiling
 # A hundred years: far past any use, and well inside what a date can hold.
 MOST_RETENTION_DAYS: Final = 36500
 _WHOLE: Final = re.compile(r"[0-9]{1,9}")
-_DOLLARS: Final = re.compile(r"[0-9]+(\.[0-9]+)?")
+# Dollars as digits, with an optional fraction. Agent tokens read their allowances with it too.
+DOLLARS: Final = re.compile(r"[0-9]+(\.[0-9]+)?")
 
 
 class LimitsError(ValueError):
@@ -33,7 +34,7 @@ def whole_number(text: str) -> int | None:
 
 def dollars(text: str) -> float | None:
     """The amount in `text`, or None unless it is a finite number of dollars above 0."""
-    amount = float(text) if _DOLLARS.fullmatch(text) else math.nan
+    amount = float(text) if DOLLARS.fullmatch(text) else math.nan
     return amount if math.isfinite(amount) and amount > 0 else None
 
 

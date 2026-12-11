@@ -108,6 +108,7 @@ from footfall.runs.models import (
 from footfall.spend import DaySpend
 from footfall.tester.model import DEFAULT_MODEL
 from footfall.tester.report import OBSERVATIONS
+from footfall.token_value import digest, new_value
 from tests.folders import noise, two_pages
 from tests.github_fake import FakeGitHub, client_for, github_fake, new_app, signature_for
 from tests.orchestrator_fakes import (
@@ -5134,6 +5135,39 @@ async def test_a_token_round_trips_through_the_client(workspaces: Path) -> None:
         ("token_made", 2, "octocat", "ci-checks, start and read runs"),
         ("token_revoked", 2, "octocat", "ci-checks"),
     ]
+
+
+async def test_no_value_or_digest_reaches_the_orchestrators_log(
+    workspaces: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    await an_admin_and_others()
+    value = new_value()
+    hashed = digest(value)
+    callers = {os.getuid(): WEB_OPERATIONS}
+    with caplog.at_level(logging.DEBUG):
+        async with serving(
+            workspaces, FakeExecute(), serve_queue=False, callers=callers, clock=lambda: NOW
+        ) as live:
+            made = await live.client.make_token(
+                2,
+                name="ci-checks",
+                scope="runs",
+                repositories=[],
+                expires="30",
+                allowance="",
+                digest=hashed,
+            )
+            await live.client.agent_token(hashed)
+            for refused in (digest(new_value()), hashed.upper()):
+                with pytest.raises(OrchestratorRefused):
+                    await live.client.agent_token(refused)
+            await live.client.revoke_token(2, made)
+            with pytest.raises(OrchestratorRefused):
+                await live.client.agent_token(hashed)
+            server.LOG.debug("a line the capture must see")
+    assert "a line the capture must see" in caplog.text
+    for secret in (value, hashed, hashed.upper()):
+        assert secret not in caplog.text
 
 
 @pytest.mark.parametrize("bad", ["ABC", "A" * 64, "a" * 63, 7])

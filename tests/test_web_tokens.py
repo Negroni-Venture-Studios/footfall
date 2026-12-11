@@ -5,6 +5,7 @@ import hashlib
 import logging
 import re
 from pathlib import Path
+from typing import Any
 
 import pytest
 from django.conf import settings
@@ -173,6 +174,32 @@ def test_making_a_token_shows_its_value_once(client: Client, signed_in: FakeOrch
     assert value not in again
     assert "Your new token" not in again
     assert row_of(again, "ci-checks")
+
+
+@pytest.mark.parametrize("failure", ["dropped", "down"])
+def test_a_made_token_is_shown_though_the_list_then_fails(
+    client: Client, signed_in: FakeOrchestrator, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    made = signed_in.make_token
+
+    async def make_then_fail(by: int, **fields: Any) -> int:
+        token = await made(by, **fields)
+        setattr(signed_in, failure, True)
+        return token
+
+    monkeypatch.setattr(signed_in, "make_token", make_then_fail)
+    response = client.post("/tokens", FORM)
+    body = response.content.decode()
+    assert response.status_code == 200
+    assert response["Cache-Control"] == "no-store"
+    assert 'Your new token, <span class="mono">ci-checks</span>' in body
+    [value] = VALUE.findall(body)
+    assert f'readonly value="{value}"' in body
+    assert [operation for operation, _ in signed_in.calls][-2:] == ["make_token", "tokens"]
+    assert "Footfall could not list your tokens. Load the page again to see them." in body
+    assert '<table class="data stack">' not in body
+    assert "No tokens yet." not in body
+    assert "Make the token" not in body
 
 
 def test_a_form_with_a_field_missing_makes_no_token(
