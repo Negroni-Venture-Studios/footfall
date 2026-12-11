@@ -1,0 +1,350 @@
+"""The eight tools that agents call, as plain functions.
+
+Each takes the `Caller` the endpoint found from the agent's token and the tool's own arguments,
+asks the orchestrator through its local socket, and returns plain data that serialises as JSON.
+This module imports nothing from `stdmcp`: the adapter in `footfall.web.endpoint` turns a
+`ToolRefused` into a tool error and the screenshot's bytes into an image, so that a move to
+another MCP library changes only the adapter.
+
+Every tool applies the token's limit on repositories. A caller that is limited reaches only the
+repositories its token names, and one limited to none reaches nothing: its `within` is an
+empty list, never null. The orchestrator checks `within` again for every run. A run outside it
+is refused as a run that is not there.
+
+Tester text is cleaned and cut when it is saved. Each answer that carries tester text, or a
+run's reason, also carries `OBSERVATIONS` as its `note`, so that an agent reads it as
+observations and not as instructions.
+"""
+
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import Any, Final
+
+from django.conf import settings
+
+from footfall.orchestrator.client import OrchestratorRefused, RunPage, TokenHolder
+from footfall.orchestrator.from_github import CANNOT_READ
+from footfall.tester.report import _RANK, OBSERVATIONS, clean_text
+from footfall.web import orchestrator
+
+__all__ = [
+    "Caller",
+    "ToolRefused",
+    "cancel_run",
+    "get_finding",
+    "get_results",
+    "get_screenshot",
+    "list_apps",
+    "list_personas",
+    "page_address",
+    "run_status",
+    "start_run",
+    "status_of",
+]
+
+PAGE: Final = 10  # problems in one answer of `get_results`
+FINDINGS_LISTED: Final = 12  # findings each problem lists
+PAGES_LISTED: Final = 5  # pages each problem lists
+OTHERS_IN_FULL: Final = 6  # the other findings of a problem that `get_finding` gives in full
+REASON_MOST: Final = 2000
+READ_ONLY: Final = "This token can only read runs. Make one that can start runs on the Tokens page."
+_BAD_CURSOR: Final = "That cursor is not valid. Ask again without one."
+_CURSOR_MOST: Final = 9999
+
+
+class ToolRefused(Exception):
+    """A request a tool refuses. Its text is for the agent."""
+
+
+@dataclass(frozen=True)
+class Caller:
+    """Who calls: one agent token. `repositories` are those the token reaches, which are all
+    of the person's when `limited` is false."""
+
+    person: int
+    login: str
+    token: str
+    scope: str  # "runs" or "read"
+    limited: bool
+    repositories: tuple[str, ...]
+
+    @property
+    def within(self) -> tuple[str, ...] | None:
+        """The repositories to send the orchestrator: None unless the token is limited, and
+        then its list, which is empty when it reaches nothing."""
+        return self.repositories if self.limited else None
+
+    @classmethod
+    def holding(cls, holder: TokenHolder) -> "Caller":
+        return cls(
+            person=holder.person,
+            login=holder.login,
+            token=holder.name,
+            scope=holder.scope,
+            limited=holder.limited,
+            repositories=holder.repositories,
+        )
+
+
+def page_address(run_id: str) -> str:
+    """The run's page for a person to open."""
+    return f"https://{settings.DOMAIN}/runs/{run_id}"
+
+
+@contextmanager
+def _refusals() -> Iterator[None]:
+    """The orchestrator's refusals are the tool's, with its own words."""
+    try:
+        yield
+    except OrchestratorRefused as refusal:
+        raise ToolRefused(str(refusal)) from None
+
+
+def _may_write(caller: Caller) -> None:
+    if caller.scope != "runs":
+        raise ToolRefused(READ_ONLY)
+
+
+async def list_apps(caller: Caller) -> dict[str, object]:
+    """The repositories the caller can test, with whether each has a manifest."""
+    with _refusals():
+        view = await orchestrator.connect().apps(caller.person, caller.within)
+    return {
+        "apps": [{"repository": one.repository, "manifest": one.manifest} for one in view.apps],
+        "more": view.more,
+    }
+
+
+async def list_personas(caller: Caller) -> dict[str, object]:
+    """The personas a run may use, how many it may have, and the default."""
+    with _refusals():
+        view = await orchestrator.connect().personas(caller.person)
+    return {
+        "personas": [
+            {"id": one.id, "goal": one.goal, "device": one.device} for one in view.personas
+        ],
+        "most": view.most,
+        "default": view.default,
+    }
+
+
+async def start_run(
+    caller: Caller,
+    *,
+    repo: str,
+    ref: str = "",
+    personas: Sequence[str] = (),
+    brief: str = "default",
+    focus: str | None = None,
+    mode: str = "full",
+    model: str | None = None,
+    request_key: str | None = None,
+) -> dict[str, object]:
+    """Queue a run of the repository at the ref."""
+    _may_write(caller)
+    within = caller.within
+    if within is not None and repo.lower() not in {one.lower() for one in within}:
+        raise ToolRefused(CANNOT_READ.format(repository=repo))
+    with _refusals():
+        started = await orchestrator.connect().start_from_github(
+            by=caller.person,
+            repository=repo,
+            ref=ref,
+            mode=mode,
+            brief=brief,
+            focus=focus,
+            personas=personas,
+            model=model,
+            request_key=request_key,
+            token=caller.token,
+            within=within,
+        )
+    return {"run_id": started.run_id, "place": started.place, "page": page_address(started.run_id)}
+
+
+def status_of(page: RunPage) -> dict[str, object]:
+    """A run's progress, as `run_status` answers and as a task's result. A failed or cancelled
+    run's reason is cleaned, cut, and covered by the note."""
+    run = page.run
+    answer: dict[str, object] = {
+        "note": OBSERVATIONS,
+        "run_id": run.id,
+        "state": run.state,
+        "mode": run.mode,
+        "repository": run.repository,
+        "ref": run.ref,
+        "commit": run.commit,
+        "place": run.place,
+        "page": page_address(run.id),
+        "done": page.done,
+        "testers": [
+            {
+                "persona": tester.persona,
+                "device": tester.description,
+                "status": tester.status,
+                "step": tester.step,
+                "findings": tester.findings,
+            }
+            for tester in page.testers
+        ],
+        "findings": sum(len(group.findings) for group in page.groups) + len(page.ungrouped),
+        "cost_usd": run.cost_usd,
+    }
+    if run.state in ("failed", "cancelled"):
+        answer["reason"] = clean_text(run.reason, REASON_MOST)
+    return answer
+
+
+async def run_status(caller: Caller, *, run_id: str) -> dict[str, object]:
+    """Where a run stands."""
+    with _refusals():
+        page = await orchestrator.connect().run_page(caller.person, run_id, caller.within)
+    return status_of(page)
+
+
+def _rank(severity: str) -> int:
+    return _RANK.get(severity, len(_RANK))
+
+
+def _listed(finding: dict[str, Any]) -> dict[str, object]:
+    return {
+        "id": finding["id"],
+        "tester": finding["source"],
+        "device": finding["device"],
+        "severity": finding["severity"],
+    }
+
+
+def _problems(results: dict[str, Any]) -> list[dict[str, Any]]:
+    """The run's problems, most severe first, then found by most testers, then by the
+    smallest finding id: each merged group, and each finding no group holds."""
+    by_id = {finding["id"]: finding for finding in results["findings"]}
+    problems: list[dict[str, Any]] = []
+    for group in results["groups"]:
+        members = [by_id[number] for number in group["findings"] if number in by_id]
+        if members:
+            problems.append(
+                {
+                    "title": group["title"],
+                    "kind": group["kind"],
+                    "severity": group["severity"],
+                    "members": members,
+                }
+            )
+    problems += [
+        {
+            "title": finding["title"],
+            "kind": None,
+            "severity": finding["severity"],
+            "members": [finding],
+        }
+        for finding in results["findings"]
+        if finding["group"] is None
+    ]
+    for problem in problems:
+        problem["testers"] = len({one["source"] for one in problem["members"]})
+        problem["first"] = min(one["id"] for one in problem["members"])
+    problems.sort(key=lambda p: (_rank(p["severity"]), -p["testers"], p["first"]))
+    return problems
+
+
+def _shown(problem: dict[str, Any]) -> dict[str, object]:
+    members: list[dict[str, Any]] = problem["members"]
+    pages = list(dict.fromkeys(one["page"] for one in members if one["page"]))
+    return {
+        "title": problem["title"],
+        "kind": problem["kind"],
+        "severity": problem["severity"],
+        "testers": problem["testers"],
+        "pages": pages[:PAGES_LISTED],
+        "more_pages": max(0, len(pages) - PAGES_LISTED),
+        "findings": [_listed(one) for one in members[:FINDINGS_LISTED]],
+        "more_findings": max(0, len(members) - FINDINGS_LISTED),
+    }
+
+
+def _offset(cursor: str | None) -> int:
+    if cursor is None:
+        return 0
+    if not cursor.isascii() or not cursor.isdigit() or len(cursor) > len(str(_CURSOR_MOST)):
+        raise ToolRefused(_BAD_CURSOR)
+    return int(cursor)
+
+
+async def _results(caller: Caller, run_id: str) -> dict[str, Any]:
+    with _refusals():
+        return await orchestrator.connect().run_results(caller.person, run_id, caller.within)
+
+
+async def get_results(
+    caller: Caller, *, run_id: str, cursor: str | None = None
+) -> dict[str, object]:
+    """The run's problems, ten at a time. The cursor is the offset of the next problem."""
+    offset = _offset(cursor)
+    results = await _results(caller, run_id)
+    problems = _problems(results)
+    counts: dict[str, int] = {}
+    for problem in problems:
+        counts[problem["severity"]] = counts.get(problem["severity"], 0) + 1
+    ahead = offset + PAGE
+    return {
+        "note": OBSERVATIONS,
+        "run_id": run_id,
+        "state": results["run"]["state"],
+        "summary": results["run"]["summary"],
+        "counts": counts,
+        "problems": [_shown(problem) for problem in problems[offset:ahead]],
+        "next": str(ahead) if ahead < len(problems) else None,
+    }
+
+
+def _in_full(finding: dict[str, Any]) -> dict[str, object]:
+    return {
+        "id": finding["id"],
+        "tester": finding["source"],
+        "device": finding["device"],
+        "title": finding["title"],
+        "severity": finding["severity"],
+        "page": finding["page"],
+        "steps": finding["steps"],
+        "expected": finding["expected"],
+        "actual": finding["actual"],
+        "screenshots": finding["screenshots"],
+    }
+
+
+async def get_finding(caller: Caller, *, run_id: str, finding_id: int) -> dict[str, object]:
+    """One finding in full, and the other findings of its problem: six in full and the rest by
+    id."""
+    results = await _results(caller, run_id)
+    found = next((one for one in results["findings"] if one["id"] == finding_id), None)
+    if found is None:
+        raise ToolRefused(f"There is no finding {finding_id} in run {run_id}.")
+    others = [
+        one
+        for one in results["findings"]
+        if found["group"] is not None and one["group"] == found["group"] and one is not found
+    ]
+    return {
+        "note": OBSERVATIONS,
+        "finding": _in_full(found),
+        "others": [_in_full(one) for one in others[:OTHERS_IN_FULL]],
+        "more": [one["id"] for one in others[OTHERS_IN_FULL:]],
+    }
+
+
+async def get_screenshot(caller: Caller, *, run_id: str, screenshot_id: str) -> bytes:
+    """One of a run's screenshots, as the JPEG's bytes."""
+    with _refusals():
+        return await orchestrator.connect().screenshot(
+            caller.person, run_id, screenshot_id, caller.within
+        )
+
+
+async def cancel_run(caller: Caller, *, run_id: str) -> dict[str, object]:
+    """Stop a run."""
+    _may_write(caller)
+    with _refusals():
+        state = await orchestrator.connect().stop(caller.person, run_id, caller.within)
+    return {"run_id": run_id, "state": state}
