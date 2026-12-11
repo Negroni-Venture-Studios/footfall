@@ -461,7 +461,7 @@ async def test_a_full_page_of_results_stays_under_40000_characters(
                     group=one,
                     severity="blocker",
                     source="s" * 40,
-                    page="/" + "p" * (PAGE_CAP - 1),
+                    page=f"/{number:05d}" + "p" * (PAGE_CAP - 6),
                     title=longest,
                     steps=["s" * CAPS["step"]] * CAPS["steps"],
                     expected="e" * CAPS["expected"],
@@ -472,7 +472,11 @@ async def test_a_full_page_of_results_stays_under_40000_characters(
     orchestrator.results[RUN] = results(groups, findings, summary="m" * CAPS["summary"])
     answer = await get_results(CALLER, run_id=RUN)
     assert len(answer["problems"]) == 10  # type: ignore[arg-type]
-    assert len(json.dumps(answer, ensure_ascii=False)) < 40_000
+    sizes = json.dumps(answer, ensure_ascii=False)
+    problems: Any = answer["problems"]
+    assert all(len(p["pages"]) == tools.PAGES_LISTED for p in problems)
+    assert all(len(page) == PAGE_CAP for p in problems for page in p["pages"])
+    assert len(sizes) < 40_000
 
 
 # ---------------------------------------------------------------- get_finding

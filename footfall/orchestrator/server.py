@@ -1050,7 +1050,7 @@ class Orchestrator:
         if within is not None and repository.lower() not in {one.lower() for one in within}:
             raise Refused(CANNOT_READ.format(repository=repository))
         if key is not None:
-            held = await self._held(by, key, within)
+            held = await self._held(by, key, repository)
             if held is not None:
                 return held
         found = await self._apply_settings()
@@ -1092,7 +1092,7 @@ class Orchestrator:
             )
         except _KeyTaken:
             # Another request with the same key made its run while this one read GitHub.
-            held = await self._held(by, key or "", within)
+            held = await self._held(by, key or "", repository)
             if held is None:  # pragma: no cover  # the run was swept in that moment
                 raise Refused(_HELD_BY_ANOTHER) from None
             return held
@@ -1115,13 +1115,14 @@ class Orchestrator:
         LOG.info("run %s of %s is queued at place %d", run_id, repository, place)
         return {"run_id": run_id, "place": place}
 
-    async def _held(self, by: int, key: str, within: list[str] | None) -> dict[str, Any] | None:
+    async def _held(self, by: int, key: str, repository: str) -> dict[str, Any] | None:
         """The run the person `by` started with this request key, as a start answers it, or
-        None when they started none. A run outside `within` is refused, and not named."""
+        None when they started none. A run of another repository than the one asked for, which
+        includes one outside `within`, is refused, and not named."""
         run = await Run.objects.filter(started_by=by, request_key=key).afirst()
         if run is None:
             return None
-        if within is not None and run.repository.lower() not in {one.lower() for one in within}:
+        if run.repository.lower() != repository.lower():
             raise Refused(_HELD_BY_ANOTHER)
         return {"run_id": run.id, "place": self.queue.place(run.id) or 0}
 

@@ -180,18 +180,18 @@ class FakeOrchestrator:
         self._call("kept_days", by=by)
         return self.kept
 
-    async def run_page(self, by: int, run_id: str, within: Sequence[str] | None = None) -> RunPage:
+    async def run_page(self, by: int, run_id: str, *, within: Sequence[str] | None) -> RunPage:
         self._call("run_page", by=by, run_id=run_id, within=_listed(within))
         if run_id not in self.pages:
             raise OrchestratorRefused(NO_SUCH_RUN.format(run_id=run_id))
         return self.pages[run_id]
 
-    async def stop(self, by: int, run_id: str, within: Sequence[str] | None = None) -> str:
+    async def stop(self, by: int, run_id: str, *, within: Sequence[str] | None) -> str:
         self._call("stop", by=by, run_id=run_id, within=_listed(within))
         return "cancelled"
 
     async def screenshot(
-        self, by: int, run_id: str, path: str, within: Sequence[str] | None = None
+        self, by: int, run_id: str, path: str, *, within: Sequence[str] | None
     ) -> bytes:
         self._call("screenshot", by=by, run_id=run_id, path=path, within=_listed(within))
         if (run_id, path) not in self.screenshots:

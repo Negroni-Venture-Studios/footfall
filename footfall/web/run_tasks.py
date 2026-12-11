@@ -75,12 +75,12 @@ def _state(page: RunPage, days: int) -> TaskState:
 
 async def _read(caller: Caller, run_id: str) -> tuple[RunPage, int]:
     client = orchestrator.connect()
-    page = await client.run_page(caller.person, run_id, caller.within)
+    page = await client.run_page(caller.person, run_id, within=caller.within)
     return page, await client.kept_days(caller.person)
 
 
 async def _stop(caller: Caller, run_id: str) -> None:
-    await orchestrator.connect().stop(caller.person, run_id, caller.within)
+    await orchestrator.connect().stop(caller.person, run_id, within=caller.within)
 
 
 def _ask(function: Callable[..., Any], /, *args: Any) -> Any:

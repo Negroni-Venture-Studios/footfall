@@ -501,7 +501,7 @@ def _show(
 ) -> HttpResponse:
     """The run's page as the orchestrator shows it to the person now."""
     try:
-        run = async_to_sync(orchestrator.connect().run_page)(person.id, run_id)
+        run = async_to_sync(orchestrator.connect().run_page)(person.id, run_id, within=None)
     except OrchestratorRefused as refusal:
         return turned_away(request, refusal, _refusals(run_id))
     name, at = _names(run)
@@ -553,7 +553,7 @@ def stop_view(request: HttpRequest, run_id: str) -> HttpResponse:
     if person is None:
         return redirect("/signin")
     try:
-        async_to_sync(orchestrator.connect().stop)(person.id, run_id)
+        async_to_sync(orchestrator.connect().stop)(person.id, run_id, within=None)
     except OrchestratorRefused as refusal:
         if str(refusal) == NOT_YOURS:
             return _show(request, person, run_id, status=403, message=NOT_YOURS)
@@ -572,7 +572,9 @@ def screenshot_view(request: HttpRequest, run_id: str, path: str) -> HttpRespons
     if person is None:
         return redirect("/signin")
     try:
-        data = async_to_sync(orchestrator.connect().screenshot)(person.id, run_id, path)
+        data = async_to_sync(orchestrator.connect().screenshot)(
+            person.id, run_id, path, within=None
+        )
     except OrchestratorRefused as refusal:
         return turned_away(request, refusal, _refusals(run_id))
     return jpeg(data)

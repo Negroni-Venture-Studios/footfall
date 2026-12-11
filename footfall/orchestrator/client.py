@@ -894,7 +894,7 @@ class OrchestratorClient:
         """The newest runs the person `by` may see, newest first."""
         return parse_runs(await self._call("runs_for", by=by))
 
-    async def run_page(self, by: int, run_id: str, within: Sequence[str] | None = None) -> RunPage:
+    async def run_page(self, by: int, run_id: str, *, within: Sequence[str] | None) -> RunPage:
         """What the run's page shows the person `by`. `within` is the repositories an agent
         token reaches, or None for every one the person can see. A run outside it is refused
         as one that is not there."""
@@ -902,13 +902,13 @@ class OrchestratorClient:
             await self._call("run_page", by=by, run_id=run_id, within=_listed(within))
         )
 
-    async def stop(self, by: int, run_id: str, within: Sequence[str] | None = None) -> str:
+    async def stop(self, by: int, run_id: str, *, within: Sequence[str] | None) -> str:
         """Stop the run for the person `by`, and return its state as it stands."""
         reply = await self._call("stop", by=by, run_id=run_id, within=_listed(within))
         return _text(_object(reply), "state")
 
     async def screenshot(
-        self, by: int, run_id: str, path: str, within: Sequence[str] | None = None
+        self, by: int, run_id: str, path: str, *, within: Sequence[str] | None
     ) -> bytes:
         """The JPEG at `path` in the run's folder, one of its findings' screenshots, for the
         person `by`."""

@@ -199,7 +199,7 @@ def status_of(page: RunPage) -> dict[str, object]:
 async def run_status(caller: Caller, *, run_id: str) -> dict[str, object]:
     """Where a run stands."""
     with _refusals():
-        page = await orchestrator.connect().run_page(caller.person, run_id, caller.within)
+        page = await orchestrator.connect().run_page(caller.person, run_id, within=caller.within)
     return status_of(page)
 
 
@@ -338,7 +338,7 @@ async def get_screenshot(caller: Caller, *, run_id: str, screenshot_id: str) -> 
     """One of a run's screenshots, as the JPEG's bytes."""
     with _refusals():
         return await orchestrator.connect().screenshot(
-            caller.person, run_id, screenshot_id, caller.within
+            caller.person, run_id, screenshot_id, within=caller.within
         )
 
 
@@ -346,5 +346,5 @@ async def cancel_run(caller: Caller, *, run_id: str) -> dict[str, object]:
     """Stop a run."""
     _may_write(caller)
     with _refusals():
-        state = await orchestrator.connect().stop(caller.person, run_id, caller.within)
+        state = await orchestrator.connect().stop(caller.person, run_id, within=caller.within)
     return {"run_id": run_id, "state": state}

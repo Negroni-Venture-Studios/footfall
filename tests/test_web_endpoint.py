@@ -489,3 +489,15 @@ def test_a_run_started_but_not_read_back_is_still_a_working_task(
     assert result["resultType"] == "task"
     assert (result["taskId"], result["status"]) == (RUN, "working")
     assert result["statusMessage"] == "Waiting in the queue at place 2."
+
+
+def test_a_session_cookie_without_a_token_gets_401_and_reaches_no_tool(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    client.cookies["sessionid"] = "a-signed-in-session"
+    client.cookies["__Host-footfall-theme"] = "dark"
+    request = modern("tools/call", {"name": "list_apps", "arguments": {}})
+    response = post(client, request)
+    assert response.status_code == 401
+    assert response["WWW-Authenticate"] == CHALLENGE
+    assert not orchestrator.calls
