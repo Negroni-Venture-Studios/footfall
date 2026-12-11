@@ -42,7 +42,7 @@ These are rulings made while planning. Each says what it costs if it is wrong.
 6. **`start_run`'s arguments follow design.md.** `repo` and `ref` are required, as design.md has them. `mode` is `full` by default and `brief` is `default`. No personas means the manifest's, then the instance's, as the Runs page has it now. No model means the instance's. The Runs page's form starts on `quick`. Wrong, an agent that sends no mode starts a dearer run than the page would.
 7. **A problem is a merged group.** A finding the merge left out of every group is a problem of its own, with `kind` null. Problems are ordered by severity, then by how many testers found them, then by the smallest finding id among their findings. A page holds 10 problems. Each lists at most 12 of its findings and 5 of its pages, with counts of the rest. The cursor is the offset of the next problem, as decimal text. Wrong, an agent calls `get_results` more often.
 8. **A finding's id is its `Finding` primary key, and a screenshot's id is its path.** Both are already in `results_of`. `get_finding` gives the finding in full and at most 6 of the same problem's other findings in full, with the ids of the rest. Wrong, a client sees ids that grow across runs.
-9. **A run's reason is cleaned, cut to 2,000 characters, and labelled.** A failed run's reason can quote the app's last output, and nothing cleans it today. `run_status` and a task's result use `clean_text(reason, 2000)`. A task's error has no `note`, so its text ends with `OBSERVATIONS` after a blank line. Wrong, an agent sees less of a long error. `footfall results` still has the whole text.
+9. **A run's reason is cleaned, cut to 2,000 characters, and labelled.** A failed run's reason can quote the app's last output, and nothing cleans it today. `run_status` and a task's result use `clean_text(reason, 2000)`. A task's error has no `note`, so its text begins with `OBSERVATIONS`, then a blank line, then "The run failed: " and the reason. The label comes first so that the app's text cannot fake it: text after a label can imitate the label's end, and text before it cannot move it. Wrong, an agent sees less of a long error. `footfall results` still has the whole text.
 10. **`list_apps` lists at most 100 repositories,** in alphabetical order ignoring case, with a count of the rest. It asks GitHub for `footfall.toml` at each one's default branch with one installation token, 8 at a time, and stops waiting after 20 seconds. A repository with no answer by then, or with an error from GitHub, has `manifest` null, and that answer is not kept. If the App is no longer installed, every `manifest` is null. Wrong, an organisation with more than 100 repositories cannot see the rest in `list_apps`, though `start_run` still takes them.
 11. **A request with an `Origin` header other than Footfall's own address gets 403,** as the MCP transport requires. Claude's connectors and Claude Code send none. Wrong, a browser-based client on another site cannot connect.
 12. **The challenge names `https://<domain>/.well-known/oauth-protected-resource/mcp`.** Pull request 8 serves that document. Until then it is 404, and a client must use an agent token. Wrong, a client that tries OAuth before pull request 8 sees a 404 in place of a sign-in page.
@@ -164,7 +164,7 @@ Expected: fail on the unknown operations and fields.
 - `apps` reads the person's `Readable` names, keeps those in `within` when it is a list, sorts them, and takes the first `APPS_LISTED = 100`. It asks `has_file` for every repository inside one `with_installation_token` call. That call runs one `asyncio.to_thread`, which uses a `ThreadPoolExecutor(max_workers=8)` of its own and stops waiting after `APPS_WAIT = 20.0` seconds. It keeps answers in `Orchestrator._manifests: dict[str, tuple[bool, float]]`, keyed by the lowered name, for `MANIFEST_KEPT = 600` seconds. A new `Orchestrator.__init__` parameter `monotonic: Callable[[], float]` times them. It defaults to `monotonic`, imported with `from time import monotonic` because `server.py` already imports `datetime.time`. A `GitHubError` for one repository gives null and is not kept, as does a repository not answered within `APPS_WAIT`. `InstallationGone` and `AccountsError` give null for every repository.
 - `personas` answers every persona in the file in its order, with `goal` and `describe(persona)`. Any allowed person may ask.
 - `run_results` checks visibility with `within` and answers `results_of(run)`.
-- Rename `_REPOSITORY_PATTERN` in `server.py` to `REPOSITORY_PATTERN`, so that Task 5's schema can use it.
+- Move `_REPOSITORY_PATTERN` from `server.py` to `footfall/github.py` as `REPOSITORY_PATTERN`, so that Task 5's schema can use it without the web process importing the orchestrator's server.
 - Add the three operations to `_OPS`, `WEB_OPERATIONS`, `Orchestrator.answer`, the module docstring, `default_callers`' docstring, the client, and the fake. The fake's docstring counts 25 calls.
 
 - [ ] **Step 4: Run the tests**
@@ -352,7 +352,7 @@ The adapter runs each function through `ask`. `ToolRefused` becomes `ToolError` 
 - The task's status follows the spec's table, and `poll_ms` is 15,000.
   - A queued, preparing, checking, running, or merging run is `working`. Its message gives the place in the queue or the testers done.
   - A finished run is `completed`, with `Result(status_of(page))`.
-  - A failed run is `completed`, with an error that starts `The run failed: ` and goes on with the reason, cleaned and cut as in Task 4, then a blank line and `OBSERVATIONS`.
+  - A failed run is `completed`, with an error that starts with `OBSERVATIONS`, then a blank line, then `The run failed: ` and the reason, cleaned and cut as in Task 4. The label comes first so that the app's text cannot fake it.
   - A cancelled run is `cancelled`.
 - `answer` returns `False`.
 - `cancel` returns `False` for a read-only token or any refusal, and `True` once `stop` answers.
@@ -397,7 +397,7 @@ In `tests/test_web_endpoint.py`, with request helpers for the 2026-07-28 revisio
 
 In `tests/test_web_run_tasks.py`:
 - `test_each_run_state_maps_to_the_specs_task_status` covers all eight states.
-- `test_a_failed_runs_task_is_completed_with_a_cleaned_and_labelled_error`: the error holds no control characters and ends with `OBSERVATIONS` (Review focus 3).
+- `test_a_failed_runs_task_is_completed_with_a_cleaned_and_labelled_error`: the error holds no control characters and begins with `OBSERVATIONS` (Review focus 3).
 - `test_a_task_lasts_the_retention_and_asks_for_15_second_polls`.
 - `test_a_run_outside_the_token_is_no_task` for `get` and `cancel` (Review focus 1).
 - `test_a_read_only_token_cannot_cancel_a_task`.

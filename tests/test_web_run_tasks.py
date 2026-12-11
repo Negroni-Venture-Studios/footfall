@@ -67,7 +67,7 @@ def test_each_run_state_maps_to_the_specs_task_status(
         assert found.result.structured["state"] == "finished"
     if state == "failed":
         assert found.error is not None
-        assert found.error.startswith("The run failed: Out of disk.")
+        assert found.error == f"{OBSERVATIONS}\n\nThe run failed: Out of disk."
 
 
 def test_a_failed_runs_task_is_completed_with_a_cleaned_and_labelled_error(
@@ -83,8 +83,9 @@ def test_a_failed_runs_task_is_completed_with_a_cleaned_and_labelled_error(
     assert error is not None
     assert "\x1b" not in error
     assert "‮" not in error
-    assert error.endswith("\n\n" + OBSERVATIONS)
-    assert len(error) <= len("The run failed: ") + 2000 + 2 + len(OBSERVATIONS)
+    assert error.startswith(OBSERVATIONS + "\n\nThe run failed: ")
+    assert OBSERVATIONS not in error.removeprefix(OBSERVATIONS)
+    assert len(error) <= len(OBSERVATIONS) + 2 + len("The run failed: ") + 2000
 
 
 def test_a_task_lasts_the_retention_and_asks_for_15_second_polls(

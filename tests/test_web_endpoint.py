@@ -501,3 +501,21 @@ def test_a_session_cookie_without_a_token_gets_401_and_reaches_no_tool(
     assert response.status_code == 401
     assert response["WWW-Authenticate"] == CHALLENGE
     assert not orchestrator.calls
+
+
+def test_importing_the_endpoint_does_not_load_the_orchestrators_server() -> None:
+    import subprocess
+    import sys
+
+    code = (
+        "import sys; import footfall.web.endpoint; "
+        "sys.exit(1 if 'footfall.orchestrator.server' in sys.modules else 0)"
+    )
+    done = subprocess.run(
+        [sys.executable, "-I", "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={"FOOTFALL_DATABASE": "/nonexistent/never-opened.sqlite3"},
+    )
+    assert done.returncode == 0, done.stderr

@@ -113,7 +113,7 @@ from footfall.access import InstallationGone
 from footfall.accounts import Accounts, AccountsError
 from footfall.agent_tokens import TokenRefused, drop_expired
 from footfall.audit import prune
-from footfall.github import GitHub, GitHubError
+from footfall.github import REPOSITORY_PATTERN, GitHub, GitHubError
 from footfall.keyfiles import KeyFileError
 from footfall.manifest import Brief, Manifest, ManifestError, load_brief, load_manifest
 from footfall.orchestrator.checks import CheckLoop, Deliveries
@@ -243,10 +243,6 @@ _MAX_ERROR: Final = 4000
 _CODE_PATTERN: Final = re.compile(r"[A-Za-z0-9_-]{1,100}")
 _VERIFIER_PATTERN: Final = re.compile(r"[A-Za-z0-9._~-]{43,128}")  # RFC 7636
 _CALLBACK_MOST: Final = 2000
-# The name is not `.` or `..`, which no repository has and `GitHub._call` refuses.
-REPOSITORY_PATTERN: Final = re.compile(
-    r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}"
-)
 _REF_MOST: Final = 255
 _REQUEST_KEY_PATTERN: Final = re.compile(r"[A-Za-z0-9._-]{1,64}")
 _HELD_BY_ANOTHER: Final = "That request key belongs to another run. Use a new one."

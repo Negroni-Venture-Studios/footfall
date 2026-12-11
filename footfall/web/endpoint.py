@@ -26,8 +26,8 @@ from django.http import HttpRequest, HttpResponse
 from django.views.decorators.csrf import csrf_exempt
 
 import footfall
+from footfall.github import REPOSITORY_PATTERN
 from footfall.orchestrator.client import OrchestratorError, OrchestratorRefused, TokenHolder
-from footfall.orchestrator.server import REPOSITORY_PATTERN
 from footfall.runs.models import RUN_ID_PATTERN
 from footfall.tester.model import REQUESTABLE
 from footfall.token_value import PREFIX, digest

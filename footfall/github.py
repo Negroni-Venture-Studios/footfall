@@ -30,6 +30,7 @@ __all__ = [
     "API_VERSION",
     "CODELOAD",
     "MOST_PAGES",
+    "REPOSITORY_PATTERN",
     "TARBALL_DEADLINE",
     "TARBALL_READ_TIMEOUT",
     "TIMEOUT",
@@ -55,6 +56,11 @@ TIMEOUT: Final = 10.0
 TARBALL_READ_TIMEOUT = 30.0  # seconds that one read of the tarball waits
 TARBALL_DEADLINE = 300.0  # seconds from the first request to the last read
 MOST_PAGES: Final = 100
+# A repository's owner and name. The name is not `.` or `..`, which no repository has and
+# `GitHub._call` refuses.
+REPOSITORY_PATTERN: Final = re.compile(
+    r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}"
+)
 _PAGE_SIZE: Final = 100
 _log = logging.getLogger(__name__)
 _PLACE: Final = re.compile(r"\{\w+\}")

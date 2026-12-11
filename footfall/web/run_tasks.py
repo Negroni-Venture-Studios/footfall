@@ -69,7 +69,7 @@ def _state(page: RunPage, days: int) -> TaskState:
         return task("completed", result=Result(status_of(page)))
     if run.state == "failed":
         reason = clean_text(run.reason, REASON_MOST)
-        return task("completed", error=f"The run failed: {reason}\n\n{OBSERVATIONS}")
+        return task("completed", error=f"{OBSERVATIONS}\n\nThe run failed: {reason}")
     return task("cancelled")
 
 
