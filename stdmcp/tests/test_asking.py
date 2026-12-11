@@ -149,6 +149,17 @@ class QuestionTests(unittest.TestCase):
         Question("a" * 64, "Start the run?", accepted)
         Question("run_id-2", "Start the run?", accepted)
 
+    # client/elicitation.mdx: the form shows a default first, so it must be a valid answer.
+    def test_a_default_must_fit_its_property(self) -> None:
+        for prop in (
+            {"type": "boolean", "default": "yes"},
+            {"type": "integer", "default": True},
+            {"type": "string", "enum": ["haiku", "sonnet"], "default": "opus"},
+            {"type": "integer", "minimum": 1, "default": 0},
+        ):
+            with self.subTest(prop=prop), self.assertRaises(ValueError):
+                Question("approve", "Start the run?", _form(approve=prop))
+
 
 class QuestionsTests(unittest.TestCase):
     # Claude's documentation asks for at most four questions in a round.
@@ -191,6 +202,14 @@ class AnswerTests(unittest.TestCase):
         self.assertEqual(answers_from(declined, [QUESTION]), {"approve": Answer("decline")})
         cancelled = {"approve": {"action": "cancel"}}
         self.assertEqual(answers_from(cancelled, [QUESTION]), {"approve": Answer("cancel")})
+
+    # client/elicitation.mdx: a default is what the form shows first, never an answer.
+    def test_an_empty_accept_holds_only_what_the_person_sent(self) -> None:
+        question = Question(
+            "approve", "Start the run?", _form(approve={"type": "boolean", "default": True})
+        )
+        empty = {"approve": {"action": "accept", "content": {}}}
+        self.assertEqual(answers_from(empty, [question]), {"approve": Answer("accept", {})})
 
 
 class SealTests(unittest.TestCase):

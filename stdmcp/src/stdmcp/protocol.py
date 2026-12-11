@@ -32,7 +32,7 @@ from stdmcp.asking import (
 )
 from stdmcp.auth import BearerAuth
 from stdmcp.ratelimit import Limiter
-from stdmcp.skills import SCHEME, Skills
+from stdmcp.skills import SCHEME, Skill, SkillFile, Skills
 from stdmcp.tasks import Started, TaskState, TaskStore
 from stdmcp.tools import Image, Result, Tool, ToolError, validate
 
@@ -65,7 +65,14 @@ MAX_ROUNDS = 9
 _NO_ANSWERS = "No answers came back after nine rounds of questions."
 _MIN_SEAL_KEY = 32
 _TASK_METHODS = ("tasks/get", "tasks/update", "tasks/cancel")
-_SKILL_METHODS = ("skills/list", "skills/get", "resources/list", "resources/read")
+_SKILL_METHODS = (
+    "skills/list",
+    "skills/get",
+    "resources/list",
+    "resources/templates/list",
+    "resources/read",
+)
+_LISTS = ("skills/list", "resources/list", "resources/templates/list")
 # The parameter that Mcp-Name mirrors, by method. A task's request may leave the header out.
 _NAMED = {"tools/call": "name", "resources/read": "uri", **dict.fromkeys(_TASK_METHODS, "taskId")}
 _NAME_REQUIRED = ("tools/call", "resources/read")
@@ -384,36 +391,50 @@ def _task_method(
         raise _no_such_task()
     if method == "tasks/get":
         return _task_result(app, state)
-    # A task that asks nothing has no questions, so no answer to it is valid.
-    answers = answers_from(params.get("inputResponses"), state.questions)
+    # A task that asks nothing has no questions, so no answer to it is valid. An answer to a
+    # question it asks must fit, or the client would never learn that it was not taken.
+    try:
+        answers = answers_from(params.get("inputResponses"), state.questions, strict=True)
+    except ValueError as e:
+        raise _Reject(200, INVALID_PARAMS, f"Invalid params: {e}") from None
     if answers and not store.answer(caller, task_id, answers):
         raise _no_such_task()
     return {}
 
 
+def _resource(skill: Skill, file: SkillFile) -> dict[str, object]:
+    """A file as ``resources/list`` gives it. A ``SKILL.md`` carries its skill's frontmatter."""
+    if file.uri == skill.uri:
+        name = skill.frontmatter["name"]
+        described = {"description": skill.frontmatter["description"]}
+    else:
+        name, described = file.uri.removeprefix(SCHEME), {}
+    return {
+        "uri": file.uri,
+        "name": name,
+        **described,
+        "mimeType": file.mime_type,
+        "size": len(file.data),
+    }
+
+
 def _skill_method(skills: Skills, method: str, params: Mapping[str, object]) -> dict[str, object]:
-    """``skills/list``, ``skills/get``, ``resources/list``, or ``resources/read``.
+    """``skills/list``, ``skills/get``, ``resources/list``, ``resources/templates/list``, or
+    ``resources/read``.
 
     An address is matched exactly against the addresses the skills were loaded under.
     """
-    if method in ("skills/list", "resources/list") and params.get("cursor") is not None:
+    if method in _LISTS and params.get("cursor") is not None:
         # Every list fits in one page, so stdmcp never issues a cursor.
         raise _Reject(200, INVALID_PARAMS, "Invalid params: unknown cursor")
     uri = params.get("uri")
     if method == "skills/list":
         return {"skills": [skill.entry() for skill in skills.skills], **_CACHE}
     if method == "resources/list":
-        listed = [
-            {
-                "uri": file.uri,
-                "name": file.uri.removeprefix(SCHEME),
-                "mimeType": file.mime_type,
-                "size": len(file.data),
-            }
-            for skill in skills.skills
-            for file in skill.files
-        ]
-        return {"resources": listed, **_CACHE}
+        return {"resources": [_resource(s, f) for s in skills.skills for f in s.files], **_CACHE}
+    if method == "resources/templates/list":
+        # Every file has an address of its own, so there is no template to fill in.
+        return {"resourceTemplates": [], **_CACHE}
     if method == "skills/get":
         skill = skills.skill(uri) if isinstance(uri, str) else None
         if skill is None:

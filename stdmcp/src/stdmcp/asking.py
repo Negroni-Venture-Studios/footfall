@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Literal, cast
 
-from stdmcp.tools import Schema, _check_property, validate
+from stdmcp.tools import Schema, _check_property, _check_value, validate
 
 # Claude's documentation asks for at most four questions in a round.
 MAX_QUESTIONS = 4
@@ -58,6 +58,14 @@ def _check_form(key: str, schema: object) -> None:
         if "pattern" in sub:
             raise ValueError(f"{where}: property {name} uses pattern, which a form does not take")
         _check_property(where, name, sub)
+        if "default" in sub:
+            # The form shows the default first, so it must be an answer the schema takes.
+            try:
+                _check_value(name, sub, sub["default"])
+            except ValueError:
+                raise ValueError(
+                    f"{where}: property {name} has a default it would refuse"
+                ) from None
     required = schema.get("required", [])
     if not isinstance(required, list) or not all(
         isinstance(name, str) and name in properties for name in required
@@ -151,10 +159,14 @@ class Reopened:
     kept: Mapping[str, object]
 
 
-def answers_from(wire: object, questions: Sequence[Question]) -> dict[str, Answer]:
+def answers_from(
+    wire: object, questions: Sequence[Question], *, strict: bool = False
+) -> dict[str, Answer]:
     """The valid answers in an ``inputResponses`` object, keyed by question.
 
-    An accepted answer whose content fails its question's schema is dropped, as are answers
+    An accepted answer holds only what the client sent: a default is never an answer. With
+    ``strict``, an accepted answer whose content fails its question's schema raises
+    ``ValueError``. Without it, such an answer is dropped, as are answers
     to keys that were not asked and answers with an unknown action.
     """
     if not isinstance(wire, dict):
@@ -166,12 +178,19 @@ def answers_from(wire: object, questions: Sequence[Question]) -> dict[str, Answe
             continue
         action = sent.get("action")
         if action == "accept":
+            content = sent.get("content")
             try:
-                content = validate(question.schema, sent.get("content"))
+                validate(question.schema, content)
             except ValueError:
+                if strict:
+                    raise ValueError(
+                        f"the answer to {question.key} does not fit its question"
+                    ) from None
                 continue
-            # A form's properties are booleans, strings, and integers, and validate checked each.
-            answers[question.key] = Answer("accept", cast(dict[str, str | int | bool], content))
+            # validate checked each property the client sent: a boolean, a string, or an integer.
+            answers[question.key] = Answer(
+                "accept", dict(cast(dict[str, str | int | bool], content))
+            )
         elif action == "decline":
             answers[question.key] = Answer("decline")
         elif action == "cancel":

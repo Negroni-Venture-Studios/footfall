@@ -194,7 +194,7 @@ class SkillsTests(Loaded):
         self.assertEqual(body["result"]["capabilities"], {"tools": {}})  # type: ignore[index]
 
     def test_a_cursor_stdmcp_never_issued_is_refused(self) -> None:
-        for method in ("skills/list", "resources/list"):
+        for method in ("skills/list", "resources/list", "resources/templates/list"):
             with self.subTest(method=method):
                 status, body = self.send(modern(method, {"cursor": "page-2"}))
                 self.assertEqual(status, 200)
@@ -203,7 +203,8 @@ class SkillsTests(Loaded):
                 )
 
     def test_skills_answer_2026_07_28_only(self) -> None:
-        for method in ("resources/read", "resources/list", "skills/list", "skills/get"):
+        methods = ("resources/read", "resources/list", "resources/templates/list", "skills/list")
+        for method in (*methods, "skills/get"):
             with self.subTest(method=method):
                 message = {
                     "jsonrpc": "2.0",
@@ -240,6 +241,7 @@ class ResourcesTests(Loaded):
         )
 
     # server/resources.mdx, "Listing Resources".
+    # The skills extension: a SKILL.md's resource SHOULD carry its name and description.
     def test_resources_list_lists_every_file(self) -> None:
         status, body = self.send(modern("resources/list"))
         self.assertEqual(status, 200)
@@ -248,7 +250,8 @@ class ResourcesTests(Loaded):
             [
                 {
                     "uri": "skill://testing/SKILL.md",
-                    "name": "testing/SKILL.md",
+                    "name": "testing",
+                    "description": "Use when a change to a web app needs testing by strangers.",
                     "mimeType": "text/markdown",
                     "size": len(SKILL_MD.encode()),
                 },
@@ -266,6 +269,15 @@ class ResourcesTests(Loaded):
                 },
             ],
         )
+
+    # The server declares resources, so it answers for templates too: it has none.
+    def test_resources_templates_list_is_empty(self) -> None:
+        status, body = self.send(modern("resources/templates/list"))
+        self.assertEqual(status, 200)
+        result = body["result"]
+        self.assertEqual(result["resourceTemplates"], [])
+        self.assertEqual(result["resultType"], "complete")
+        self.assertEqual((result["ttlMs"], result["cacheScope"]), (3_600_000, "public"))
 
     def test_a_skill_address_is_matched_exactly(self) -> None:
         for uri in (
@@ -365,6 +377,91 @@ class LoadingTests(Loaded):
         self.loads(
             {"testing/SKILL.md": "---\nname: testing\ndescription: " + "d" * 1024 + "\n---\n"}
         )
+
+    # The skills extension: the host parses the frontmatter as YAML and compares it field by
+    # field, so each value must read as the same text in YAML 1.1 and 1.2.
+    def test_a_value_yaml_reads_as_more_than_text_must_be_quoted(self) -> None:
+        def skill_md(line: str) -> dict[str, str | bytes]:
+            text = f"---\nname: testing\ndescription: Tests.\n{line}\n---\n"
+            return {"testing/SKILL.md": text}
+
+        unquoted = {
+            "version": "1",
+            "disable-model-invocation": "false",
+            "name-note": "x # c",
+            "tabbed-note": "x\t# c",
+            "hex": "0x1F",
+            "octal": "0o17",
+            "old-octal": "017",
+            "binary": "0b101",
+            "grouped": "1_000",
+            "sexagesimal": "1:30",
+            "float": "1.0",
+            "exponent": "1e3",
+            "half": ".5",
+            "infinity": ".inf",
+            "negative-infinity": "-.Inf",
+            "not-a-number": ".NaN",
+            "date": "2026-12-10",
+            "timestamp": "2026-12-10T09:30:00Z",
+            "spaced-timestamp": "2026-12-10 09:30:00.5 +01:00",
+            "flag-yes": "Yes",
+            "flag-no": "NO",
+            "flag-y": "y",
+            "flag-on": "on",
+            "flag-off": "Off",
+            "flag-true": "TRUE",
+            "nothing": "Null",
+            "tilde": "~",
+            "merge": "<<",
+            "value": "=",
+            "flow": "[a, b]",
+            "mapping": "{a: b}",
+            "anchor": "&a x",
+            "alias": "*a",
+            "tag": "!x y",
+            "literal": "|",
+            "folded": ">",
+            "directive": "%x",
+            "at": "@x",
+            "backtick": "`x`",
+            "tabbed-colon": "a:\tb",
+        }
+        for key, value in unquoted.items():
+            with self.subTest(key=key):
+                message = self.refusal(skill_md(f"{key}: {value}"))
+                self.assertRegex(message, rf"^testing/SKILL\.md: {key} .*quotes")
+        for key, value in unquoted.items():
+            for quote in ("'", '"'):
+                with self.subTest(key=key, quote=quote):
+                    skills = self.loads(skill_md(f"{key}: {quote}{value}{quote}"))
+                    self.assertEqual(skills.skills[0].frontmatter[key], value)
+        self.assertRegex(self.refusal(skill_md("on: x")), r"^testing/SKILL\.md: on ")
+        plain = self.loads(skill_md("version: 1.0.0"))
+        self.assertEqual(plain.skills[0].frontmatter["version"], "1.0.0")
+
+    # The skills extension: a name is lowercase words joined by single hyphens.
+    def test_a_name_has_single_hyphens_between_words(self) -> None:
+        for name in ("-testing", "testing-", "a--b", "a" * 65):
+            with self.subTest(name=name):
+                text = f"---\nname: '{name}'\ndescription: Tests.\n---\n"
+                self.assertIn("name", self.refusal({f"{name}/SKILL.md": text}))
+        for name in ("a" * 64, "web-app-2"):
+            with self.subTest(name=name):
+                self.loads({f"{name}/SKILL.md": f"---\nname: {name}\ndescription: Tests.\n---\n"})
+
+    def test_a_refusal_names_the_skills_directory(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        with self.assertRaises(ValueError) as missing:
+            Skills.load(root / "missing")
+        self.assertIn(str(root / "missing"), str(missing.exception))
+        write(root, {**FILES, "README.md": "x"})
+        with self.assertRaises(ValueError) as stray:
+            Skills.load(root)
+        self.assertIn("README.md", str(stray.exception))
+        self.assertIn(str(root), str(stray.exception))
 
     # The skills extension, "Limits": at most 512 files and 16 MiB in a skill.
     def test_a_skill_is_refused_for_what_it_holds(self) -> None:

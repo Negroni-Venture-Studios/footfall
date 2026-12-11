@@ -22,11 +22,33 @@ MAX_BYTES = 16 * 1024 * 1024
 SCHEME = "skill://"
 
 _PART = re.compile(r"[A-Za-z0-9._-]+")
-_NAME = re.compile(r"[a-z0-9-]{1,64}")
+_NAME = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
+_MAX_NAME = 64
 _MAX_DESCRIPTION = 1024
 _FIELD = re.compile(r"([A-Za-z][A-Za-z0-9_-]*): (.*)")
 # A plain YAML value cannot start with these. A value that does goes in quotes.
 _INDICATORS = frozenset("-?:,[]{}#&*!|>'\"%@`")
+# A comment, or a value that is a mapping in turn.
+_STRUCTURE = re.compile(r"\s#|:\s|:$")
+# Plain values that YAML 1.1 or 1.2 reads as something other than text: booleans and null,
+# the merge and value keys, integers, floats, and timestamps. Floats follow the readers
+# rather than the 1.1 schema, whose own pattern would also take 1.0.0.
+_NOT_TEXT = re.compile(
+    r"""
+    y|n|yes|no|true|false|on|off|null|~|<<|=
+    | [-+]?[0-9][0-9_]*
+    | [-+]?0x[0-9a-f_]+ | [-+]?0o[0-7_]+ | [-+]?0b[01_]+
+    | [-+]?[0-9][0-9_]*(:[0-5]?[0-9])+(\.[0-9_]*)?
+    | [-+]?[0-9][0-9_]*\.[0-9_]*(e[-+]?[0-9]+)?
+    | [-+]?\.[0-9][0-9_]*(e[-+]?[0-9]+)?
+    | [-+]?[0-9]+e[-+]?[0-9]+
+    | [-+]?\.inf | \.nan
+    | [0-9]{4}-[0-9]{1,2}-[0-9]{1,2}
+      ( (t|[ \t]+) [0-9]{1,2}:[0-9]{2}:[0-9]{2} (\.[0-9]*)?
+        ([ \t]* (z|[-+][0-9]{1,2}(:[0-9]{2})?))? )?
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
 # Fixed, because mimetypes reads files that differ from one machine to the next.
 _TYPES = {
     ".md": "text/markdown",
@@ -114,6 +136,8 @@ class Skills:
         Raises ``ValueError`` naming the file at fault. Files and directories whose names
         start with a dot are left out.
         """
+        if not directory.is_dir():
+            raise ValueError(f"{directory}: the skills directory does not exist")
         skills = []
         for entry in sorted(directory.iterdir()):
             if entry.name.startswith("."):
@@ -121,7 +145,9 @@ class Skills:
             if entry.is_symlink():
                 raise ValueError(f"{entry.name}: a skill cannot be a symbolic link")
             if not entry.is_dir():
-                raise ValueError(f"{entry.name}: each file belongs in a skill's directory")
+                raise ValueError(
+                    f"{entry.name} in {directory}: each file belongs in a skill's directory"
+                )
             skills.append(_load(entry))
         return cls(tuple(skills))
 
@@ -203,10 +229,15 @@ def _frontmatter(where: str, text: str) -> dict[str, str]:
         key = match.group(1)
         if key in fields:
             raise ValueError(f"{where}: {key} is given twice")
+        if _NOT_TEXT.fullmatch(key):
+            raise ValueError(f"{where}: {key} is not text to YAML, so it cannot be a key")
         fields[key] = _value(where, key, match.group(2).strip())
     name, description = fields.get("name"), fields.get("description")
-    if name is None or not _NAME.fullmatch(name):
-        raise ValueError(f"{where}: name is 1 to 64 lowercase letters, digits, and hyphens")
+    if name is None or len(name) > _MAX_NAME or not _NAME.fullmatch(name):
+        raise ValueError(
+            f"{where}: name is 1 to {_MAX_NAME} lowercase letters and digits, "
+            "with single hyphens between them"
+        )
     if description is None or not 1 <= len(description) <= _MAX_DESCRIPTION:
         raise ValueError(f"{where}: description is 1 to {_MAX_DESCRIPTION} characters")
     return fields
@@ -221,6 +252,6 @@ def _value(where: str, key: str, raw: str) -> str:
                 f"{where}: {key} is one quoted value, with no quote or backslash inside it"
             )
         return inner
-    if not raw or raw[0] in _INDICATORS or ": " in raw or " #" in raw or raw.endswith(":"):
-        raise ValueError(f"{where}: {key} holds more than plain text, so it goes in quotes")
+    if not raw or raw[0] in _INDICATORS or _STRUCTURE.search(raw) or _NOT_TEXT.fullmatch(raw):
+        raise ValueError(f"{where}: {key} is not plain text to YAML, so put its value in quotes")
     return raw

@@ -382,8 +382,7 @@ class TasksUpdateTests(unittest.TestCase):
             host.store.answered,
             [(CALLER, "r-7", {"approve": Answer("accept", {"approve": True})})],
         )
-        invalid = {"approve": {"action": "accept", "content": {"approve": "yes"}}}
-        for state, sent in ((WORKING, responses), (ASKING, invalid), (ASKING, None)):
+        for state, sent in ((WORKING, responses), (ASKING, None)):
             with self.subTest(status=state.status, sent=sent):
                 host = Host()
                 host.store.put(CALLER, state)
@@ -393,6 +392,31 @@ class TasksUpdateTests(unittest.TestCase):
                 self.assertEqual(status, 200)
                 self.assertEqual(body["result"], {"resultType": "complete", "_meta": META})
                 self.assertEqual(host.store.answered, [])
+
+    # "Answering a task's questions": a client must learn that its answer was not taken.
+    def test_an_answer_that_does_not_fit_its_question_is_refused(self) -> None:
+        invalid = {"approve": {"action": "accept", "content": {"approve": "yes"}}}
+        host = Host()
+        host.store.put(CALLER, ASKING)
+        status, body = send(
+            host.app(), modern("tasks/update", {"taskId": "r-7", "inputResponses": invalid})
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            body["error"],
+            {
+                "code": -32602,
+                "message": "Invalid params: the answer to approve does not fit its question",
+            },
+        )
+        self.assertEqual(host.store.answered, [])
+        # An answer to a key that was never asked is still dropped.
+        stray = {"stray": {"action": "accept", "content": {"stray": "yes"}}}
+        status, body = send(
+            host.app(), modern("tasks/update", {"taskId": "r-7", "inputResponses": stray})
+        )
+        self.assertEqual(body["result"], {"resultType": "complete", "_meta": META})
+        self.assertEqual(host.store.answered, [])
 
 
 class TasksCancelTests(unittest.TestCase):
