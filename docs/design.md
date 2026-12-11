@@ -224,7 +224,7 @@ The MCP endpoint follows the stateless core of the 2026-07-28 specification and 
 
 | Tool | What it does |
 |---|---|
-| `list_apps` | Repositories the GitHub App is installed on that the caller can read, and which of them have a manifest |
+| `list_apps` | Repositories the GitHub App is installed on that the caller can read, with whether each has a manifest. A repository without one is listed too, and can still be tested |
 | `list_personas` | Persona ids, each with a line describing who they are and their device |
 | `start_run(repo, ref, personas?, brief?, focus?, mode?, model?, request_key?)` | Checks and queues a run and returns its id and the address of its live page at once. A second call with the same `request_key` from the same person returns the first run. A retry cannot start two runs |
 | `run_status(run_id)` | Queued, awaiting approval, preparing, running with each persona's progress, finished, or failed with the reason |
@@ -233,7 +233,7 @@ The MCP endpoint follows the stateless core of the 2026-07-28 specification and 
 | `get_screenshot(run_id, screenshot_id)` | One screenshot, as MCP image content |
 | `cancel_run(run_id)` | Stops a run and its spending |
 
-`focus` is a short note from the caller, such as "the new gauge cards on /gauges". It is added to every tester's brief for that run. `mode` is `full` by default. `quick` runs the scripted checks only. They take a minute or two and use no model. An agent can afford them on every change.
+`personas` are ids from `list_personas`, and at most the instance's limit for a run. `model` is `claude-sonnet-5-5` or `claude-opus-5-5`. `focus` is a short note from the caller, such as "the new gauge cards on /gauges". It is added to every tester's brief for that run. `mode` is `full` by default. `quick` runs the scripted checks only. They take a minute or two and use no model. An agent can afford them on every change.
 
 A run takes minutes. Where the client supports the Tasks extension `start_run` returns a task on which it can wait. The task is checked every 15 seconds and kept for as long as the run is. A run awaiting approval asks its question through the task. Other clients poll `run_status`.
 
@@ -243,7 +243,7 @@ Every free-text field in a result has a length limit. The tool descriptions say 
 
 Footfall's skills say when a coding agent should call it, how to add a manifest and briefs to a repository, and how to read the results. They also say to check a finding against its screenshots before acting on it. Quick mode fits after a change to the interface and a full run before asking a person to review. The MCP server serves the skills through the skills extension. The same files are also published as a Claude Code plugin for cloud sessions and other places where Claude does not yet load skills from a server. The repository is a plugin marketplace, and the plugin is in `plugins/footfall/`.
 
-Agents connect in one of three ways. A Claude Code cloud session or claude.ai adds Footfall as a custom connector and signs in through Footfall's OAuth server. Cloud sessions get Tasks only from connectors. A local Claude Code session can do the same or send an agent token made on Footfall's Tokens page. It reads the token from an environment variable named in the project's `.mcp.json`. Scripts and continuous integration use agent tokens.
+Agents connect in one of three ways. A Claude Code cloud session or claude.ai adds Footfall as a custom connector and signs in through Footfall's OAuth server. Cloud sessions get Tasks only from connectors. A local Claude Code session can do the same or send an agent token made on Footfall's Tokens page. It reads the token from an environment variable named in the project's `.mcp.json`. Scripts and continuous integration use agent tokens. An agent token starts with `footfall_`.
 
 The details are in the [design for the 2026-07-28 features](specs/2026-11-24-mcp-2026-07-28-design.md) and the [design for phase 4](specs/2026-12-10-phase-4-agents-design.md).
 

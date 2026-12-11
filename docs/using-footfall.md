@@ -26,7 +26,7 @@ The round button at the top right of every page changes the theme. It moves from
 
 *The Runs page.*
 
-The Runs page lists the recent runs you can see. You see a run when you can read its repository on GitHub. An admin sees every run. Footfall keeps each run for 14 days unless an admin changes that in Settings.
+The Runs page lists the recent runs you can see. When a coding agent started a run with one of your agent tokens, the list names the token under your name. You see a run when you can read its repository on GitHub. An admin sees every run. Footfall keeps each run for 14 days unless an admin changes that in Settings.
 
 Footfall can test a repository once its GitHub App is installed there and the repository holds a `footfall.toml` and a brief. [docs/manifest.md](manifest.md) says how to write them. To test your app, fill in **Start a run**:
 
@@ -52,7 +52,7 @@ A full run needs the Anthropic key in Settings. A run's ceiling is $12 unless an
 
 A run's page shows the run as it happens. While the run goes on the page refreshes every 10 seconds. A link under the heading stops the refreshing.
 
-The heading gives the repository, the commit, and the branch. Under it are who started the run, when, and the run's id. Four figures follow: the run's state, how many testers are done, how many findings there are, and what the run has spent.
+The heading gives the repository, the commit, and the branch. Under it are who started the run, when, and the run's id. A run that a token started says "with the token" and its name. Four figures follow: the run's state, how many testers are done, how many findings there are, and what the run has spent.
 
 Each tester has a card under **Testers**. The card gives the persona, its device, its language, its text size, and its theme. It shows how many steps the tester has taken of the most it may take. Settings calls that limit actions for each persona. The card also gives the findings the tester has reported.
 
