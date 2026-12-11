@@ -15,11 +15,25 @@ import base64
 import json
 import logging
 import math
-from collections.abc import Hashable, Mapping
-from dataclasses import dataclass
+import time
+from collections.abc import Callable, Hashable, Mapping
+from dataclasses import dataclass, field
+from types import MappingProxyType
 
+from stdmcp.asking import (
+    _OTHER_CALL,
+    Answer,
+    Call,
+    Questions,
+    StateRefused,
+    answers_from,
+    issue,
+    reopen,
+)
 from stdmcp.auth import BearerAuth
 from stdmcp.ratelimit import Limiter
+from stdmcp.skills import SCHEME, Skill, SkillFile, Skills
+from stdmcp.tasks import Started, TaskState, TaskStore
 from stdmcp.tools import Image, Result, Tool, ToolError, validate
 
 MODERN = "2026-07-28"
@@ -31,16 +45,37 @@ _HEADERLESS_VERSION = "2025-03-26"
 
 _VERSION_KEY = "io.modelcontextprotocol/protocolVersion"
 _SERVER_INFO_KEY = "io.modelcontextprotocol/serverInfo"
+_CAPABILITIES_KEY = "io.modelcontextprotocol/clientCapabilities"
+TASKS_EXTENSION = "io.modelcontextprotocol/tasks"
+SKILLS_EXTENSION = "io.modelcontextprotocol/skills"
 _CACHE = {"ttlMs": 3_600_000, "cacheScope": "public"}
 
 INVALID_REQUEST = -32600
 METHOD_NOT_FOUND = -32601
 INVALID_PARAMS = -32602
+INTERNAL_ERROR = -32603
 HEADER_MISMATCH = -32020
+MISSING_CAPABILITY = -32021
 UNSUPPORTED_PROTOCOL_VERSION = -32022
 
 _CRASHED = "The server couldn't answer that just now."
 _TOO_LARGE = "The answer was too large; ask for less."
+# Claude's documentation asks for at most nine rounds of questions in a tool call.
+MAX_ROUNDS = 9
+_NO_ANSWERS = "No answers came back after nine rounds of questions."
+_MIN_SEAL_KEY = 32
+_TASK_METHODS = ("tasks/get", "tasks/update", "tasks/cancel")
+_SKILL_METHODS = (
+    "skills/list",
+    "skills/get",
+    "resources/list",
+    "resources/templates/list",
+    "resources/read",
+)
+_LISTS = ("skills/list", "resources/list", "resources/templates/list")
+# The parameter that Mcp-Name mirrors, by method. A task's request may leave the header out.
+_NAMED = {"tools/call": "name", "resources/read": "uri", **dict.fromkeys(_TASK_METHODS, "taskId")}
+_NAME_REQUIRED = ("tools/call", "resources/read")
 
 log = logging.getLogger("stdmcp")
 
@@ -63,6 +98,23 @@ class App:
     auth: BearerAuth | None = None
     # Counts each caller, and every caller together, before the message is read.
     limiter: Limiter | None = None
+    # Seals the state of a tool's questions with HMAC-SHA256. Never in the App's repr.
+    seal_key: bytes | None = field(default=None, repr=False)
+    # How long a person has to answer a round of questions.
+    question_seconds: int = 600
+    clock: Callable[[], float] = time.time
+    # Reads, answers, and cancels the tasks that handlers start.
+    tasks: TaskStore | None = None
+    # Served through the skills extension, each file also a resource.
+    skills: Skills | None = None
+
+    def __post_init__(self) -> None:
+        if any(tool.asks for tool in self.tools) and (
+            self.seal_key is None or len(self.seal_key) < _MIN_SEAL_KEY
+        ):
+            raise ValueError(f"a tool that asks needs a seal_key of at least {_MIN_SEAL_KEY} bytes")
+        if any(tool.tasks for tool in self.tools) and self.tasks is None:
+            raise ValueError("a tool that answers with tasks needs a task store")
 
     def server_info(self) -> dict[str, object]:
         """The ``Implementation`` object of the 2026-07-28 schema."""
@@ -133,21 +185,45 @@ def _check_modern_headers(
             f"Mcp-Method header value {headers.get('mcp-method')!r} "
             f"does not match body value {method!r}"
         )
-    if method == "tools/call":
+    named = _NAMED.get(method)
+    if named is not None:
         name = headers.get("mcp-name")
         if name is None:
-            raise _mismatch("Mcp-Name header is missing")
-        if _decode_header(name) != params.get("name"):
+            if method in _NAME_REQUIRED:
+                raise _mismatch("Mcp-Name header is missing")
+        elif _decode_header(name) != params.get(named):
             raise _mismatch(
-                f"Mcp-Name header value {name!r} does not match body value {params.get('name')!r}"
+                f"Mcp-Name header value {name!r} does not match body value {params.get(named)!r}"
             )
+
+
+def _capabilities(meta: object) -> tuple[bool, bool]:
+    """Whether a 2026-07-28 client can answer a form, and whether it declared Tasks."""
+    declared = meta.get(_CAPABILITIES_KEY) if isinstance(meta, dict) else None
+    if not isinstance(declared, dict):
+        return False, False
+    elicitation = declared.get("elicitation")
+    # An empty elicitation object means form mode (client/elicitation.mdx, "Capabilities").
+    can_ask = isinstance(elicitation, dict) and (
+        not elicitation or isinstance(elicitation.get("form"), dict)
+    )
+    extensions = declared.get("extensions")
+    can_task = isinstance(extensions, dict) and isinstance(extensions.get(TASKS_EXTENSION), dict)
+    return can_ask, can_task
 
 
 def _text_result(text: str, is_error: bool) -> dict[str, object]:
     return {"content": [{"type": "text", "text": text}], "isError": is_error}
 
 
-def _call_tool(app: App, params: Mapping[str, object], caller: Hashable) -> dict[str, object]:
+def _call_tool(
+    app: App,
+    params: Mapping[str, object],
+    caller: Hashable,
+    *,
+    can_ask: bool = False,
+    can_task: bool = False,
+) -> dict[str, object]:
     name = params.get("name")
     if not isinstance(name, str):
         raise _Reject(200, INVALID_PARAMS, "Invalid params: name must be a string")
@@ -165,12 +241,75 @@ def _call_tool(app: App, params: Mapping[str, object], caller: Hashable) -> dict
         arguments = validate(tool.input_schema, arguments)
     except ValueError as e:
         return _text_result(str(e), True)
+    # Only a tool that asks has a key: App refuses one that asks without it.
+    key = app.seal_key if tool.asks else None
+    call = Call(can_ask, can_task)
+    state = params.get("requestState")
+    if state is not None:
+        if key is None:
+            raise _Reject(200, INVALID_PARAMS, f"Invalid params: {_OTHER_CALL}")
+        try:
+            reopened = reopen(
+                key, state, tool=name, arguments=arguments, caller=caller, now=app.clock()
+            )
+        except StateRefused as e:
+            raise _Reject(200, INVALID_PARAMS, f"Invalid params: {e}") from None
+        answers: Mapping[str, Answer] = answers_from(
+            params.get("inputResponses"), reopened.questions
+        )
+        call = Call(can_ask, can_task, reopened.round, MappingProxyType(answers), reopened.kept)
+    elif params.get("inputResponses") is not None:
+        raise _Reject(
+            200, INVALID_PARAMS, "Invalid params: inputResponses need the requestState they answer"
+        )
+    first: tuple[object, ...] = () if app.auth is None else (caller,)
+    if tool.asks or tool.tasks:
+        first += (call,)
+    store = app.tasks if tool.tasks else None
     try:
-        if app.auth is None:
-            returned = tool.handler(**arguments)
-        else:
-            returned = tool.handler(caller, **arguments)
+        returned = tool.handler(*first, **arguments)
+        if isinstance(returned, Started):
+            if store is None or not can_task:
+                raise TypeError("started a task, which this call cannot answer with")
+            started = store.get(caller, returned.task_id)
+            if started is None:
+                raise LookupError(f"started task {returned.task_id!r}, which its store lacks")
+            return {"resultType": "task", **started.task()}
+        if isinstance(returned, Questions):
+            if key is None or not can_ask:
+                raise TypeError("returned questions, which this call cannot ask")
+            if call.round >= MAX_ROUNDS:
+                return _text_result(_NO_ANSWERS, True)
+            expires = int(app.clock()) + app.question_seconds
+            sealed = issue(
+                key,
+                tool=name,
+                arguments=arguments,
+                caller=caller,
+                expires=expires,
+                round=call.round + 1,
+                questions=returned,
+            )
+            return {
+                "resultType": "input_required",
+                "inputRequests": {q.key: q.request() for q in returned.questions},
+                "requestState": sealed,
+            }
         result = returned if isinstance(returned, Result) else Result(returned)
+    except ToolError as e:
+        return _text_result(str(e), True)
+    except Exception:
+        log.exception("tool %s failed", name)
+        return _text_result(_CRASHED, True)
+    return _result_of(app, f"tool {name}", result)
+
+
+def _result_of(app: App, where: str, result: Result) -> dict[str, object]:
+    """``result`` as a tool's result, or the message for a crash when it cannot be sent.
+
+    ``where`` names the tool or the task in the log.
+    """
+    try:
         structured = result.structured
         if structured is not None and not isinstance(structured, dict):
             raise TypeError(
@@ -185,10 +324,8 @@ def _call_tool(app: App, params: Mapping[str, object], caller: Hashable) -> dict
             if structured is None
             else json.dumps(structured, ensure_ascii=False, allow_nan=False)
         )
-    except ToolError as e:
-        return _text_result(str(e), True)
     except Exception:
-        log.exception("tool %s failed", name)
+        log.exception("%s failed", where)
         return _text_result(_CRASHED, True)
     # Images go as base64, so only the text counts towards max_result_chars.
     if text is not None and len(text) > app.max_result_chars:
@@ -211,6 +348,119 @@ def _call_tool(app: App, params: Mapping[str, object], caller: Hashable) -> dict
     return answer
 
 
+def _no_such_task() -> _Reject:
+    return _Reject(200, INVALID_PARAMS, "Invalid params: no such task")
+
+
+def _task_result(app: App, state: TaskState) -> dict[str, object]:
+    """The task and what its status carries, as ``tasks/get`` answers."""
+    result = state.task()
+    if state.status == "input_required":
+        result["inputRequests"] = {q.key: q.request() for q in state.questions}
+    elif state.status == "completed":
+        # A tool's own failure is a completed task with an error result, as a tool call's is.
+        result["result"] = (
+            _text_result(str(state.error), True)
+            if state.result is None
+            else _result_of(app, f"task {state.task_id}", state.result)
+        )
+    elif state.status == "failed":
+        result["error"] = {"code": INTERNAL_ERROR, "message": str(state.error)}
+    return result
+
+
+def _task_method(
+    app: App, store: TaskStore, method: str, params: Mapping[str, object], caller: Hashable
+) -> dict[str, object]:
+    """``tasks/get``, ``tasks/update``, or ``tasks/cancel``, answered from the store.
+
+    A task the store does not find for this caller is no such task, whoever it belongs to.
+    """
+    if not _capabilities(params.get("_meta"))[1]:
+        data: dict[str, object] = {"requiredCapabilities": {"extensions": {TASKS_EXTENSION: {}}}}
+        raise _Reject(400, MISSING_CAPABILITY, "Missing required client capability", data)
+    task_id = params.get("taskId")
+    if not isinstance(task_id, str):
+        raise _Reject(200, INVALID_PARAMS, "Invalid params: taskId must be a string")
+    if method == "tasks/cancel":
+        if not store.cancel(caller, task_id):
+            raise _no_such_task()
+        return {}
+    state = store.get(caller, task_id)
+    if state is None:
+        raise _no_such_task()
+    if method == "tasks/get":
+        return _task_result(app, state)
+    # A task that asks nothing has no questions, so no answer to it is valid. An answer to a
+    # question it asks must fit, or the client would never learn that it was not taken.
+    try:
+        answers = answers_from(params.get("inputResponses"), state.questions, strict=True)
+    except ValueError as e:
+        raise _Reject(200, INVALID_PARAMS, f"Invalid params: {e}") from None
+    if answers and not store.answer(caller, task_id, answers):
+        raise _no_such_task()
+    return {}
+
+
+def _resource(skill: Skill, file: SkillFile) -> dict[str, object]:
+    """A file as ``resources/list`` gives it. A ``SKILL.md`` carries its skill's frontmatter."""
+    if file.uri == skill.uri:
+        name = skill.frontmatter["name"]
+        described = {"description": skill.frontmatter["description"]}
+    else:
+        name, described = file.uri.removeprefix(SCHEME), {}
+    return {
+        "uri": file.uri,
+        "name": name,
+        **described,
+        "mimeType": file.mime_type,
+        "size": len(file.data),
+    }
+
+
+def _skill_method(skills: Skills, method: str, params: Mapping[str, object]) -> dict[str, object]:
+    """``skills/list``, ``skills/get``, ``resources/list``, ``resources/templates/list``, or
+    ``resources/read``.
+
+    An address is matched exactly against the addresses the skills were loaded under.
+    """
+    if method in _LISTS and params.get("cursor") is not None:
+        # Every list fits in one page, so stdmcp never issues a cursor.
+        raise _Reject(200, INVALID_PARAMS, "Invalid params: unknown cursor")
+    uri = params.get("uri")
+    if method == "skills/list":
+        return {"skills": [skill.entry() for skill in skills.skills], **_CACHE}
+    if method == "resources/list":
+        return {"resources": [_resource(s, f) for s in skills.skills for f in s.files], **_CACHE}
+    if method == "resources/templates/list":
+        # Every file has an address of its own, so there is no template to fill in.
+        return {"resourceTemplates": [], **_CACHE}
+    if method == "skills/get":
+        skill = skills.skill(uri) if isinstance(uri, str) else None
+        if skill is None:
+            raise _Reject(200, INVALID_PARAMS, "Invalid params: no such skill")
+        return {"skill": skill.entry(), **_CACHE}
+    file = skills.file(uri) if isinstance(uri, str) else None
+    if file is None:
+        raise _Reject(200, INVALID_PARAMS, "Invalid params: no such resource")
+    return {"contents": [file.contents()], **_CACHE}
+
+
+def _capability_list(app: App) -> dict[str, object]:
+    """The server's capabilities, as ``server/discover`` declares them."""
+    capabilities: dict[str, object] = {"tools": {}}
+    extensions: dict[str, object] = {}
+    if app.tasks is not None:
+        extensions[TASKS_EXTENSION] = {}
+    if app.skills is not None:
+        # The skills extension serves each file through resources/read.
+        capabilities["resources"] = {}
+        extensions[SKILLS_EXTENSION] = {}
+    if extensions:
+        capabilities["extensions"] = extensions
+    return capabilities
+
+
 def _modern(
     app: App, method: str, params: Mapping[str, object], caller: Hashable
 ) -> dict[str, object]:
@@ -218,14 +468,19 @@ def _modern(
     if method == "server/discover":
         result = {
             "supportedVersions": list(SUPPORTED_VERSIONS),
-            "capabilities": {"tools": {}},
+            "capabilities": _capability_list(app),
             "instructions": app.instructions,
             **_CACHE,
         }
     elif method == "tools/list":
         result = {"tools": [t.listing() for t in app.tools], **_CACHE}
     elif method == "tools/call":
-        result = _call_tool(app, params, caller)
+        can_ask, can_task = _capabilities(params.get("_meta"))
+        result = _call_tool(app, params, caller, can_ask=can_ask, can_task=can_task)
+    elif method in _TASK_METHODS and app.tasks is not None:
+        result = _task_method(app, app.tasks, method, params, caller)
+    elif method in _SKILL_METHODS and app.skills is not None:
+        result = _skill_method(app.skills, method, params)
     else:
         raise _Reject(404, METHOD_NOT_FOUND, f"Method not found: {method}")
     # Every result carries resultType, and SHOULD name the server (schema.ts, Result).
