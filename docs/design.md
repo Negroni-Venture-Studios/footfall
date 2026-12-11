@@ -226,7 +226,7 @@ The MCP endpoint follows the stateless core of the 2026-07-28 specification and 
 |---|---|
 | `list_apps` | Repositories the GitHub App is installed on that the caller can read, with whether each has a manifest. A repository without one is listed too, and can still be tested |
 | `list_personas` | Persona ids, each with a line describing who they are and their device |
-| `start_run(repo, ref, personas?, brief?, focus?, mode?, model?, request_key?)` | Checks and queues a run and returns its id and the address of its live page at once. A second call with the same `request_key` from the same person returns the first run. A retry cannot start two runs |
+| `start_run(repo, ref, personas?, brief?, focus?, mode?, model?, request_key?)` | Checks and queues a run and returns its id and the address of its live page at once. A second call with the same `request_key` from the same person returns the first run. A retry cannot start two runs, so an agent should always send a `request_key` |
 | `run_status(run_id)` | Queued, awaiting approval, preparing, running with each persona's progress, finished, or failed with the reason |
 | `get_results(run_id, cursor?)` | The summary and a page of findings as structured data, with a cursor for the next page |
 | `get_finding(run_id, finding_id)` | One finding in full, with every tester's steps |

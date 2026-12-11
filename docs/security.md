@@ -68,7 +68,7 @@ The audit log in the run database records each use of the setup code and each wr
 
 A coding agent reaches Footfall at `/mcp` with an agent token. The endpoint reads no cookies. It is exempt from Django's CSRF check because a bearer token alone says who is calling. It refuses a request that carries an `Origin` header other than Footfall's own address. A page on another site cannot then use a token that a browser holds. It takes a body of at most 1 MiB.
 
-The web process sends the orchestrator only the token's digest. Each token may make 120 requests a minute, in bursts of 30. All tokens together may make 600 a minute. A request with no valid token counts against its address only. Where the orchestrator does not answer, the endpoint says 503 and asks the client to try again. It never says 401. A 401 would send a client to sign in again.
+The web process sends the orchestrator only the token's digest. Each token may make 120 requests a minute, in bursts of 30. All tokens together may make 600 a minute. A request with no valid token counts against its address only. The endpoint answers 503 only when the bearer check or a poll of a task cannot reach the orchestrator, and it never says 401 then. A 401 would send a client to sign in again. Inside a tool call the agent gets a tool error. A `start_run` that is not answered tells the agent to call it again with the same `request_key`, since the run may have started.
 
 A token's limit on repositories applies to every tool. The orchestrator checks it again for every run. Tester text, and the reason a run failed, leave the endpoint cleaned, cut to their limits, and labelled as observations. The tool descriptions tell the agent to check a finding against its screenshots.
 
