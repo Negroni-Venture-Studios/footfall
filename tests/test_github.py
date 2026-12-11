@@ -690,6 +690,20 @@ def test_file_decodes_the_content_at_the_ref_and_quotes_the_path() -> None:
     assert sent.query == f"ref={SHA_A}"
 
 
+def test_has_file_asks_the_contents_api_at_the_default_branch() -> None:
+    with github_fake() as fake:
+        token = _installation_token(fake)
+        client = client_for(fake)
+        fake.files[(APP, "", "footfall.toml")] = b'name = "x"\n'
+        assert client.has_file(token, APP, "footfall.toml")
+        sent = fake.requests[-1]
+        assert sent.path == f"/repos/{APP}/contents/footfall.toml"
+        assert sent.query == ""
+        assert not client.has_file(token, APP, "missing.toml")
+        fake.files[(APP, "", "docs")] = "dir"
+        assert not client.has_file(token, APP, "docs")
+
+
 def test_file_is_none_for_a_directory_a_symlink_and_a_404() -> None:
     with github_fake() as fake:
         token = _installation_token(fake)

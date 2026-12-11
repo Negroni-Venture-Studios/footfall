@@ -464,6 +464,14 @@ class GitHub:
         because GitHub answers 403 to a file of 1 to 100 MB without it, and a file over 1 MiB
         then comes with no content, which is `AnswerTooLarge`.
         """
+        return self._contents(token, repository, path, urllib.parse.urlencode({"ref": ref}))
+
+    def has_file(self, token: str, repository: str, path: str) -> bool:
+        """Whether there is a file at `path` on the repository's default branch, which the
+        contents API answers when it is given no ref. A 404 and a folder are false."""
+        return self._contents(token, repository, path, "") is not None
+
+    def _contents(self, token: str, repository: str, path: str, query: str) -> bytes | None:
         route = "/repos/{owner}/{name}/contents/{path}"
         owner, name = _owner_and_name(repository, route)
 
@@ -483,7 +491,7 @@ class GitHub:
             [owner, name, path],
             parse,
             token=token,
-            query=urllib.parse.urlencode({"ref": ref}),
+            query=query,
             absent_ok=True,
             accept="application/vnd.github.object+json",
         )

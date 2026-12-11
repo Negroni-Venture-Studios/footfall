@@ -1,18 +1,20 @@
-"""A stand-in for the orchestrator, for the web process's tests: it answers the twenty-two calls
+"""A stand-in for the orchestrator, for the web process's tests: it answers the twenty-five calls
 the web process makes from state a test sets, and records each call."""
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 from footfall.orchestrator.client import (
     App,
+    AppsView,
     AuditPage,
     OrchestratorError,
     OrchestratorRefused,
     OrchestratorUnreachable,
     PersonAccess,
+    PersonasView,
     RunListing,
     RunPage,
     SettingsView,
@@ -35,6 +37,10 @@ NO_APP = App(
     settings_url=None,
 )
 FIRST_IN_QUEUE = Started("r_" + "a" * 26, 1)
+
+
+def _listed(within: Sequence[str] | None) -> list[str] | None:
+    return None if within is None else list(within)
 
 
 @dataclass
@@ -61,6 +67,11 @@ class FakeOrchestrator:
     tokens_made: dict[int, TokenRow] = field(default_factory=dict)  # what `tokens` lists, by id
     allowance_most: str = "12.00"  # what `tokens` gives as the most a new allowance may be
     allowance_default: str = "5.00"  # what `tokens` gives as a new allowance's default
+    apps_view: AppsView = field(default_factory=lambda: AppsView([], 0))  # what `apps` gives
+    personas_view: PersonasView = field(  # what `personas` gives
+        default_factory=lambda: PersonasView([], 12, [])
+    )
+    results: dict[str, dict[str, Any]] = field(default_factory=dict)  # what `run_results` gives
     holders: dict[str, TokenHolder] = field(default_factory=dict)  # what `agent_token` gives
     taken: bool = True  # what `deliver` gives: whether the orchestrator took the delivery
     stalls: bool = False  # makes `deliver` wait for ever, as an orchestrator that never answers
@@ -137,6 +148,11 @@ class FakeOrchestrator:
         mode: str,
         brief: str,
         focus: str | None,
+        personas: Sequence[str] = (),
+        model: str | None = None,
+        request_key: str | None = None,
+        token: str | None = None,
+        within: Sequence[str] | None = None,
     ) -> Started:
         self._call(
             "start_from_github",
@@ -146,6 +162,13 @@ class FakeOrchestrator:
             mode=mode,
             brief=brief,
             focus=focus,
+        )
+        self.calls[-1][1].update(
+            personas=list(personas),
+            model=model,
+            request_key=request_key,
+            token=token,
+            within=None if within is None else list(within),
         )
         return self.started
 
@@ -157,21 +180,39 @@ class FakeOrchestrator:
         self._call("kept_days", by=by)
         return self.kept
 
-    async def run_page(self, by: int, run_id: str) -> RunPage:
-        self._call("run_page", by=by, run_id=run_id)
+    async def run_page(self, by: int, run_id: str, within: Sequence[str] | None = None) -> RunPage:
+        self._call("run_page", by=by, run_id=run_id, within=_listed(within))
         if run_id not in self.pages:
             raise OrchestratorRefused(NO_SUCH_RUN.format(run_id=run_id))
         return self.pages[run_id]
 
-    async def stop(self, by: int, run_id: str) -> str:
-        self._call("stop", by=by, run_id=run_id)
+    async def stop(self, by: int, run_id: str, within: Sequence[str] | None = None) -> str:
+        self._call("stop", by=by, run_id=run_id, within=_listed(within))
         return "cancelled"
 
-    async def screenshot(self, by: int, run_id: str, path: str) -> bytes:
-        self._call("screenshot", by=by, run_id=run_id, path=path)
+    async def screenshot(
+        self, by: int, run_id: str, path: str, within: Sequence[str] | None = None
+    ) -> bytes:
+        self._call("screenshot", by=by, run_id=run_id, path=path, within=_listed(within))
         if (run_id, path) not in self.screenshots:
             raise OrchestratorRefused(NO_SUCH_SCREENSHOT.format(run_id=run_id))
         return self.screenshots[(run_id, path)]
+
+    async def apps(self, by: int, within: Sequence[str] | None) -> AppsView:
+        self._call("apps", by=by, within=_listed(within))
+        return self.apps_view
+
+    async def personas(self, by: int) -> PersonasView:
+        self._call("personas", by=by)
+        return self.personas_view
+
+    async def run_results(
+        self, by: int, run_id: str, within: Sequence[str] | None
+    ) -> dict[str, Any]:
+        self._call("run_results", by=by, run_id=run_id, within=_listed(within))
+        if run_id not in self.results:
+            raise OrchestratorRefused(NO_SUCH_RUN.format(run_id=run_id))
+        return self.results[run_id]
 
     async def tokens(self, by: int) -> TokensView:
         self._call("tokens", by=by)

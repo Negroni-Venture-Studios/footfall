@@ -270,6 +270,7 @@ TOKENS = TokensView(
 HOLDER_REPLY: dict[str, Any] = {
     "person": 583231,
     "login": "octocat",
+    "name": "ci-checks",
     "scope": "read",
     "limited": True,
     "repositories": ["acme/shop"],
@@ -283,7 +284,7 @@ def test_a_tokens_reply_parses_without_a_socket() -> None:
 
 def test_a_token_holder_reply_parses_without_a_socket() -> None:
     assert parse_token_holder(HOLDER_REPLY) == TokenHolder(
-        583231, "octocat", "read", True, ("acme/shop",), None
+        583231, "octocat", "read", True, ("acme/shop",), None, "ci-checks"
     )
     assert parse_token_holder({**HOLDER_REPLY, "allowance_usd": "2.00"}).allowance_usd == "2.00"
 

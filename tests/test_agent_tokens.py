@@ -220,11 +220,19 @@ def test_a_lookup_finds_the_person_scope_repositories_and_allowance() -> None:
     assert look_up(digest(value), NOW) == {
         "person": OCTOCAT,
         "login": "octocat",
+        "name": "ci-checks",
         "scope": "runs",
         "limited": False,
         "repositories": ["acme/blog", "acme/shop"],
         "allowance_usd": "7.50",
     }
+
+
+def test_a_lookup_answers_the_tokens_name() -> None:
+    person = _person()
+    value = new_value()
+    _make(person, name="nightly.build", digest=digest(value))
+    assert look_up(digest(value), NOW)["name"] == "nightly.build"
 
 
 def test_a_limited_token_reaches_what_its_owner_still_reads() -> None:

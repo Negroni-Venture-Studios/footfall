@@ -344,6 +344,11 @@ def test_starting_a_run_redirects_to_its_page(client: Client, signed_in: FakeOrc
             "mode": "full",
             "brief": "checkout",
             "focus": None,
+            "personas": [],
+            "model": None,
+            "request_key": None,
+            "token": None,
+            "within": None,
         }
     ]
 
@@ -739,7 +744,7 @@ def test_a_run_s_page_shows_its_figures_testers_and_findings(
     body = unescape(response.content.decode())
     assert response.status_code == 200
     assert response["Cache-Control"] == "no-store"
-    assert calls(signed_in, "run_page") == [{"by": OCTOCAT, "run_id": SNUG.id}]
+    assert calls(signed_in, "run_page") == [{"by": OCTOCAT, "run_id": SNUG.id, "within": None}]
     assert "<title>Negroni-Venture-Studios/snug at 3f2a9c1 (main)</title>" in body
     assert (
         '<h1 class="page-title">Negroni-Venture-Studios/snug '
@@ -988,7 +993,7 @@ def test_stopping_posts_to_the_orchestrator_and_comes_back(
     response = checking.post(f"{run_address()}/stop", {"csrfmiddlewaretoken": token})
     assert (response.status_code, response["Location"]) == (302, run_address())
     assert response["Cache-Control"] == "no-store"
-    assert calls(signed_in, "stop") == [{"by": OCTOCAT, "run_id": SNUG.id}]
+    assert calls(signed_in, "stop") == [{"by": OCTOCAT, "run_id": SNUG.id, "within": None}]
 
 
 def test_a_stop_refused_as_not_yours_shows_why(client: Client, signed_in: FakeOrchestrator) -> None:
@@ -1001,7 +1006,7 @@ def test_a_stop_refused_as_not_yours_shows_why(client: Client, signed_in: FakeOr
     assert f'<p class="error" role="alert">{NOT_YOURS}</p>' in body
     assert "<title>Negroni-Venture-Studios/snug at 3f2a9c1 (main)</title>" in body
     assert body.index("</h1>") < body.index(NOT_YOURS) < body.index('<div class="stats">')
-    assert calls(signed_in, "run_page") == [{"by": OCTOCAT, "run_id": SNUG.id}]
+    assert calls(signed_in, "run_page") == [{"by": OCTOCAT, "run_id": SNUG.id, "within": None}]
 
 
 REFRESH_TAG = '<meta http-equiv="refresh" content="10">'
@@ -1085,7 +1090,7 @@ def test_no_such_run_is_a_404(client: Client, signed_in: FakeOrchestrator) -> No
         assert f"<p>{gone}</p>" in body
         assert '<nav class="tabs" aria-label="Footfall">' in body
         assert '<a href="/runs">Go to Runs</a>' in body
-    asked = {"by": OCTOCAT, "run_id": UNKNOWN_RUN}
+    asked = {"by": OCTOCAT, "run_id": UNKNOWN_RUN, "within": None}
     assert calls(signed_in, "run_page") == [asked]
     assert calls(signed_in, "stop") == [asked]
     assert calls(signed_in, "screenshot") == [{**asked, "path": SHOT}]
@@ -1098,7 +1103,9 @@ def test_a_screenshot_no_finding_lists_is_a_404(
     assert response.status_code == 404
     assert response["Cache-Control"] == "no-store"
     assert f"<p>{NO_SUCH_SCREENSHOT.format(run_id=SNUG.id)}</p>" in response.content.decode()
-    assert calls(signed_in, "screenshot") == [{"by": OCTOCAT, "run_id": SNUG.id, "path": SHOT}]
+    assert calls(signed_in, "screenshot") == [
+        {"by": OCTOCAT, "run_id": SNUG.id, "path": SHOT, "within": None}
+    ]
 
 
 @pytest.mark.parametrize(
@@ -1171,7 +1178,9 @@ def test_a_screenshot_is_served_as_a_jpeg_and_not_cached(
     assert response["Content-Type"] == "image/jpeg"
     assert response["Cache-Control"] == "private, no-store"
     assert response["X-Content-Type-Options"] == "nosniff"
-    assert calls(signed_in, "screenshot") == [{"by": OCTOCAT, "run_id": SNUG.id, "path": SHOT}]
+    assert calls(signed_in, "screenshot") == [
+        {"by": OCTOCAT, "run_id": SNUG.id, "path": SHOT, "within": None}
+    ]
 
 
 def test_a_path_at_the_edge_of_the_rule_is_asked_for(
