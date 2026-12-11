@@ -2,7 +2,7 @@
 
 from django.urls import path, register_converter
 
-from footfall.web import admin, chrome, runs, setup, signin, tokens, views, webhook
+from footfall.web import admin, chrome, endpoint, runs, setup, signin, tokens, views, webhook
 
 register_converter(runs.RunId, "run")
 
@@ -32,5 +32,6 @@ urlpatterns = [
     path("favicon.svg", views.favicon),
     path("theme", chrome.theme),
     path("github/webhook", webhook.receive),
+    path("mcp", endpoint.mcp),
     path("health", views.health),
 ]
