@@ -243,7 +243,7 @@ Every free-text field in a result has a length limit. The tool descriptions say 
 
 Footfall's skills say when a coding agent should call it, how to add a manifest and briefs to a repository, and how to read the results. They also say to check a finding against its screenshots before acting on it. Quick mode fits after a change to the interface and a full run before asking a person to review. The MCP server serves the skills through the skills extension. The same files are also published as a Claude Code plugin for cloud sessions and other places where Claude does not yet load skills from a server. The repository is a plugin marketplace, and the plugin is in `plugins/footfall/`.
 
-Agents connect in one of three ways. A Claude Code cloud session or claude.ai adds Footfall as a custom connector and signs in through Footfall's OAuth server. Cloud sessions get Tasks only from connectors. A local Claude Code session can do the same or send an agent token made on Footfall's Tokens page. It reads the token from an environment variable named in the project's `.mcp.json`. Scripts and continuous integration use agent tokens. An agent token starts with `footfall_`.
+Agents connect in one of three ways. The usual way is a custom connector in claude.ai. A person adds Footfall there once and signs in through Footfall's OAuth server. Every chat and session on their Claude account can then call it. That includes Claude Code cloud sessions and the sessions in Claude Desktop's Code tab on any of their computers. Cloud sessions get Tasks only from connectors. A Claude Code session in a terminal can sign in the same way or send an agent token made on Footfall's Tokens page. It reads the token from an environment variable named in the project's `.mcp.json`. Scripts and continuous integration use agent tokens. An agent token starts with `footfall_`.
 
 The details are in the [design for the 2026-07-28 features](specs/2026-11-24-mcp-2026-07-28-design.md) and the [design for phase 4](specs/2026-12-10-phase-4-agents-design.md).
 
@@ -445,7 +445,7 @@ I decided these on or before 24 November 2026:
 - Each person sees runs only for the repositories they can read on GitHub.
 - Each persona gets its own copy of the app and its seeded data.
 - Apps with their own sign-in describe it in the manifest. Footfall signs each persona in with a throwaway account the seed step creates.
-- The OAuth server ships in phase 4 so that cloud sessions can use Footfall as a connector. Bearer tokens stay for scripts.
+- The OAuth server ships in phase 4 so that a person can add Footfall once as a connector that all their agents in Claude Desktop and in cloud sessions can use. Bearer tokens stay for scripts.
 - A run estimated above its token's or client's allowance needs a person's approval through the client or on the run's page.
 - The live wall and the report stay web pages. They are built so they can become an MCP App later.
 - Later work is tracked as GitHub issues.

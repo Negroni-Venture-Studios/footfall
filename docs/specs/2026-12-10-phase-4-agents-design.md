@@ -1,18 +1,18 @@
 # Footfall for coding agents: phase 4
 
-Phase 4 lets a coding agent test a change with Footfall and act on what it finds, from a laptop or a cloud session. This design revises phase 4 of [docs/design.md](../design.md) and [the design for the 2026-07-28 features](2026-11-24-mcp-2026-07-28-design.md). I decided the questions that change what gets built. The smaller calls made in this design are at the end.
+Phase 4 lets a coding agent test a change with Footfall and act on what it finds, from the Claude Desktop app, a terminal, or a cloud session. This design revises phase 4 of [docs/design.md](../design.md) and [the design for the 2026-07-28 features](2026-11-24-mcp-2026-07-28-design.md). I decided the questions that change what gets built. The smaller calls made in this design are at the end.
 
 ## Summary
 
-An agent adds Footfall as an MCP server. A Claude Code cloud session or claude.ai adds it as a custom connector and signs in with GitHub through Footfall's own OAuth server. That server uses django-oauth-toolkit 3.4.2. Footfall moves to Django 6.0 because that library supports it. A local Claude Code session can sign in the same way or send an agent token made on Footfall's Tokens page. The agent starts a run of a repository at a commit, waits on it as a task or polls it, and reads the findings a page at a time. Each agent token and each OAuth client a person approves has an allowance. A run whose estimate is above that allowance waits until the person who started it approves it. Footfall's skills tell the agent when to test and how to read what comes back.
+A person adds Footfall once as a custom connector in claude.ai and signs in with GitHub through Footfall's own OAuth server. That server uses django-oauth-toolkit 3.4.2. Footfall moves to Django 6.0 because that library supports it. The connector reaches every agent the person runs in Claude Code cloud sessions and in the Claude Desktop app on any computer signed in to their account. A Claude Code session in a terminal can sign in the same way or send an agent token made on Footfall's Tokens page. The agent starts a run of a repository at a commit, waits on it as a task or polls it, and reads the findings a page at a time. Each agent token and each OAuth client a person approves has an allowance. A run whose estimate is above that allowance waits until the person who started it approves it. Footfall's skills tell the agent when to test and how to read what comes back.
 
 The protocol lives in `stdmcp`, a package of its own in a directory of Footfall's repository. It starts as a copy of the standard-library package that serves the MCP endpoint of [Floodwatch](https://github.com/aallan/floodwatch), my flood monitoring dashboard for the River Taw. It imports nothing from Footfall or Django. It can later give way to the official MCP SDK or be released on its own.
 
-Phase 4 is done when a Claude Code cloud session with Footfall as a connector and a local session have each tested a change to a real app and fixed something Footfall found.
+Phase 4 is done when a session in the Claude Desktop app and a Claude Code cloud session have each tested a change to a real app through the connector and fixed something Footfall found.
 
 ## Why
 
-Footfall's first releases take runs only from its web pages and its command line. The agents that change web apps work without a person at the keyboard. Most of them will run in Claude Code cloud sessions. Those sessions reach a remote MCP server only as a claude.ai connector. Only a connector gives them Tasks. On 24 November I wrote down what that needs in the design for the 2026-07-28 features.
+Footfall's first releases take runs only from its web pages and its command line. The agents that change web apps work without a person at the keyboard. Some run in Claude Code cloud sessions. Others run in the Claude Desktop app on a laptop or on an always-on machine such as a Mac mini. One Footfall instance should serve all of them. A claude.ai connector does that. A person adds it once. Every chat and Code tab session on their Claude account can then call it. Cloud sessions reach a remote MCP server only as a connector. Only a connector gives them Tasks. On 24 November I wrote down what that needs in the design for the 2026-07-28 features.
 
 On 10 December I checked that design against the specification, the libraries, and Claude's documentation. Four things had changed:
 
@@ -23,8 +23,8 @@ On 10 December I checked that design against the specification, the libraries, a
 
 ## Goals
 
-- A Claude Code cloud session adds Footfall as a connector, signs in with GitHub, and tests a change. Nobody pastes a token anywhere.
-- A local Claude Code session does the same through OAuth or an agent token.
+- A person adds Footfall as a connector once and signs in with GitHub. Their agents in the Claude Desktop app and in Claude Code cloud sessions then test changes with it. Nobody pastes a token anywhere.
+- A Claude Code session in a terminal connects through OAuth or an agent token. Scripts and continuous integration use agent tokens.
 - Clients that speak 2026-07-28 or an older revision can all start, follow, and read runs.
 - A run whose estimate is above its allowance starts only when a person approves it. Other runs need nobody.
 - The MCP handler builds and passes its tests on its own, apart from Footfall.
@@ -144,7 +144,7 @@ Clients connect in two ways:
 
 When an admin lists the allowed clients in Settings, Footfall accepts documents only from their hosts and refuses registration. The hint beside the allowed clients in Settings says that `claude.ai` covers Claude Code and Claude's web, desktop, and mobile apps. [Anthropic's documentation for connectors](https://claude.com/docs/connectors/building/authentication) says that Claude Code's metadata document is at `https://claude.ai/oauth/claude-code-client-metadata`. Claude's web, desktop, and mobile apps share one client that returns to `https://claude.ai/api/mcp/auth_callback`. The documentation does not say where that client's document is. The second trial checks that Claude Desktop connects when `claude.ai` is the only allowed client.
 
-The consent page shows the client's name, the host to which it returns, the scope, the repositories, and the allowance. It shows a loopback host as "this computer". The person can lower the scope, limit the repositories, and set the allowance. The allowance starts at the instance's default of $5 and cannot go above the cap. Until an admin sets the cap it is the instance's ceiling for a run. The web process keeps each approval with the client and the person. The Tokens page lists approved clients beside agent tokens. The person can revoke either. Every approval and revocation goes in the audit log.
+The consent page shows the client's name, the host to which it returns, the scope, the repositories, and the allowance. It shows a loopback host as "this computer". The person can lower the scope, limit the repositories, and set the allowance. A connector reaches every chat and session on the person's Claude account. The scope, repositories, and allowance therefore apply to every agent that uses it. The allowance starts at the instance's default of $5 and cannot go above the cap. Until an admin sets the cap it is the instance's ceiling for a run. The web process keeps each approval with the client and the person. The Tokens page lists approved clients beside agent tokens. The person can revoke either. Every approval and revocation goes in the audit log.
 
 Footfall turns on the library's RFC 9700 settings but one. Tokens are stored only as checksums, PKCE must use S256, redirect addresses must match exactly, and responses carry the issuer. The setting that refuses `http` redirect addresses stays off because it also refuses Claude Code's loopback callbacks. Footfall's own check allows `http` only for `127.0.0.1`, `::1`, and `localhost`. Exact matching ignores the port of a loopback callback because Claude Code uses any port. Tokens are issued only for the endpoint's address. An access token lasts an hour. A refresh token rotates each time it is used and lapses after 30 days unused. A refresh token used twice revokes every token descended from it, with no grace period. A client that lost the answer to a refresh therefore signs in again. An authorisation code lasts 60 seconds.
 
@@ -188,10 +188,12 @@ The repository is also a Claude Code plugin marketplace with one plugin, `footfa
 
 `docs/connecting-agents.md` is new in phase 4. It covers four ways to connect:
 
-1. a custom connector in claude.ai, for claude.ai itself and for Claude Code cloud sessions with Tasks;
-2. a local Claude Code session, through OAuth or an agent token in an environment variable named in the project's `.mcp.json`;
+1. a custom connector that each person adds once in claude.ai;
+2. a Claude Code session in a terminal, through OAuth or an agent token in an environment variable named in the project's `.mcp.json`;
 3. the plugin, which brings the skills where the server's own skills do not load;
 4. scripts and continuous integration, with agent tokens.
+
+The doc leads with the connector because most agents connect that way. It reaches Claude Code cloud sessions and the sessions in Claude Desktop's Code tab. It also reaches Claude's chats in its web, desktop, and mobile apps. The doc says that every chat and session on the account can then call Footfall. Each call reaches only the repositories the person approved. A run estimated above the allowance waits until the person approves it.
 
 `docs/README.md` lists it. The README points agents at it. The setup steps in `AGENTS.md` and `docs/deploy-digitalocean.md` end with connecting an agent.
 
@@ -227,8 +229,8 @@ Pull requests 1, 2, and 4 can be built at the same time. Pull request 3 follows 
 Phase 4 cuts no release. The trials run `main` on Footfall's droplet through `footfall update --build`. During phase 4 the droplet's GitHub App is on my personal account because Floodwatch is there.
 
 1. After pull request 6 Floodwatch's own Claude Code session gets a briefing in Markdown and an agent token. The briefing says how to connect to Footfall, how to write a manifest, and how to start a run and read its findings. The session writes Floodwatch's `footfall.toml` in a pull request to Floodwatch, starts a run, and reads the findings with nobody guiding it. What it gets wrong goes into the skills and `docs/connecting-agents.md`.
-2. After pull request 8 claude.ai adds Footfall as a custom connector and a Claude Code cloud session uses it, with Tasks. Claude Desktop also connects when `claude.ai` is the only allowed client. If it cannot, the hint about `claude.ai` in Settings changes.
-3. After pull request 10 a cloud session with the connector and Floodwatch's own local session each test a change to Floodwatch and fix something Footfall found. Each fix is a pull request in Floodwatch's repository.
+2. After pull request 8 I add Footfall as a custom connector in claude.ai, with `claude.ai` as the only allowed client. Code tab sessions in Claude Desktop on my laptop and on my Mac mini use it. A Claude Code cloud session uses it with Tasks. I check whether the desktop app's sessions get Tasks too. If Claude Desktop cannot connect, the hint about `claude.ai` in Settings changes.
+3. After pull request 10 Floodwatch's own session in Claude Desktop and a Claude Code cloud session each test a change to Floodwatch through the connector and fix something Footfall found. Each fix is a pull request in Floodwatch's repository.
 
 Phase 4 is done when the third trial succeeds.
 
@@ -237,7 +239,7 @@ Phase 4 is done when the third trial succeeds.
 - **Overview:** the orchestrator fetches OAuth clients' metadata documents for the web process.
 - **Constraints:** the MCP Python SDK gives way to Footfall's own `stdmcp`. django-oauth-toolkit joins the list. The endpoint speaks 2026-07-28 and the handshake revisions.
 - **Approaches considered:** the web framework row drops its reason about the MCP SDK because the stateless core needs no long-lived connections.
-- **What agents see:** the handshake revisions, `list_apps` listing repositories without a manifest as well, `start_run`'s personas and model, a task awaiting approval, agent tokens' prefix, and the plugin marketplace.
+- **What agents see:** the connector as the usual way to connect, the handshake revisions, `list_apps` listing repositories without a manifest as well, `start_run`'s personas and model, a task awaiting approval, agent tokens' prefix, and the plugin marketplace.
 - **Accounts and access:** the OAuth server on django-oauth-toolkit, tokens kept only as checksums, and the access check for token holders.
 - **Data and retention:** the web database also holds a table of people for OAuth, OAuth clients, approvals, and token checksums.
 - **The repository:** `stdmcp/` and `plugins/`.
