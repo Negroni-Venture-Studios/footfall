@@ -1,9 +1,9 @@
 """The Tokens page: a person's agent tokens, the form that makes one, and revoking one.
 
 The web process makes a token's value and sends the orchestrator only its SHA-256 digest. The
-value goes once into the answer to the form, which no cache keeps, and nowhere else: not to a
-log, not to the session, and not to another page. The orchestrator checks the person and the
-form again on every call, because the page is only a view of what it holds."""
+value goes once into the answer to the form, which no cache keeps. No log, session, or other
+page holds it. The orchestrator checks the person and the form again on every call. The page
+is only a view of what the orchestrator holds."""
 
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -66,7 +66,7 @@ class _Row:
 
 @dataclass(frozen=True)
 class _Made:
-    """The token just made: its name and its value, which the page shows this once."""
+    """The token just made, whose name and value the page shows this once."""
 
     name: str
     value: str
@@ -114,9 +114,9 @@ def _render(
     typed: dict[str, object] | None = None,
     made: _Made | None = None,
 ) -> HttpResponse:
-    """The list and the form. `message` is why the form was refused, `gone` why a revocation
-    was, and `typed` what the person sent, so that nothing is lost. `made` is the token just
-    made."""
+    """The list and the form. `message` says why the form was refused and `gone` why a
+    revocation was. `typed` is what the person sent, so nothing is lost. `made` is the token
+    just made."""
     try:
         view = async_to_sync(orchestrator.connect().tokens)(person.id)
     except OrchestratorRefused as refusal:
@@ -167,8 +167,8 @@ def tokens_page(request: HttpRequest) -> HttpResponse:
 
 @require_http_methods(["POST"])
 def revoke(request: HttpRequest, token: int) -> HttpResponse:
-    """Revoke one of the person's tokens with one click, and come back to the page. An id the
-    orchestrator could not hold is not found, and the orchestrator is not asked."""
+    """Revoke one of the person's tokens with one click and come back to the page. An id the
+    orchestrator could not hold is not found. The orchestrator is not asked about it."""
     person = current_person(request)
     if person is None:
         return redirect("/signin")

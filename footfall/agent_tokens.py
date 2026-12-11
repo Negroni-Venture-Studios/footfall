@@ -2,7 +2,7 @@
 endpoint that accepts the tokens.
 
 The web process makes a token's value and sends only its SHA-256 digest. Nothing here sees a
-value, and nothing here logs a digest. Each function is synchronous, for `sync_to_async`, and
+value. Nothing here logs a digest. Each function is synchronous, for `sync_to_async`, and
 runs in its caller's transaction. A refusal raises `TokenRefused` with the message the page
 shows.
 
@@ -51,7 +51,7 @@ _NOT_VALID: Final = "That token is not valid."
 
 
 class TokenRefused(Exception):
-    """A token Footfall will not make, revoke, or accept. The message says why."""
+    """A token Footfall will not make, revoke, or accept, with the reason as its message."""
 
 
 def _unexpired(now: datetime) -> Q:
@@ -192,8 +192,8 @@ def revoke_all(person_id: int, login: str, now: datetime) -> int:
 
 def look_up(digest: str, now: datetime) -> dict[str, object]:
     """The person behind a token's digest, its scope, the repositories it reaches, and its
-    allowance. An unknown digest, an expired token, and a person no longer allowed are all
-    refused alike, so that a caller learns nothing about whose token it held. The use is
+    allowance. An unknown digest, an expired token, and a person who is not allowed get the
+    same refusal. A caller then learns nothing about whose token it held. The use is
     recorded at most once a minute."""
     token = (
         AgentToken.objects.select_related("person")
@@ -226,6 +226,6 @@ def holds_token(person_id: int, now: datetime) -> bool:
 
 
 def drop_expired(now: datetime) -> int:
-    """Delete the tokens past their expiry, with nothing in the audit log. Returns how many."""
+    """Delete the tokens past their expiry, with nothing in the audit log, and give their count."""
     _, deleted = AgentToken.objects.filter(expires_at__lte=now).delete()
     return deleted.get(AgentToken._meta.label, 0)
