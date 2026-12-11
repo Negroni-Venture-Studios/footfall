@@ -11,7 +11,8 @@
   "created_at": "2026-12-10T10:14:42.061306+00:00",
   "finished_at": "2026-12-10T10:16:34.504851+00:00",
   "findings": 54,
-  "testers": 6
+  "testers": 6,
+  "token_name": ""
  },
  {
   "id": "r_hfa2kcr7a5nqaa3r7h4ribhz2u",
@@ -25,7 +26,8 @@
   "created_at": "2026-12-10T09:44:49.958564+00:00",
   "finished_at": "2026-12-10T09:45:39.498324+00:00",
   "findings": 26,
-  "testers": 0
+  "testers": 0,
+  "token_name": ""
  },
  {
   "id": "r_hvnswcmrwykl2ezcjdt6yuomu5",
@@ -39,7 +41,8 @@
   "created_at": "2026-12-10T08:44:03.664942+00:00",
   "finished_at": "2026-12-10T08:44:45.641618+00:00",
   "findings": 26,
-  "testers": 0
+  "testers": 0,
+  "token_name": ""
  },
  {
   "id": "r_tbokbnqyjnvrv4ja5e23abhkax",
@@ -53,7 +56,8 @@
   "created_at": "2026-12-09T18:44:22.159253+00:00",
   "finished_at": "2026-12-09T18:45:18.500709+00:00",
   "findings": 26,
-  "testers": 0
+  "testers": 0,
+  "token_name": ""
  },
  {
   "id": "r_ihlv24d2mh44hpt4tfh5fyvptm",
@@ -67,7 +71,8 @@
   "created_at": "2026-12-09T14:51:12.404749+00:00",
   "finished_at": "2026-12-09T14:51:14.760722+00:00",
   "findings": 0,
-  "testers": 0
+  "testers": 0,
+  "token_name": ""
  },
  {
   "id": "r_gyz4xrsvtlgr6qjtm6zbe2r2fl",
@@ -81,6 +86,7 @@
   "created_at": "2026-12-09T14:28:33.766395+00:00",
   "finished_at": "2026-12-09T14:29:22.241240+00:00",
   "findings": 26,
-  "testers": 0
+  "testers": 0,
+  "token_name": ""
  }
 ]
