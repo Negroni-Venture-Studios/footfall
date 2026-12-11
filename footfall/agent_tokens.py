@@ -73,7 +73,9 @@ def _readable(person: Person) -> dict[str, str]:
 
 
 def listing(person: Person, now: datetime) -> list[dict[str, object]]:
-    """The person's unexpired tokens, newest first."""
+    """The person's unexpired tokens, newest first. Each shows the repositories it was made
+    with, including any the person cannot read today. The token reaches none of those
+    because look_up checks the person's access on every use."""
     tokens = (
         AgentToken.objects.filter(person=person)
         .filter(_unexpired(now))
