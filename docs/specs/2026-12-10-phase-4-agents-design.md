@@ -167,8 +167,10 @@ A run nobody approves within a day is cancelled with the reason that nobody appr
 | Queued, preparing, checking, running, or merging | `working` |
 | Awaiting approval | `input_required` with the question for an OAuth client, or `working` with the page's address for an agent token |
 | Finished | `completed`, with the run's status as its result |
-| Failed | `failed`, with the reason |
+| Failed | `completed`, with the reason as an error result |
 | Cancelled | `cancelled` |
+
+The Tasks extension keeps `failed` for errors of the protocol.
 
 Footfall asks clients to poll a task every 15 seconds and keeps it as long as the run. Footfall keeps a run for 14 days by default. `tasks/cancel` stops the run. Footfall checks on every task request that the caller can see the run.
 
