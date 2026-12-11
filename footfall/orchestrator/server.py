@@ -1651,6 +1651,7 @@ def _runs_for(by: int) -> list[dict[str, Any]]:
             "finished_at": when(run.finished_at),
             "findings": findings.get(run.id, 0),
             "testers": testers.get(run.id, 0),
+            "token_name": run.token_name,
         }
         for run in rows
     ]

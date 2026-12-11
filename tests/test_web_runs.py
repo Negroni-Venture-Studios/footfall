@@ -182,6 +182,53 @@ def test_the_runs_page_lists_the_person_s_runs(client: Client, signed_in: FakeOr
     assert " style=" not in body
 
 
+def test_the_runs_list_says_which_token_started_a_run(
+    client: Client, signed_in: FakeOrchestrator
+) -> None:
+    signed_in.runs = [replace(FROM_GITHUB, token_name="ci-checks"), FROM_A_FOLDER]
+    body = unescape(client.get("/runs").content.decode())
+    assert (
+        '<td class="muted" data-label="By">hubot<span class="sub">with '
+        '<span class="mono">ci-checks</span></span></td>'
+    ) in row_of(body, FROM_GITHUB.id)
+
+
+def test_a_tokens_name_is_escaped_in_both_pages(
+    client: Client, signed_in: FakeOrchestrator
+) -> None:
+    signed_in.runs = [replace(FROM_GITHUB, token_name="<i>")]
+    signed_in.pages[SNUG.id] = replace(SNUG_PAGE, run=replace(SNUG_PAGE.run, token_name="<i>"))
+    for body in (
+        client.get("/runs").content.decode(),
+        client.get(run_address()).content.decode(),
+    ):
+        assert '<span class="mono">&lt;i&gt;</span>' in body
+        assert "<i>" not in body
+
+
+def test_a_run_no_token_started_reads_as_before(
+    client: Client, signed_in: FakeOrchestrator
+) -> None:
+    signed_in.runs = [FROM_GITHUB]
+    signed_in.pages[SNUG.id] = SNUG_PAGE
+    body = client.get("/runs").content.decode()
+    assert '<td class="muted" data-label="By">hubot</td>' in body
+    assert "with the token" not in client.get(run_address()).content.decode()
+
+
+def test_a_runs_page_says_which_token_started_it(
+    client: Client, signed_in: FakeOrchestrator
+) -> None:
+    signed_in.pages[SNUG.id] = replace(
+        SNUG_PAGE, run=replace(SNUG_PAGE.run, token_name="ci-checks")
+    )
+    body = client.get(run_address()).content.decode()
+    assert (
+        '<p class="page-meta"><span>Started by hubot with the token '
+        '<span class="mono">ci-checks</span> at 15:02 UTC on 9 December 2026.</span>'
+    ) in body
+
+
 def test_a_row_names_the_repository_its_commit_and_its_ref() -> None:
     row = _row(FROM_GITHUB)
     assert (row.id, row.repository, row.commit, row.ref) == (
@@ -1361,7 +1408,7 @@ def test_the_reason_shows_under_the_title(client: Client, signed_in: FakeOrchest
     ids=["by", "no-longer-known", "local", "finished", "failed", "stopped-the-next-day"],
 )
 def test_the_meta_line_says_who_started_the_run_and_when(run: dict[str, object], said: str) -> None:
-    assert _meta(a_page(**run)) == said
+    assert _meta(a_page(**run)).text == said
 
 
 def test_a_tile_says_its_steps_and_findings() -> None:

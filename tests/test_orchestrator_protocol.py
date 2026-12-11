@@ -4511,6 +4511,15 @@ async def findings_and_testers(run_id: str, findings: int, testers: int) -> None
         )
 
 
+async def test_runs_for_and_run_page_answer_the_token_name(people_live: Live, world: World) -> None:
+    await Run.objects.filter(id=world.walkers).aupdate(token_name="ci-checks")
+    listed = {one.id: one for one in await people_live.client.runs_for(WALKER)}
+    assert listed[world.walkers].token_name == "ci-checks"
+    assert (await people_live.client.run_page(WALKER, world.walkers)).run.token_name == "ci-checks"
+    other = {one.id: one for one in await people_live.client.runs_for(ROOT)}
+    assert other[world.other].token_name == ""
+
+
 async def test_the_list_counts_each_runs_findings_and_testers(
     people_live: Live, world: World
 ) -> None:

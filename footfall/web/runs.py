@@ -114,6 +114,7 @@ class _Row:
     findings: str
     by: str
     started: str
+    token: str = ""
 
 
 @dataclass(frozen=True)
@@ -246,6 +247,7 @@ def _row(run: RunListing) -> _Row:
         findings=_findings(run.state, run.findings),
         by=by,
         started=_when(run.created_at),
+        token=run.token_name,
     )
 
 
@@ -358,22 +360,38 @@ def _names(run: RunPage) -> tuple[str, str]:
     return summary.repository, f"{at} ({summary.ref})" if summary.ref else at
 
 
-def _meta(run: RunPage) -> str:
+@dataclass(frozen=True)
+class _Meta:
+    """What a run's page says under its heading, in the parts the template puts together: who
+    started the run, the token that did if one did, and when it started and ended."""
+
+    who: str
+    token: str
+    when: str
+
+    @property
+    def text(self) -> str:
+        """The line as plain text."""
+        with_token = f" with the token {self.token}" if self.token else ""
+        return f"{self.who}{with_token} {self.when}"
+
+
+def _meta(run: RunPage) -> _Meta:
     """Who started the run and when, then when it ended once it has. The end gives its date
     only when that is not the day the run started."""
     summary = run.run
     if not summary.repository:
-        who = "from the command line"
+        who = "Started from the command line"
     else:
-        who = f"by {summary.started_by_login or 'someone Footfall no longer knows'}"
-    started = f"Started {who} at {_at(summary.created_at)}."
+        who = f"Started by {summary.started_by_login or 'someone Footfall no longer knows'}"
+    started = f"at {_at(summary.created_at)}."
     if summary.finished_at is None:
-        return started
+        return _Meta(who, summary.token_name, started)
     ended = "Finished" if summary.state == "finished" else "Ended"
     began = datetime.fromisoformat(summary.created_at).astimezone(UTC)
     end = datetime.fromisoformat(summary.finished_at).astimezone(UTC)
     when = f"{end:%H:%M}" if end.date() == began.date() else _at(summary.finished_at)
-    return f"{started} {ended} at {when}."
+    return _Meta(who, summary.token_name, f"{started} {ended} at {when}.")
 
 
 def _figures(run: RunPage) -> list[_Figure]:

@@ -47,6 +47,7 @@ LISTING_REPLY: list[dict[str, Any]] = [
         "finished_at": None,
         "findings": 17,
         "testers": 5,
+        "token_name": "ci-checks",
     }
 ]
 LISTING = [
@@ -63,6 +64,7 @@ LISTING = [
         None,
         17,
         5,
+        "ci-checks",
     )
 ]
 
@@ -109,6 +111,7 @@ RUN_PAGE_REPLY: dict[str, Any] = {
         "may_stop": False,
         "stopping": False,
         "max_actions": 23,
+        "token_name": "ci-checks",
     },
     "testers": [
         {
@@ -153,6 +156,7 @@ RUN_PAGE = RunPage(
         may_stop=False,
         stopping=False,
         max_actions=23,
+        token_name="ci-checks",
     ),
     testers=[PersonaLine("skims", "Reads quickly", "finished", 9, 2)],
     done=1,

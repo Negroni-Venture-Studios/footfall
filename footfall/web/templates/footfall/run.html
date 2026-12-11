@@ -5,7 +5,7 @@
 {% block content %}
 <div class="title-row">
 <div><h1 class="page-title">{{ name }} <span class="at">{{ at }}</span></h1>
-<p class="page-meta"><span>{{ meta }}</span><span class="mono">{{ run.id }}</span></p>
+<p class="page-meta"><span>{{ meta.who }}{% if meta.token %} with the token <span class="mono">{{ meta.token }}</span>{% endif %} {{ meta.when }}</span><span class="mono">{{ run.id }}</span></p>
 {% if refresh %}<p class="refresh">This page refreshes every {{ refresh }} seconds until the run ends. <a href="/runs/{{ run.id }}?refresh=off">Stop refreshing</a></p>
 {% elif live %}<p class="refresh"><a href="/runs/{{ run.id }}">Refresh every {{ every }} seconds</a></p>
 {% endif %}</div>

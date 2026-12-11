@@ -344,6 +344,8 @@ class RunListing:
     finished_at: str | None
     findings: int
     testers: int
+    # The name of the agent token that started the run; blank when no token did.
+    token_name: str = ""
 
 
 @dataclass(frozen=True)
@@ -373,6 +375,8 @@ class RunSummary:
     may_stop: bool
     stopping: bool
     max_actions: int
+    # The name of the agent token that started the run; blank when no token did.
+    token_name: str = ""
 
 
 @dataclass(frozen=True)
@@ -641,6 +645,7 @@ def parse_runs(value: object) -> list[RunListing]:
             finished_at=_optional_text(line, "finished_at"),
             findings=_whole(line, "findings"),
             testers=_whole(line, "testers"),
+            token_name=_text(line, "token_name"),
         )
         for line in map(_object, _list(value))
     ]
@@ -671,6 +676,7 @@ def parse_run_page(value: object) -> RunPage:
             may_stop=_bool(run, "may_stop"),
             stopping=_bool(run, "stopping"),
             max_actions=_whole(run, "max_actions"),
+            token_name=_text(run, "token_name"),
         ),
         testers=[_persona_line(one) for one in _list(data.get("testers"))],
         done=_whole(data, "done"),
