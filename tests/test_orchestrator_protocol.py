@@ -5721,6 +5721,35 @@ async def test_apps_gives_null_for_repositories_not_answered_in_time(
     assert [one.manifest for one in view.apps] == [None, False, True]
 
 
+async def test_apps_survives_requests_cancelled_before_they_started(
+    workspaces: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    release = threading.Event()
+
+    def stall(self: GitHub, token: str, repository: str, path: str) -> bool:
+        release.wait(5)
+        return False
+
+    monkeypatch.setattr(GitHub, "has_file", stall)
+    monkeypatch.setattr(server, "APPS_WAIT", 0.3)
+    names = tuple(f"Negroni-Venture-Studios/app{number:02d}" for number in range(12))
+    assert len(names) > server.APPS_AT_ONCE
+    with github_fake() as fake:
+        async with apps_live(workspaces, tmp_path, fake) as live:
+            await readers(names)
+            try:
+                with caplog.at_level(logging.DEBUG):
+                    view = await live.client.apps(WALKER, None)
+            finally:
+                release.set()
+    assert [one.repository for one in view.apps] == list(names)
+    assert [one.manifest for one in view.apps] == [None] * 12
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+
 async def test_apps_gives_null_for_every_repository_when_the_app_is_gone(
     workspaces: Path, tmp_path: Path
 ) -> None:

@@ -32,6 +32,7 @@ from footfall.runs.models import RUN_ID_PATTERN
 from footfall.tester.model import REQUESTABLE
 from footfall.token_value import PREFIX, digest
 from footfall.web import orchestrator, tools
+from footfall.web.run_tasks import RunTasks
 from footfall.web.tools import Caller, ToolRefused
 from stdmcp import (
     App,
@@ -58,8 +59,15 @@ __all__ = [
 ]
 
 ORCHESTRATOR_WAIT = 30.0  # seconds, read when used
+# `start_run` makes several calls to GitHub of up to 10 seconds each, and may make a token first.
+START_WAIT = 90.0  # seconds, read when used
 BODY_MOST: Final = 1024 * 1024
 NOT_ANSWERING: Final = "Footfall's orchestrator did not answer. Try again in a minute."
+# A start that is not heard may have queued its run, so the agent must not simply start again.
+DID_NOT_HEAR: Final = (
+    "Footfall did not hear whether the run started. Call start_run again with the same "
+    "request_key, or look at the Runs page."
+)
 _RETRY_AFTER: Final = "30"
 
 INSTRUCTIONS: Final = """\
@@ -102,15 +110,25 @@ def _schema(required: list[str], **properties: dict[str, Any]) -> dict[str, Any]
     }
 
 
-def ask[T](function: Callable[..., Awaitable[T]], /, *args: Any, **kwargs: Any) -> T:
-    """Call an asynchronous function of the orchestrator from synchronous code, and wait for
-    it for at most `ORCHESTRATOR_WAIT` seconds. Raises `TimeoutError` when it does not answer."""
-
+def _asked[T](
+    wait: Callable[[], float], function: Callable[..., Awaitable[T]], args: Any, kwargs: Any
+) -> T:
     async def run() -> T:
-        async with asyncio.timeout(ORCHESTRATOR_WAIT):
+        async with asyncio.timeout(wait()):
             return await function(*args, **kwargs)
 
     return async_to_sync(run)()
+
+
+def ask[T](function: Callable[..., Awaitable[T]], /, *args: Any, **kwargs: Any) -> T:
+    """Call an asynchronous function of the orchestrator from synchronous code, and wait for
+    it for at most `ORCHESTRATOR_WAIT` seconds. Raises `TimeoutError` when it does not answer."""
+    return _asked(lambda: ORCHESTRATOR_WAIT, function, args, kwargs)
+
+
+def ask_to_start[T](function: Callable[..., Awaitable[T]], /, *args: Any, **kwargs: Any) -> T:
+    """`ask` for `start_run`, which may wait for GitHub several times, for `START_WAIT`."""
+    return _asked(lambda: START_WAIT, function, args, kwargs)
 
 
 async def _holder(value: str) -> TokenHolder:
@@ -131,24 +149,31 @@ def authorise(token: str) -> Caller | None:
 
 
 def _handler(
-    function: Callable[..., Awaitable[Any]], *, image: bool = False
+    function: Callable[..., Awaitable[Any]], *, image: bool = False, starts: bool = False
 ) -> Callable[..., Mapping[str, object] | Result]:
+    asking = ask_to_start if starts else ask
+    lost = DID_NOT_HEAR if starts else NOT_ANSWERING
+
     def handle(caller: Caller, **arguments: Any) -> Mapping[str, object] | Result:
         try:
-            found = ask(function, caller, **arguments)
+            found = asking(function, caller, **arguments)
         except ToolRefused as refused:
             raise ToolError(str(refused)) from None
         except (OrchestratorError, TimeoutError):
-            raise ToolError(NOT_ANSWERING) from None
+            raise ToolError(lost) from None
         return Result(images=(Image(found, "image/jpeg"),)) if image else found
 
     return handle
 
 
 def _start(caller: Caller, call: Call, **arguments: Any) -> Mapping[str, object] | Started:
-    started = _handler(tools.start_run)(caller, **arguments)
+    started = _handler(tools.start_run, starts=True)(caller, **arguments)
     if isinstance(started, Result) or not call.can_task:
         return started  # type: ignore[return-value]
+    store = app().tasks
+    if isinstance(store, RunTasks):
+        # stdmcp reads the task back at once, and the orchestrator may fail just then.
+        store.remember(caller, str(started["run_id"]), int(started["place"]))  # type: ignore[call-overload]
     return Started(str(started["run_id"]))
 
 
@@ -186,8 +211,9 @@ TOOLS: Final = (
         description=(
             "Starts a run of a repository at a branch, tag, or commit, and answers with the "
             "run's id, its place in the queue, and its page. Quick runs use the scripted "
-            "checks only. Full runs send AI testers and cost money. A second call with the "
-            "same request_key gives the first run."
+            "checks only. Full runs send AI testers and cost money. Always send a request_key. "
+            "A second call with the same request_key gives the first run, so a retry cannot "
+            "start another."
         ),
         input_schema=_schema(
             ["repo", "ref"],
@@ -310,9 +336,6 @@ TOOLS: Final = (
 
 @cache
 def _app(domain: str) -> App:
-    # Imported here because the task store asks through `ask`, which is defined above.
-    from footfall.web.run_tasks import RunTasks
-
     return App(
         name="footfall",
         version=footfall.__version__,

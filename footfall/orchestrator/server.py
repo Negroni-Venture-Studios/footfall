@@ -1561,8 +1561,12 @@ def _probe(github: GitHub, token: str, names: list[str]) -> dict[str, bool | Non
     futures = {name: pool.submit(github.has_file, token, name, "footfall.toml") for name in names}
     wait_for_futures(futures.values(), timeout=APPS_WAIT)
     pool.shutdown(wait=False, cancel_futures=True)
+    # A request that never started was cancelled by the shutdown, and one still running is not
+    # done. Neither has an answer.
     return {
-        name: future.result() if future.done() and future.exception() is None else None
+        name: future.result()
+        if future.done() and not future.cancelled() and future.exception() is None
+        else None
         for name, future in futures.items()
     }
 

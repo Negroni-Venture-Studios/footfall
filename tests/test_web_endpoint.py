@@ -1,6 +1,7 @@
 """The MCP endpoint: its bearer check, its limits, and the answers that `stdmcp` gives through
 Django's view."""
 
+import asyncio
 import json
 from collections.abc import Iterator
 from dataclasses import replace
@@ -9,7 +10,7 @@ from typing import Any
 import pytest
 from django.test import Client
 
-from footfall.orchestrator.client import Started, TokenHolder
+from footfall.orchestrator.client import OrchestratorError, Started, TokenHolder
 from footfall.token_value import digest, new_value
 from footfall.web import endpoint
 from footfall.web.endpoint import INSTRUCTIONS, TOOLS, _app
@@ -393,3 +394,98 @@ def test_get_screenshot_answers_an_image(
     request = modern("tools/call", {"name": "get_screenshot", "arguments": arguments})
     result = post(client, request, bearer=token).json()["result"]
     assert result["content"] == [{"type": "image", "data": "/9hqcGVn", "mimeType": "image/jpeg"}]
+
+
+# ---------------------------------------------------------------- a start that is not heard
+
+
+DID_NOT_HEAR = (
+    "Footfall did not hear whether the run started. Call start_run again with the same "
+    "request_key, or look at the Runs page."
+)
+START = modern(
+    "tools/call", {"name": "start_run", "arguments": {"repo": "acme/shop", "ref": "main"}}
+)
+
+
+def test_a_start_that_times_out_says_it_did_not_hear_whether_the_run_started(
+    client: Client, orchestrator: FakeOrchestrator, token: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def stall(**fields: Any) -> Started:
+        await asyncio.Event().wait()
+        raise AssertionError
+
+    monkeypatch.setattr(orchestrator, "start_from_github", stall)
+    monkeypatch.setattr(endpoint, "START_WAIT", 0.2)
+    result = post(client, START, bearer=token).json()["result"]
+    assert result["isError"] is True
+    assert result["content"][0]["text"] == DID_NOT_HEAR
+    assert "minute" not in result["content"][0]["text"]
+
+
+def test_a_start_that_loses_the_orchestrator_says_it_did_not_hear(
+    client: Client, orchestrator: FakeOrchestrator, token: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def drop(**fields: Any) -> Started:
+        raise OrchestratorError("the orchestrator closed the connection without a reply")
+
+    monkeypatch.setattr(orchestrator, "start_from_github", drop)
+    result = post(client, START, bearer=token).json()["result"]
+    assert result["content"][0]["text"] == DID_NOT_HEAR
+
+
+def test_a_start_waits_for_its_own_time_and_every_other_call_for_the_usual(
+    client: Client, orchestrator: FakeOrchestrator, token: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def slow_start(**fields: Any) -> Started:
+        await asyncio.sleep(0.3)
+        return Started(RUN, 1)
+
+    async def slow_apps(by: int, within: Any) -> Any:
+        await asyncio.sleep(0.3)
+        raise AssertionError("list_apps should have timed out")
+
+    monkeypatch.setattr(orchestrator, "start_from_github", slow_start)
+    monkeypatch.setattr(orchestrator, "apps", slow_apps)
+    monkeypatch.setattr(endpoint, "ORCHESTRATOR_WAIT", 0.1)
+    monkeypatch.setattr(endpoint, "START_WAIT", 5.0)
+    started = post(client, START, bearer=token).json()["result"]
+    assert started["isError"] is False
+    listed = post(
+        client, modern("tools/call", {"name": "list_apps", "arguments": {}}), bearer=token
+    ).json()["result"]
+    assert listed["content"][0]["text"] == (
+        "Footfall's orchestrator did not answer. Try again in a minute."
+    )
+
+
+def test_the_start_wait_is_ninety_seconds_and_the_usual_thirty() -> None:
+    assert endpoint.START_WAIT == 90.0
+    assert endpoint.ORCHESTRATOR_WAIT == 30.0
+
+
+def test_start_run_tells_the_agent_to_send_a_request_key() -> None:
+    (start,) = [tool for tool in TOOLS if tool.name == "start_run"]
+    assert "always send a request_key" in start.description.lower().replace(
+        "request key", "request_key"
+    )
+
+
+def test_a_run_started_but_not_read_back_is_still_a_working_task(
+    client: Client, orchestrator: FakeOrchestrator, token: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    orchestrator.started = Started(RUN, 2)
+
+    async def failing(by: int, run_id: str, within: Any = None) -> Any:
+        raise OrchestratorError("the orchestrator closed the connection without a reply")
+
+    monkeypatch.setattr(orchestrator, "run_page", failing)
+    request = modern(
+        "tools/call",
+        {"name": "start_run", "arguments": {"repo": "acme/shop", "ref": "main"}},
+        tasks=True,
+    )
+    result = post(client, request, bearer=token).json()["result"]
+    assert result["resultType"] == "task"
+    assert (result["taskId"], result["status"]) == (RUN, "working")
+    assert result["statusMessage"] == "Waiting in the queue at place 2."

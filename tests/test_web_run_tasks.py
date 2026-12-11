@@ -179,3 +179,62 @@ def test_a_task_result_reaches_the_client_as_a_tool_result(
     assert result["ttlMs"] == 14 * 86_400_000
     assert result["pollIntervalMs"] == 15_000
     assert json.loads(result["result"]["content"][0]["text"])["state"] == "finished"
+
+
+# ---------------------------------------------------------------- a run just started
+
+
+def failing_reads(orchestrator: FakeOrchestrator, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def failing(by: int, run_id: str, within: Any = None) -> RunPage:
+        raise OrchestratorError("the orchestrator closed the connection without a reply")
+
+    monkeypatch.setattr(orchestrator, "run_page", failing)
+
+
+def test_a_run_just_started_is_a_working_task_when_the_orchestrator_fails_the_read(
+    orchestrator: FakeOrchestrator, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    failing_reads(orchestrator, monkeypatch)
+    now = [100.0]
+    store = RunTasks(clock=lambda: now[0])
+    with pytest.raises(OrchestratorError):
+        store.get(CALLER, RUN)
+    store.remember(CALLER, RUN, 4)
+    found = store.get(CALLER, RUN)
+    assert found is not None
+    assert (found.task_id, found.status) == (RUN, "working")
+    assert found.message == "Waiting in the queue at place 4."
+    assert found.poll_ms == 15_000
+    now[0] += 59
+    assert store.get(CALLER, RUN) is not None
+    now[0] += 2
+    with pytest.raises(OrchestratorError):
+        store.get(CALLER, RUN)
+
+
+def test_a_remembered_run_belongs_to_the_caller_that_started_it(
+    orchestrator: FakeOrchestrator, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    failing_reads(orchestrator, monkeypatch)
+    store = RunTasks(clock=lambda: 0.0)
+    store.remember(CALLER, RUN, 1)
+    with pytest.raises(OrchestratorError):
+        store.get(replace(CALLER, person=7), RUN)
+    with pytest.raises(OrchestratorError):
+        store.get(CALLER, "r_" + "m" * 26)
+
+
+def test_a_remembered_run_does_not_hide_a_refusal(orchestrator: FakeOrchestrator) -> None:
+    store = RunTasks(clock=lambda: 0.0)
+    store.remember(CALLER, RUN, 1)
+    orchestrator.refusals["run_page"] = NO_SUCH_RUN.format(run_id=RUN)
+    assert store.get(CALLER, RUN) is None
+
+
+def test_a_remembered_run_gives_way_to_the_real_state(orchestrator: FakeOrchestrator) -> None:
+    store = RunTasks(clock=lambda: 0.0)
+    store.remember(CALLER, RUN, 1)
+    orchestrator.pages[RUN] = page(state="finished")
+    found = store.get(CALLER, RUN)
+    assert found is not None
+    assert found.status == "completed"

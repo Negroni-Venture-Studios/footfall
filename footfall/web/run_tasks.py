@@ -6,15 +6,15 @@ outside that is no task, as an unknown one is not. The store asks the orchestrat
 the orchestrator reaches the view, which answers 503. A refusal is a task that is not there.
 """
 
-from collections.abc import Hashable, Mapping
-from datetime import datetime
-from typing import Final
+from collections.abc import Callable, Hashable, Mapping
+from datetime import UTC, datetime
+from time import monotonic
+from typing import Any, Final
 
-from footfall.orchestrator.client import OrchestratorRefused, RunPage
+from footfall.orchestrator.client import OrchestratorError, OrchestratorRefused, RunPage
 from footfall.runs.models import RUN_ID_PATTERN
 from footfall.tester.report import OBSERVATIONS, clean_text
 from footfall.web import orchestrator
-from footfall.web.endpoint import ask
 from footfall.web.tools import REASON_MOST, Caller, status_of
 from stdmcp import Answer, Result, TaskState
 from stdmcp.tasks import Status
@@ -22,6 +22,7 @@ from stdmcp.tasks import Status
 __all__ = ["POLL_MS", "RunTasks"]
 
 POLL_MS: Final = 15_000
+REMEMBERED: Final = 60.0  # seconds a run just started is remembered
 _WORKING: Final = ("queued", "preparing", "checking", "running", "merging")
 _DAY_MS: Final = 24 * 60 * 60 * 1000
 
@@ -82,16 +83,56 @@ async def _stop(caller: Caller, run_id: str) -> None:
     await orchestrator.connect().stop(caller.person, run_id, caller.within)
 
 
+def _ask(function: Callable[..., Any], /, *args: Any) -> Any:
+    # Imported here because the endpoint imports this module.
+    from footfall.web.endpoint import ask
+
+    return ask(function, *args)
+
+
 class RunTasks:
-    """The task store of `stdmcp`, over the orchestrator's runs."""
+    """The task store of `stdmcp`, over the orchestrator's runs.
+
+    `stdmcp` reads a task back at once when `start_run` returns it. A run that was started
+    through this store is remembered for `REMEMBERED` seconds, by caller and run id, so that
+    a fault of the orchestrator at that moment does not hide a run that exists. `clock` is
+    monotonic seconds, and tests give their own."""
+
+    def __init__(self, clock: Callable[[], float] = monotonic) -> None:
+        self._clock = clock
+        self._started: dict[tuple[Hashable, str], tuple[float, int, datetime]] = {}
+
+    def remember(self, caller: Hashable, run_id: str, place: int) -> None:
+        """Note that the caller has just started the run, which waits at `place`."""
+        now = self._clock()
+        self._started = {key: value for key, value in self._started.items() if value[0] > now}
+        self._started[(caller, run_id)] = (now + REMEMBERED, place, datetime.now(UTC))
+
+    def _just_started(self, caller: Hashable, task_id: str) -> TaskState | None:
+        found = self._started.get((caller, task_id))
+        if found is None or found[0] <= self._clock():
+            return None
+        _, place, at = found
+        return TaskState(
+            task_id,
+            "working",
+            at,
+            at,
+            message=f"Waiting in the queue at place {place}." if place else "Waiting to start.",
+            poll_ms=POLL_MS,
+        )
 
     def get(self, caller: Hashable, task_id: str) -> TaskState | None:
         if not isinstance(caller, Caller) or not RUN_ID_PATTERN.fullmatch(task_id):
             return None
         try:
-            page, days = ask(_read, caller, task_id)
+            page, days = _ask(_read, caller, task_id)
         except OrchestratorRefused:
             return None
+        except (OrchestratorError, TimeoutError):
+            if (held := self._just_started(caller, task_id)) is not None:
+                return held
+            raise
         return _state(page, days)
 
     def answer(self, caller: Hashable, task_id: str, answers: Mapping[str, Answer]) -> bool:
@@ -105,7 +146,7 @@ class RunTasks:
         if not RUN_ID_PATTERN.fullmatch(task_id):
             return False
         try:
-            ask(_stop, caller, task_id)
+            _ask(_stop, caller, task_id)
         except OrchestratorRefused:
             return False
         return True
