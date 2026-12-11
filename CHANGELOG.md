@@ -9,6 +9,8 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 - `stdmcp/` holds the MCP handler for Footfall's endpoint as a package that needs only the Python standard library.
 - `stdmcp` asks the person questions in the middle of a tool call, answers with tasks, and serves skills.
 - Each person makes and revokes agent tokens on a new Tokens page. The orchestrator keeps only a digest of each token.
+- Coding agents connect to /mcp with an agent token, start runs, and read their findings.
+- The Runs list and a run's page say which token started a run.
 
 ### Changed
 

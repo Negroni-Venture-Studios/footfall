@@ -47,6 +47,7 @@ LISTING_REPLY: list[dict[str, Any]] = [
         "finished_at": None,
         "findings": 17,
         "testers": 5,
+        "token_name": "ci-checks",
     }
 ]
 LISTING = [
@@ -63,6 +64,7 @@ LISTING = [
         None,
         17,
         5,
+        "ci-checks",
     )
 ]
 
@@ -109,6 +111,7 @@ RUN_PAGE_REPLY: dict[str, Any] = {
         "may_stop": False,
         "stopping": False,
         "max_actions": 23,
+        "token_name": "ci-checks",
     },
     "testers": [
         {
@@ -153,6 +156,7 @@ RUN_PAGE = RunPage(
         may_stop=False,
         stopping=False,
         max_actions=23,
+        token_name="ci-checks",
     ),
     testers=[PersonaLine("skims", "Reads quickly", "finished", 9, 2)],
     done=1,
@@ -270,6 +274,7 @@ TOKENS = TokensView(
 HOLDER_REPLY: dict[str, Any] = {
     "person": 583231,
     "login": "octocat",
+    "name": "ci-checks",
     "scope": "read",
     "limited": True,
     "repositories": ["acme/shop"],
@@ -283,7 +288,7 @@ def test_a_tokens_reply_parses_without_a_socket() -> None:
 
 def test_a_token_holder_reply_parses_without_a_socket() -> None:
     assert parse_token_holder(HOLDER_REPLY) == TokenHolder(
-        583231, "octocat", "read", True, ("acme/shop",), None
+        583231, "octocat", "read", True, ("acme/shop",), None, "ci-checks"
     )
     assert parse_token_holder({**HOLDER_REPLY, "allowance_usd": "2.00"}).allowance_usd == "2.00"
 

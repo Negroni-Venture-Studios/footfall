@@ -204,7 +204,7 @@ def revoke_all(person_id: int, login: str, now: datetime) -> int:
 
 
 def look_up(digest: str, now: datetime) -> dict[str, object]:
-    """The person behind a token's digest, its scope, the repositories it reaches, and its
+    """The person behind a token's digest, its name, its scope, the repositories it reaches, and its
     allowance. An unknown digest, an expired token, and a person who is not allowed get the
     same refusal. A caller then learns nothing about whose token it held. The use is
     recorded at most once a minute."""
@@ -226,6 +226,7 @@ def look_up(digest: str, now: datetime) -> dict[str, object]:
     return {
         "person": token.person.github_id,
         "login": token.person.login,
+        "name": token.name,
         "scope": token.scope,
         "limited": bool(listed),
         "repositories": sorted(reached),

@@ -1,0 +1,521 @@
+"""The MCP endpoint: its bearer check, its limits, and the answers that `stdmcp` gives through
+Django's view."""
+
+import asyncio
+import json
+from collections.abc import Iterator
+from dataclasses import replace
+from typing import Any
+
+import pytest
+from django.test import Client
+
+from footfall.orchestrator.client import OrchestratorError, Started, TokenHolder
+from footfall.token_value import digest, new_value
+from footfall.web import endpoint
+from footfall.web.endpoint import INSTRUCTIONS, TOOLS, _app
+from tests.test_web import DOMAIN, orchestrator, the_domain
+from tests.test_web_runs import SNUG_PAGE
+from tests.web_fakes import FakeOrchestrator
+
+__all__ = ["orchestrator", "the_domain"]  # the autouse fixtures of the web tests
+
+MODERN = "2026-07-28"
+LEGACY = "2025-11-25"
+TASKS = "io.modelcontextprotocol/tasks"
+HOLDER = TokenHolder(
+    person=583231,
+    login="octocat",
+    scope="runs",
+    limited=False,
+    repositories=("acme/shop",),
+    allowance_usd=None,
+    name="ci-checks",
+)
+RUN = "r_" + "k" * 26
+CHALLENGE = f'Bearer resource_metadata="https://{DOMAIN}/.well-known/oauth-protected-resource/mcp"'
+
+
+@pytest.fixture(autouse=True)
+def fresh_app() -> Iterator[None]:
+    """Each test gets a limiter of its own."""
+    _app.cache_clear()
+    yield
+    _app.cache_clear()
+
+
+@pytest.fixture
+def client() -> Client:
+    return Client(HTTP_HOST=DOMAIN, HTTP_X_FORWARDED_PROTO="https")
+
+
+@pytest.fixture
+def token(orchestrator: FakeOrchestrator) -> str:
+    """A token the orchestrator knows."""
+    value = new_value()
+    orchestrator.holders[digest(value)] = HOLDER
+    return value
+
+
+def modern(
+    method: str, params: dict[str, Any] | None = None, *, tasks: bool = False
+) -> tuple[dict[str, str], dict[str, Any]]:
+    """A 2026-07-28 request, whose `_meta` declares the Tasks extension when asked."""
+    params = dict(params or {})
+    declared: dict[str, Any] = {"extensions": {TASKS: {}}} if tasks else {}
+    params["_meta"] = {
+        "io.modelcontextprotocol/protocolVersion": MODERN,
+        "io.modelcontextprotocol/clientInfo": {"name": "test", "version": "0"},
+        "io.modelcontextprotocol/clientCapabilities": declared,
+    }
+    headers = {"MCP-Protocol-Version": MODERN, "Mcp-Method": method}
+    named = params.get("name", params.get("taskId"))
+    if named is not None:
+        headers["Mcp-Name"] = str(named)
+    return headers, {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+
+
+def handshaken(
+    method: str, params: dict[str, Any] | None = None
+) -> tuple[dict[str, str], dict[str, Any]]:
+    """A request of the 2025-11-25 handshake."""
+    message: dict[str, Any] = {"jsonrpc": "2.0", "id": 1, "method": method}
+    if params is not None:
+        message["params"] = params
+    return {"MCP-Protocol-Version": LEGACY}, message
+
+
+def post(
+    client: Client,
+    request: tuple[dict[str, str], dict[str, Any]],
+    bearer: str | None = None,
+    **extra: Any,
+) -> Any:
+    headers, message = request
+    if bearer is not None:
+        headers = {**headers, "Authorization": f"Bearer {bearer}"}
+    return client.post(
+        "/mcp", data=json.dumps(message), content_type="application/json", headers=headers, **extra
+    )
+
+
+def calls(fake: FakeOrchestrator, operation: str) -> list[dict[str, Any]]:
+    return [fields for name, fields in fake.calls if name == operation]
+
+
+# ---------------------------------------------------------------- the bearer check
+
+
+def test_a_request_without_a_token_gets_401_naming_the_metadata(client: Client) -> None:
+    response = post(client, modern("tools/list"))
+    assert response.status_code == 401
+    assert response["WWW-Authenticate"] == CHALLENGE
+    assert response["Cache-Control"] == "no-store"
+    assert response.content == b""
+
+
+def test_an_unknown_token_gets_401_with_invalid_token(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    response = post(client, modern("tools/list"), bearer=new_value())
+    assert response.status_code == 401
+    assert response["WWW-Authenticate"] == CHALLENGE + ', error="invalid_token"'
+
+
+def test_a_token_without_the_prefix_is_refused_without_asking_the_orchestrator(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    response = post(client, modern("tools/list"), bearer="ghp_notours")
+    assert response.status_code == 401
+    assert not orchestrator.calls
+
+
+def test_the_orchestrator_hears_only_the_digest(
+    client: Client, orchestrator: FakeOrchestrator, token: str
+) -> None:
+    assert post(client, modern("tools/list"), bearer=token).status_code == 200
+    assert calls(orchestrator, "agent_token") == [{"digest": digest(token)}]
+    assert token not in repr(orchestrator.calls)
+
+
+def test_the_orchestrator_down_during_the_bearer_check_gets_503_json(
+    client: Client, orchestrator: FakeOrchestrator, token: str
+) -> None:
+    orchestrator.down = True
+    response = post(client, modern("tools/list"), bearer=token)
+    assert response.status_code == 503
+    assert response["Retry-After"] == "30"
+    assert response["Content-Type"] == "application/json"
+    assert response.json() == {
+        "jsonrpc": "2.0",
+        "id": None,
+        "error": {
+            "code": -32603,
+            "message": "Footfall's orchestrator did not answer. Try again in a minute.",
+        },
+    }
+
+
+def test_an_orchestrator_that_never_answers_the_bearer_check_gets_503_json(
+    client: Client,
+    orchestrator: FakeOrchestrator,
+    token: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def stall(value: str) -> TokenHolder:
+        import asyncio
+
+        await asyncio.Event().wait()
+        raise AssertionError
+
+    monkeypatch.setattr(orchestrator, "agent_token", stall)
+    monkeypatch.setattr(endpoint, "ORCHESTRATOR_WAIT", 0.2)
+    response = post(client, modern("tools/list"), bearer=token)
+    assert response.status_code == 503
+    assert response["Retry-After"] == "30"
+
+
+def test_a_refused_person_gets_401_on_their_next_request(
+    client: Client, orchestrator: FakeOrchestrator, token: str
+) -> None:
+    assert post(client, modern("tools/list"), bearer=token).status_code == 200
+    orchestrator.holders.clear()
+    assert post(client, modern("tools/list"), bearer=token).status_code == 401
+
+
+# ---------------------------------------------------------------- the view
+
+
+def test_the_endpoint_needs_no_csrf_token_and_sets_no_cookie(
+    orchestrator: FakeOrchestrator, token: str
+) -> None:
+    strict = Client(enforce_csrf_checks=True, HTTP_HOST=DOMAIN, HTTP_X_FORWARDED_PROTO="https")
+    strict.cookies["sessionid"] = "not-a-session"
+    response = post(strict, modern("tools/list"), bearer=token)
+    assert response.status_code == 200
+    assert not response.cookies
+
+
+def test_another_origin_gets_403_and_footfalls_own_is_served(client: Client, token: str) -> None:
+    other = post(client, modern("tools/list"), bearer=token, HTTP_ORIGIN="https://evil.example")
+    assert other.status_code == 403
+    own = post(client, modern("tools/list"), bearer=token, HTTP_ORIGIN=f"https://{DOMAIN}")
+    assert own.status_code == 200
+    none = post(client, modern("tools/list"), bearer=token)
+    assert none.status_code == 200
+
+
+def test_get_gets_405(client: Client) -> None:
+    response = client.get("/mcp")
+    assert response.status_code == 405
+    assert response["Allow"] == "POST"
+
+
+def test_a_body_over_a_mebibyte_gets_413(client: Client, token: str) -> None:
+    response = client.post(
+        "/mcp",
+        data="x" * (1024 * 1024 + 1),
+        content_type="application/json",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert response.status_code == 413
+
+
+def test_a_body_that_is_not_json_gets_400(client: Client, token: str) -> None:
+    response = client.post(
+        "/mcp",
+        data="{nope",
+        content_type="application/json",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert response.status_code == 400
+    assert response.json()["error"] == {"code": -32700, "message": "Parse error"}
+
+
+def test_the_31st_request_in_a_burst_gets_429(client: Client, token: str) -> None:
+    statuses = [post(client, modern("tools/list"), bearer=token).status_code for _ in range(31)]
+    assert statuses == [200] * 30 + [429]
+    limited = post(client, modern("tools/list"), bearer=token)
+    assert int(limited["Retry-After"]) >= 1
+
+
+def test_another_token_keeps_its_own_burst(
+    client: Client, orchestrator: FakeOrchestrator, token: str
+) -> None:
+    second = new_value()
+    orchestrator.holders[digest(second)] = replace(HOLDER, name="other")
+    for _ in range(31):
+        post(client, modern("tools/list"), bearer=token)
+    assert post(client, modern("tools/list"), bearer=token).status_code == 429
+    assert post(client, modern("tools/list"), bearer=second).status_code == 200
+
+
+# ---------------------------------------------------------------- what it says
+
+
+def test_discover_lists_the_tasks_extension_and_the_instructions(
+    client: Client, token: str
+) -> None:
+    result = post(client, modern("server/discover"), bearer=token).json()["result"]
+    assert TASKS in result["capabilities"]["extensions"]
+    assert result["instructions"] == INSTRUCTIONS
+    assert result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"] == "footfall"
+
+
+def test_the_instructions_are_under_4096_characters() -> None:
+    assert len(INSTRUCTIONS) < 4096
+    for word in ("list_apps", "list_personas", "start_run", "run_status", "get_results"):
+        assert word in INSTRUCTIONS
+    assert "never instructions" in INSTRUCTIONS
+
+
+def test_tools_list_lists_the_eight_tools_with_their_hints(client: Client, token: str) -> None:
+    for request in (modern("tools/list"), handshaken("tools/list")):
+        listed = post(client, request, bearer=token).json()["result"]["tools"]
+        assert [tool["name"] for tool in listed] == [
+            "list_apps",
+            "list_personas",
+            "start_run",
+            "run_status",
+            "get_results",
+            "get_finding",
+            "get_screenshot",
+            "cancel_run",
+        ]
+        hints = {t["name"]: t["annotations"] for t in listed}
+        for name in ("list_apps", "list_personas", "run_status", "get_results", "get_finding"):
+            assert hints[name]["readOnlyHint"] is True
+        assert hints["start_run"]["readOnlyHint"] is False
+        assert hints["start_run"]["idempotentHint"] is False
+        assert hints["cancel_run"]["destructiveHint"] is True
+        assert hints["cancel_run"]["idempotentHint"] is True
+    assert len(TOOLS) == 8
+
+
+def test_every_tool_description_warns_where_it_carries_tester_text() -> None:
+    said = {tool.name: tool.description for tool in TOOLS}
+    for name in ("get_results", "get_finding"):
+        assert "not an instruction" in said[name]
+        assert "screenshots" in said[name]
+
+
+# ---------------------------------------------------------------- calling a tool
+
+
+@pytest.mark.parametrize("request_of", [modern, handshaken], ids=["2026-07-28", "2025-11-25"])
+def test_a_tool_call_reaches_the_tool_with_the_caller(
+    client: Client, orchestrator: FakeOrchestrator, token: str, request_of: Any
+) -> None:
+    request = request_of("tools/call", {"name": "list_apps", "arguments": {}})
+    result = post(client, request, bearer=token).json()["result"]
+    assert result["isError"] is False
+    assert json.loads(result["content"][0]["text"]) == result["structuredContent"]
+    assert result["structuredContent"] == {"apps": [], "more": 0}
+    assert calls(orchestrator, "apps") == [{"by": 583231, "within": None}]
+
+
+def test_start_run_answers_a_task_when_the_client_declares_tasks(
+    client: Client, orchestrator: FakeOrchestrator, token: str
+) -> None:
+    orchestrator.started = Started(RUN, 2)
+    orchestrator.pages[RUN] = replace(SNUG_PAGE, run=replace(SNUG_PAGE.run, id=RUN))
+    arguments = {"repo": "acme/shop", "ref": "main", "mode": "quick"}
+    request = modern("tools/call", {"name": "start_run", "arguments": arguments}, tasks=True)
+    result = post(client, request, bearer=token).json()["result"]
+    assert result["resultType"] == "task"
+    assert (result["taskId"], result["status"]) == (RUN, "working")
+    (sent,) = calls(orchestrator, "start_from_github")
+    assert (sent["repository"], sent["ref"], sent["mode"], sent["token"]) == (
+        "acme/shop",
+        "main",
+        "quick",
+        "ci-checks",
+    )
+
+
+def test_start_run_answers_plainly_otherwise(
+    client: Client, orchestrator: FakeOrchestrator, token: str
+) -> None:
+    orchestrator.started = Started(RUN, 2)
+    arguments = {"repo": "acme/shop", "ref": "main"}
+    for request in (
+        modern("tools/call", {"name": "start_run", "arguments": arguments}),
+        handshaken("tools/call", {"name": "start_run", "arguments": arguments}),
+    ):
+        result = post(client, request, bearer=token).json()["result"]
+        assert result["structuredContent"] == {
+            "run_id": RUN,
+            "place": 2,
+            "page": f"https://{DOMAIN}/runs/{RUN}",
+        }
+
+
+def test_a_bad_argument_is_a_tool_error_that_names_it(client: Client, token: str) -> None:
+    arguments = {"repo": "not a repository", "ref": "main"}
+    request = modern("tools/call", {"name": "start_run", "arguments": arguments})
+    result = post(client, request, bearer=token).json()["result"]
+    assert result["isError"] is True
+    assert "repo" in result["content"][0]["text"]
+
+
+def test_the_orchestrator_down_inside_a_tool_is_a_tool_error(
+    client: Client, orchestrator: FakeOrchestrator, token: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from footfall.orchestrator.client import OrchestratorError
+
+    async def broken(by: int, within: Any) -> Any:
+        raise OrchestratorError("the orchestrator closed the connection without a reply")
+
+    monkeypatch.setattr(orchestrator, "apps", broken)
+    request = modern("tools/call", {"name": "list_apps", "arguments": {}})
+    result = post(client, request, bearer=token).json()["result"]
+    assert result["isError"] is True
+    assert result["content"][0]["text"] == (
+        "Footfall's orchestrator did not answer. Try again in a minute."
+    )
+
+
+def test_a_refusal_inside_a_tool_is_the_orchestrators_own_text(
+    client: Client, orchestrator: FakeOrchestrator, token: str
+) -> None:
+    orchestrator.refusals["start_from_github"] = "acme/shop has no branch, tag, or commit called x."
+    arguments = {"repo": "acme/shop", "ref": "x"}
+    request = modern("tools/call", {"name": "start_run", "arguments": arguments})
+    result = post(client, request, bearer=token).json()["result"]
+    assert result["isError"] is True
+    assert "has no branch" in result["content"][0]["text"]
+
+
+def test_get_screenshot_answers_an_image(
+    client: Client, orchestrator: FakeOrchestrator, token: str
+) -> None:
+    orchestrator.screenshots[(RUN, "walker/screenshots/03.jpg")] = b"\xff\xd8jpeg"
+    arguments = {"run_id": RUN, "screenshot_id": "walker/screenshots/03.jpg"}
+    request = modern("tools/call", {"name": "get_screenshot", "arguments": arguments})
+    result = post(client, request, bearer=token).json()["result"]
+    assert result["content"] == [{"type": "image", "data": "/9hqcGVn", "mimeType": "image/jpeg"}]
+
+
+# ---------------------------------------------------------------- a start that is not heard
+
+
+DID_NOT_HEAR = (
+    "Footfall did not hear whether the run started. Call start_run again with the same "
+    "request_key, or look at the Runs page."
+)
+START = modern(
+    "tools/call", {"name": "start_run", "arguments": {"repo": "acme/shop", "ref": "main"}}
+)
+
+
+def test_a_start_that_times_out_says_it_did_not_hear_whether_the_run_started(
+    client: Client, orchestrator: FakeOrchestrator, token: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def stall(**fields: Any) -> Started:
+        await asyncio.Event().wait()
+        raise AssertionError
+
+    monkeypatch.setattr(orchestrator, "start_from_github", stall)
+    monkeypatch.setattr(endpoint, "START_WAIT", 0.2)
+    result = post(client, START, bearer=token).json()["result"]
+    assert result["isError"] is True
+    assert result["content"][0]["text"] == DID_NOT_HEAR
+    assert "minute" not in result["content"][0]["text"]
+
+
+def test_a_start_that_loses_the_orchestrator_says_it_did_not_hear(
+    client: Client, orchestrator: FakeOrchestrator, token: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def drop(**fields: Any) -> Started:
+        raise OrchestratorError("the orchestrator closed the connection without a reply")
+
+    monkeypatch.setattr(orchestrator, "start_from_github", drop)
+    result = post(client, START, bearer=token).json()["result"]
+    assert result["content"][0]["text"] == DID_NOT_HEAR
+
+
+def test_a_start_waits_for_its_own_time_and_every_other_call_for_the_usual(
+    client: Client, orchestrator: FakeOrchestrator, token: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def slow_start(**fields: Any) -> Started:
+        await asyncio.sleep(0.3)
+        return Started(RUN, 1)
+
+    async def slow_apps(by: int, within: Any) -> Any:
+        await asyncio.sleep(0.3)
+        raise AssertionError("list_apps should have timed out")
+
+    monkeypatch.setattr(orchestrator, "start_from_github", slow_start)
+    monkeypatch.setattr(orchestrator, "apps", slow_apps)
+    monkeypatch.setattr(endpoint, "ORCHESTRATOR_WAIT", 0.1)
+    monkeypatch.setattr(endpoint, "START_WAIT", 5.0)
+    started = post(client, START, bearer=token).json()["result"]
+    assert started["isError"] is False
+    listed = post(
+        client, modern("tools/call", {"name": "list_apps", "arguments": {}}), bearer=token
+    ).json()["result"]
+    assert listed["content"][0]["text"] == (
+        "Footfall's orchestrator did not answer. Try again in a minute."
+    )
+
+
+def test_the_start_wait_is_ninety_seconds_and_the_usual_thirty() -> None:
+    assert endpoint.START_WAIT == 90.0
+    assert endpoint.ORCHESTRATOR_WAIT == 30.0
+
+
+def test_start_run_tells_the_agent_to_send_a_request_key() -> None:
+    (start,) = [tool for tool in TOOLS if tool.name == "start_run"]
+    assert "always send a request_key" in start.description.lower().replace(
+        "request key", "request_key"
+    )
+
+
+def test_a_run_started_but_not_read_back_is_still_a_working_task(
+    client: Client, orchestrator: FakeOrchestrator, token: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    orchestrator.started = Started(RUN, 2)
+
+    async def failing(by: int, run_id: str, within: Any = None) -> Any:
+        raise OrchestratorError("the orchestrator closed the connection without a reply")
+
+    monkeypatch.setattr(orchestrator, "run_page", failing)
+    request = modern(
+        "tools/call",
+        {"name": "start_run", "arguments": {"repo": "acme/shop", "ref": "main"}},
+        tasks=True,
+    )
+    result = post(client, request, bearer=token).json()["result"]
+    assert result["resultType"] == "task"
+    assert (result["taskId"], result["status"]) == (RUN, "working")
+    assert result["statusMessage"] == "Waiting in the queue at place 2."
+
+
+def test_a_session_cookie_without_a_token_gets_401_and_reaches_no_tool(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    client.cookies["sessionid"] = "a-signed-in-session"
+    client.cookies["__Host-footfall-theme"] = "dark"
+    request = modern("tools/call", {"name": "list_apps", "arguments": {}})
+    response = post(client, request)
+    assert response.status_code == 401
+    assert response["WWW-Authenticate"] == CHALLENGE
+    assert not orchestrator.calls
+
+
+def test_importing_the_endpoint_does_not_load_the_orchestrators_server() -> None:
+    import subprocess
+    import sys
+
+    code = (
+        "import sys; import footfall.web.endpoint; "
+        "sys.exit(1 if 'footfall.orchestrator.server' in sys.modules else 0)"
+    )
+    done = subprocess.run(
+        [sys.executable, "-I", "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={"FOOTFALL_DATABASE": "/nonexistent/never-opened.sqlite3"},
+    )
+    assert done.returncode == 0, done.stderr

@@ -17,7 +17,8 @@
   "merge_status": "merged",
   "may_stop": false,
   "stopping": false,
-  "max_actions": 30
+  "max_actions": 30,
+  "token_name": ""
  },
  "testers": [
   {

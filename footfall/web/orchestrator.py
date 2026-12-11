@@ -1,17 +1,19 @@
 """How the web process reaches the orchestrator: over its Unix socket, through the client the
 command line uses. Views are synchronous, so they call these through `async_to_sync`."""
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from django.conf import settings
 
 from footfall.orchestrator.client import (
     App,
+    AppsView,
     AuditPage,
     OrchestratorClient,
     PersonAccess,
+    PersonasView,
     RunListing,
     RunPage,
     SettingsView,
@@ -44,12 +46,24 @@ class Orchestrator(Protocol):
         mode: str,
         brief: str,
         focus: str | None,
+        personas: Sequence[str] = (),
+        model: str | None = None,
+        request_key: str | None = None,
+        token: str | None = None,
+        within: Sequence[str] | None = None,
     ) -> Started: ...
     async def runs_for(self, by: int) -> list[RunListing]: ...
     async def kept_days(self, by: int) -> int: ...
-    async def run_page(self, by: int, run_id: str) -> RunPage: ...
-    async def stop(self, by: int, run_id: str) -> str: ...
-    async def screenshot(self, by: int, run_id: str, path: str) -> bytes: ...
+    async def run_page(self, by: int, run_id: str, *, within: Sequence[str] | None) -> RunPage: ...
+    async def stop(self, by: int, run_id: str, *, within: Sequence[str] | None) -> str: ...
+    async def screenshot(
+        self, by: int, run_id: str, path: str, *, within: Sequence[str] | None
+    ) -> bytes: ...
+    async def apps(self, by: int, within: Sequence[str] | None) -> AppsView: ...
+    async def personas(self, by: int) -> PersonasView: ...
+    async def run_results(
+        self, by: int, run_id: str, within: Sequence[str] | None
+    ) -> dict[str, Any]: ...
     async def tokens(self, by: int) -> TokensView: ...
     async def make_token(
         self,

@@ -75,6 +75,19 @@ class Run(models.Model):
     # it recorded them: {"reached": [...], "refused": [...], "more_refused": n}. Null until the
     # run ends, and for good when they could not be read.
     hosts = models.JSONField(null=True, blank=True)
+    # The name of the agent token that started the run, and the key the agent gave to make a
+    # second request for the same run safe. Both are blank when there is none.
+    token_name = models.CharField(max_length=64, blank=True, default="")
+    request_key = models.CharField(max_length=64, blank=True, default="")
+
+    class Meta:
+        constraints: ClassVar[list[models.BaseConstraint]] = [
+            models.UniqueConstraint(
+                fields=["started_by", "request_key"],
+                condition=~models.Q(request_key=""),
+                name="one_run_per_request_key",
+            )
+        ]
 
 
 class RunPersona(models.Model):

@@ -360,6 +360,7 @@ def test_the_run_says_who_started_it_and_what_it_has_cost() -> None:
         "may_stop": False,  # it is over
         "stopping": False,  # it is over
         "max_actions": 30,
+        "token_name": "",
     }
 
 

@@ -169,6 +169,7 @@ async def serving(
     disk_budget: int | None = None,
     disk_free: Callable[[Path], int] | None = None,
     results: Path | None = None,
+    monotonic: Callable[[], float] | None = None,
 ) -> AsyncIterator[Live]:
     """An orchestrator on a socket of its own, at `socket` or in a temporary folder, its queue
     served unless `serve_queue` is false, so that every run it takes stays queued. `callers` is
@@ -189,6 +190,8 @@ async def serving(
     options["disk_free"] = (lambda _: 1 << 60) if disk_free is None else disk_free
     if results is not None:
         options["results"] = results
+    if monotonic is not None:
+        options["monotonic"] = monotonic
     orchestrator = Orchestrator(
         limits, workspaces=workspaces, execute=execute, has_key=has_key, **options
     )

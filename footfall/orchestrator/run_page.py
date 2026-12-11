@@ -207,6 +207,7 @@ def page_of(
             "may_stop": may_stop and not stopping and run.state not in Run.OVER,
             "stopping": stopping and run.state not in Run.OVER,
             "max_actions": run.max_actions,
+            "token_name": run.token_name,
         },
         "testers": [
             {

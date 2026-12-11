@@ -182,6 +182,53 @@ def test_the_runs_page_lists_the_person_s_runs(client: Client, signed_in: FakeOr
     assert " style=" not in body
 
 
+def test_the_runs_list_says_which_token_started_a_run(
+    client: Client, signed_in: FakeOrchestrator
+) -> None:
+    signed_in.runs = [replace(FROM_GITHUB, token_name="ci-checks"), FROM_A_FOLDER]
+    body = unescape(client.get("/runs").content.decode())
+    assert (
+        '<td class="muted" data-label="By">hubot<span class="sub">with '
+        '<span class="mono">ci-checks</span></span></td>'
+    ) in row_of(body, FROM_GITHUB.id)
+
+
+def test_a_tokens_name_is_escaped_in_both_pages(
+    client: Client, signed_in: FakeOrchestrator
+) -> None:
+    signed_in.runs = [replace(FROM_GITHUB, token_name="<i>")]
+    signed_in.pages[SNUG.id] = replace(SNUG_PAGE, run=replace(SNUG_PAGE.run, token_name="<i>"))
+    for body in (
+        client.get("/runs").content.decode(),
+        client.get(run_address()).content.decode(),
+    ):
+        assert '<span class="mono">&lt;i&gt;</span>' in body
+        assert "<i>" not in body
+
+
+def test_a_run_no_token_started_reads_as_before(
+    client: Client, signed_in: FakeOrchestrator
+) -> None:
+    signed_in.runs = [FROM_GITHUB]
+    signed_in.pages[SNUG.id] = SNUG_PAGE
+    body = client.get("/runs").content.decode()
+    assert '<td class="muted" data-label="By">hubot</td>' in body
+    assert "with the token" not in client.get(run_address()).content.decode()
+
+
+def test_a_runs_page_says_which_token_started_it(
+    client: Client, signed_in: FakeOrchestrator
+) -> None:
+    signed_in.pages[SNUG.id] = replace(
+        SNUG_PAGE, run=replace(SNUG_PAGE.run, token_name="ci-checks")
+    )
+    body = client.get(run_address()).content.decode()
+    assert (
+        '<p class="page-meta"><span>Started by hubot with the token '
+        '<span class="mono">ci-checks</span> at 15:02 UTC on 9 December 2026.</span>'
+    ) in body
+
+
 def test_a_row_names_the_repository_its_commit_and_its_ref() -> None:
     row = _row(FROM_GITHUB)
     assert (row.id, row.repository, row.commit, row.ref) == (
@@ -344,6 +391,11 @@ def test_starting_a_run_redirects_to_its_page(client: Client, signed_in: FakeOrc
             "mode": "full",
             "brief": "checkout",
             "focus": None,
+            "personas": [],
+            "model": None,
+            "request_key": None,
+            "token": None,
+            "within": None,
         }
     ]
 
@@ -739,7 +791,7 @@ def test_a_run_s_page_shows_its_figures_testers_and_findings(
     body = unescape(response.content.decode())
     assert response.status_code == 200
     assert response["Cache-Control"] == "no-store"
-    assert calls(signed_in, "run_page") == [{"by": OCTOCAT, "run_id": SNUG.id}]
+    assert calls(signed_in, "run_page") == [{"by": OCTOCAT, "run_id": SNUG.id, "within": None}]
     assert "<title>Negroni-Venture-Studios/snug at 3f2a9c1 (main)</title>" in body
     assert (
         '<h1 class="page-title">Negroni-Venture-Studios/snug '
@@ -988,7 +1040,7 @@ def test_stopping_posts_to_the_orchestrator_and_comes_back(
     response = checking.post(f"{run_address()}/stop", {"csrfmiddlewaretoken": token})
     assert (response.status_code, response["Location"]) == (302, run_address())
     assert response["Cache-Control"] == "no-store"
-    assert calls(signed_in, "stop") == [{"by": OCTOCAT, "run_id": SNUG.id}]
+    assert calls(signed_in, "stop") == [{"by": OCTOCAT, "run_id": SNUG.id, "within": None}]
 
 
 def test_a_stop_refused_as_not_yours_shows_why(client: Client, signed_in: FakeOrchestrator) -> None:
@@ -1001,7 +1053,7 @@ def test_a_stop_refused_as_not_yours_shows_why(client: Client, signed_in: FakeOr
     assert f'<p class="error" role="alert">{NOT_YOURS}</p>' in body
     assert "<title>Negroni-Venture-Studios/snug at 3f2a9c1 (main)</title>" in body
     assert body.index("</h1>") < body.index(NOT_YOURS) < body.index('<div class="stats">')
-    assert calls(signed_in, "run_page") == [{"by": OCTOCAT, "run_id": SNUG.id}]
+    assert calls(signed_in, "run_page") == [{"by": OCTOCAT, "run_id": SNUG.id, "within": None}]
 
 
 REFRESH_TAG = '<meta http-equiv="refresh" content="10">'
@@ -1085,7 +1137,7 @@ def test_no_such_run_is_a_404(client: Client, signed_in: FakeOrchestrator) -> No
         assert f"<p>{gone}</p>" in body
         assert '<nav class="tabs" aria-label="Footfall">' in body
         assert '<a href="/runs">Go to Runs</a>' in body
-    asked = {"by": OCTOCAT, "run_id": UNKNOWN_RUN}
+    asked = {"by": OCTOCAT, "run_id": UNKNOWN_RUN, "within": None}
     assert calls(signed_in, "run_page") == [asked]
     assert calls(signed_in, "stop") == [asked]
     assert calls(signed_in, "screenshot") == [{**asked, "path": SHOT}]
@@ -1098,7 +1150,9 @@ def test_a_screenshot_no_finding_lists_is_a_404(
     assert response.status_code == 404
     assert response["Cache-Control"] == "no-store"
     assert f"<p>{NO_SUCH_SCREENSHOT.format(run_id=SNUG.id)}</p>" in response.content.decode()
-    assert calls(signed_in, "screenshot") == [{"by": OCTOCAT, "run_id": SNUG.id, "path": SHOT}]
+    assert calls(signed_in, "screenshot") == [
+        {"by": OCTOCAT, "run_id": SNUG.id, "path": SHOT, "within": None}
+    ]
 
 
 @pytest.mark.parametrize(
@@ -1171,7 +1225,9 @@ def test_a_screenshot_is_served_as_a_jpeg_and_not_cached(
     assert response["Content-Type"] == "image/jpeg"
     assert response["Cache-Control"] == "private, no-store"
     assert response["X-Content-Type-Options"] == "nosniff"
-    assert calls(signed_in, "screenshot") == [{"by": OCTOCAT, "run_id": SNUG.id, "path": SHOT}]
+    assert calls(signed_in, "screenshot") == [
+        {"by": OCTOCAT, "run_id": SNUG.id, "path": SHOT, "within": None}
+    ]
 
 
 def test_a_path_at_the_edge_of_the_rule_is_asked_for(
@@ -1352,7 +1408,7 @@ def test_the_reason_shows_under_the_title(client: Client, signed_in: FakeOrchest
     ids=["by", "no-longer-known", "local", "finished", "failed", "stopped-the-next-day"],
 )
 def test_the_meta_line_says_who_started_the_run_and_when(run: dict[str, object], said: str) -> None:
-    assert _meta(a_page(**run)) == said
+    assert _meta(a_page(**run)).text == said
 
 
 def test_a_tile_says_its_steps_and_findings() -> None:

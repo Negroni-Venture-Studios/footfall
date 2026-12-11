@@ -30,6 +30,7 @@ __all__ = [
     "API_VERSION",
     "CODELOAD",
     "MOST_PAGES",
+    "REPOSITORY_PATTERN",
     "TARBALL_DEADLINE",
     "TARBALL_READ_TIMEOUT",
     "TIMEOUT",
@@ -55,6 +56,11 @@ TIMEOUT: Final = 10.0
 TARBALL_READ_TIMEOUT = 30.0  # seconds that one read of the tarball waits
 TARBALL_DEADLINE = 300.0  # seconds from the first request to the last read
 MOST_PAGES: Final = 100
+# A repository's owner and name. The name is not `.` or `..`, which no repository has and
+# `GitHub._call` refuses.
+REPOSITORY_PATTERN: Final = re.compile(
+    r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}"
+)
 _PAGE_SIZE: Final = 100
 _log = logging.getLogger(__name__)
 _PLACE: Final = re.compile(r"\{\w+\}")
@@ -464,6 +470,14 @@ class GitHub:
         because GitHub answers 403 to a file of 1 to 100 MB without it, and a file over 1 MiB
         then comes with no content, which is `AnswerTooLarge`.
         """
+        return self._contents(token, repository, path, urllib.parse.urlencode({"ref": ref}))
+
+    def has_file(self, token: str, repository: str, path: str) -> bool:
+        """Whether there is a file at `path` on the repository's default branch, which the
+        contents API answers when it is given no ref. A 404 and a folder are false."""
+        return self._contents(token, repository, path, "") is not None
+
+    def _contents(self, token: str, repository: str, path: str, query: str) -> bytes | None:
         route = "/repos/{owner}/{name}/contents/{path}"
         owner, name = _owner_and_name(repository, route)
 
@@ -483,7 +497,7 @@ class GitHub:
             [owner, name, path],
             parse,
             token=token,
-            query=urllib.parse.urlencode({"ref": ref}),
+            query=query,
             absent_ok=True,
             accept="application/vnd.github.object+json",
         )

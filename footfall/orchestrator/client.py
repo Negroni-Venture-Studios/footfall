@@ -250,7 +250,7 @@ class TokensView:
 @dataclass(frozen=True)
 class TokenHolder:
     """Whom an agent token speaks for: the person, the token's scope, whether it is limited to
-    some repositories, the repositories it reaches, and its allowance."""
+    some repositories, the repositories it reaches, its allowance, and its name."""
 
     person: int
     login: str
@@ -258,6 +258,43 @@ class TokenHolder:
     limited: bool
     repositories: tuple[str, ...]
     allowance_usd: str | None
+    name: str = ""
+
+
+@dataclass(frozen=True)
+class AppLine:
+    """A repository a person can read, and whether it has a manifest on its default branch:
+    None when GitHub did not say in time."""
+
+    repository: str
+    manifest: bool | None
+
+
+@dataclass(frozen=True)
+class AppsView:
+    """The repositories `apps` lists, and how many more there are."""
+
+    apps: list[AppLine]
+    more: int
+
+
+@dataclass(frozen=True)
+class PersonaChoice:
+    """A shipped persona: its id, its goal, and its device as a run's page describes it."""
+
+    id: str
+    goal: str
+    device: str
+
+
+@dataclass(frozen=True)
+class PersonasView:
+    """The shipped personas, the most a run may have, and those a run has when it names
+    none."""
+
+    personas: list[PersonaChoice]
+    most: int
+    default: list[str]
 
 
 @dataclass(frozen=True)
@@ -307,6 +344,8 @@ class RunListing:
     finished_at: str | None
     findings: int
     testers: int
+    # The name of the agent token that started the run; blank when no token did.
+    token_name: str = ""
 
 
 @dataclass(frozen=True)
@@ -336,6 +375,8 @@ class RunSummary:
     may_stop: bool
     stopping: bool
     max_actions: int
+    # The name of the agent token that started the run; blank when no token did.
+    token_name: str = ""
 
 
 @dataclass(frozen=True)
@@ -430,6 +471,15 @@ def _bool(data: Mapping[str, Any], name: str) -> bool:
     if not isinstance(value, bool):
         raise OrchestratorError(_GARBLED)
     return value
+
+
+def _listed(within: Sequence[str] | None) -> list[str] | None:
+    """`within` as a request carries it: null for no limit, and a list, empty or not, for one."""
+    return None if within is None else list(within)
+
+
+def _optional_bool(data: Mapping[str, Any], name: str) -> bool | None:
+    return None if data.get(name) is None else _bool(data, name)
 
 
 def _optional_text(data: Mapping[str, Any], name: str) -> str | None:
@@ -595,6 +645,7 @@ def parse_runs(value: object) -> list[RunListing]:
             finished_at=_optional_text(line, "finished_at"),
             findings=_whole(line, "findings"),
             testers=_whole(line, "testers"),
+            token_name=_text(line, "token_name"),
         )
         for line in map(_object, _list(value))
     ]
@@ -625,6 +676,7 @@ def parse_run_page(value: object) -> RunPage:
             may_stop=_bool(run, "may_stop"),
             stopping=_bool(run, "stopping"),
             max_actions=_whole(run, "max_actions"),
+            token_name=_text(run, "token_name"),
         ),
         testers=[_persona_line(one) for one in _list(data.get("testers"))],
         done=_whole(data, "done"),
@@ -689,6 +741,7 @@ def parse_token_holder(value: object) -> TokenHolder:
         limited=_bool(data, "limited"),
         repositories=tuple(_texts(data.get("repositories"))),
         allowance_usd=_optional_text(data, "allowance_usd"),
+        name=_text(data, "name"),
     )
 
 
@@ -763,10 +816,19 @@ class OrchestratorClient:
         mode: str,
         brief: str,
         focus: str | None,
+        personas: Sequence[str] = (),
+        model: str | None = None,
+        request_key: str | None = None,
+        token: str | None = None,
+        within: Sequence[str] | None = None,
     ) -> Started:
         """Ask for a run of `repository` at `ref` (empty for its default branch), started by
         the person whose GitHub id is `by`, and return its place. The orchestrator checks that
-        they may read it, and downloads the files when the run leaves the queue."""
+        they may read it, and downloads the files when the run leaves the queue. No personas
+        are the manifest's, and no model is the instance's. A second request with the same
+        `request_key` from the same person gives the first run. `token` is the name of the
+        agent token that asks, and `within` is the repositories it may reach, or None for
+        all of the person's."""
         result = _object(
             await self._call(
                 "start_from_github",
@@ -776,6 +838,11 @@ class OrchestratorClient:
                 mode=mode,
                 brief=brief,
                 focus=focus,
+                personas=list(personas),
+                model=model,
+                request_key=request_key,
+                token=token,
+                within=_listed(within),
             )
         )
         return Started(_text(result, "run_id"), _whole(result, "place"))
@@ -827,22 +894,63 @@ class OrchestratorClient:
         """The newest runs the person `by` may see, newest first."""
         return parse_runs(await self._call("runs_for", by=by))
 
-    async def run_page(self, by: int, run_id: str) -> RunPage:
-        """What the run's page shows the person `by`."""
-        return parse_run_page(await self._call("run_page", by=by, run_id=run_id))
+    async def run_page(self, by: int, run_id: str, *, within: Sequence[str] | None) -> RunPage:
+        """What the run's page shows the person `by`. `within` is the repositories an agent
+        token reaches, or None for every one the person can see. A run outside it is refused
+        as one that is not there."""
+        return parse_run_page(
+            await self._call("run_page", by=by, run_id=run_id, within=_listed(within))
+        )
 
-    async def stop(self, by: int, run_id: str) -> str:
+    async def stop(self, by: int, run_id: str, *, within: Sequence[str] | None) -> str:
         """Stop the run for the person `by`, and return its state as it stands."""
-        return _text(_object(await self._call("stop", by=by, run_id=run_id)), "state")
+        reply = await self._call("stop", by=by, run_id=run_id, within=_listed(within))
+        return _text(_object(reply), "state")
 
-    async def screenshot(self, by: int, run_id: str, path: str) -> bytes:
+    async def screenshot(
+        self, by: int, run_id: str, path: str, *, within: Sequence[str] | None
+    ) -> bytes:
         """The JPEG at `path` in the run's folder, one of its findings' screenshots, for the
         person `by`."""
-        data = _object(await self._call("screenshot", by=by, run_id=run_id, path=path))
+        data = _object(
+            await self._call("screenshot", by=by, run_id=run_id, path=path, within=_listed(within))
+        )
         try:
             return base64.b64decode(_text(data, "jpeg"), validate=True)
         except ValueError as error:  # binascii.Error is one
             raise OrchestratorError(_GARBLED) from error
+
+    async def apps(self, by: int, within: Sequence[str] | None) -> AppsView:
+        """The repositories the person `by` can read, within the token's, each with whether
+        it has a manifest."""
+        data = _object(await self._call("apps", by=by, within=_listed(within)))
+        return AppsView(
+            apps=[
+                AppLine(_text(line, "repository"), _optional_bool(line, "manifest"))
+                for line in map(_object, _list(data.get("apps")))
+            ],
+            more=_whole(data, "more"),
+        )
+
+    async def personas(self, by: int) -> PersonasView:
+        """The shipped personas, for the person `by`."""
+        data = _object(await self._call("personas", by=by))
+        return PersonasView(
+            personas=[
+                PersonaChoice(_text(line, "id"), _text(line, "goal"), _text(line, "device"))
+                for line in map(_object, _list(data.get("personas")))
+            ],
+            most=_whole(data, "most"),
+            default=_texts(data.get("default")),
+        )
+
+    async def run_results(
+        self, by: int, run_id: str, within: Sequence[str] | None
+    ) -> dict[str, Any]:
+        """The run's results as `results_of` gives them, for the person `by`."""
+        return _object(
+            await self._call("run_results", by=by, run_id=run_id, within=_listed(within))
+        )
 
     async def github(self) -> App:
         """Where the GitHub App stands."""

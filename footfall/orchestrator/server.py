@@ -13,15 +13,20 @@ and lets each ask only for its own ops.
     {"op": "start", "run_id": "r_...", "source": "...", "mode": "full", "personas": [...],
      "brief": "default", "focus": null, "model": "...", "cost_ceiling_usd": 12}
     {"op": "start_from_github", "by": 583231, "repository": "owner/name", "ref": "",
-     "mode": "quick", "brief": "default", "focus": null}
+     "mode": "quick", "brief": "default", "focus": null, "personas": [], "model": null,
+     "request_key": null, "token": null, "within": null}
     {"op": "status", "run_id": "r_..."}
     {"op": "results", "run_id": "r_..."}
     {"op": "cancel", "run_id": "r_..."}
     {"op": "runs"}
     {"op": "runs_for", "by": 583231}
-    {"op": "run_page", "by": 583231, "run_id": "r_..."}
-    {"op": "stop", "by": 583231, "run_id": "r_..."}
-    {"op": "screenshot", "by": 583231, "run_id": "r_...", "path": "walker/screenshots/03.jpg"}
+    {"op": "run_page", "by": 583231, "run_id": "r_...", "within": null}
+    {"op": "stop", "by": 583231, "run_id": "r_...", "within": ["owner/name"]}
+    {"op": "screenshot", "by": 583231, "run_id": "r_...", "path": "walker/screenshots/03.jpg",
+     "within": null}
+    {"op": "apps", "by": 583231, "within": null}
+    {"op": "personas", "by": 583231}
+    {"op": "run_results", "by": 583231, "run_id": "r_...", "within": null}
     {"op": "doctor"}
     {"op": "github"}
     {"op": "create_app", "code": "..."}
@@ -55,6 +60,12 @@ read from the workspace, all before the run's row exists. Then the run waits in 
 them. `screenshot` sends one of a run's findings' screenshots in base64, as `{"jpeg": "..."}`,
 since the web process cannot open a run's folder of results.
 
+`apps`, `personas` and `run_results` serve the MCP endpoint's tools: the repositories a person can
+read with whether each has a manifest, the shipped personas, and a run's results. An agent token
+may reach fewer repositories than its person. The operations that name a run, and `apps`, take
+`within`: null for no limit, or the list of repositories the token reaches, which may be empty
+and then reaches nothing. A run outside `within` is refused as a run that is not there.
+
 The five from `settings` to `audit_log` serve Settings and the audit log. Each names the person
 `by` who asks, and is refused unless they are an allowed admin, which is checked in the
 transaction of the work.
@@ -81,15 +92,18 @@ import threading
 import traceback
 from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import wait as wait_for_futures
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
+from time import monotonic
 from typing import Any, BinaryIO, Final, cast
 
 from asgiref.sync import sync_to_async
 from django.db import Error as DatabaseError
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import Count
 from django.utils import timezone
 
@@ -99,7 +113,7 @@ from footfall.access import InstallationGone
 from footfall.accounts import Accounts, AccountsError
 from footfall.agent_tokens import TokenRefused, drop_expired
 from footfall.audit import prune
-from footfall.github import GitHub, GitHubError
+from footfall.github import REPOSITORY_PATTERN, GitHub, GitHubError
 from footfall.keyfiles import KeyFileError
 from footfall.manifest import Brief, Manifest, ManifestError, load_brief, load_manifest
 from footfall.orchestrator.checks import CheckLoop, Deliveries
@@ -148,6 +162,7 @@ from footfall.orchestrator.run_page import (
     SCREENSHOT_PATH_MOST,
     NoSuchScreenshot,
     check_listed,
+    describe,
     is_screenshot_path,
     page_of,
     read_screenshot,
@@ -173,6 +188,7 @@ from footfall.runs.models import (
     Instance,
     MonthSpend,
     Person,
+    Readable,
     Run,
     RunPersona,
     new_run_id,
@@ -180,7 +196,7 @@ from footfall.runs.models import (
 from footfall.spend import MOST_DOLLARS, DaySpend, is_cost_ceiling
 from footfall.tarball import UNREADABLE, TarballError, extract
 from footfall.tester.loop import Budget
-from footfall.tester.model import ModelSpecError, model_from_spec
+from footfall.tester.model import REQUESTABLE, ModelSpecError, model_from_spec
 from footfall.token_value import DIGEST_PATTERN
 from footfall.webhook import BODY_MOST, DELIVERY, ENCODED_MOST, EVENT, SIGNATURE
 
@@ -205,6 +221,10 @@ LOG = logging.getLogger(__name__)
 MAX_REQUEST: Final = 64 * 1024
 MAX_CONNECTIONS: Final = 64
 RUNS_LISTED: Final = 50
+APPS_LISTED: Final = 100  # the most repositories `apps` lists
+APPS_AT_ONCE: Final = 8  # the most manifests asked for at once
+APPS_WAIT = 20.0  # seconds `apps` waits for GitHub's answers; read when used
+MANIFEST_KEPT: Final = 600  # seconds an answer about a manifest is kept
 SWEEP_EVERY = 3600.0  # seconds between sweeps; read when used, so that a test can shorten it
 NO_KEY: Final = (
     "the orchestrator has no Anthropic API key; an admin can add one in Settings, "
@@ -223,11 +243,9 @@ _MAX_ERROR: Final = 4000
 _CODE_PATTERN: Final = re.compile(r"[A-Za-z0-9_-]{1,100}")
 _VERIFIER_PATTERN: Final = re.compile(r"[A-Za-z0-9._~-]{43,128}")  # RFC 7636
 _CALLBACK_MOST: Final = 2000
-# The name is not `.` or `..`, which no repository has and `GitHub._call` refuses.
-_REPOSITORY_PATTERN: Final = re.compile(
-    r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}"
-)
 _REF_MOST: Final = 255
+_REQUEST_KEY_PATTERN: Final = re.compile(r"[A-Za-z0-9._-]{1,64}")
+_HELD_BY_ANOTHER: Final = "That request key belongs to another run. Use a new one."
 _BRIEF_PATTERN: Final = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")  # as `footfall.manifest` names it
 _GITHUB_DOWN: Final = "GitHub did not answer. Try again in a minute."
 # The events the web process may add to the audit log: the two the first-run page records.
@@ -330,7 +348,7 @@ def _is_key(value: object) -> bool:
 
 
 def _is_repository(value: object) -> bool:
-    return isinstance(value, str) and _REPOSITORY_PATTERN.fullmatch(value) is not None
+    return isinstance(value, str) and REPOSITORY_PATTERN.fullmatch(value) is not None
 
 
 def _is_repositories(value: object) -> bool:
@@ -351,6 +369,26 @@ def _is_brief_name(value: object) -> bool:
 
 def _is_ref(value: object) -> bool:
     return isinstance(value, str) and len(value) <= _REF_MOST
+
+
+def _is_optional_model(value: object) -> bool:
+    return value is None or value in REQUESTABLE
+
+
+def _is_optional_request_key(value: object) -> bool:
+    return value is None or (
+        isinstance(value, str) and _REQUEST_KEY_PATTERN.fullmatch(value) is not None
+    )
+
+
+def _is_optional_token_name(value: object) -> bool:
+    return value is None or (
+        isinstance(value, str) and agent_tokens.NAME_PATTERN.fullmatch(value) is not None
+    )
+
+
+def _is_within(value: object) -> bool:
+    return value is None or _is_repositories(value)
 
 
 def _is_web_action(value: object) -> bool:
@@ -392,6 +430,16 @@ _REPOSITORIES = (
 _DIGEST = (_is_digest, "must be a SHA-256 digest, 64 lower-case hexadecimal digits")
 _BRIEF = (_is_brief_name, "must be lower-case letters, digits and -, up to 64 of them")
 _REF = (_is_ref, f"must be a string of at most {_REF_MOST} characters")
+_MODEL = (_is_optional_model, f"must be {', '.join(REQUESTABLE)}, or null")
+_REQUEST_KEY = (
+    _is_optional_request_key,
+    "must be 1 to 64 letters, digits, dots, hyphens, and underscores, or null",
+)
+_TOKEN_NAME = (
+    _is_optional_token_name,
+    "must be 1 to 64 letters, digits, dots, hyphens, and underscores, or null",
+)
+_WITHIN = (_is_within, "must be a list of up to 100 repositories, or null")
 _WEB_ACTION = (_is_web_action, f"must be one of {', '.join(sorted(WEB_ACTIONS))}")
 _SCREENSHOT = (
     is_screenshot_path,
@@ -423,6 +471,11 @@ _OPS: Final[Mapping[str, Mapping[str, tuple[Callable[[object], bool], str]]]] = 
         "mode": _MODE,
         "brief": _BRIEF,
         "focus": _OPTIONAL_TEXT,
+        "personas": _PERSONA_IDS,
+        "model": _MODEL,
+        "request_key": _REQUEST_KEY,
+        "token": _TOKEN_NAME,
+        "within": _WITHIN,
     },
     "status": {"run_id": _RUN},
     "results": {"run_id": _RUN},
@@ -430,9 +483,12 @@ _OPS: Final[Mapping[str, Mapping[str, tuple[Callable[[object], bool], str]]]] = 
     "runs": {},
     "runs_for": {"by": _ID},
     "kept_days": {"by": _ID},
-    "run_page": {"by": _ID, "run_id": _RUN},
-    "stop": {"by": _ID, "run_id": _RUN},
-    "screenshot": {"by": _ID, "run_id": _RUN, "path": _SCREENSHOT},
+    "run_page": {"by": _ID, "run_id": _RUN, "within": _WITHIN},
+    "stop": {"by": _ID, "run_id": _RUN, "within": _WITHIN},
+    "screenshot": {"by": _ID, "run_id": _RUN, "path": _SCREENSHOT, "within": _WITHIN},
+    "apps": {"by": _ID, "within": _WITHIN},
+    "personas": {"by": _ID},
+    "run_results": {"by": _ID, "run_id": _RUN, "within": _WITHIN},
     "doctor": {},
     "github": {},
     "create_app": {"code": _CODE},
@@ -485,6 +541,9 @@ WEB_OPERATIONS: Final = frozenset(
         "make_token",
         "revoke_token",
         "agent_token",
+        "apps",
+        "personas",
+        "run_results",
     }
 )
 
@@ -492,9 +551,11 @@ WEB_OPERATIONS: Final = frozenset(
 def default_callers() -> dict[int, frozenset[str]]:
     """Who may ask for what: the orchestrator's own user for every operation, and the web
     process's user for those that start runs of GitHub repositories, list, show and stop the
-    runs a person may see and send their screenshots, set up the GitHub App, sign people in,
-    add the web process's own audit events, pass on GitHub's deliveries, serve Settings and
-    the audit log to admins, and make, list, revoke, and look up agent tokens."""
+    runs a person may see and send their screenshots, list the repositories and the personas
+    they may start runs of and read a run's results for the endpoint's tools, set up the
+    GitHub App, sign people in, add the web process's own audit events, pass on GitHub's
+    deliveries, serve Settings and the audit log to admins, and make, list, revoke, and look up
+    agent tokens."""
     # The orchestrator's own user comes last, so that it keeps every operation even if it
     # shares the web user's id.
     return {WEB_UID: WEB_OPERATIONS, os.geteuid(): OPERATIONS}
@@ -502,6 +563,10 @@ def default_callers() -> dict[int, frozenset[str]]:
 
 class Refused(Exception):
     """A request the orchestrator will not carry out. Its message says why."""
+
+
+class _KeyTaken(Exception):
+    """The person already has a run with the request key."""
 
 
 def _show(value: object) -> str:
@@ -621,8 +686,13 @@ class Orchestrator:
         disk_budget: int = 8 * 1024**3,
         disk_free: Callable[[Path], int] = _free_bytes,
         results: Path = RESULTS,
+        monotonic: Callable[[], float] = monotonic,
     ) -> None:
         self._base = limits
+        self._monotonic = monotonic
+        # Whether each repository has a manifest, as GitHub last said, and when. Keyed by the
+        # lower-cased name. An answer GitHub did not give is not kept.
+        self._manifests: dict[str, tuple[bool, float]] = {}
         self._results = results
         self._disk_budget = disk_budget
         self._disk_free = disk_free
@@ -674,11 +744,19 @@ class Orchestrator:
             case "kept_days":
                 return await self.kept_days(fields["by"])
             case "run_page":
-                return await self.run_page(fields["by"], fields["run_id"])
+                return await self.run_page(fields["by"], fields["run_id"], fields["within"])
             case "stop":
-                return await self.stop(fields["by"], fields["run_id"])
+                return await self.stop(fields["by"], fields["run_id"], fields["within"])
             case "screenshot":
-                return await self.screenshot(fields["by"], fields["run_id"], fields["path"])
+                return await self.screenshot(
+                    fields["by"], fields["run_id"], fields["path"], fields["within"]
+                )
+            case "apps":
+                return await self.apps(fields["by"], fields["within"])
+            case "personas":
+                return await self.personas(fields["by"])
+            case "run_results":
+                return await self.run_results(fields["by"], fields["run_id"], fields["within"])
             case "github":
                 return await self._github().state()
             case "create_app":
@@ -962,6 +1040,15 @@ class Orchestrator:
         local run's `execute` would otherwise find only when it started."""
         by: int = fields["by"]
         repository: str = fields["repository"]
+        within: list[str] | None = fields["within"]
+        key: str | None = fields["request_key"]
+        token: str = fields["token"] or ""
+        if within is not None and repository.lower() not in {one.lower() for one in within}:
+            raise Refused(CANNOT_READ.format(repository=repository))
+        if key is not None:
+            held = await self._held(by, key, repository)
+            if held is not None:
+                return held
         found = await self._apply_settings()
         person = await sync_to_async(Person.objects.filter(github_id=by, allowed=True).first)()
         if person is None:
@@ -970,34 +1057,43 @@ class Orchestrator:
             repository, fields["ref"], fields["brief"], person.login
         )
         run_id = new_run_id()
-        fields = _filled(
+        made = _filled(
             {
                 "run_id": run_id,
                 "source": "",
                 "mode": fields["mode"],
-                "personas": list(manifest.test.personas),
+                "personas": fields["personas"] or list(manifest.test.personas),
                 "brief": fields["brief"],
                 "focus": fields["focus"],
-                "model": None,
+                "model": fields["model"],
                 "cost_ceiling_usd": None,
             },
             found,
         )
-        checked = await asyncio.to_thread(self._check, fields, found=(manifest, brief))
-        quick = fields["mode"] == Run.Mode.QUICK
+        checked = await asyncio.to_thread(self._check, made, found=(manifest, brief))
+        quick = made["mode"] == Run.Mode.QUICK
         if not quick:
             await self._refuse_a_reached_ceiling(by)
-        await sync_to_async(_make)(
-            fields,
-            checked,
-            found.max_actions,
-            started_by=by,
-            repository=repository,
-            ref=resolved.ref,
-            commit=resolved.commit,
-        )
         try:
-            place = self.queue.submit(run_id, 1 if quick else len(fields["personas"]))
+            await sync_to_async(_make)(
+                made,
+                checked,
+                found.max_actions,
+                started_by=by,
+                repository=repository,
+                ref=resolved.ref,
+                commit=resolved.commit,
+                token_name=token,
+                request_key=key or "",
+            )
+        except _KeyTaken:
+            # Another request with the same key made its run while this one read GitHub.
+            held = await self._held(by, key or "", repository)
+            if held is None:  # pragma: no cover  # the run was swept in that moment
+                raise Refused(_HELD_BY_ANOTHER) from None
+            return held
+        try:
+            place = self.queue.submit(run_id, 1 if quick else len(made["personas"]))
         except (QueueFull, ValueError) as refusal:
             await sync_to_async(_unmake)(run_id)
             self._cancels.pop(run_id, None)
@@ -1010,10 +1106,90 @@ class Orchestrator:
             at=self._clock(),
             person_id=by,
             login=person.login,
-            detail=_run_detail(source, run_id),
+            detail=_run_detail(source, run_id, token),
         )
         LOG.info("run %s of %s is queued at place %d", run_id, repository, place)
         return {"run_id": run_id, "place": place}
+
+    async def _held(self, by: int, key: str, repository: str) -> dict[str, Any] | None:
+        """The run the person `by` started with this request key, as a start answers it, or
+        None when they started none. A run of another repository than the one asked for, which
+        includes one outside `within`, is refused, and not named."""
+        run = await Run.objects.filter(started_by=by, request_key=key).afirst()
+        if run is None:
+            return None
+        if run.repository.lower() != repository.lower():
+            raise Refused(_HELD_BY_ANOTHER)
+        return {"run_id": run.id, "place": self.queue.place(run.id) or 0}
+
+    async def apps(self, by: int, within: list[str] | None) -> dict[str, object]:
+        """The repositories the person `by` can read and that `within` allows, at most
+        `APPS_LISTED` of them in alphabetical order without regard to case, with the count of
+        the rest, and for each whether it has a `footfall.toml` on its default branch. That is
+        null when GitHub did not say in time, which is not kept. An answer is kept for
+        `MANIFEST_KEPT` seconds."""
+        names = await sync_to_async(_readable_names)(by, within)
+        listed, more = names[:APPS_LISTED], max(0, len(names) - APPS_LISTED)
+        now = self._monotonic()
+        answers: dict[str, bool | None] = {}
+        unknown: list[str] = []
+        for name in listed:
+            held = self._manifests.get(name.lower())
+            if held is not None and now - held[1] < MANIFEST_KEPT:
+                answers[name] = held[0]
+            else:
+                unknown.append(name)
+        if unknown:
+            asked = await self._manifests_of(unknown)
+            for name, answer in asked.items():
+                answers[name] = answer
+                if answer is not None:
+                    self._manifests[name.lower()] = (answer, now)
+        return {
+            "apps": [{"repository": name, "manifest": answers[name]} for name in listed],
+            "more": more,
+        }
+
+    async def _manifests_of(self, names: list[str]) -> dict[str, bool | None]:
+        """Whether each repository has a manifest, asked with one installation token, eight at
+        a time. A repository GitHub gives no answer for in time, or an error, is None. So is
+        every one when the App is no longer installed."""
+        github = self._github().github
+
+        async def ask(token: str) -> dict[str, bool | None]:
+            return await asyncio.to_thread(_probe, github, token, names)
+
+        try:
+            return await self._github().with_installation_token(ask)
+        except (InstallationGone, AccountsError):
+            return dict.fromkeys(names)
+        except GitHubError as error:
+            LOG.warning("GitHub failed for the manifests of the apps (%s)", type(error).__name__)
+            return dict.fromkeys(names)
+
+    async def personas(self, by: int) -> dict[str, object]:
+        """The shipped personas, each with its goal and its device as a run's page describes
+        it, the most a run may have, and the personas a run has when it names none."""
+        await sync_to_async(_viewer)(by)
+        found = await self._apply_settings()
+        shipped = await asyncio.to_thread(lambda: load_personas(load_devices()))
+        return {
+            "personas": [
+                {"id": persona.id, "goal": persona.goal, "device": describe(persona)}
+                for persona in shipped.values()
+            ],
+            "most": found.personas_per_run,
+            "default": list(found.default_personas[: found.personas_per_run]),
+        }
+
+    async def run_results(self, by: int, run_id: str, within: list[str] | None) -> dict[str, Any]:
+        """The run's results, as `results` gives them, for the person `by` when they may see
+        the run and `within` allows it."""
+        await sync_to_async(_visible_run)(by, run_id, within)
+        try:
+            return await sync_to_async(results_of)(run_id)
+        except Run.DoesNotExist:  # swept since it was read
+            raise Refused(NO_SUCH_RUN.format(run_id=run_id)) from None
 
     async def _refuse_a_reached_ceiling(self, person_id: int) -> None:
         """Refuse a full run when the day's ceiling or the person's has been reached."""
@@ -1243,21 +1419,21 @@ class Orchestrator:
         found = await sync_to_async(load)(self._base)
         return {"days": found.retention_days}
 
-    async def run_page(self, by: int, run_id: str) -> dict[str, object]:
+    async def run_page(self, by: int, run_id: str, within: list[str] | None) -> dict[str, object]:
         """What the run's page shows the person `by`, when they may see the run. Its place in
         the queue, and whether it is stopping, are read first, and count only if the run's row
         then says it is queued, or not over."""
         place = self.queue.place(run_id)
         stopping = self._stopping(run_id)
-        return await sync_to_async(_run_page)(by, run_id, place, stopping)
+        return await sync_to_async(_run_page)(by, run_id, place, stopping, within)
 
-    async def stop(self, by: int, run_id: str) -> dict[str, Any]:
+    async def stop(self, by: int, run_id: str, within: list[str] | None) -> dict[str, Any]:
         """Stop a run for the person `by`, as `cancel` does, when they may see it and started
         it or are an admin. The stop is recorded in the audit log when this call took the run
         off the queue or was the first to ask it to stop. One that is over, that ended on its
         own meanwhile, or that something had already asked to stop, records nothing. Returns
         the run's state as it stands."""
-        person, run = await sync_to_async(_stoppable)(by, run_id)
+        person, run = await sync_to_async(_stoppable)(by, run_id, within)
         try:
             stopped, asked = await self._cancel(run_id)
         except Run.DoesNotExist:  # swept since it was read
@@ -1273,12 +1449,14 @@ class Orchestrator:
             )
         return stopped
 
-    async def screenshot(self, by: int, run_id: str, path: str) -> dict[str, str]:
+    async def screenshot(
+        self, by: int, run_id: str, path: str, within: list[str] | None
+    ) -> dict[str, str]:
         """The screenshot at `path` of the run, in base64, for the person `by`, or Refused.
         Whether they may see the run and whether a finding lists the path are read on the
         thread every database call shares. The file, up to 4 MiB, is read and encoded in a
         thread of its own, so that it never holds up a run's saves."""
-        run = await sync_to_async(_listed_screenshot)(by, run_id, path)
+        run = await sync_to_async(_listed_screenshot)(by, run_id, path, within)
         return await asyncio.to_thread(_encoded_screenshot, self._results / run.id, run_id, path)
 
     async def _start(self, run_id: str) -> None:
@@ -1308,11 +1486,14 @@ class Orchestrator:
         await asyncio.to_thread(remove_workspace, self._workspaces, run_id)
 
 
-def _run_detail(source: str, run_id: str) -> str:
+def _run_detail(source: str, run_id: str, token: str = "") -> str:
     """An audit entry's detail for a run: where its files came from, then its id, so that two
-    runs of one commit can be told apart. The id is never what the log's limit cuts: a source
-    too long to fit with it is cut with an ellipsis."""
+    runs of one commit can be told apart, then the agent token that started it, if one did.
+    The id and the token are never what the log's limit cuts: a source too long to fit with
+    them is cut with an ellipsis."""
     named = f", run {run_id}"
+    if token:
+        named += f", with the token {token}"
     room = audit.DETAIL_MOST - len(named)
     if len(source) > room:
         source = source[: room - 3] + "..."
@@ -1336,29 +1517,71 @@ def _viewer(by: int) -> Person:
         raise Refused(NO_ACCESS) from None
 
 
-def _visible(by: int, run_id: str) -> tuple[Person, Run]:
-    """The person `by` and the run, when they may see it, or Refused."""
+def _visible(by: int, run_id: str, within: list[str] | None = None) -> tuple[Person, Run]:
+    """The person `by` and the run, when they may see it, or Refused. A token's `within`
+    narrows what a person sees to the repositories it reaches, and a run outside it is
+    refused as a run that is not there. An empty `within` reaches nothing, and None is no
+    limit."""
     person = _viewer(by)
     try:
-        return person, visible_run(person, run_id)
+        run = visible_run(person, run_id)
     except Run.DoesNotExist:
         raise Refused(NO_SUCH_RUN.format(run_id=run_id)) from None
+    if within is not None and run.repository.lower() not in {one.lower() for one in within}:
+        raise Refused(NO_SUCH_RUN.format(run_id=run_id))
+    return person, run
 
 
-def _stoppable(by: int, run_id: str) -> tuple[Person, Run]:
+def _visible_run(by: int, run_id: str, within: list[str] | None) -> None:
+    """Refused unless the person `by` may see the run and `within` allows it."""
+    with transaction.atomic():
+        _visible(by, run_id, within)
+
+
+def _readable_names(by: int, within: list[str] | None) -> list[str]:
+    """The names of the repositories the person `by` can read, limited to `within` when it is
+    a list, sorted without regard to case."""
+    with transaction.atomic():
+        person = _viewer(by)
+        names = Readable.objects.filter(person=person).values_list("repository", flat=True)
+        allowed = None if within is None else {one.lower() for one in within}
+        return sorted(
+            (name for name in names if allowed is None or name.lower() in allowed), key=str.lower
+        )
+
+
+def _probe(github: GitHub, token: str, names: list[str]) -> dict[str, bool | None]:
+    """Ask GitHub whether each repository has a manifest, eight at a time, and stop waiting
+    after `APPS_WAIT` seconds. A repository with no answer by then, or with an error, is None.
+    Blocking, for `asyncio.to_thread`."""
+    pool = ThreadPoolExecutor(max_workers=APPS_AT_ONCE)
+    futures = {name: pool.submit(github.has_file, token, name, "footfall.toml") for name in names}
+    wait_for_futures(futures.values(), timeout=APPS_WAIT)
+    pool.shutdown(wait=False, cancel_futures=True)
+    # A request that never started was cancelled by the shutdown, and one still running is not
+    # done. Neither has an answer.
+    return {
+        name: future.result()
+        if future.done() and not future.cancelled() and future.exception() is None
+        else None
+        for name, future in futures.items()
+    }
+
+
+def _stoppable(by: int, run_id: str, within: list[str] | None) -> tuple[Person, Run]:
     """The person `by` and the run, when they may see it and may stop it, or Refused."""
     with transaction.atomic():
-        person, run = _visible(by, run_id)
+        person, run = _visible(by, run_id, within)
         if not may_stop(person, run):
             raise Refused(NOT_YOURS)
     return person, run
 
 
-def _listed_screenshot(by: int, run_id: str, path: str) -> Run:
+def _listed_screenshot(by: int, run_id: str, path: str, within: list[str] | None) -> Run:
     """The run, when the person `by` may see it and one of its findings lists `path`, or
     Refused. The findings are read after the transaction that finds the run."""
     with transaction.atomic():
-        _, run = _visible(by, run_id)
+        _, run = _visible(by, run_id, within)
     try:
         check_listed(run, path)
     except NoSuchScreenshot:
@@ -1376,12 +1599,14 @@ def _encoded_screenshot(folder: Path, run_id: str, path: str) -> dict[str, str]:
     return {"jpeg": base64.b64encode(data).decode("ascii")}
 
 
-def _run_page(by: int, run_id: str, place: int | None, stopping: bool) -> dict[str, object]:
+def _run_page(
+    by: int, run_id: str, place: int | None, stopping: bool, within: list[str] | None
+) -> dict[str, object]:
     """The run's page for the person `by`, read as one snapshot, or Refused. The personas'
     files are read before the snapshot is opened."""
     personas = load_personas(load_devices())
     with transaction.atomic():
-        person, run = _visible(by, run_id)
+        person, run = _visible(by, run_id, within)
         return page_of(
             run,
             place=place,
@@ -1427,6 +1652,7 @@ def _runs_for(by: int) -> list[dict[str, Any]]:
             "finished_at": when(run.finished_at),
             "findings": findings.get(run.id, 0),
             "testers": testers.get(run.id, 0),
+            "token_name": run.token_name,
         }
         for run in rows
     ]
@@ -1494,30 +1720,44 @@ def _make(
     repository: str = "",
     ref: str = "",
     commit: str = "",
+    token_name: str = "",
+    request_key: str = "",
 ) -> None:
+    """Make the run's rows. Raises `_KeyTaken` when the person has a run with the request key
+    already, which the database's constraint catches however the calls interleave."""
     run_id = fields["run_id"]
-    with transaction.atomic():
-        if Run.objects.filter(id=run_id).exists():
-            raise Refused(f"run {run_id} already exists")
-        row = Run.objects.create(
-            id=run_id,
-            mode=fields["mode"],
-            app_name=checked.app_name,
-            source=fields["source"],
-            brief=checked.brief,
-            focus=fields["focus"],
-            model=fields["model"],
-            persona_ids=list(fields["personas"]),
-            cost_ceiling_usd=Decimal(str(fields["cost_ceiling_usd"])),
-            max_actions=max_actions,
-            started_by=started_by,
-            repository=repository,
-            ref=ref,
-            commit=commit,
-        )
-        if row.mode == Run.Mode.FULL:
-            for persona, device in checked.devices.items():
-                RunPersona.objects.create(run=row, persona=persona, device=device)
+    try:
+        with transaction.atomic():
+            if Run.objects.filter(id=run_id).exists():
+                raise Refused(f"run {run_id} already exists")
+            row = Run.objects.create(
+                id=run_id,
+                mode=fields["mode"],
+                app_name=checked.app_name,
+                source=fields["source"],
+                brief=checked.brief,
+                focus=fields["focus"],
+                model=fields["model"],
+                persona_ids=list(fields["personas"]),
+                cost_ceiling_usd=Decimal(str(fields["cost_ceiling_usd"])),
+                max_actions=max_actions,
+                started_by=started_by,
+                repository=repository,
+                ref=ref,
+                commit=commit,
+                token_name=token_name,
+                request_key=request_key,
+            )
+            if row.mode == Run.Mode.FULL:
+                for persona, device in checked.devices.items():
+                    RunPersona.objects.create(run=row, persona=persona, device=device)
+    except IntegrityError:
+        if (
+            request_key
+            and Run.objects.filter(started_by=started_by, request_key=request_key).exists()
+        ):
+            raise _KeyTaken from None
+        raise  # pragma: no cover  # nothing else here breaks a constraint
 
 
 def _unmake(run_id: str) -> None:

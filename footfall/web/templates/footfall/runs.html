@@ -12,7 +12,7 @@
 <td class="full"><a class="run-link" href="/runs/{{ run.id }}">{{ run.repository }} <span class="at">{% if run.commit %}at <span class="mono">{{ run.commit }}</span>{% if run.ref %} ({{ run.ref }}){% endif %}{% else %}from a local folder{% endif %}</span></a><span class="sub">{{ run.mode }}</span></td>
 <td><span class="label{% if run.state_kind %} label-{{ run.state_kind }}{% endif %}">{{ run.state }}</span></td>
 <td class="r" data-label="Findings">{{ run.findings }}</td>
-<td class="muted" data-label="By">{{ run.by }}</td>
+<td class="muted" data-label="By">{{ run.by }}{% if run.token %}<span class="sub">with <span class="mono">{{ run.token }}</span></span>{% endif %}</td>
 <td class="when">{{ run.started }}</td>
 </tr>
 {% endfor %}</tbody>
