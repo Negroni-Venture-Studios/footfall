@@ -45,6 +45,7 @@ dev = [
     "django-stubs>=6.0.9,<6.1",
     # django-stubs sets only a floor on its runtime half, which would otherwise stay at 6.1.
     "django-stubs-ext>=6.0.9,<6.1",
+    "mcp==2.3.0",
     "mypy>=2.4.1",
     "pip-audit>=2.10.1",
     "pip-licenses>=5.5.5",
