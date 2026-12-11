@@ -74,12 +74,12 @@ To make a token, fill in **Make a token**:
 2. Choose what it can do. **Start and read runs** lets an agent start runs and read what they found. **Read runs** lets it read runs only.
 3. Tick the repositories it may reach. None ticked means every repository you can read. A token reaches only repositories you can still read on GitHub.
 4. Choose when it expires: in 30 days, in 90 days, in a year, or never.
-5. Give its allowance in dollars. Runs estimated above it wait until you approve them. It can be from $0 to the cost ceiling for a run. Leave it empty for $5, or for the ceiling when that is lower. A token that only reads runs has no allowance.
+5. Give its allowance in dollars. Runs estimated above it wait until you approve them. It can be from $0 to the cost ceiling for a run. Leave it empty for $5, or for the ceiling when that is lower. A token that only reads runs takes no allowance.
 6. Click **Make the token**.
 
-The page then shows the token once. Copy it before you leave the page. Footfall keeps only a digest of it and cannot show it again.
+The page then shows the token once. Footfall keeps only its digest. Copy the token before you leave the page.
 
-The table lists your tokens. Each row gives what the token can do, its repositories, its allowance, when it expires, and when an agent last used it. **Revoke** ends a token with one click. When you lose access to Footfall, every token you hold ends at once.
+The table shows each of your tokens with what it can do, its repositories, its allowance, when it expires, and when an agent last used it. **Revoke** ends a token with one click. Footfall revokes all your tokens when you lose access.
 
 ## Settings
 

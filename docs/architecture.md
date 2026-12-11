@@ -395,9 +395,9 @@ The orchestrator takes each value in Settings from the database and each of the 
 
 Each person makes their own agent tokens on the Tokens page, at `/tokens`. A token's value is `footfall_` followed by 32 random bytes in base64url, 52 characters in all. The web process makes the value and shows it once, in the answer to the form. It sends the orchestrator only the value's SHA-256 digest, as 64 lowercase hexadecimal characters. The value never crosses the socket. The orchestrator keeps the digest in the run database with the token's name, scope, expiry, and allowance. It also keeps the repositories the token is limited to and when the token was last used. Nothing logs a value or a digest.
 
-A token's scope is to start and read runs, or to read runs only. It expires after 30 days, 90 days, or a year, or never. A token limited to no repositories reaches every repository its person can read. A limited token reaches only those of its repositories that its person can still read. When its person can read none of them, it reaches none. Its allowance is the most a run it starts may cost without the person's approval. It is from $0 to the cap, in dollars with at most two decimal places. Blank text gives $5, or the cap when that is lower. The cap is the run ceiling in Settings. A read-only token has no allowance. Making and revoking a token go in the audit log.
+A token's scope is to start and read runs, or to read runs only. It expires after 30 days, 90 days, or a year, or it never expires. A token with no repositories of its own reaches every repository its person can read. A limited token reaches only those of its repositories that its person can still read. When its person can read none of them, it reaches none. Its allowance is the most a run it starts may cost without the person's approval. The allowance runs from $0 to the cap, in dollars with at most two decimal places. A blank allowance becomes $5, or the cap when that is lower. The cap is the run ceiling in Settings. A read-only token has no allowance. The audit log records each token made or revoked.
 
-The web process asks the orchestrator for four operations. The first three take the signed-in person's id. The orchestrator checks that the person is allowed before it does anything. Each touches only that person's own tokens.
+The web process asks the orchestrator for four operations. The first three take the signed-in person's id. The orchestrator checks that the person is allowed before it does anything. It then acts only on that person's own tokens.
 
 | Operation | What it does |
 |---|---|
@@ -406,7 +406,7 @@ The web process asks the orchestrator for four operations. The first three take 
 | `revoke_token` | Deletes one of the person's own tokens and records it. Another person's token is refused as one that does not exist |
 | `agent_token` | Takes a token's digest and answers its person, scope, repositories, and allowance |
 
-`agent_token` gives one message for an unknown digest, an expired token, and a token whose person is not allowed. A caller then learns nothing about whose token it held. It records a token's use at most once a minute. A caller may make 120 requests a minute. Each would otherwise write a row. The hourly sweep deletes expired tokens without an entry in the audit log.
+`agent_token` gives one refusal for an unknown digest, an expired token, and a token whose person is not allowed. A caller cannot tell whose token it held. `agent_token` records a token's use at most once a minute. The hourly sweep deletes expired tokens without an entry in the audit log.
 
 ## Memory and time
 
