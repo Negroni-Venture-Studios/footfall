@@ -97,8 +97,10 @@ def test_a_signed_in_page_has_the_header_and_the_tabs(
     assert '<span class="who-am-i">octocat</span>' in body
     assert '<form method="post" action="/signout">' in body
     assert '<a href="/runs" aria-current="page">Runs</a>' in body
+    assert '<a href="/tokens">Tokens</a>' in body
     assert '<a href="/settings">Settings</a>' in body
     assert '<a href="/audit">Audit log</a>' in body
+    assert body.index('href="/tokens"') < body.index('href="/settings"')
     assert '<input type="hidden" name="next" value="/runs">' in body
     assert '<main id="main" class="frame">' in body
     assert f"<span>Footfall {footfall.__version__}</span>" in body
@@ -111,13 +113,14 @@ def test_the_tab_follows_the_page(client: Client, orchestrator: FakeOrchestrator
     assert '<a href="/runs">Runs</a>' in body
 
 
-def test_a_person_who_is_not_an_admin_has_only_the_runs_tab(
+def test_a_person_who_is_not_an_admin_has_the_runs_and_tokens_tabs(
     client: Client, orchestrator: FakeOrchestrator
 ) -> None:
     sign_in(client, orchestrator)
     orchestrator.people[OCTOCAT] = PersonAccess(OCTOCAT, "octocat", True, False, "", [])
     body = client.get("/runs").content.decode()
     assert '<a href="/runs" aria-current="page">Runs</a>' in body
+    assert '<a href="/tokens">Tokens</a>' in body
     assert '<a href="/settings">' not in body
     assert '<a href="/audit">' not in body
 
@@ -160,6 +163,8 @@ def test_the_icon_tag_refuses_a_name_that_ends_in_a_new_line() -> None:
         ("post", "/settings/key", "/settings"),
         ("post", "/settings/people/42", "/settings"),
         ("post", "/runs/r_k7m2q4x6v3b6n5p5t2w7y4z3ab/stop", "/runs"),
+        ("post", "/tokens", "/tokens"),
+        ("post", "/tokens/7/revoke", "/tokens"),
         ("post", "/setup/owner", "/"),
         ("post", "/theme", "/"),
         ("get", "/signin/callback?code=SECRETCODE&state=s", "/"),

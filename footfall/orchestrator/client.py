@@ -75,9 +75,14 @@ __all__ = [
     "RunSummary",
     "SignIn",
     "Started",
+    "TokenHolder",
+    "TokenRow",
+    "TokensView",
     "checks_line",
     "export_results",
     "failure_of",
+    "parse_token_holder",
+    "parse_tokens",
     "results_table",
     "results_text",
     "submit_folder",
@@ -214,6 +219,45 @@ class AuditPage:
 
     entries: list[AuditEntry]
     more: bool
+
+
+@dataclass(frozen=True)
+class TokenRow:
+    """One of a person's agent tokens as the Tokens page lists it: its scope, `runs` or `read`;
+    the repositories it is limited to, none for every one; its allowance in dollars as text
+    with two decimals, None for a read-only token; and when it expires and was last used, in
+    ISO 8601, each None for never."""
+
+    id: int
+    name: str
+    scope: str
+    repositories: tuple[str, ...]
+    allowance_usd: str | None
+    expires_at: str | None
+    last_used_at: str | None
+
+
+@dataclass(frozen=True)
+class TokensView:
+    """What the Tokens page shows: a person's unexpired tokens, newest first, and the most and
+    the default for a new token's allowance, in dollars as text with two decimals."""
+
+    tokens: tuple[TokenRow, ...]
+    allowance_most: str
+    allowance_default: str
+
+
+@dataclass(frozen=True)
+class TokenHolder:
+    """Whom an agent token speaks for: the person, the token's scope, whether it is limited to
+    some repositories, the repositories it reaches, and its allowance."""
+
+    person: int
+    login: str
+    scope: str
+    limited: bool
+    repositories: tuple[str, ...]
+    allowance_usd: str | None
 
 
 @dataclass(frozen=True)
@@ -612,6 +656,42 @@ def parse_audit_page(value: object) -> AuditPage:
     )
 
 
+def _token_row(value: object) -> TokenRow:
+    data = _object(value)
+    return TokenRow(
+        id=_whole(data, "id"),
+        name=_text(data, "name"),
+        scope=_text(data, "scope"),
+        repositories=tuple(_texts(data.get("repositories"))),
+        allowance_usd=_optional_text(data, "allowance_usd"),
+        expires_at=_optional_text(data, "expires_at"),
+        last_used_at=_optional_text(data, "last_used_at"),
+    )
+
+
+def parse_tokens(value: object) -> TokensView:
+    """A reply to `tokens`: a person's agent tokens and the bounds of a new one's allowance."""
+    data = _object(value)
+    return TokensView(
+        tokens=tuple(_token_row(one) for one in _list(data.get("tokens"))),
+        allowance_most=_text(data, "allowance_most"),
+        allowance_default=_text(data, "allowance_default"),
+    )
+
+
+def parse_token_holder(value: object) -> TokenHolder:
+    """A reply to `agent_token`: whom the token speaks for, and what it reaches."""
+    data = _object(value)
+    return TokenHolder(
+        person=_whole(data, "person"),
+        login=_text(data, "login"),
+        scope=_text(data, "scope"),
+        limited=_bool(data, "limited"),
+        repositories=tuple(_texts(data.get("repositories"))),
+        allowance_usd=_optional_text(data, "allowance_usd"),
+    )
+
+
 class OrchestratorClient:
     """Asks the orchestrator, over its Unix socket, to start, report on and cancel runs."""
 
@@ -844,6 +924,45 @@ class OrchestratorClient:
     async def audit_log(self, by: int, before: int | None = None) -> AuditPage:
         """A page of the audit log: the 50 newest entries, or the 50 before the entry `before`."""
         return parse_audit_page(await self._call("audit_log", by=by, before=before))
+
+    async def tokens(self, by: int) -> TokensView:
+        """The agent tokens of the person `by`, and the bounds of a new one's allowance."""
+        return parse_tokens(await self._call("tokens", by=by))
+
+    async def make_token(
+        self,
+        by: int,
+        *,
+        name: str,
+        scope: str,
+        repositories: list[str],
+        expires: str,
+        allowance: str,
+        digest: str,
+    ) -> int:
+        """Make an agent token for the person `by` from the form's values and the digest of its
+        value, which never crosses the socket. Returns the token's id."""
+        data = _object(
+            await self._call(
+                "make_token",
+                by=by,
+                name=name,
+                scope=scope,
+                repositories=list(repositories),
+                expires=expires,
+                allowance=allowance,
+                digest=digest,
+            )
+        )
+        return _whole(data, "id")
+
+    async def revoke_token(self, by: int, token: int) -> None:
+        """Revoke one of the person `by`'s own agent tokens."""
+        await self._call("revoke_token", by=by, token=token)
+
+    async def agent_token(self, digest: str) -> TokenHolder:
+        """Whom the agent token with this digest speaks for, or OrchestratorRefused."""
+        return parse_token_holder(await self._call("agent_token", digest=digest))
 
     async def doctor(self) -> list[Check]:
         """Run the sandbox's checks, which take up to a minute or two, and return them."""

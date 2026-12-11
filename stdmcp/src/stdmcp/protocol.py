@@ -273,6 +273,9 @@ def _call_tool(
                 raise TypeError("started a task, which this call cannot answer with")
             started = store.get(caller, returned.task_id)
             if started is None:
+                # log.exception writes this fault to the log with the task id in it. A host never
+                # uses a secret as a task id because the client holds every one. Footfall's task
+                # ids are run ids.
                 raise LookupError(f"started task {returned.task_id!r}, which its store lacks")
             return {"resultType": "task", **started.task()}
         if isinstance(returned, Questions):

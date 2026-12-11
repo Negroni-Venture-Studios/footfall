@@ -1,0 +1,73 @@
+{% extends "footfall/base.html" %}
+{% block title %}Tokens{% endblock %}
+{% block content %}
+<div class="title-row"><h1 class="page-title">Tokens</h1></div>
+{% if made %}<div class="section">
+<div class="panel narrow" role="status" aria-labelledby="made-h">
+<h2 id="made-h">Your new token, <span class="mono">{{ made.name }}</span></h2>
+<div class="field">
+<label for="new-token">Token</label>
+<input class="mono-input" id="new-token" type="text" readonly value="{{ made.value }}" aria-describedby="new-token-hint">
+<p class="hint" id="new-token-hint">Copy it now. Footfall keeps only a digest and cannot show it again.</p>
+</div>
+</div>
+</div>
+{% endif %}<section class="section" aria-labelledby="tokens-h">
+<div class="section-head"><h2 id="tokens-h">Agent tokens</h2><p>An agent token lets a coding agent start and read runs as you. Footfall shows a token once, when you make it.</p></div>
+{% if gone %}<p class="error" role="alert">{{ gone }}</p>{% endif %}
+{% if not listed %}<p>Footfall could not list your tokens. Load the page again to see them.</p>
+{% elif rows %}<div class="table-wrap"><table class="data stack">
+<thead><tr><th scope="col">Name</th><th scope="col">Can</th><th scope="col">Repositories</th><th scope="col" class="r">Allowance</th><th scope="col">Expires</th><th scope="col">Last used (UTC)</th><th scope="col"><span class="visually-hidden">Revoke</span></th></tr></thead>
+<tbody>
+{% for token in rows %}<tr>
+<th scope="row" class="full mono">{{ token.name }}</th>
+<td data-label="Can">{{ token.can }}</td>
+<td class="full" data-label="Repositories">{% for name in token.repositories %}<span class="mono">{{ name }}</span>{% if not forloop.last %}, {% endif %}{% empty %}Every repository you can read{% endfor %}</td>
+<td class="r" data-label="Allowance">{{ token.allowance }}</td>
+<td data-label="Expires">{{ token.expires }}</td>
+<td class="when" data-label="Last used">{{ token.last_used }}</td>
+<td><form class="inline-form" method="post" action="/tokens/{{ token.id }}/revoke">{% csrf_token %}<button class="btn" type="submit" aria-label="Revoke {{ token.name }}">Revoke</button></form></td>
+</tr>
+{% endfor %}</tbody>
+</table></div>
+{% else %}<p>No tokens yet.</p>
+{% endif %}</section>
+{% if listed %}<section class="section narrow" aria-labelledby="make-h">
+<div class="section-head"><h2 id="make-h">Make a token</h2></div>
+{% if message %}<p class="error" role="alert">{{ message }}</p>{% endif %}
+<form class="form" method="post" action="/tokens">
+{% csrf_token %}
+<div class="field">
+<label for="token-name">Name</label>
+<input class="mono-input" id="token-name" name="name" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" value="{{ typed.name }}">
+</div>
+<fieldset class="field">
+<legend>Can</legend>
+<div class="choices">
+<label class="check"><input type="radio" name="scope" value="runs"{% if typed.scope != "read" %} checked{% endif %}><span>Start and read runs</span></label>
+<label class="check"><input type="radio" name="scope" value="read"{% if typed.scope == "read" %} checked{% endif %}><span>Read runs</span></label>
+</div>
+</fieldset>
+{% if repositories %}<fieldset class="field">
+<legend>Repositories</legend>
+<div class="choices">
+{% for name in repositories %}<label class="check"><input type="checkbox" name="repositories" value="{{ name }}"{% if name in typed.repositories %} checked{% endif %}><span class="mono">{{ name }}</span></label>
+{% endfor %}</div>
+<p class="source">None ticked means every repository you can read.</p>
+</fieldset>
+{% endif %}<div class="field">
+<label for="expires">Expires</label>
+<select id="expires" name="expires">
+{% for value, label in expiries %}<option value="{{ value }}"{% if value == typed.expires %} selected{% endif %}>{{ label }}</option>
+{% endfor %}<option value="never"{% if typed.expires == "never" %} selected{% endif %}>Never</option>
+</select>
+</div>
+<div class="field">
+<label for="allowance">Allowance, in dollars</label>
+<input id="allowance" name="allowance" type="text" inputmode="decimal" value="{{ typed.allowance }}" placeholder="{{ allowance_default }}" aria-describedby="allowance-hint">
+<p class="hint" id="allowance-hint">Runs estimated above this wait until you approve them. At most ${{ allowance_most }}.</p>
+</div>
+<div class="form-foot"><button class="btn btn-primary" type="submit">Make the token</button></div>
+</form>
+</section>
+{% endif %}{% endblock %}

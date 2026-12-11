@@ -20,6 +20,7 @@
 </div>
 {% if viewer %}<nav class="tabs" aria-label="Footfall">
 <a href="/runs"{% if tab == "runs" %} aria-current="page"{% endif %}>Runs</a>
+<a href="/tokens"{% if tab == "tokens" %} aria-current="page"{% endif %}>Tokens</a>
 {% if viewer.admin %}<a href="/settings"{% if tab == "settings" %} aria-current="page"{% endif %}>Settings</a>
 <a href="/audit"{% if tab == "audit" %} aria-current="page"{% endif %}>Audit log</a>{% endif %}
 </nav>{% endif %}

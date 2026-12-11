@@ -64,6 +64,23 @@ Once the run ends, **Hosts** lists the hosts its containers reached and the name
 
 **Stop the run** ends a run that has not finished. Only the person who started the run and the admins see the button.
 
+## Tokens
+
+An agent token lets a coding agent start and read runs as you. A script or a continuous integration job can use one too. Everyone who can sign in has the Tokens tab.
+
+To make a token, fill in **Make a token**:
+
+1. Give it a name of up to 64 letters, digits, dots, hyphens, and underscores, such as `ci-checks`. Each of your tokens needs a name of its own.
+2. Choose what it can do. **Start and read runs** lets an agent start runs and read what they found. **Read runs** lets it read runs only.
+3. Tick the repositories it may reach. None ticked means every repository you can read. A token reaches only repositories you can still read on GitHub.
+4. Choose when it expires: in 30 days, in 90 days, in a year, or never.
+5. Give its allowance in dollars. Runs estimated above it wait until you approve them. It can be from $0 to the cost ceiling for a run. Leave it empty for $5, or for the ceiling when that is lower. A token that only reads runs takes no allowance.
+6. Click **Make the token**.
+
+The page then shows the token once. Footfall keeps only its digest. Copy the token before you leave the page.
+
+The table shows each of your tokens with what it can do, its repositories, its allowance, when it expires, and when an agent last used it. **Revoke** ends a token with one click. Footfall revokes all your tokens when you lose access.
+
 ## Settings
 
 <picture>
@@ -93,4 +110,4 @@ Runs, Spending, and Access and records each have a **Save** button. So does each
 
 *The audit log.*
 
-Only admins see the audit log. It lists each time someone signed in or was refused, started or stopped a run, changed a setting, or replaced the Anthropic key. It also lists each try of the [setup code](deploy-digitalocean.md#3-set-footfall-up-on-the-droplet), each change to the GitHub App, and each person who lost access or changed role. The newest entry comes first. **Older entries** at the foot of the page goes further back. Footfall keeps each entry for a year. Nobody can change an entry.
+Only admins see the audit log. It lists each time someone signed in or was refused, started or stopped a run, made or revoked an agent token, changed a setting, or replaced the Anthropic key. It also lists each try of the [setup code](deploy-digitalocean.md#3-set-footfall-up-on-the-droplet), each change to the GitHub App, and each person who lost access or changed role. The newest entry comes first. **Older entries** at the foot of the page goes further back. Footfall keeps each entry for a year. Nobody can change an entry.

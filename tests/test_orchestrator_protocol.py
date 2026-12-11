@@ -55,6 +55,9 @@ from footfall.orchestrator.client import (
     SettingsView,
     SettingValue,
     SignIn,
+    TokenHolder,
+    TokenRow,
+    TokensView,
     submit_folder,
     wait_for,
 )
@@ -88,6 +91,7 @@ from footfall.peers import shared_group
 from footfall.personas import Persona, load_devices, load_personas
 from footfall.runner.service import RunnerError
 from footfall.runs.models import (
+    AgentToken,
     AuditEvent,
     Charge,
     Finding,
@@ -104,6 +108,7 @@ from footfall.runs.models import (
 from footfall.spend import DaySpend
 from footfall.tester.model import DEFAULT_MODEL
 from footfall.tester.report import OBSERVATIONS
+from footfall.token_value import digest, new_value
 from tests.folders import noise, two_pages
 from tests.github_fake import FakeGitHub, client_for, github_fake, new_app, signature_for
 from tests.orchestrator_fakes import (
@@ -972,6 +977,10 @@ def test_the_default_callers_are_the_orchestrators_own_user_and_the_web_process(
         "set_key",
         "set_person_ceiling",
         "audit_log",
+        "tokens",
+        "make_token",
+        "revoke_token",
+        "agent_token",
     } == OPERATIONS
     assert {
         "start_from_github",
@@ -992,6 +1001,10 @@ def test_the_default_callers_are_the_orchestrators_own_user_and_the_web_process(
         "set_key",
         "set_person_ceiling",
         "audit_log",
+        "tokens",
+        "make_token",
+        "revoke_token",
+        "agent_token",
     } == WEB_OPERATIONS
 
 
@@ -2636,6 +2649,63 @@ async def test_a_failing_prune_still_logs_what_the_sweep_deleted(
         await server._sweep_once(load_limits({}), tmp_path / "results")
     assert "the sweep deleted 4 old runs" in caplog.text
     assert "the audit prune failed (OperationalError)" in caplog.text
+    assert "secret-path-marker" not in caplog.text
+
+
+async def test_the_sweep_drops_expired_tokens(
+    tmp_path: Path,
+    async_database: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    now = timezone.now()
+    await Person.objects.acreate(github_id=2, login="octocat", allowed=True, checked_at=now)
+    for name, expires_at in (
+        ("expired", now - timedelta(minutes=1)),
+        ("kept", now + timedelta(days=1)),
+        ("forever", None),
+    ):
+        await AgentToken.objects.acreate(
+            person_id=2,
+            name=name,
+            digest=name.ljust(64, "0").encode().hex()[:64],
+            scope="read",
+            made_at=now - timedelta(days=31),
+            expires_at=expires_at,
+        )
+
+    async def sweep(retention_days: int, results: Path, now: datetime) -> int:
+        return 0
+
+    monkeypatch.setattr(server, "sweep", sweep)
+    with caplog.at_level(logging.INFO):
+        await server._sweep_once(load_limits({}), tmp_path / "results")
+    names = [
+        name async for name in AgentToken.objects.order_by("name").values_list("name", flat=True)
+    ]
+    assert names == ["forever", "kept"]
+    assert "the token sweep deleted 1 expired agent tokens" in caplog.text
+    assert not await AuditEvent.objects.aexists()
+
+
+async def test_a_failing_token_sweep_still_sweeps_and_prunes(
+    tmp_path: Path,
+    async_database: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def sweep(retention_days: int, results: Path, now: datetime) -> int:
+        return 4
+
+    def drop_expired(now: datetime) -> int:
+        raise OperationalError("database is locked at /var/lib/secret-path-marker")
+
+    monkeypatch.setattr(server, "sweep", sweep)
+    monkeypatch.setattr(server, "drop_expired", drop_expired)
+    with caplog.at_level(logging.INFO):
+        await server._sweep_once(load_limits({}), tmp_path / "results")
+    assert "the sweep deleted 4 old runs" in caplog.text
+    assert "the token sweep failed (OperationalError)" in caplog.text
     assert "secret-path-marker" not in caplog.text
 
 
@@ -4968,3 +5038,180 @@ async def test_the_client_refuses_a_screenshot_that_is_not_base64() -> None:
         async with listening:
             with pytest.raises(OrchestratorError, match="reply"):
                 await OrchestratorClient(path).screenshot(WALKER, run_id(25), SHOT)
+
+
+# ---------------------------------------------------------------- agent tokens
+
+A_DIGEST = "0123456789abcdef" * 4
+
+
+@pytest.mark.parametrize("by", [3, 4], ids=["no longer allowed", "unknown"])
+@pytest.mark.parametrize(
+    ("op", "fields"),
+    [
+        ("tokens", {}),
+        (
+            "make_token",
+            {
+                "name": "ci-checks",
+                "scope": "runs",
+                "repositories": [],
+                "expires": "30",
+                "allowance": "",
+                "digest": A_DIGEST,
+            },
+        ),
+        ("revoke_token", {"token": 1}),
+    ],
+)
+async def test_token_operations_refuse_someone_not_allowed(
+    admin_live: Live, op: str, fields: dict[str, Any], by: int
+) -> None:
+    await AgentToken.objects.acreate(
+        person_id=3, name="old", digest="f" * 64, scope="read", made_at=NOW
+    )
+    assert await request(admin_live.socket, op, by=by, **fields) == {
+        "ok": False,
+        "error": NO_ACCESS,
+    }
+    assert await AgentToken.objects.acount() == 1
+    assert not await AuditEvent.objects.aexists()
+
+
+async def test_a_token_round_trips_through_the_client(workspaces: Path) -> None:
+    await an_admin_and_others()
+    await Readable.objects.acreate(person_id=2, repository="acme/shop")
+    await Readable.objects.acreate(person_id=2, repository="acme/blog")
+    await InstanceSettings.objects.acreate(id=1, run_ceiling_usd=Decimal("8.75"))
+    callers = {os.getuid(): WEB_OPERATIONS}
+    async with serving(
+        workspaces, FakeExecute(), serve_queue=False, callers=callers, clock=lambda: NOW
+    ) as live:
+        made = await live.client.make_token(
+            2,
+            name="ci-checks",
+            scope="runs",
+            repositories=["acme/shop"],
+            expires="30",
+            allowance="6.25",
+            digest=A_DIGEST,
+        )
+        row = TokenRow(
+            id=made,
+            name="ci-checks",
+            scope="runs",
+            repositories=("acme/shop",),
+            allowance_usd="6.25",
+            expires_at=(NOW + timedelta(days=30)).isoformat(),
+            last_used_at=None,
+        )
+        assert await live.client.tokens(2) == TokensView((row,), "8.75", "5.00")
+        assert await live.client.agent_token(A_DIGEST) == TokenHolder(
+            person=2,
+            login="octocat",
+            scope="runs",
+            limited=True,
+            repositories=("acme/shop",),
+            allowance_usd="6.25",
+        )
+        cannot = r"^You cannot read acme/secret on GitHub\.$"
+        with pytest.raises(OrchestratorRefused, match=cannot):
+            await live.client.make_token(
+                2,
+                name="other",
+                scope="runs",
+                repositories=["acme/secret"],
+                expires="30",
+                allowance="",
+                digest="e" * 64,
+            )
+        with pytest.raises(OrchestratorRefused, match=r"^There is no such token\.$"):
+            await live.client.revoke_token(1, made)
+        await live.client.revoke_token(2, made)
+        assert await live.client.tokens(2) == TokensView((), "8.75", "5.00")
+        with pytest.raises(OrchestratorRefused, match=r"^That token is not valid\.$"):
+            await live.client.agent_token(A_DIGEST)
+    assert await audit_rows() == [
+        ("token_made", 2, "octocat", "ci-checks, start and read runs"),
+        ("token_revoked", 2, "octocat", "ci-checks"),
+    ]
+
+
+async def test_no_value_or_digest_reaches_the_orchestrators_log(
+    workspaces: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    await an_admin_and_others()
+    value = new_value()
+    hashed = digest(value)
+    callers = {os.getuid(): WEB_OPERATIONS}
+    with caplog.at_level(logging.DEBUG):
+        async with serving(
+            workspaces, FakeExecute(), serve_queue=False, callers=callers, clock=lambda: NOW
+        ) as live:
+            made = await live.client.make_token(
+                2,
+                name="ci-checks",
+                scope="runs",
+                repositories=[],
+                expires="30",
+                allowance="",
+                digest=hashed,
+            )
+            await live.client.agent_token(hashed)
+            for refused in (digest(new_value()), hashed.upper()):
+                with pytest.raises(OrchestratorRefused):
+                    await live.client.agent_token(refused)
+            await live.client.revoke_token(2, made)
+            with pytest.raises(OrchestratorRefused):
+                await live.client.agent_token(hashed)
+            server.LOG.debug("a line the capture must see")
+    assert "a line the capture must see" in caplog.text
+    for secret in (value, hashed, hashed.upper()):
+        assert secret not in caplog.text
+
+
+@pytest.mark.parametrize("bad", ["ABC", "A" * 64, "a" * 63, 7])
+async def test_a_digest_must_be_64_hex_characters(admin_live: Live, bad: object) -> None:
+    rule = "digest must be a SHA-256 digest, 64 lower-case hexadecimal digits"
+    made = await request(
+        admin_live.socket,
+        "make_token",
+        by=2,
+        name="ci-checks",
+        scope="runs",
+        repositories=[],
+        expires="30",
+        allowance="",
+        digest=bad,
+    )
+    assert made == {"ok": False, "error": rule}
+    assert await request(admin_live.socket, "agent_token", digest=bad) == {
+        "ok": False,
+        "error": rule,
+    }
+    assert not await AgentToken.objects.aexists()
+
+
+@pytest.mark.parametrize(
+    "repositories",
+    [["not a repository"], "acme/shop", [7], ["acme/shop"] * 101],
+    ids=["not owner/name", "not a list", "not a string", "too many"],
+)
+async def test_the_repositories_must_be_a_short_list_of_owner_and_name(
+    admin_live: Live, repositories: object
+) -> None:
+    made = await request(
+        admin_live.socket,
+        "make_token",
+        by=2,
+        name="ci-checks",
+        scope="runs",
+        repositories=repositories,
+        expires="30",
+        allowance="",
+        digest=A_DIGEST,
+    )
+    assert made == {
+        "ok": False,
+        "error": "repositories must be a list of at most 100 repositories, each as owner/name",
+    }

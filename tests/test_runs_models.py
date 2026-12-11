@@ -9,9 +9,12 @@ from django.db import IntegrityError, connection, transaction
 
 from footfall.runs.models import (
     RUN_ID_PATTERN,
+    AgentToken,
+    AgentTokenRepository,
     Charge,
     Finding,
     FindingGroup,
+    Person,
     Run,
     RunPersona,
     Step,
@@ -156,3 +159,52 @@ def test_the_run_id_pattern_matches_what_new_run_id_makes_and_nothing_else() -> 
 def test_a_run_is_over_when_it_has_finished_failed_or_been_cancelled() -> None:
     assert set(Run.OVER) == {Run.State.FINISHED, Run.State.FAILED, Run.State.CANCELLED}
     assert not set(Run.OVER) & {Run.State.QUEUED, Run.State.RUNNING, Run.State.MERGING}
+
+
+def _token(person: Person, name: str, digest: str) -> AgentToken:
+    return AgentToken.objects.create(
+        person=person,
+        name=name,
+        digest=digest,
+        scope="runs",
+        allowance_usd=5,
+        made_at=datetime(2026, 12, 10, tzinfo=UTC),
+    )
+
+
+def _person(github_id: int, login: str) -> Person:
+    checked = datetime(2026, 12, 10, tzinfo=UTC)
+    return Person.objects.create(github_id=github_id, login=login, allowed=True, checked_at=checked)
+
+
+def test_a_person_cannot_have_two_tokens_with_one_name() -> None:
+    person = _person(583231, "octocat")
+    _token(person, "ci-checks", "a" * 64)
+    _token(_person(9919, "hubot"), "ci-checks", "c" * 64)
+    with pytest.raises(IntegrityError), transaction.atomic():
+        _token(person, "ci-checks", "b" * 64)
+
+
+def test_two_tokens_cannot_share_a_digest() -> None:
+    person = _person(583231, "octocat")
+    _token(person, "ci-checks", "a" * 64)
+    with pytest.raises(IntegrityError), transaction.atomic():
+        _token(person, "nightly", "a" * 64)
+
+
+def test_a_tokens_repositories_go_with_it() -> None:
+    person = _person(583231, "octocat")
+    token = _token(person, "ci-checks", "a" * 64)
+    kept = _token(person, "nightly", "b" * 64)
+    AgentTokenRepository.objects.create(token=token, repository="acme/shop")
+    AgentTokenRepository.objects.create(token=token, repository="acme/blog")
+    AgentTokenRepository.objects.create(token=kept, repository="acme/shop")
+    with pytest.raises(IntegrityError), transaction.atomic():
+        AgentTokenRepository.objects.create(token=token, repository="acme/shop")
+    token.delete()
+    assert list(AgentTokenRepository.objects.values_list("token__name", "repository")) == [
+        ("nightly", "acme/shop")
+    ]
+    person.delete()
+    assert not AgentToken.objects.exists()
+    assert not AgentTokenRepository.objects.exists()

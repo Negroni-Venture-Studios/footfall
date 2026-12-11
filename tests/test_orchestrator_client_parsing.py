@@ -20,10 +20,15 @@ from footfall.orchestrator.client import (
     RunSummary,
     SettingsView,
     SettingValue,
+    TokenHolder,
+    TokenRow,
+    TokensView,
     parse_audit_page,
     parse_run_page,
     parse_runs,
     parse_settings,
+    parse_token_holder,
+    parse_tokens,
 )
 
 RUN = "r_" + "q" * 26
@@ -230,3 +235,86 @@ def test_an_audit_page_reply_parses_without_a_socket() -> None:
 def test_a_garbled_audit_page_reply_is_refused() -> None:
     with pytest.raises(OrchestratorError):
         parse_audit_page({"entries": [{"id": "eighty-eight"}], "more": False})
+
+
+TOKEN_REPLY: dict[str, Any] = {
+    "id": 41,
+    "name": "ci-checks",
+    "scope": "runs",
+    "repositories": ["acme/blog", "acme/shop"],
+    "allowance_usd": "7.50",
+    "expires_at": "2027-01-09T09:30:00+00:00",
+    "last_used_at": None,
+}
+TOKENS_REPLY: dict[str, Any] = {
+    "tokens": [TOKEN_REPLY, {**TOKEN_REPLY, "id": 40, "allowance_usd": None, "expires_at": None}],
+    "allowance_most": "12.00",
+    "allowance_default": "5.00",
+}
+TOKENS = TokensView(
+    tokens=(
+        TokenRow(
+            41,
+            "ci-checks",
+            "runs",
+            ("acme/blog", "acme/shop"),
+            "7.50",
+            TOKEN_REPLY["expires_at"],
+            None,
+        ),
+        TokenRow(40, "ci-checks", "runs", ("acme/blog", "acme/shop"), None, None, None),
+    ),
+    allowance_most="12.00",
+    allowance_default="5.00",
+)
+HOLDER_REPLY: dict[str, Any] = {
+    "person": 583231,
+    "login": "octocat",
+    "scope": "read",
+    "limited": True,
+    "repositories": ["acme/shop"],
+    "allowance_usd": None,
+}
+
+
+def test_a_tokens_reply_parses_without_a_socket() -> None:
+    assert parse_tokens(TOKENS_REPLY) == TOKENS
+
+
+def test_a_token_holder_reply_parses_without_a_socket() -> None:
+    assert parse_token_holder(HOLDER_REPLY) == TokenHolder(
+        583231, "octocat", "read", True, ("acme/shop",), None
+    )
+    assert parse_token_holder({**HOLDER_REPLY, "allowance_usd": "2.00"}).allowance_usd == "2.00"
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {key: value for key, value in TOKENS_REPLY.items() if key != "allowance_most"},
+        {**TOKENS_REPLY, "tokens": [{k: v for k, v in TOKEN_REPLY.items() if k != "name"}]},
+        {**TOKENS_REPLY, "tokens": [{**TOKEN_REPLY, "id": "41"}]},
+        {**TOKENS_REPLY, "tokens": [{**TOKEN_REPLY, "repositories": ["acme/shop", 7]}]},
+        {**TOKENS_REPLY, "tokens": "ci-checks"},
+    ],
+    ids=["missing field", "missing field of a token", "wrong type", "number in list", "not a list"],
+)
+def test_a_garbled_tokens_reply_is_refused(reply: dict[str, Any]) -> None:
+    with pytest.raises(OrchestratorError):
+        parse_tokens(reply)
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {key: value for key, value in HOLDER_REPLY.items() if key != "login"},
+        {**HOLDER_REPLY, "limited": "yes"},
+        {**HOLDER_REPLY, "person": True},
+        {**HOLDER_REPLY, "repositories": ["acme/shop", 7]},
+        {**HOLDER_REPLY, "allowance_usd": 2},
+    ],
+    ids=["missing field", "wrong type", "a bool for a number", "number in list", "a number"],
+)
+def test_a_garbled_token_holder_reply_is_refused(reply: dict[str, Any]) -> None:
+    with pytest.raises(OrchestratorError):
+        parse_token_holder(reply)

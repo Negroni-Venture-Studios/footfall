@@ -20,12 +20,14 @@ from typing import Any, Final
 from asgiref.sync import sync_to_async
 from django.conf import settings
 from django.db import transaction
+from django.db.models import Exists, OuterRef, Q, QuerySet
 
 from footfall import audit
 from footfall.access import AT_ONCE, InstallationGone, Verdict, check
+from footfall.agent_tokens import holds_token, revoke_all
 from footfall.github import GitHub, GitHubRefused, GitHubUnavailable, Installation, app_token
 from footfall.keyfiles import KeyFileError, KeyFileMissing, read_key, write_key
-from footfall.runs.models import AuditEvent, Instance, Person, Readable
+from footfall.runs.models import AgentToken, AuditEvent, Instance, Person, Readable
 from footfall.webhook import Throttle
 
 __all__ = [
@@ -418,8 +420,9 @@ class Accounts:
         return True
 
     async def check_open_sessions(self, *, fresh: bool = False) -> bool:
-        """Ask GitHub about the installation, then again about each person whose session is
-        open, one at a time, under their login now, and save what it says. With `fresh` the
+        """Ask GitHub about the installation, then again about each person with an open session
+        or an unexpired agent token, one at a time, under their login now, and save what it
+        says. A refusal revokes the person's agent tokens at once. With `fresh` the
         kept installation token is dropped first, so no token minted before a change on GitHub
         answers. When GitHub does not answer, or refuses the App for a reason that is not about
         the person, the rows stay as they were and the next check tries again; people already
@@ -435,7 +438,7 @@ class Accounts:
         now = self._clock()
         try:
             instance = await self._refresh(instance, instance.installation_id)
-            people = await sync_to_async(_open_sessions)(now)
+            people = await sync_to_async(_to_check)(now)
             for person_id, login in people:
                 started = self._clock()
                 current, verdict = await self._with_token(
@@ -586,6 +589,7 @@ def _save_sign_in(person_id: int, login: str, verdict: Verdict, now: datetime) -
             login=login,
             detail=verdict.reason,
         )
+        revoke_all(person_id, login, now)
     if earlier is not None and earlier != verdict.admin:
         audit.record(
             AuditEvent.Action.ROLE_CHANGED,
@@ -601,12 +605,19 @@ def _role_change(admin: bool) -> str:
     return "now an admin" if admin else "no longer an admin"
 
 
-def _open_sessions(now: datetime) -> list[tuple[int, str]]:
-    return list(
-        Person.objects.filter(session_until__gt=now)
-        .order_by("checked_at", "github_id")
-        .values_list("github_id", "login")
+def _holders(now: datetime) -> QuerySet[Person]:
+    """Everyone with an open session or an unexpired agent token. The tokens are found with
+    `Exists` and never a join, so that a person with no token cannot match."""
+    unexpired = AgentToken.objects.filter(person=OuterRef("pk")).filter(
+        Q(expires_at__isnull=True) | Q(expires_at__gt=now)
     )
+    return Person.objects.filter(Q(session_until__gt=now) | Exists(unexpired))
+
+
+def _to_check(now: datetime) -> list[tuple[int, str]]:
+    """The ids and logins of the people the access check asks GitHub about, least recently
+    checked first."""
+    return list(_holders(now).order_by("checked_at", "github_id").values_list("github_id", "login"))
 
 
 def _rename_owner(pk: int, login: str) -> None:
@@ -616,11 +627,14 @@ def _rename_owner(pk: int, login: str) -> None:
 @transaction.atomic
 def _save_check(person_id: int, login: str, verdict: Verdict, started: datetime) -> None:
     """Keep one person's login now, their new verdict, their readable repositories, and what
-    it changed. It writes nothing for someone who signed in again after the check began, since
-    that sign-in is newer, nor for someone with no open session, since a revocation or another
-    check ended it after the check read its list."""
+    it changed. A refusal revokes their agent tokens. It writes nothing for someone who signed
+    in again after the check began, since that sign-in is newer, nor for someone with neither
+    an open session nor an unexpired agent token, since a revocation or another check ended
+    their access after the check read its list."""
     person = Person.objects.filter(github_id=person_id).first()
-    if person is None or person.checked_at > started or person.session_until is None:
+    if person is None or person.checked_at > started:
+        return
+    if person.session_until is None and not holds_token(person_id, started):
         return
     lost = person.allowed and not verdict.allowed
     changed = person.admin != verdict.admin and verdict.allowed
@@ -642,6 +656,8 @@ def _save_check(person_id: int, login: str, verdict: Verdict, started: datetime)
             login=login,
             detail=verdict.reason,
         )
+    if not verdict.allowed:
+        revoke_all(person_id, login, started)
     if changed:
         audit.record(
             AuditEvent.Action.ROLE_CHANGED,
@@ -654,9 +670,9 @@ def _save_check(person_id: int, login: str, verdict: Verdict, started: datetime)
 
 @transaction.atomic
 def _revoke(person_id: int, now: datetime) -> str | None:
-    """End one allowed person's access and give their login, or give `None` when there is no
-    such person or they were refused already. `checked_at` is now, so a check that began
-    earlier does not undo it."""
+    """End one allowed person's access, revoke their agent tokens, and give their login, or
+    give `None` when there is no such person or they were refused already. `checked_at` is
+    now, so a check that began earlier does not undo it."""
     person = Person.objects.filter(github_id=person_id).first()
     if person is None or not person.allowed:
         return None
@@ -672,16 +688,17 @@ def _revoke(person_id: int, now: datetime) -> str | None:
         login=person.login,
         detail=reason,
     )
+    revoke_all(person_id, person.login, now)
     return person.login
 
 
 @transaction.atomic
 def _end_access(gone: InstallationGone, now: datetime, installation_id: int | None) -> int:
-    """End the access of everyone with an open session, and forget installation
-    `installation_id` when it is deleted, unless it was forgotten or replaced already. Returns
-    how many people lost access."""
+    """End the access of everyone with an open session or an unexpired agent token, revoke
+    their tokens, and forget installation `installation_id` when it is deleted, unless it was
+    forgotten or replaced already. Returns how many people lost access."""
     count = 0
-    for person in Person.objects.filter(session_until__gt=now):
+    for person in _holders(now):
         person.allowed, person.session_until = False, None
         person.reason, person.checked_at = gone.reason, now
         person.save()
@@ -693,6 +710,7 @@ def _end_access(gone: InstallationGone, now: datetime, installation_id: int | No
             login=person.login,
             detail=gone.reason,
         )
+        revoke_all(person.github_id, person.login, now)
         count += 1
     if gone.deleted and installation_id is not None:
         forgotten = Instance.objects.filter(installation_id=installation_id).update(

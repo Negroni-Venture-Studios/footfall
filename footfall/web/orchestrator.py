@@ -17,6 +17,8 @@ from footfall.orchestrator.client import (
     SettingsView,
     SignIn,
     Started,
+    TokenHolder,
+    TokensView,
 )
 
 
@@ -48,6 +50,20 @@ class Orchestrator(Protocol):
     async def run_page(self, by: int, run_id: str) -> RunPage: ...
     async def stop(self, by: int, run_id: str) -> str: ...
     async def screenshot(self, by: int, run_id: str, path: str) -> bytes: ...
+    async def tokens(self, by: int) -> TokensView: ...
+    async def make_token(
+        self,
+        by: int,
+        *,
+        name: str,
+        scope: str,
+        repositories: list[str],
+        expires: str,
+        allowance: str,
+        digest: str,
+    ) -> int: ...
+    async def revoke_token(self, by: int, token: int) -> None: ...
+    async def agent_token(self, digest: str) -> TokenHolder: ...
 
 
 def connect() -> Orchestrator:
