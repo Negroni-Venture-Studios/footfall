@@ -747,11 +747,12 @@ def test_a_read_approval_makes_a_read_caller(
     caller = oauth.caller_for(bearer)
     assert caller is not None
     assert (caller.scope, caller.allowance_usd) == ("read", None)
+    assert caller.may_approve is False
     ClientApproval.objects.update(scope="runs", allowance_usd="3.25")
     AccessToken.objects.update(scope="read")
     again = oauth.caller_for(bearer)
     assert again is not None
-    assert again.scope == "read"
+    assert (again.scope, again.may_approve) == ("read", False)
 
 
 def test_an_expired_oauth_token_is_refused(client: Client, orchestrator: FakeOrchestrator) -> None:

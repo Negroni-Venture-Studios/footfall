@@ -1723,6 +1723,22 @@ async def test_each_refusal_voids_earlier_oauth_tokens(refuse: Callable[[int], N
     assert mona.oauth_used_at is None
 
 
+async def test_a_token_minted_between_a_checks_start_and_its_save_is_void() -> None:
+    await an_oauth_user(1001, "mona", used_days_ago=2)
+    saved = NOW + timedelta(minutes=2)
+    await sync_to_async(accounts_module._save_check)(1001, "mona", LAPSED, NOW, saved)
+    assert (await Person.objects.aget(github_id=1001)).oauth_void_before == saved
+
+
+async def test_a_refusal_then_an_allowed_sign_in_leaves_oauth_void_before_set() -> None:
+    await an_oauth_user(1001, "mona", used_days_ago=2)
+    await sync_to_async(accounts_module._save_sign_in)(1001, "mona", LAPSED, NOW)
+    back = Verdict(True, False, "", ())
+    await sync_to_async(accounts_module._save_sign_in)(1001, "mona", back, NOW + timedelta(hours=1))
+    mona = await Person.objects.aget(github_id=1001)
+    assert (mona.allowed, mona.oauth_void_before) == (True, NOW)
+
+
 async def test_oauth_person_records_use_at_most_once_a_minute(tmp_path: Path) -> None:
     await Person.objects.acreate(github_id=1001, login="mona", allowed=True, checked_at=NOW)
     clock = [NOW]

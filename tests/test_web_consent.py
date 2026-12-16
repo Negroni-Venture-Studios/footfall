@@ -205,6 +205,37 @@ def test_the_page_lets_its_form_reach_the_client(client: Client, known: FakeOrch
         }
 
 
+def test_an_odd_host_adds_no_source_or_directive_to_the_policy(
+    client: Client, known: FakeOrchestrator
+) -> None:
+    odd = "https://evil.example;script-src-*/cb"
+    app = Application.objects.create(
+        client_id="odd-test-client",
+        name="Odd",
+        client_type=Application.CLIENT_PUBLIC,
+        authorization_grant_type=Application.GRANT_AUTHORIZATION_CODE,
+        redirect_uris=odd,
+    )
+    signed_in(client, known)
+    response = client.get(AUTHORIZE, asked(app, odd))
+    assert response.status_code == 200
+    plain = client.get("/runs")["Content-Security-Policy"]
+
+    def names(header: str) -> list[str]:
+        return [d.split()[0] for d in header.split("; ") if d]
+
+    assert names(response["Content-Security-Policy"]) == names(plain)
+    assert "form-action 'self'" in response["Content-Security-Policy"].split("; ")
+
+
+def test_both_servers_leave_oauthlib_error_catching_off() -> None:
+    """With it on, oauthlib logs the text of an error, and a bad request body is quoted in one."""
+    from footfall.web import consent, oauth_views
+
+    for view in (consent.ConsentView, oauth_views.TokenView, oauth_views.RevokeView):
+        assert view.get_server().catch_errors is False
+
+
 def approval_form(app: Application, uri: str, **form: object) -> dict[str, object]:
     fields: dict[str, object] = {
         **asked(app, uri),

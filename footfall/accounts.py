@@ -449,7 +449,9 @@ class Accounts:
                 current, verdict = await self._with_token(
                     functools.partial(self._ask_again, instance, person_id, login)
                 )
-                await sync_to_async(_save_check)(person_id, current, verdict, started)
+                await sync_to_async(_save_check)(
+                    person_id, current, verdict, started, self._clock()
+                )
         except InstallationGone as gone:
             await self._drop_token()
             ended = await sync_to_async(_end_access)(gone, now, instance.installation_id)
@@ -663,7 +665,13 @@ def _rename_owner(pk: int, login: str) -> None:
 
 
 @transaction.atomic
-def _save_check(person_id: int, login: str, verdict: Verdict, started: datetime) -> None:
+def _save_check(
+    person_id: int,
+    login: str,
+    verdict: Verdict,
+    started: datetime,
+    saved: datetime | None = None,
+) -> None:
     """Keep one person's login now, their new verdict, their readable repositories, and what
     it changed. A refusal revokes their agent tokens and voids their OAuth tokens. It writes
     nothing for someone who signed in again after the check began, since that sign-in is
@@ -683,7 +691,8 @@ def _save_check(person_id: int, login: str, verdict: Verdict, started: datetime)
     person.reason, person.checked_at = verdict.reason, started
     if not verdict.allowed:
         person.session_until = None
-        _void_oauth(person, started)
+        # From the save, not the start: a token made while the check ran is void too.
+        _void_oauth(person, saved or started)
     person.save()
     Readable.objects.filter(person=person).delete()
     Readable.objects.bulk_create(

@@ -331,6 +331,19 @@ def test_a_clients_answer_for_a_run_a_token_started_is_refused(
     assert found.status == "working"
 
 
+def test_a_read_only_client_is_never_asked_and_its_answer_is_refused(
+    orchestrator: FakeOrchestrator,
+) -> None:
+    orchestrator.pages[RUN] = waiting(client_name="Claude")
+    reader = replace(ASKER, token="", client="Claude", scope="read")
+    store = RunTasks()
+    found = store.get(reader, RUN)
+    assert found is not None
+    assert (found.status, found.questions) == ("working", ())
+    assert store.answer(reader, RUN, {APPROVE: Answer("accept", {"approve": True})}) is False
+    assert not calls(orchestrator, "approve") and not calls(orchestrator, "drop")
+
+
 def test_an_answer_of_yes_approves_and_no_drops(orchestrator: FakeOrchestrator) -> None:
     orchestrator.pages[RUN] = waiting()
     store = RunTasks()

@@ -201,7 +201,8 @@ def caller_for(token: str, wait: float | None = None) -> Caller | None:
         limited=bool(listed),
         repositories=tuple(sorted(reaches)),
         allowance_usd=None if allowance is None else f"{allowance:.2f}",
-        may_approve=True,
+        # A client that may only read never answers for a run, whoever started it.
+        may_approve=runs,
         client=client_name(found.application, uris[0] if uris else ""),
     )
 

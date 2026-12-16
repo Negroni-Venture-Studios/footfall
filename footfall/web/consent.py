@@ -6,6 +6,7 @@ code is issued, and what a request that cannot be returned to gets: a page of fi
 Nothing here logs a code, a verifier, or a token.
 """
 
+import re
 from decimal import Decimal
 from typing import Any, Final
 from urllib.parse import urlsplit
@@ -182,7 +183,7 @@ class ConsentView(AuthorizationView):
         origin = _origin(uri)
         response._csp_config = {  # type: ignore[attr-defined]
             **settings.SECURE_CSP,
-            "form-action": [CSP.SELF, origin],
+            "form-action": [CSP.SELF] if origin is None else [CSP.SELF, origin],
         }
         return response
 
@@ -264,7 +265,19 @@ class ConsentView(AuthorizationView):
         return _refused(self.request)
 
 
-def _origin(uri: str) -> str:
-    """The scheme, host, and port of `uri`: what the policy's `form-action` takes."""
-    parts = urlsplit(uri)
-    return f"{parts.scheme}://{parts.netloc}"
+_HOST = re.compile(r"[A-Za-z0-9.-]+|[0-9A-Fa-f:]+")
+
+
+def _origin(uri: str) -> str | None:
+    """The scheme, host, and port of `uri`, built from the parts and not from its netloc, as
+    the policy's `form-action` takes them. None for an address whose host holds anything that
+    could end the source or add a directive, so that the policy keeps `'self'` alone."""
+    try:
+        parts = urlsplit(uri)
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        return None
+    if parts.scheme not in ("http", "https") or not host or not _HOST.fullmatch(host):
+        return None
+    shown = f"[{host}]" if ":" in host else host
+    return f"{parts.scheme}://{shown}" + ("" if port is None else f":{port}")

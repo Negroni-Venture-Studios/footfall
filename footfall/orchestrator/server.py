@@ -2074,9 +2074,10 @@ def _allowance_limit(starter: str, asked: str | None, cap: Decimal) -> Decimal |
 
 def _start_answer(run: Run, place: int, *, fresh: bool) -> dict[str, Any]:
     """What a start says of its run: its id, its state, and its place, which is 0 for a run
-    that waits for approval. That one says too what it waits on and when it lapses. A run just
-    made is queued or awaiting approval, however quickly it has since begun. A retried start
-    finds the run as it is now, and says its state, with its reason once it has one."""
+    that waits for approval (the tool's answer leaves it out). That one says too what it waits
+    on and when it lapses. A run just made is queued or awaiting approval, however quickly it
+    has since begun. A retried start finds the run as it is now, and says its state, with its
+    reason once it has one."""
     waiting = run.state == Run.State.AWAITING_APPROVAL
     state = run.state if not fresh else (run.state if waiting else Run.State.QUEUED)
     answer: dict[str, Any] = {"run_id": run.id, "state": str(state), "place": place}

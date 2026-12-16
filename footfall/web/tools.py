@@ -286,6 +286,7 @@ async def answer_approval(
             f"{page_address(run_id)}."
         )
     client = orchestrator.connect()
+    # The orchestrator refuses an empty `through`, so a caller with neither name is "a client".
     through = caller.client or caller.token or "a client"
     try:
         if approved is True:

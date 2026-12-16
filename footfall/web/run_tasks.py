@@ -102,7 +102,8 @@ def _state(page: RunPage, days: int, caller: Caller, dismissed: bool = False) ->
 
     if run.state == "awaiting_approval" and run.awaiting is not None:
         # A run an agent token started is approved only on its page, whoever asks.
-        if caller.may_approve and run.may_approve and not run.token_name and not dismissed:
+        asks = caller.may_approve and caller.scope == "runs"
+        if asks and run.may_approve and not run.token_name and not dismissed:
             return TaskState(
                 run.id,
                 "input_required",
@@ -201,7 +202,7 @@ class RunTasks:
         """Take the answer to a run's question: yes approves it and no drops it. A question the
         person dismissed leaves the run waiting, and the task goes back to working. False for a
         caller that may not approve, and for a run it cannot answer."""
-        if not isinstance(caller, Caller) or not caller.may_approve:
+        if not isinstance(caller, Caller) or not caller.may_approve or caller.scope != "runs":
             return False
         if not RUN_ID_PATTERN.fullmatch(task_id):
             return False
