@@ -4242,7 +4242,8 @@ async def test_a_second_start_with_the_same_request_key_gives_the_first_run(
                 request_key="k-1",
             )
             assert second == first
-            assert len(fake.requests) == asked
+            # The second asks GitHub where the ref points now.
+            assert len(fake.requests) > asked
             assert await Run.objects.acount() == 1
             assert await AuditEvent.objects.filter(action="run_started").acount() == 1
             # Once the run has left the queue its place is 0.
@@ -4280,6 +4281,71 @@ async def test_two_starts_with_the_same_request_key_at_once_make_one_run(
             assert one.run_id == two.run_id
             assert await Run.objects.acount() == 1
             assert await AuditEvent.objects.filter(action="run_started").acount() == 1
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {"mode": "full"},
+        {"focus": "the basket"},
+        {"personas": ["edge-cases"]},
+        {"model": "claude-opus-5-5"},
+        {"ref": "feature/x"},
+    ],
+    ids=["mode", "focus", "personas", "model", "ref"],
+)
+async def test_a_held_request_key_sent_with_other_arguments_is_refused(
+    workspaces: Path, tmp_path: Path, changed: dict[str, Any]
+) -> None:
+    with github_fake() as fake:
+        async with github_live(workspaces, tmp_path, fake) as live:
+            # Another name for the same commit, so that only the ref's name differs.
+            fake.refs[(SHOP, "refs/heads/feature/x")] = SHOP_HEAD
+            asked: dict[str, Any] = {
+                "by": WALKER,
+                "repository": SHOP,
+                "ref": "",
+                "mode": "quick",
+                "brief": "default",
+                "focus": None,
+                "request_key": "k-1",
+            }
+            first = await live.client.start_from_github(**asked)
+            with pytest.raises(OrchestratorRefused) as refused:
+                await live.client.start_from_github(**(asked | changed))
+            assert str(refused.value) == (
+                f"That request key started run {first.run_id} with other arguments. "
+                "Use a new key for a new run."
+            )
+            assert await Run.objects.acount() == 1
+
+
+async def test_a_held_request_key_is_refused_once_its_branch_has_moved(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    with github_fake() as fake:
+        async with github_live(workspaces, tmp_path, fake) as live:
+            asked: dict[str, Any] = {
+                "by": WALKER,
+                "repository": SHOP,
+                "ref": "",
+                "mode": "quick",
+                "brief": "default",
+                "focus": None,
+                "request_key": "k-1",
+            }
+            first = await live.client.start_from_github(**asked)
+            moved = SHOP_HEAD[::-1]
+            fake.refs[(SHOP, "refs/heads/trunk")] = moved
+            fake.files[(SHOP, moved, "footfall.toml")] = SHOP_MANIFEST
+            fake.files[(SHOP, moved, "footfall/briefs/default.md")] = SHOP_BRIEF
+            with pytest.raises(OrchestratorRefused) as refused:
+                await live.client.start_from_github(**asked)
+            assert str(refused.value) == (
+                f"trunk is now at {moved[:7]}. That request key started run {first.run_id} "
+                f"at {SHOP_HEAD[:7]}. Use a new key to test {moved[:7]}."
+            )
+            assert await Run.objects.acount() == 1
 
 
 async def test_the_same_request_key_from_another_person_starts_another_run(

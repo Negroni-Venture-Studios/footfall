@@ -501,6 +501,16 @@ def test_start_run_tells_the_agent_to_send_a_request_key() -> None:
     )
 
 
+def test_start_run_asks_for_a_new_request_key_for_each_run() -> None:
+    (start,) = [tool for tool in TOOLS if tool.name == "start_run"]
+    assert "a new request_key for each run" in start.description
+
+
+def test_run_status_says_how_often_to_call_it_without_a_task() -> None:
+    (status,) = [tool for tool in TOOLS if tool.name == "run_status"]
+    assert "every 15 seconds" in status.description
+
+
 def test_start_run_says_the_repository_needs_a_manifest_at_that_commit() -> None:
     (start,) = [tool for tool in TOOLS if tool.name == "start_run"]
     assert "needs a footfall.toml at that commit" in start.description
