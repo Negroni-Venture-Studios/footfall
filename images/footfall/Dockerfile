@@ -7,7 +7,7 @@
 FROM ghcr.io/astral-sh/uv:0.13.14@sha256:c27ad011934a5ce853963fef628d402706dac38f6621bf9ccdae416e8fb225e8 AS uv
 
 # ---------------------------------------------------------------- build
-FROM python:3.14.10-slim-trixie@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604 AS build
+FROM python:3.14.11-slim-trixie@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e AS build
 
 COPY --from=uv /uv /usr/local/bin/uv
 ENV UV_COMPILE_BYTECODE=1 \
@@ -30,7 +30,7 @@ RUN uv sync --locked --no-dev \
  && /app/.venv/bin/python -m compileall -q --invalidation-mode unchecked-hash /app/footfall /app/stdmcp/src
 
 # ---------------------------------------------------------------- runtime
-FROM python:3.14.10-slim-trixie@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604 AS runtime
+FROM python:3.14.11-slim-trixie@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e AS runtime
 
 LABEL org.opencontainers.image.source="https://github.com/Negroni-Venture-Studios/footfall" \
       org.opencontainers.image.description="Footfall: tests web apps with AI personas on emulated devices" \
