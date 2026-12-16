@@ -132,6 +132,8 @@ class Started:
     place: int
     state: str = "queued"
     awaiting: Awaiting | None = None
+    # Why a run a retried start found has ended, when it has ended with a reason.
+    reason: str = ""
 
 
 @dataclass(frozen=True)
@@ -763,7 +765,13 @@ def parse_started(value: object) -> Started:
         awaiting = Awaiting(
             _text(data, "estimate_usd"), _text(data, "allowance_usd"), _text(data, "lapses_at")
         )
-    return Started(_text(data, "run_id"), _whole(data, "place"), state, awaiting)
+    return Started(
+        _text(data, "run_id"),
+        _whole(data, "place"),
+        state,
+        awaiting,
+        _optional_text(data, "reason") or "",
+    )
 
 
 def parse_tokens(value: object) -> TokensView:

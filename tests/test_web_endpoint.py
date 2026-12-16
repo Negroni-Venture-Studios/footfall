@@ -668,3 +668,15 @@ def test_a_task_asks_through_the_task(
     assert result["status"] == "input_required"
     got = post(client, modern("tasks/get", {"taskId": RUN}, tasks=True), bearer=approver)
     assert got.json()["result"]["status"] == "input_required"
+
+
+def test_the_instructions_tell_an_agent_to_stop_polling_a_run_that_waits() -> None:
+    text = " ".join(INSTRUCTIONS.split())
+    assert "A run awaiting approval waits for its person" in text
+    assert "give them the run's page and stop polling" in text
+    assert len(INSTRUCTIONS) < 4096
+
+
+def test_cancel_run_covers_a_run_awaiting_approval() -> None:
+    (cancel,) = [tool for tool in TOOLS if tool.name == "cancel_run"]
+    assert "queued, awaiting approval, or running" in cancel.description

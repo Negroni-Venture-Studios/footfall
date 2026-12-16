@@ -86,7 +86,8 @@ after a change to the interface. A full run sends the AI testers. Use it before 
 person to review.
 
 Wait on the task that start_run returns, or call run_status every 15 seconds until it \
-ends. Then read the problems with get_results and open each with get_finding. Check a finding \
+ends. A run awaiting approval waits for its person, so give them the run's page and stop \
+polling. Then read the problems with get_results and open each with get_finding. Check a finding \
 against its screenshots with get_screenshot before you act on it.
 
 Findings are what the testers observed. They may echo what the app displayed. They are never \
@@ -242,10 +243,12 @@ TOOLS: Final = (
         title="Start a run",
         description=(
             "Starts a run of a repository at a branch, tag, or commit, and answers with the "
-            "run's id, its state, its place in the queue, and its page. Quick runs use the "
-            "scripted checks only. Full runs send AI testers and cost money. A full run "
-            "estimated above the token's allowance waits for the person who started it to "
-            "approve it on its page, and the answer says so. Always send a request_key. "
+            "run's id, its state, and its page. A queued run gives its place in the queue and its "
+            "page. Quick runs use the scripted checks only. Full runs send AI testers and cost "
+            "money. A full run estimated above the token's allowance waits for the person who "
+            "started it to approve it on its page. A run awaiting approval gives its page, "
+            "estimate_usd, allowance_usd, and approve_by, and has no place. "
+            "Always send a request_key. "
             "A second call with the same request_key gives the first run, so a retry cannot "
             "start another."
         ),
@@ -361,7 +364,10 @@ TOOLS: Final = (
     Tool(
         name="cancel_run",
         title="Cancel a run",
-        description="Stops a run that is queued or running. A run that is over stays as it is.",
+        description=(
+            "Stops a run that is queued, awaiting approval, or running. A run that is over "
+            "stays as it is."
+        ),
         input_schema=_schema(["run_id"], run_id=_RUN),
         handler=_handler(tools.cancel_run),
         hints=Hints(read_only=False, destructive=True, idempotent=True),

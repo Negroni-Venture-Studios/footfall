@@ -101,7 +101,7 @@ def _state(page: RunPage, days: int, caller: Caller, dismissed: bool = False) ->
         )
 
     if run.state == "awaiting_approval" and run.awaiting is not None:
-        if caller.may_approve and not dismissed:
+        if caller.may_approve and run.may_approve and not dismissed:
             return TaskState(
                 run.id,
                 "input_required",
@@ -202,6 +202,9 @@ class RunTasks:
         if not RUN_ID_PATTERN.fullmatch(task_id):
             return False
         approved = approval_in(answers)
+        # Pull request 8 must also refuse a client's approval of a run that an agent token
+        # started. The spec says those are approved only on their page. Here every caller that
+        # may approve is a client, and none exists yet.
         if approved is None:
             self._dismissed.add((caller, task_id))
             return True

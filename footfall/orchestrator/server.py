@@ -1159,7 +1159,7 @@ class Orchestrator:
             LOG.info("run %s of %s is awaiting approval", run_id, repository)
         else:
             LOG.info("run %s of %s is queued at place %d", run_id, repository, place)
-        return _start_answer(await Run.objects.aget(id=run_id), place)
+        return _start_answer(await Run.objects.aget(id=run_id), place, fresh=True)
 
     async def _held(self, by: int, key: str, repository: str) -> dict[str, Any] | None:
         """The run the person `by` started with this request key, as a start answers it, or
@@ -1170,7 +1170,7 @@ class Orchestrator:
             return None
         if run.repository.lower() != repository.lower():
             raise Refused(_HELD_BY_ANOTHER)
-        return _start_answer(run, self.queue.place(run.id) or 0)
+        return _start_answer(run, self.queue.place(run.id) or 0, fresh=False)
 
     async def apps(self, by: int, within: list[str] | None) -> dict[str, object]:
         """The repositories the person `by` can read and that `within` allows, at most
@@ -1518,9 +1518,14 @@ class Orchestrator:
         overdue = await sync_to_async(_overdue)(cutoff)
         lapsed = 0
         for run_id in overdue:
-            if self.queue.take_awaiting(run_id) is None:
+            slots = self.queue.take_awaiting(run_id)
+            if slots is None:
                 continue
-            await sync_to_async(_cancel_queued)(run_id, approval.UNAPPROVED)
+            try:
+                await sync_to_async(_cancel_queued)(run_id, approval.UNAPPROVED)
+            except DatabaseError as error:
+                self._hold_again(run_id, slots, "lapse", error)
+                continue
             run = await Run.objects.aget(id=run_id)
             await sync_to_async(audit.record)(
                 AuditEvent.Action.RUN_LAPSED,
@@ -1532,6 +1537,17 @@ class Orchestrator:
             LOG.info("run %s lapsed: nobody approved it", run_id)
             lapsed += 1
         return lapsed
+
+    def _hold_again(self, run_id: str, slots: int, what: str, error: Exception) -> None:
+        """Hold a run awaiting approval again after its row could not be updated, so that it can
+        still be answered, stopped, and lapsed. The error is logged by its class alone."""
+        self.queue.hold_again(run_id, slots)
+        LOG.error(
+            "could not record the %s of run %s (%s); it is held again",
+            what,
+            run_id,
+            type(error).__name__,
+        )
 
     async def _answerable(self, fields: Mapping[str, Any]) -> tuple[Person, Run]:
         """The person and the run an approval or a drop is for, after the overdue runs lapse,
@@ -1552,12 +1568,18 @@ class Orchestrator:
             raise Refused(approval.NOT_AWAITING)
         # Only the row's update is awaited between the take and the requeue. A stop in that
         # moment finds the run off the queue and asks it to stop, and it ends as stopped.
+        try:
+            if reason is None:
+                await sync_to_async(_set_state)(run_id, Run.State.QUEUED, "")
+            else:
+                await sync_to_async(fail_queued)(run_id, reason)
+        except DatabaseError as error:
+            self._hold_again(run_id, slots, "approval", error)
+            raise
         if reason is None:
-            await sync_to_async(_set_state)(run_id, Run.State.QUEUED, "")
             place = self.queue.requeue(run_id, slots)
             state = Run.State.QUEUED
         else:
-            await sync_to_async(fail_queued)(run_id, reason)
             place = 0
             state = Run.State.FAILED
         await self._record_answer(AuditEvent.Action.RUN_APPROVED, person, run, fields["through"])
@@ -1568,9 +1590,14 @@ class Orchestrator:
         """Decline a run awaiting approval, for the person who started it: it is cancelled
         with the reason that it was declined."""
         person, run = await self._answerable(fields)
-        if self.queue.take_awaiting(run.id) is None:
+        slots = self.queue.take_awaiting(run.id)
+        if slots is None:
             raise Refused(approval.NOT_AWAITING)
-        await sync_to_async(_cancel_queued)(run.id, approval.DECLINED)
+        try:
+            await sync_to_async(_cancel_queued)(run.id, approval.DECLINED)
+        except DatabaseError as error:
+            self._hold_again(run.id, slots, "drop", error)
+            raise
         await self._record_answer(AuditEvent.Action.RUN_DECLINED, person, run, fields["through"])
         LOG.info("run %s was declined", run.id)
         return {"run_id": run.id, "state": Run.State.CANCELLED.value}
@@ -1964,12 +1991,16 @@ def _allowance_limit(token: str, asked: str | None, cap: Decimal) -> Decimal | N
     return min(cap, amount if amount is not None else Decimal("0.00"))
 
 
-def _start_answer(run: Run, place: int) -> dict[str, Any]:
+def _start_answer(run: Run, place: int, *, fresh: bool) -> dict[str, Any]:
     """What a start says of its run: its id, its state, and its place, which is 0 for a run
-    that waits for approval. That one says too what it waits on and when it lapses."""
+    that waits for approval. That one says too what it waits on and when it lapses. A run just
+    made is queued or awaiting approval, however quickly it has since begun. A retried start
+    finds the run as it is now, and says its state, with its reason once it has one."""
     waiting = run.state == Run.State.AWAITING_APPROVAL
-    state = Run.State.AWAITING_APPROVAL if waiting else Run.State.QUEUED
-    answer: dict[str, Any] = {"run_id": run.id, "state": state.value, "place": place}
+    state = run.state if not fresh else (run.state if waiting else Run.State.QUEUED)
+    answer: dict[str, Any] = {"run_id": run.id, "state": str(state), "place": place}
+    if not fresh and run.reason and not waiting:
+        answer["reason"] = run.reason
     if waiting:
         answer["estimate_usd"] = f"{approval.estimate(run.mode, len(run.persona_ids)):.2f}"
         answer["allowance_usd"] = f"{run.allowance_usd or Decimal(0):.2f}"

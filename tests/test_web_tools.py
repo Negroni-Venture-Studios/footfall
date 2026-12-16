@@ -704,3 +704,28 @@ def test_the_question_gives_the_app_the_commit_the_personas_the_estimate_and_tod
 async def test_the_approval_question_reads_the_page(orchestrator: FakeOrchestrator) -> None:
     orchestrator.pages[RUN] = waiting_page()
     assert await approval_question(ASKED, RUN) == question_of(orchestrator.pages[RUN])
+
+
+async def test_start_run_reports_the_real_state_of_a_run_a_retry_finds(
+    orchestrator: FakeOrchestrator,
+) -> None:
+    orchestrator.started = Started(RUN, 0, "cancelled", None, "the run was declined")
+    answer = await start_run(CALLER, repo=SHOP, request_key="k-1")
+    assert answer == {
+        "run_id": RUN,
+        "state": "cancelled",
+        "place": 0,
+        "page": f"https://{DOMAIN}/runs/{RUN}",
+        "reason": "the run was declined",
+    }
+
+
+def test_start_runs_description_says_what_each_answer_holds() -> None:
+    from footfall.web.endpoint import TOOLS
+
+    (start,) = [tool for tool in TOOLS if tool.name == "start_run"]
+    text = " ".join(start.description.split())
+    assert "A queued run gives its place in the queue and its page." in text
+    assert (
+        "run awaiting approval gives its page, estimate_usd, allowance_usd, and approve_by" in text
+    )

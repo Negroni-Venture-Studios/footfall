@@ -348,3 +348,13 @@ def test_a_declined_or_lapsed_run_is_cancelled_with_its_reason(
     found = RunTasks().get(CALLER, RUN)
     assert found is not None
     assert (found.status, found.message) == ("cancelled", message)
+
+
+def test_a_caller_is_not_asked_about_a_run_whose_page_says_it_may_not_approve(
+    orchestrator: FakeOrchestrator,
+) -> None:
+    shown = waiting()
+    orchestrator.pages[RUN] = replace(shown, run=replace(shown.run, may_approve=False))
+    found = RunTasks().get(ASKER, RUN)
+    assert found is not None
+    assert (found.status, found.questions) == ("working", ())

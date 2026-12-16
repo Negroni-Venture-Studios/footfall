@@ -197,7 +197,15 @@ async def start_run(
         )
     page = page_address(started.run_id)
     if started.awaiting is None:
-        return {"run_id": started.run_id, "state": "queued", "place": started.place, "page": page}
+        answer: dict[str, object] = {
+            "run_id": started.run_id,
+            "state": started.state,
+            "place": started.place,
+            "page": page,
+        }
+        if started.reason:
+            answer["reason"] = clean_text(started.reason, REASON_MOST)
+        return answer
     return _awaiting_answer(started.run_id, caller.login, started.awaiting)
 
 

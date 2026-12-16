@@ -127,6 +127,11 @@ class Queue:
         same moment, one has the run and the rest get None."""
         return self._awaiting.pop(run_id, None)
 
+    def hold_again(self, run_id: str, slots: int) -> None:
+        """Hold a run taken by `take_awaiting` aside again, without checks, because its row
+        could not be updated and it must stay answerable."""
+        self._awaiting[run_id] = slots
+
     def requeue(self, run_id: str, slots: int) -> int:
         """Put a run taken from approval at the back of the queue, without checking the limit
         again, because it was counted while it waited, and return its place."""

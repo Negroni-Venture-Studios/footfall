@@ -4027,6 +4027,109 @@ async def test_the_sweep_lapses_runs(
     assert not await Run.objects.filter(id=old.id).aexists()  # the other steps still ran
 
 
+def fails_once(monkeypatch: pytest.MonkeyPatch, name: str) -> list[str]:
+    """Make the named row update of the server raise a database error on its first call only,
+    as SQLite does when the database is locked. Returns the ids it failed for."""
+    real = getattr(server, name)
+    failed: list[str] = []
+
+    def update(run_id: str, *args: Any) -> Any:
+        if not failed:
+            failed.append(run_id)
+            raise OperationalError("database is locked: /var/secret-marker")
+        return real(run_id, *args)
+
+    monkeypatch.setattr(server, name, update)
+    return failed
+
+
+async def test_a_lapse_whose_update_fails_holds_the_run_and_carries_on(
+    workspaces: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with github_fake() as fake:
+        async with waiting_live(workspaces, tmp_path, fake) as live:
+            one = await start_with(live, 5, "4.00")
+            two = await start_with(live, 6, "4.00")
+            failed = fails_once(monkeypatch, "_cancel_queued")
+            with caplog.at_level(logging.ERROR):
+                assert await live.orchestrator.lapse(NOW + WAITS) == 1
+            assert "OperationalError" in caplog.text
+            assert "secret-marker" not in caplog.text
+            (broken,) = failed
+            other = two.run_id if broken == one.run_id else one.run_id
+            states = {r.id: r.state async for r in Run.objects.all()}
+            assert states == {broken: "awaiting_approval", other: "cancelled"}
+            # Still held, so the next lapse takes it.
+            assert await live.orchestrator.lapse(NOW + WAITS) == 1
+            assert (await Run.objects.aget(id=broken)).state == "cancelled"
+
+
+async def test_a_drop_whose_update_fails_leaves_the_run_answerable(
+    workspaces: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with github_fake() as fake:
+        async with waiting_live(workspaces, tmp_path, fake) as live:
+            started = await start_with(live, 5, "4.00")
+            fails_once(monkeypatch, "_cancel_queued")
+            with pytest.raises(OperationalError):
+                await live.orchestrator.drop(
+                    {"by": WALKER, "run_id": started.run_id, "within": None, "through": None}
+                )
+            assert not await entries("run_declined")
+            reply = await answer(live, "drop", started.run_id)
+            assert reply["ok"] is True
+            assert (await Run.objects.aget(id=started.run_id)).state == "cancelled"
+
+
+async def test_an_approval_whose_update_fails_leaves_the_run_answerable(
+    workspaces: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with github_fake() as fake:
+        async with waiting_live(workspaces, tmp_path, fake) as live:
+            started = await start_with(live, 5, "4.00")
+            fails_once(monkeypatch, "_set_state")
+            with pytest.raises(OperationalError):
+                await live.orchestrator.approve(
+                    {"by": WALKER, "run_id": started.run_id, "within": None, "through": None}
+                )
+            assert live.orchestrator.queue.place(started.run_id) is None
+            assert not await entries("run_approved")
+            reply = await answer(live, "approve", started.run_id)
+            assert reply["result"]["state"] == "queued"
+
+
+async def test_a_retried_start_after_a_drop_reports_the_real_state(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    with github_fake() as fake:
+        async with waiting_live(workspaces, tmp_path, fake) as live:
+            started = await start_with(live, 5, "4.00", request_key="k-drop")
+            await answer(live, "drop", started.run_id)
+            again = await start_with(live, 5, "4.00", request_key="k-drop")
+            assert (again.run_id, again.state, again.awaiting) == (
+                started.run_id,
+                "cancelled",
+                None,
+            )
+            assert again.reason == DECLINED
+
+
+async def test_a_retried_start_after_a_lapse_reports_the_real_state(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    with github_fake() as fake:
+        clock = Ticking()
+        async with waiting_live(workspaces, tmp_path, fake, clock) as live:
+            started = await start_with(live, 5, "4.00", request_key="k-lapse")
+            await live.orchestrator.lapse(NOW + WAITS)
+            again = await start_with(live, 5, "4.00", request_key="k-lapse")
+            assert (again.state, again.reason) == ("cancelled", UNAPPROVED)
+            assert again.run_id == started.run_id
+
+
 async def test_a_second_start_with_the_same_request_key_gives_the_first_run(
     workspaces: Path, tmp_path: Path
 ) -> None:
