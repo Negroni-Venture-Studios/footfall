@@ -595,3 +595,39 @@ def test_an_orchestrator_that_does_not_answer_deletes_nothing_and_says_to_try_ag
     assert "Try again in a minute." in answer.content.decode()
     assert holdings(OCTOCAT)[0] == 1
     assert oauth.caller_for(tokens["access_token"]) is not None
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    ["The run database failed.", "Something unexpected went wrong.", "client is not a field"],
+)
+def test_any_other_refusal_of_the_entry_deletes_nothing_and_says_to_try_again(
+    client: Client, signed_in: FakeOrchestrator, refusal: str
+) -> None:
+    tokens = connect(client, signed_in, claude_client())
+    mine = ClientApproval.objects.get()
+    signed_in.refusals["revoke_client"] = refusal
+    answer = client.post(f"/tokens/clients/{mine.id}/revoke")
+    assert answer.status_code == 503
+    assert "Try again in a minute." in answer.content.decode()
+    assert holdings(OCTOCAT)[0] == 1
+    assert oauth.caller_for(tokens["access_token"]) is not None
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        "client must be 1 to 64 printable characters naming the client",
+        "returns_to must be 1 to 253 printable characters naming where the client returns",
+    ],
+)
+def test_a_refusal_of_the_entrys_fields_still_revokes(
+    client: Client, signed_in: FakeOrchestrator, refusal: str
+) -> None:
+    tokens = connect(client, signed_in, claude_client())
+    mine = ClientApproval.objects.get()
+    signed_in.refusals["revoke_client"] = refusal
+    answer = client.post(f"/tokens/clients/{mine.id}/revoke")
+    assert (answer.status_code, answer["Location"]) == (303, "/tokens")
+    assert holdings(OCTOCAT) == (0, 0, 0, 0)
+    assert oauth.caller_for(tokens["access_token"]) is None

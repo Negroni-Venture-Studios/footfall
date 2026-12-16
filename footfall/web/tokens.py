@@ -59,6 +59,8 @@ _INCOMPLETE: Final = "Fill in every field of the form, then make the token."
 _NO_SUCH_TOKEN: Final = "There is no such token."  # noqa: S105  # a message, not a secret
 _NO_SUCH_CLIENT: Final = "There is no such client."
 _THIS_COMPUTER: Final = "this computer"
+# What the orchestrator says when it refuses the entry's `client` or `returns_to` field.
+_FIELD_REFUSALS: Final = ("client must be ", "returns_to must be ")
 _RETURNS_TO_MOST: Final = 253  # what the orchestrator takes for where a client returns
 _ID_MOST: Final = 2**63 - 1  # the largest id the orchestrator takes
 _SIGN_IN_AGAIN: Final = {NO_ACCESS: RefusalPage("footfall/signin.html", NO_ACCESS, 403)}
@@ -257,9 +259,10 @@ def revoke(request: HttpRequest, token: int) -> HttpResponse:
 def revoke_client(request: HttpRequest, approval: int) -> HttpResponse:
     """Revoke a client the person approved with one click and come back to the page.
 
-    The orchestrator records the revocation first, and an entry it refuses for its fields no
-    longer stops the revocation. Only a refusal of the person does, or an orchestrator that
-    does not answer, which shows the page that says to try again. Then, in one transaction,
+    The orchestrator records the revocation first, and an entry it refuses for its fields does
+    not stop the revocation. Any other refusal, a refusal of the person included, and an
+    orchestrator that does not answer, delete nothing and show the page that says to try
+    again, or the sign-in page for a person it refuses. Then, in one transaction,
     the person's access tokens, refresh tokens, and codes for that client go, and the approval.
     Other people's stay, and the client's own row stays.
     """
@@ -283,9 +286,11 @@ def revoke_client(request: HttpRequest, approval: int) -> HttpResponse:
             returns_to=(found.returns_to or _THIS_COMPUTER)[:_RETURNS_TO_MOST],
         )
     except OrchestratorRefused as refusal:
-        # Only a refusal of the person stops the revocation. One of the entry's fields, which
-        # the cuts above should prevent, must never leave a client's tokens working.
-        if str(refusal) == NO_ACCESS:
+        # Only a refusal of one of the entry's fields, which the cuts above should prevent,
+        # lets the revocation go on, so that it never leaves a client's tokens working. A
+        # refusal of the person, a failure of the run database, and any other refusal
+        # delete nothing, and the person is told to try again.
+        if not str(refusal).startswith(_FIELD_REFUSALS):
             return turned_away(request, refusal, _SIGN_IN_AGAIN)
     with transaction.atomic():
         for model in (AccessToken, RefreshToken, Grant):
