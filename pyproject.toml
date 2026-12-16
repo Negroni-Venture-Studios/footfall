@@ -20,7 +20,7 @@ classifiers = [
 dependencies = [
     "anthropic>=2.13,<3",
     # Must move together with images/browsers/Dockerfile, and only to a version MCR has published.
-    "playwright==1.65.3",
+    "playwright==1.66.0",
     # django-oauth-toolkit 3.4.2 supports Django 6.0 and not yet 6.1.
     "django>=6.0.11,<6.1",
     # Django's own, declared because Footfall imports sync_to_async from it.
