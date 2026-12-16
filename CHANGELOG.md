@@ -11,6 +11,8 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 - Each person makes and revokes agent tokens on a new Tokens page. The orchestrator keeps only a digest of each token.
 - Coding agents connect to /mcp with an agent token, start runs, and read their findings.
 - The Runs list and a run's page say which token started a run.
+- A run estimated above its token's allowance waits until the person who started it approves it on its page. Footfall cancels it if nobody does within a day.
+- Settings holds the default allowance for a new token and the highest allowance a token may have.
 
 ### Changed
 

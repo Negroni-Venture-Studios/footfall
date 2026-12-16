@@ -5,7 +5,7 @@ from decimal import Decimal
 
 import pytest
 
-from footfall import agent_tokens
+from footfall import agent_tokens, spend
 from footfall.agent_tokens import (
     TokenRefused,
     drop_expired,
@@ -16,7 +16,6 @@ from footfall.agent_tokens import (
     revoke,
     revoke_all,
 )
-from footfall.orchestrator import settings
 from footfall.runs.models import AgentToken, AgentTokenRepository, AuditEvent, Person, Readable
 from footfall.token_value import digest, new_value
 
@@ -46,6 +45,7 @@ def _make(person: Person, **options: object) -> int:
         "allowance": "",
         "digest": digest(new_value()),
         "cap": CAP,
+        "default": Decimal("5.00"),
         "now": NOW,
     }
     fields.update(options)
@@ -68,7 +68,7 @@ def test_a_token_keeps_what_the_form_said() -> None:
         expires="30",
         allowance="7.50",
     )
-    assert listing(person, NOW) == [
+    assert listing(person, NOW, CAP) == [
         {
             "id": made,
             "name": "ci-checks",
@@ -85,7 +85,7 @@ def test_a_token_that_never_expires_has_no_expiry_and_the_newest_comes_first() -
     person = _person()
     _make(person, name="first", expires="never")
     _make(person, name="second", expires="365", now=NOW + timedelta(minutes=1))
-    listed = listing(person, NOW + timedelta(minutes=2))
+    listed = listing(person, NOW + timedelta(minutes=2), CAP)
     assert [(one["name"], one["expires_at"]) for one in listed] == [
         ("second", (NOW + timedelta(minutes=1, days=365)).isoformat()),
         ("first", None),
@@ -96,15 +96,31 @@ def test_a_blank_allowance_is_the_default_or_the_cap() -> None:
     person = _person()
     _make(person, name="default", allowance=" ")
     _make(person, name="capped", allowance="", cap=Decimal("3.00"))
-    allowances = {one["name"]: one["allowance_usd"] for one in listing(person, NOW)}
+    allowances = {one["name"]: one["allowance_usd"] for one in listing(person, NOW, CAP)}
     assert allowances == {"default": "5.00", "capped": "3.00"}
+
+
+def test_a_blank_allowance_takes_the_default_it_is_given() -> None:
+    person = _person()
+    _make(person, name="given", allowance="", cap=Decimal("7.50"), default=Decimal("3.25"))
+    _make(person, name="lower", allowance="", cap=Decimal("2.10"), default=Decimal("3.25"))
+    allowances = {one["name"]: one["allowance_usd"] for one in listing(person, NOW, CAP)}
+    assert allowances == {"given": "3.25", "lower": "2.10"}
+
+
+def test_the_listing_cuts_an_allowance_to_the_cap() -> None:
+    person = _person()
+    _make(person, allowance="9.00")
+    assert [one["allowance_usd"] for one in listing(person, NOW, Decimal("9.40"))] == ["9.00"]
+    assert [one["allowance_usd"] for one in listing(person, NOW, Decimal("4.00"))] == ["4.00"]
+    assert AgentToken.objects.get().allowance_usd == Decimal("9.00")
 
 
 @pytest.mark.parametrize("text", ["0", "0.00", "12"])
 def test_the_allowance_is_from_0_to_the_cap(text: str) -> None:
     person = _person()
     _make(person, allowance=text)
-    [token] = listing(person, NOW)
+    [token] = listing(person, NOW, CAP)
     assert Decimal(str(token["allowance_usd"])) == Decimal(text)
 
 
@@ -121,7 +137,7 @@ def test_a_read_only_token_keeps_no_allowance() -> None:
     person = _person()
     _make(person, scope="read", allowance="9")
     _make(person, name="also-read", scope="read", allowance="five")
-    assert [one["allowance_usd"] for one in listing(person, NOW)] == [None, None]
+    assert [one["allowance_usd"] for one in listing(person, NOW, CAP)] == [None, None]
     assert set(AgentToken.objects.values_list("allowance_usd", flat=True)) == {None}
 
 
@@ -158,13 +174,12 @@ def test_an_expired_tokens_name_can_be_used_again() -> None:
     assert new != old
     assert set(AgentToken.objects.values_list("id", flat=True)) == {new, theirs}
     assert not AgentTokenRepository.objects.exists()
-    assert [one["name"] for one in listing(person, later)] == ["ci-checks"]
+    assert [one["name"] for one in listing(person, later, CAP)] == ["ci-checks"]
     assert [action for action, *_ in _audit()] == ["token_made"] * 3
 
 
-def test_the_allowance_uses_the_public_dollars_pattern() -> None:
-    assert vars(agent_tokens)["DOLLARS"] is settings.DOLLARS
-    assert not hasattr(settings, "_DOLLARS")
+def test_the_allowance_is_read_by_the_one_rule_in_spend() -> None:
+    assert vars(agent_tokens)["allowance_of"] is spend.allowance_of
 
 
 @pytest.mark.parametrize(
@@ -196,7 +211,7 @@ def test_making_and_revoking_go_in_the_audit_log() -> None:
         ("token_made", OCTOCAT, "octocat", "reader, read runs"),
         ("token_revoked", OCTOCAT, "octocat", "ci-checks"),
     ]
-    assert [one["name"] for one in listing(person, NOW)] == ["reader"]
+    assert [one["name"] for one in listing(person, NOW, CAP)] == ["reader"]
 
 
 def test_another_persons_token_cannot_be_revoked() -> None:
@@ -280,7 +295,7 @@ def test_a_lookup_records_use_once_a_minute() -> None:
     assert last_used() == NOW
     look_up(value, NOW + timedelta(seconds=61))
     assert last_used() == NOW + timedelta(seconds=61)
-    assert listing(person, NOW)[0]["last_used_at"] == (NOW + timedelta(seconds=61)).isoformat()
+    assert listing(person, NOW, CAP)[0]["last_used_at"] == (NOW + timedelta(seconds=61)).isoformat()
 
 
 def test_expired_tokens_are_dropped_and_hidden() -> None:
@@ -289,7 +304,7 @@ def test_expired_tokens_are_dropped_and_hidden() -> None:
     _make(person, name="long", expires="90")
     _make(person, name="forever", expires="never")
     later = NOW + timedelta(days=30)
-    assert [one["name"] for one in listing(person, later)] == ["forever", "long"]
+    assert [one["name"] for one in listing(person, later, CAP)] == ["forever", "long"]
     assert holds_token(OCTOCAT, later)
     assert drop_expired(later) == 1
     assert set(AgentToken.objects.values_list("name", flat=True)) == {"long", "forever"}

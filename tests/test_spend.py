@@ -1,10 +1,18 @@
 """The run's spend and the day's: the ceilings every model call is held to."""
 
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 
 import pytest
 
-from footfall.spend import MOST_DOLLARS, DaySpend, ModelCharge, RunSpend, is_cost_ceiling
+from footfall.spend import (
+    MOST_DOLLARS,
+    DaySpend,
+    ModelCharge,
+    RunSpend,
+    allowance_of,
+    is_cost_ceiling,
+)
 from footfall.tester.pricing import Usage
 
 DAY = "the day's spend ceiling of $5.00"
@@ -185,3 +193,12 @@ def test_a_person_without_a_ceiling_reached_does_not_stop_the_run() -> None:
 def test_a_ceiling_must_have_a_name() -> None:
     with pytest.raises(ValueError, match="name"):
         DaySpend(2.0, 0.0, name="")
+
+
+def test_allowance_of_reads_dollars_from_0_to_the_most() -> None:
+    most = Decimal("7.50")
+    assert allowance_of("0", most) == Decimal("0.00")
+    assert allowance_of("3.25", most) == Decimal("3.25")
+    assert allowance_of("7.5", most) == Decimal("7.50")
+    for text in ("7.51", "-1", "1.234", "1e3", "abc", ""):
+        assert allowance_of(text, most) is None

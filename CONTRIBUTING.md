@@ -79,7 +79,7 @@ The web process's own database has its tables in `footfall/web/models.py`. Its m
   - `sbom`
   - `images`: a build of the four container images
   - CodeQL's `analyze (python)` and `analyze (actions)`
-  - `isolation`: the sandbox's own tests under gVisor
+  - `isolation`: the sandbox's own tests under gVisor. A pull request that changes only `docs/`, the Markdown files at the top of the repository, or `footfall/web/static/` skips them, and GitHub counts the check as passed.
 - Every conversation on the pull request must be resolved.
 - Force pushes and deletion of `main` are blocked.
 - CI is the gate. No approving review count is required. Stale reviews are dismissed when new commits arrive.

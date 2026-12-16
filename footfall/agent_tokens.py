@@ -20,11 +20,10 @@ from typing import Final
 from django.db.models import Q
 
 from footfall import audit, db  # noqa: F401  # db configures Django before the models import
-from footfall.orchestrator.settings import DOLLARS
 from footfall.runs.models import AgentToken, AgentTokenRepository, AuditEvent, Person, Readable
+from footfall.spend import allowance_of
 
 __all__ = [
-    "DEFAULT_ALLOWANCE",
     "EXPIRIES",
     "NAME_PATTERN",
     "SCOPES",
@@ -38,7 +37,6 @@ __all__ = [
     "revoke_all",
 ]
 
-DEFAULT_ALLOWANCE: Final = Decimal("5.00")
 NAME_PATTERN: Final = re.compile(r"[A-Za-z0-9._-]{1,64}")
 SCOPES: Final = ("runs", "read")
 EXPIRIES: Final = {"30": 30, "90": 90, "365": 365, "never": None}
@@ -72,10 +70,11 @@ def _readable(person: Person) -> dict[str, str]:
     return {name.lower(): name for name in names}
 
 
-def listing(person: Person, now: datetime) -> list[dict[str, object]]:
+def listing(person: Person, now: datetime, cap: Decimal) -> list[dict[str, object]]:
     """The person's unexpired tokens, newest first. Each shows the repositories it was made
     with, including any the person cannot read today. The token reaches none of those
-    because look_up checks the person's access on every use."""
+    because look_up checks the person's access on every use. An allowance above `cap` is
+    listed at `cap`, which is what the token's runs are judged against."""
     tokens = (
         AgentToken.objects.filter(person=person)
         .filter(_unexpired(now))
@@ -88,7 +87,9 @@ def listing(person: Person, now: datetime) -> list[dict[str, object]]:
             "name": token.name,
             "scope": token.scope,
             "repositories": sorted(one.repository for one in token.repositories.all()),
-            "allowance_usd": _usd(token.allowance_usd),
+            "allowance_usd": _usd(
+                None if token.allowance_usd is None else min(token.allowance_usd, cap)
+            ),
             "expires_at": _iso(token.expires_at),
             "last_used_at": _iso(token.last_used_at),
         }
@@ -96,27 +97,19 @@ def listing(person: Person, now: datetime) -> list[dict[str, object]]:
     ]
 
 
-def _cents(amount: Decimal) -> bool:
-    """Whether the amount has at most two decimal places as written."""
-    exponent = amount.as_tuple().exponent
-    return isinstance(exponent, int) and exponent >= -2
-
-
-def _allowance(text: str, cap: Decimal) -> Decimal:
-    """Dollars from 0 to `cap` with at most two decimal places, or the default for blank text,
+def _allowance(text: str, cap: Decimal, default: Decimal) -> Decimal:
+    """Dollars from 0 to `cap` with at most two decimal places, or `default` for blank text,
     or the cap when that is lower."""
     text = text.strip()
     if not text:
-        return min(DEFAULT_ALLOWANCE, cap)
-    amount = Decimal(text) if DOLLARS.fullmatch(text) else None
-    # Neither check rounds. No amount can overflow the context's 28 digits before the cap
-    # refuses it.
-    if amount is None or not _cents(amount) or amount > cap:
+        return min(default, cap)
+    amount = allowance_of(text, cap)
+    if amount is None:
         raise TokenRefused(
             f"The allowance must be dollars from 0 to {cap:.2f}, with at most two decimal "
             f"places, not {text!r}."
         )
-    return amount.quantize(_CENT)
+    return amount
 
 
 def make(
@@ -129,10 +122,12 @@ def make(
     allowance: str,
     digest: str,
     cap: Decimal,
+    default: Decimal,
     now: datetime,
 ) -> int:
     """Make a token from the form's values and return its id. `cap` is the most its allowance
-    may be. Raises `TokenRefused`, and makes nothing, for a value it cannot take."""
+    may be, and `default` is what a blank one takes. Raises `TokenRefused`, and makes nothing,
+    for a value it cannot take."""
     if not NAME_PATTERN.fullmatch(name):
         raise TokenRefused(_BAD_NAME)
     # An expired token is hidden from the list but kept until the hourly sweep. Deleting it
@@ -154,7 +149,7 @@ def make(
         name=name,
         digest=digest,
         scope=scope,
-        allowance_usd=_allowance(allowance, cap) if scope == "runs" else None,
+        allowance_usd=_allowance(allowance, cap, default) if scope == "runs" else None,
         made_at=now,
         expires_at=None if days is None else now + timedelta(days=days),
     )

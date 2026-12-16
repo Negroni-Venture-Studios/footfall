@@ -14,6 +14,7 @@ from django.http import HttpRequest, HttpResponse
 from django.urls import reverse
 from django.views.decorators.http import require_http_methods
 
+from footfall.orchestrator.approval import NOT_AWAITING, NOT_YOURS_TO_APPROVE
 from footfall.orchestrator.client import (
     FindingView,
     HostsView,
@@ -23,6 +24,7 @@ from footfall.orchestrator.client import (
     RunListing,
     RunPage,
 )
+from footfall.orchestrator.run import CANCELLED
 from footfall.orchestrator.run_page import NO_SUCH_SCREENSHOT, is_screenshot_path
 from footfall.orchestrator.visible import NO_ACCESS, NO_SUCH_RUN, NOT_YOURS
 from footfall.runs.models import RUN_ID_PATTERN, Run
@@ -30,6 +32,7 @@ from footfall.tester.report import Severity
 from footfall.web import orchestrator
 from footfall.web.pages import RefusalPage, jpeg, page, redirect, turned_away
 from footfall.web.signin import current_person
+from footfall.web.tools import said_until
 
 _FORM: Final = ("repository", "ref", "mode", "brief", "focus")
 _BLANK: Final = {"repository": "", "ref": "", "mode": "quick", "brief": "default", "focus": ""}
@@ -49,7 +52,7 @@ _MONTHS: Final = (
     "December",
 )
 # A cancelled run is shown as stopped, as its page and its Stop button call it.
-_STATES: Final = {"cancelled": "Stopped"}
+_STATES: Final = {"cancelled": "Stopped", "awaiting_approval": "Awaiting approval"}
 # The colour of a state's label on the Runs page. A state not here has the plain label.
 _KINDS: Final = {
     "finished": "ok",
@@ -58,6 +61,7 @@ _KINDS: Final = {
     "checking": "live",
     "running": "live",
     "merging": "live",
+    "awaiting_approval": "warn",
 }
 # A run's state as the first figure on its page says it. A state not here is capitalised.
 _FIGURES: Final = {"queued": "Waiting", "cancelled": "Stopped"}
@@ -146,6 +150,7 @@ class _Figure:
     value: str
     small: str
     caption: str
+    kind: str = ""  # a label's colour, for a value that is a label
 
 
 @dataclass(frozen=True)
@@ -199,7 +204,10 @@ def _mode(mode: str, testers: int) -> str:
 
 
 def _findings(state: str, count: int) -> str:
-    """A run's findings as the Runs page counts them: `3` once it is over, `3 so far` before."""
+    """A run's findings as the Runs page counts them: `3` once it is over, `3 so far` before,
+    and `None` for a run that has not started."""
+    if state == "awaiting_approval":
+        return "None"
     return str(count) if state in Run.OVER else f"{count} so far"
 
 
@@ -399,6 +407,16 @@ def _figures(run: RunPage) -> list[_Figure]:
     findings, and what it has spent."""
     summary = run.run
     over = summary.state in Run.OVER
+    if summary.state == "awaiting_approval" and summary.awaiting is not None:
+        # Nothing has run, so the third figure says so and the last is what it is expected to cost.
+        return [
+            _Figure("Awaiting approval", "", "State", kind="warn"),
+            _Figure(str(run.done), f"of {len(run.testers)}", "Testers done")
+            if run.testers
+            else _Figure(summary.mode.capitalize(), "", "Mode"),
+            _Figure("None", "", "Findings"),
+            _Figure(f"${summary.awaiting.estimate_usd}", "", "Estimate"),
+        ]
     if summary.stopping:  # asked to stop, and not yet over
         state = _Figure("Stopping", "", "State")
     elif summary.state == "queued" and summary.place is not None:
@@ -426,6 +444,51 @@ def _reason(run: RunPage) -> str:
     # Most reasons have no full stop of their own. A few end a sentence already.
     ended = summary.reason.endswith((".", "?", "!"))
     return f"Failed: {summary.reason}" + ("" if ended else ".")
+
+
+def _stopped_because(run: RunPage) -> str:
+    """Why a run that someone declined, or that nobody approved, was cancelled. A run stopped
+    in the usual way, which is cancelled with `CANCELLED`, says nothing."""
+    summary = run.run
+    if summary.state != "cancelled" or not summary.reason or summary.reason == CANCELLED:
+        return ""
+    ended = summary.reason.endswith((".", "?", "!"))
+    return f"Stopped: {summary.reason}" + ("" if ended else ".")
+
+
+@dataclass(frozen=True)
+class _Notice:
+    """What the page of a run awaiting approval says above its figures: the heading, the
+    lines under it, and whether the person may answer."""
+
+    heading: str
+    lines: tuple[str, ...]
+    may_approve: bool
+
+
+def _notice(run: RunPage) -> _Notice | None:
+    """The notice on a run awaiting approval. Its starter is told what they have spent today
+    and may answer. Anyone else is told who must, and is shown nothing of the spend."""
+    summary = run.run
+    waiting = summary.awaiting
+    if summary.state != "awaiting_approval" or waiting is None:
+        return None
+    who = (
+        "you" if summary.may_approve else (summary.started_by_login or "the person who started it")
+    )
+    verb = "approve" if summary.may_approve else "approves"
+    lines = [
+        f"The run's estimate of ${waiting.estimate_usd} is above the token's allowance of "
+        f"${waiting.allowance_usd}. It waits until {who} {verb} it."
+    ]
+    if summary.may_approve and summary.spent_today_usd is not None:
+        lines.append(f"You have spent ${summary.spent_today_usd} today.")
+    lines.append(f"Footfall cancels it at {said_until(waiting.lapses_at)} if nobody approves it.")
+    return _Notice(
+        "Waiting for your approval" if summary.may_approve else "Waiting for approval",
+        tuple(lines),
+        summary.may_approve,
+    )
 
 
 def _tile(line: PersonaLine, actions: int) -> _Tile:
@@ -506,6 +569,7 @@ def _show(
         return turned_away(request, refusal, _refusals(run_id))
     name, at = _names(run)
     over = run.run.state in Run.OVER
+    notice = _notice(run)
     groups = [_problem(g.severity, g.title, g.pages, g.findings) for g in run.groups]
     loose = [
         _problem(f.severity, f.title, [f.page] if f.page else [], [f])
@@ -521,11 +585,13 @@ def _show(
         "at": at,
         "meta": _meta(run),
         "reason": _reason(run),
+        "stopped_because": _stopped_because(run),
+        "notice": notice,
         "figures": _figures(run),
         "message": message,
-        "live": not over,
+        "live": not over and notice is None,
         "every": REFRESH_SECONDS,
-        "refresh": REFRESH_SECONDS if _refreshes(request, over) else 0,
+        "refresh": REFRESH_SECONDS if _refreshes(request, over or notice is not None) else 0,
         "tiles": [_tile(one, run.run.max_actions) for one in run.testers],
         "findings_heading": f"Findings{'' if over else ' so far'}, most severe first",
         "no_findings": "No findings." if over else "No findings yet.",
@@ -559,6 +625,35 @@ def stop_view(request: HttpRequest, run_id: str) -> HttpResponse:
             return _show(request, person, run_id, status=403, message=NOT_YOURS)
         return turned_away(request, refusal, _refusals(run_id))
     return redirect(reverse("run", kwargs={"run_id": run_id}))
+
+
+def _answer(request: HttpRequest, run_id: str, answer: str) -> HttpResponse:
+    """Approve or drop the run, and come back to its page, which shows what happened. A
+    second click finds the run no longer waiting and comes back too."""
+    person = current_person(request)
+    if person is None:
+        return redirect("/signin")
+    ask = getattr(orchestrator.connect(), answer)
+    try:
+        async_to_sync(ask)(person.id, run_id, within=None, through=None)
+    except OrchestratorRefused as refusal:
+        if str(refusal) == NOT_YOURS_TO_APPROVE:
+            return _show(request, person, run_id, status=403, message=NOT_YOURS_TO_APPROVE)
+        if str(refusal) != NOT_AWAITING:
+            return turned_away(request, refusal, _refusals(run_id))
+    return redirect(reverse("run", kwargs={"run_id": run_id}))
+
+
+@require_http_methods(["POST"])
+def approve_view(request: HttpRequest, run_id: str) -> HttpResponse:
+    """Approve a run awaiting approval, and come back to its page."""
+    return _answer(request, run_id, "approve")
+
+
+@require_http_methods(["POST"])
+def drop_view(request: HttpRequest, run_id: str) -> HttpResponse:
+    """Drop a run awaiting approval, and come back to its page."""
+    return _answer(request, run_id, "drop")
 
 
 @require_http_methods(["GET"])

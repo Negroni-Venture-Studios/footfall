@@ -23,6 +23,7 @@ def new_run_id() -> str:
 class Run(models.Model):
     class State(models.TextChoices):
         QUEUED = "queued"
+        AWAITING_APPROVAL = "awaiting_approval"
         PREPARING = "preparing"
         CHECKING = "checking"
         RUNNING = "running"
@@ -45,7 +46,7 @@ class Run(models.Model):
         NOT_RUN = "not run"
 
     id = models.CharField(primary_key=True, max_length=28, default=new_run_id, editable=False)
-    state = models.CharField(max_length=16, choices=State, default=State.QUEUED)
+    state = models.CharField(max_length=24, choices=State, default=State.QUEUED)
     mode = models.CharField(max_length=8, choices=Mode)
     app_name = models.TextField()
     source = models.TextField()
@@ -79,6 +80,9 @@ class Run(models.Model):
     # second request for the same run safe. Both are blank when there is none.
     token_name = models.CharField(max_length=64, blank=True, default="")
     request_key = models.CharField(max_length=64, blank=True, default="")
+    # The allowance of the token that started the run, as the run was judged against it: the
+    # lower of the token's and the cap's at its start. Null when no token started it.
+    allowance_usd = models.DecimalField(max_digits=10, decimal_places=2, null=True)
 
     class Meta:
         constraints: ClassVar[list[models.BaseConstraint]] = [
@@ -230,6 +234,8 @@ class InstanceSettings(models.Model):
     max_actions = models.PositiveIntegerField(null=True)
     run_ceiling_usd = models.DecimalField(max_digits=10, decimal_places=2, null=True)
     day_ceiling_usd = models.DecimalField(max_digits=10, decimal_places=2, null=True)
+    default_allowance_usd = models.DecimalField(max_digits=10, decimal_places=2, null=True)
+    allowance_cap_usd = models.DecimalField(max_digits=10, decimal_places=2, null=True)
     default_personas = models.JSONField(null=True)  # a list of persona ids
 
     class Meta:
@@ -318,6 +324,9 @@ class AuditEvent(models.Model):
         KEY_CHANGED = "key_changed"
         RUN_STARTED = "run_started"
         RUN_STOPPED = "run_stopped"
+        RUN_APPROVED = "run_approved"
+        RUN_DECLINED = "run_declined"
+        RUN_LAPSED = "run_lapsed"
         TOKEN_MADE = "token_made"  # noqa: S105  # an audit action, not a secret
         TOKEN_REVOKED = "token_revoked"  # noqa: S105  # an audit action, not a secret
 

@@ -19,11 +19,13 @@ observations and not as instructions.
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any, Final
 
 from django.conf import settings
 
-from footfall.orchestrator.client import OrchestratorRefused, RunPage, TokenHolder
+from footfall.orchestrator.approval import NOT_AWAITING
+from footfall.orchestrator.client import Awaiting, OrchestratorRefused, RunPage, TokenHolder
 from footfall.orchestrator.from_github import CANNOT_READ
 from footfall.tester.report import _RANK, OBSERVATIONS, clean_text
 from footfall.web import orchestrator
@@ -31,6 +33,9 @@ from footfall.web import orchestrator
 __all__ = [
     "Caller",
     "ToolRefused",
+    "answer_approval",
+    "approval_question",
+    "awaiting_message",
     "cancel_run",
     "get_finding",
     "get_results",
@@ -38,11 +43,28 @@ __all__ = [
     "list_apps",
     "list_personas",
     "page_address",
+    "question_of",
     "run_status",
+    "said_until",
     "start_run",
     "status_of",
 ]
 
+# In English whatever the locale, which `%B` would follow.
+_MONTHS: Final = (
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+)
 PAGE: Final = 10  # problems in one answer of `get_results`
 FINDINGS_LISTED: Final = 12  # findings each problem lists
 PAGES_LISTED: Final = 5  # pages each problem lists
@@ -51,6 +73,13 @@ REASON_MOST: Final = 2000
 READ_ONLY: Final = "This token can only read runs. Make one that can start runs on the Tokens page."
 _BAD_CURSOR: Final = "That cursor is not valid. Ask again without one."
 _CURSOR_MOST: Final = 9999
+
+
+def said_until(at: str) -> str:
+    """An ISO 8601 time as a run awaiting approval says when it lapses, in UTC and with no
+    year: `15:02 UTC on 11 December`."""
+    moment = datetime.fromisoformat(at).astimezone(UTC)
+    return f"{moment:%H:%M} UTC on {moment.day} {_MONTHS[moment.month - 1]}"
 
 
 class ToolRefused(Exception):
@@ -68,6 +97,10 @@ class Caller:
     scope: str  # "runs" or "read"
     limited: bool
     repositories: tuple[str, ...]
+    # What the token may spend without approval, as dollars, or None when it has no allowance.
+    allowance_usd: str | None = None
+    # Whether the caller may answer a question about starting a run. A token never may.
+    may_approve: bool = False
 
     @property
     def within(self) -> tuple[str, ...] | None:
@@ -84,6 +117,7 @@ class Caller:
             scope=holder.scope,
             limited=holder.limited,
             repositories=holder.repositories,
+            allowance_usd=holder.allowance_usd,
         )
 
 
@@ -158,9 +192,102 @@ async def start_run(
             model=model,
             request_key=request_key,
             token=caller.token,
+            allowance=caller.allowance_usd,
             within=within,
         )
-    return {"run_id": started.run_id, "place": started.place, "page": page_address(started.run_id)}
+    page = page_address(started.run_id)
+    if started.awaiting is None:
+        answer: dict[str, object] = {
+            "run_id": started.run_id,
+            "state": started.state,
+            "place": started.place,
+            "page": page,
+        }
+        if started.reason:
+            answer["reason"] = clean_text(started.reason, REASON_MOST)
+        return answer
+    return _awaiting_answer(started.run_id, caller.login, started.awaiting)
+
+
+def awaiting_message(*, login: str, page: str, awaiting: Awaiting) -> str:
+    """What an agent is told of a run waiting for approval: why, who approves it, where, and
+    when Footfall cancels it."""
+    return (
+        f"The run's estimate of ${awaiting.estimate_usd} is above the token's allowance of "
+        f"${awaiting.allowance_usd}. It waits until {login} approves it on its page, {page}. "
+        f"Footfall cancels it at {said_until(awaiting.lapses_at)} if nobody approves it."
+    )
+
+
+def _awaiting_answer(run_id: str, login: str, awaiting: Awaiting) -> dict[str, object]:
+    page = page_address(run_id)
+    return {
+        "run_id": run_id,
+        "state": "awaiting_approval",
+        "page": page,
+        "estimate_usd": awaiting.estimate_usd,
+        "allowance_usd": awaiting.allowance_usd,
+        "approve_by": awaiting.lapses_at,
+        "message": awaiting_message(login=login, page=page, awaiting=awaiting),
+    }
+
+
+def _list_of(ids: Sequence[str]) -> str:
+    """Names in a sentence, with the Oxford comma."""
+    if len(ids) < 3:
+        return " and ".join(ids)
+    return f"{', '.join(ids[:-1])}, and {ids[-1]}"
+
+
+def question_of(page: RunPage) -> str:
+    """The question a caller that may approve is asked: what the run is, what it is expected
+    to cost against the allowance, and what the person has spent today."""
+    run = page.run
+    waiting = run.awaiting
+    ids = [tester.persona for tester in page.testers]
+    asked = (
+        f"Start a {run.mode} run of {run.repository} at {run.commit[:7]} with "
+        f"{len(ids)} persona{'' if len(ids) == 1 else 's'}: {_list_of(ids)}?"
+    )
+    if waiting is not None:
+        asked += (
+            f" Its estimate of ${waiting.estimate_usd} is above the allowance of "
+            f"${waiting.allowance_usd}."
+        )
+    if run.spent_today_usd is not None:
+        asked += f" You have spent ${run.spent_today_usd} today."
+    return asked
+
+
+async def approval_question(caller: Caller, run_id: str) -> str:
+    """The question for the run, read from its page."""
+    with _refusals():
+        page = await orchestrator.connect().run_page(caller.person, run_id, within=caller.within)
+    return question_of(page)
+
+
+async def answer_approval(
+    caller: Caller, *, run_id: str, approved: bool | None
+) -> dict[str, object]:
+    """Act on a caller's answer to the question: yes approves the run, no drops it, and no
+    answer leaves it waiting. Answers as `run_status` does once the answer is taken. Only a
+    caller that may approve is asked, so any other is refused with the run's page."""
+    if not caller.may_approve:
+        raise ToolRefused(
+            "Only the run's page can approve a run started with this token: "
+            f"{page_address(run_id)}."
+        )
+    client = orchestrator.connect()
+    through = caller.token or "a client"
+    try:
+        if approved is True:
+            await client.approve(caller.person, run_id, within=caller.within, through=through)
+        elif approved is False:
+            await client.drop(caller.person, run_id, within=caller.within, through=through)
+    except OrchestratorRefused as refusal:
+        if str(refusal) != NOT_AWAITING:
+            raise ToolRefused(str(refusal)) from None
+    return await run_status(caller, run_id=run_id)
 
 
 def status_of(page: RunPage) -> dict[str, object]:
@@ -193,6 +320,10 @@ def status_of(page: RunPage) -> dict[str, object]:
     }
     if run.state in ("failed", "cancelled"):
         answer["reason"] = clean_text(run.reason, REASON_MOST)
+    if run.state == "awaiting_approval" and run.awaiting is not None:
+        waiting = _awaiting_answer(run.id, run.started_by_login, run.awaiting)
+        for name in ("estimate_usd", "allowance_usd", "approve_by", "message"):
+            answer[name] = waiting[name]
     return answer
 
 

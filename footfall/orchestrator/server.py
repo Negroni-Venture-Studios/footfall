@@ -14,7 +14,7 @@ and lets each ask only for its own ops.
      "brief": "default", "focus": null, "model": "...", "cost_ceiling_usd": 12}
     {"op": "start_from_github", "by": 583231, "repository": "owner/name", "ref": "",
      "mode": "quick", "brief": "default", "focus": null, "personas": [], "model": null,
-     "request_key": null, "token": null, "within": null}
+     "request_key": null, "token": null, "allowance": null, "within": null}
     {"op": "status", "run_id": "r_..."}
     {"op": "results", "run_id": "r_..."}
     {"op": "cancel", "run_id": "r_..."}
@@ -22,6 +22,8 @@ and lets each ask only for its own ops.
     {"op": "runs_for", "by": 583231}
     {"op": "run_page", "by": 583231, "run_id": "r_...", "within": null}
     {"op": "stop", "by": 583231, "run_id": "r_...", "within": ["owner/name"]}
+    {"op": "approve", "by": 583231, "run_id": "r_...", "within": null, "through": null}
+    {"op": "drop", "by": 583231, "run_id": "r_...", "within": null, "through": "desk"}
     {"op": "screenshot", "by": 583231, "run_id": "r_...", "path": "walker/screenshots/03.jpg",
      "within": null}
     {"op": "apps", "by": 583231, "within": null}
@@ -116,6 +118,7 @@ from footfall.audit import prune
 from footfall.github import REPOSITORY_PATTERN, GitHub, GitHubError
 from footfall.keyfiles import KeyFileError
 from footfall.manifest import Brief, Manifest, ManifestError, load_brief, load_manifest
+from footfall.orchestrator import approval
 from footfall.orchestrator.checks import CheckLoop, Deliveries
 from footfall.orchestrator.doctor import Check, sandbox_checks
 from footfall.orchestrator.from_github import (
@@ -193,7 +196,7 @@ from footfall.runs.models import (
     RunPersona,
     new_run_id,
 )
-from footfall.spend import MOST_DOLLARS, DaySpend, is_cost_ceiling
+from footfall.spend import MOST_DOLLARS, DaySpend, allowance_of, is_cost_ceiling
 from footfall.tarball import UNREADABLE, TarballError, extract
 from footfall.tester.loop import Budget
 from footfall.tester.model import REQUESTABLE, ModelSpecError, model_from_spec
@@ -387,6 +390,18 @@ def _is_optional_token_name(value: object) -> bool:
     )
 
 
+def _is_optional_allowance(value: object) -> bool:
+    return value is None or (
+        isinstance(value, str) and allowance_of(value, Decimal(MOST_DOLLARS)) is not None
+    )
+
+
+def _is_optional_client_name(value: object) -> bool:
+    return value is None or (
+        isinstance(value, str) and 1 <= len(value) <= 64 and value.isprintable()
+    )
+
+
 def _is_within(value: object) -> bool:
     return value is None or _is_repositories(value)
 
@@ -439,6 +454,14 @@ _TOKEN_NAME = (
     _is_optional_token_name,
     "must be 1 to 64 letters, digits, dots, hyphens, and underscores, or null",
 )
+_ALLOWANCE = (
+    _is_optional_allowance,
+    f"must be dollars from 0 to {MOST_DOLLARS} with at most two decimal places, or null",
+)
+_THROUGH = (
+    _is_optional_client_name,
+    "must be 1 to 64 characters naming the client that answered, or null",
+)
 _WITHIN = (_is_within, "must be a list of up to 100 repositories, or null")
 _WEB_ACTION = (_is_web_action, f"must be one of {', '.join(sorted(WEB_ACTIONS))}")
 _SCREENSHOT = (
@@ -475,6 +498,7 @@ _OPS: Final[Mapping[str, Mapping[str, tuple[Callable[[object], bool], str]]]] = 
         "model": _MODEL,
         "request_key": _REQUEST_KEY,
         "token": _TOKEN_NAME,
+        "allowance": _ALLOWANCE,
         "within": _WITHIN,
     },
     "status": {"run_id": _RUN},
@@ -485,6 +509,8 @@ _OPS: Final[Mapping[str, Mapping[str, tuple[Callable[[object], bool], str]]]] = 
     "kept_days": {"by": _ID},
     "run_page": {"by": _ID, "run_id": _RUN, "within": _WITHIN},
     "stop": {"by": _ID, "run_id": _RUN, "within": _WITHIN},
+    "approve": {"by": _ID, "run_id": _RUN, "within": _WITHIN, "through": _THROUGH},
+    "drop": {"by": _ID, "run_id": _RUN, "within": _WITHIN, "through": _THROUGH},
     "screenshot": {"by": _ID, "run_id": _RUN, "path": _SCREENSHOT, "within": _WITHIN},
     "apps": {"by": _ID, "within": _WITHIN},
     "personas": {"by": _ID},
@@ -524,6 +550,8 @@ WEB_OPERATIONS: Final = frozenset(
         "kept_days",
         "run_page",
         "stop",
+        "approve",
+        "drop",
         "screenshot",
         "github",
         "create_app",
@@ -740,6 +768,7 @@ class Orchestrator:
             case "runs":
                 return await sync_to_async(_newest)()
             case "runs_for":
+                await self.lapse(self._clock())
                 return await sync_to_async(_runs_for)(fields["by"])
             case "kept_days":
                 return await self.kept_days(fields["by"])
@@ -747,6 +776,10 @@ class Orchestrator:
                 return await self.run_page(fields["by"], fields["run_id"], fields["within"])
             case "stop":
                 return await self.stop(fields["by"], fields["run_id"], fields["within"])
+            case "approve":
+                return await self.approve(fields)
+            case "drop":
+                return await self.drop(fields)
             case "screenshot":
                 return await self.screenshot(
                     fields["by"], fields["run_id"], fields["path"], fields["within"]
@@ -906,16 +939,18 @@ class Orchestrator:
     def _tokens(self, by: int) -> dict[str, Any]:
         with transaction.atomic():
             person = _viewer(by)
-            cap = load(self._base).run_ceiling_usd
+            found = load(self._base)
+            cap = found.allowance_cap_usd
             return {
-                "tokens": agent_tokens.listing(person, self._clock()),
+                "tokens": agent_tokens.listing(person, self._clock(), cap),
                 "allowance_most": _text_of(cap),
-                "allowance_default": _text_of(min(agent_tokens.DEFAULT_ALLOWANCE, cap)),
+                "allowance_default": _text_of(min(found.default_allowance_usd, cap)),
             }
 
     def _make_token(self, fields: Mapping[str, Any]) -> dict[str, int]:
         with transaction.atomic():
             person = _viewer(fields["by"])
+            found = load(self._base)
             try:
                 made = agent_tokens.make(
                     person,
@@ -925,7 +960,8 @@ class Orchestrator:
                     expires=fields["expires"],
                     allowance=fields["allowance"],
                     digest=fields["digest"],
-                    cap=load(self._base).run_ceiling_usd,
+                    cap=found.allowance_cap_usd,
+                    default=found.default_allowance_usd,
                     now=self._clock(),
                 )
             except TokenRefused as refused:
@@ -1043,6 +1079,7 @@ class Orchestrator:
         within: list[str] | None = fields["within"]
         key: str | None = fields["request_key"]
         token: str = fields["token"] or ""
+        asked: str | None = fields["allowance"]
         if within is not None and repository.lower() not in {one.lower() for one in within}:
             raise Refused(CANNOT_READ.format(repository=repository))
         if key is not None:
@@ -1074,6 +1111,8 @@ class Orchestrator:
         quick = made["mode"] == Run.Mode.QUICK
         if not quick:
             await self._refuse_a_reached_ceiling(by)
+        limit = _allowance_limit(token, asked, found.allowance_cap_usd)
+        holds = approval.waits(made["mode"], len(made["personas"]), limit)
         try:
             await sync_to_async(_make)(
                 made,
@@ -1085,6 +1124,9 @@ class Orchestrator:
                 commit=resolved.commit,
                 token_name=token,
                 request_key=key or "",
+                allowance=limit,
+                awaiting=holds,
+                made_at=self._clock(),
             )
         except _KeyTaken:
             # Another request with the same key made its run while this one read GitHub.
@@ -1092,8 +1134,13 @@ class Orchestrator:
             if held is None:  # pragma: no cover  # the run was swept in that moment
                 raise Refused(_HELD_BY_ANOTHER) from None
             return held
+        slots = 1 if quick else len(made["personas"])
         try:
-            place = self.queue.submit(run_id, 1 if quick else len(made["personas"]))
+            if holds:
+                self.queue.await_approval(run_id, slots)
+                place = 0
+            else:
+                place = self.queue.submit(run_id, slots)
         except (QueueFull, ValueError) as refusal:
             await sync_to_async(_unmake)(run_id)
             self._cancels.pop(run_id, None)
@@ -1106,10 +1153,13 @@ class Orchestrator:
             at=self._clock(),
             person_id=by,
             login=person.login,
-            detail=_run_detail(source, run_id, token),
+            detail=_run_detail(source, run_id, token, ", awaiting approval" if holds else ""),
         )
-        LOG.info("run %s of %s is queued at place %d", run_id, repository, place)
-        return {"run_id": run_id, "place": place}
+        if holds:
+            LOG.info("run %s of %s is awaiting approval", run_id, repository)
+        else:
+            LOG.info("run %s of %s is queued at place %d", run_id, repository, place)
+        return _start_answer(await Run.objects.aget(id=run_id), place, fresh=True)
 
     async def _held(self, by: int, key: str, repository: str) -> dict[str, Any] | None:
         """The run the person `by` started with this request key, as a start answers it, or
@@ -1120,7 +1170,7 @@ class Orchestrator:
             return None
         if run.repository.lower() != repository.lower():
             raise Refused(_HELD_BY_ANOTHER)
-        return {"run_id": run.id, "place": self.queue.place(run.id) or 0}
+        return _start_answer(run, self.queue.place(run.id) or 0, fresh=False)
 
     async def apps(self, by: int, within: list[str] | None) -> dict[str, object]:
         """The repositories the person `by` can read and that `within` allows, at most
@@ -1191,13 +1241,21 @@ class Orchestrator:
         except Run.DoesNotExist:  # swept since it was read
             raise Refused(NO_SUCH_RUN.format(run_id=run_id)) from None
 
-    async def _refuse_a_reached_ceiling(self, person_id: int) -> None:
-        """Refuse a full run when the day's ceiling or the person's has been reached."""
+    async def _reached(self, person_id: int) -> str | None:
+        """Why a full run cannot start: the day's ceiling or the person's has been reached,
+        or None."""
         if self._day is not None and self._day.reached():
-            raise Refused(self._day.reason_before_start)
+            return self._day.reason_before_start
         person = await self._people.of_person(person_id)
         if person.reached():
-            raise Refused(person.reason_before_start)
+            return person.reason_before_start
+        return None
+
+    async def _refuse_a_reached_ceiling(self, person_id: int) -> None:
+        """Refuse a full run when the day's ceiling or the person's has been reached."""
+        reason = await self._reached(person_id)
+        if reason is not None:
+            raise Refused(reason)
 
     async def _read_from_github(
         self, repository: str, ref: str, brief: str, login: str
@@ -1423,9 +1481,10 @@ class Orchestrator:
         """What the run's page shows the person `by`, when they may see the run. Its place in
         the queue, and whether it is stopping, are read first, and count only if the run's row
         then says it is queued, or not over."""
+        await self.lapse(self._clock())
         place = self.queue.place(run_id)
         stopping = self._stopping(run_id)
-        return await sync_to_async(_run_page)(by, run_id, place, stopping, within)
+        return await sync_to_async(_run_page)(by, run_id, place, stopping, within, self._clock())
 
     async def stop(self, by: int, run_id: str, within: list[str] | None) -> dict[str, Any]:
         """Stop a run for the person `by`, as `cancel` does, when they may see it and started
@@ -1439,7 +1498,7 @@ class Orchestrator:
         except Run.DoesNotExist:  # swept since it was read
             raise Refused(NO_SUCH_RUN.format(run_id=run_id)) from None
         if asked:
-            source = f"{run.repository} at {run.commit[:7]}" if run.repository else run.app_name
+            source = _source_of(run)
             await sync_to_async(audit.record)(
                 AuditEvent.Action.RUN_STOPPED,
                 at=self._clock(),
@@ -1448,6 +1507,112 @@ class Orchestrator:
                 detail=_run_detail(source, run_id),
             )
         return stopped
+
+    async def lapse(self, now: datetime) -> int:
+        """Cancel every run awaiting approval that was made a day or more before `now`, with
+        the reason that nobody approved it, and return how many. Each is taken from the queue
+        first, with one synchronous call, so that an approval or a drop at the same moment and
+        this decide it between them: the one that takes the run records its entry, and the
+        other finds it gone. A lapse has no person against it."""
+        cutoff = now - approval.WAITS
+        overdue = await sync_to_async(_overdue)(cutoff)
+        lapsed = 0
+        for run_id in overdue:
+            slots = self.queue.take_awaiting(run_id)
+            if slots is None:
+                continue
+            try:
+                await sync_to_async(_cancel_queued)(run_id, approval.UNAPPROVED)
+            except DatabaseError as error:
+                self._hold_again(run_id, slots, "lapse", error)
+                continue
+            run = await Run.objects.aget(id=run_id)
+            await sync_to_async(audit.record)(
+                AuditEvent.Action.RUN_LAPSED,
+                at=now,
+                person_id=None,
+                login="",
+                detail=_run_detail(_source_of(run), run_id, run.token_name),
+            )
+            LOG.info("run %s lapsed: nobody approved it", run_id)
+            lapsed += 1
+        return lapsed
+
+    def _hold_again(self, run_id: str, slots: int, what: str, error: Exception) -> None:
+        """Hold a run awaiting approval again after its row could not be updated, so that it can
+        still be answered, stopped, and lapsed. The error is logged by its class alone."""
+        self.queue.hold_again(run_id, slots)
+        LOG.error(
+            "could not record the %s of run %s (%s); it is held again",
+            what,
+            run_id,
+            type(error).__name__,
+        )
+
+    async def _answerable(self, fields: Mapping[str, Any]) -> tuple[Person, Run]:
+        """The person and the run an approval or a drop is for, after the overdue runs lapse,
+        or Refused: no such run, not theirs to answer, or not awaiting approval."""
+        await self.lapse(self._clock())
+        return await sync_to_async(_answerer)(fields["by"], fields["run_id"], fields["within"])
+
+    async def approve(self, fields: Mapping[str, Any]) -> dict[str, Any]:
+        """Approve a run awaiting approval, for the person who started it. The approval is
+        recorded either way. A run whose person's or instance's daily ceiling has been reached
+        since fails at once with that ceiling's reason, and never enters the queue. Otherwise it
+        joins the back of the queue."""
+        person, run = await self._answerable(fields)
+        run_id = run.id
+        reason = await self._reached(person.github_id)
+        slots = self.queue.take_awaiting(run_id)
+        if slots is None:
+            raise Refused(approval.NOT_AWAITING)
+        # Only the row's update is awaited between the take and the requeue. A stop in that
+        # moment finds the run off the queue and asks it to stop, and it ends as stopped.
+        try:
+            if reason is None:
+                await sync_to_async(_set_state)(run_id, Run.State.QUEUED, "")
+            else:
+                await sync_to_async(fail_queued)(run_id, reason)
+        except DatabaseError as error:
+            self._hold_again(run_id, slots, "approval", error)
+            raise
+        if reason is None:
+            place = self.queue.requeue(run_id, slots)
+            state = Run.State.QUEUED
+        else:
+            place = 0
+            state = Run.State.FAILED
+        await self._record_answer(AuditEvent.Action.RUN_APPROVED, person, run, fields["through"])
+        LOG.info("run %s was approved", run_id)
+        return {"run_id": run_id, "state": state.value, "place": place}
+
+    async def drop(self, fields: Mapping[str, Any]) -> dict[str, Any]:
+        """Decline a run awaiting approval, for the person who started it: it is cancelled
+        with the reason that it was declined."""
+        person, run = await self._answerable(fields)
+        slots = self.queue.take_awaiting(run.id)
+        if slots is None:
+            raise Refused(approval.NOT_AWAITING)
+        try:
+            await sync_to_async(_cancel_queued)(run.id, approval.DECLINED)
+        except DatabaseError as error:
+            self._hold_again(run.id, slots, "drop", error)
+            raise
+        await self._record_answer(AuditEvent.Action.RUN_DECLINED, person, run, fields["through"])
+        LOG.info("run %s was declined", run.id)
+        return {"run_id": run.id, "state": Run.State.CANCELLED.value}
+
+    async def _record_answer(
+        self, action: AuditEvent.Action, person: Person, run: Run, through: str | None
+    ) -> None:
+        how = ", on its page" if through is None else f", through {through}"
+        await sync_to_async(audit.record)(
+            action,
+            at=self._clock(),
+            person_id=person.github_id,
+            login=person.login,
+            detail=_run_detail(_source_of(run), run.id, run.token_name, how),
+        )
 
     async def screenshot(
         self, by: int, run_id: str, path: str, within: list[str] | None
@@ -1486,14 +1651,15 @@ class Orchestrator:
         await asyncio.to_thread(remove_workspace, self._workspaces, run_id)
 
 
-def _run_detail(source: str, run_id: str, token: str = "") -> str:
+def _run_detail(source: str, run_id: str, token: str = "", how: str = "") -> str:
     """An audit entry's detail for a run: where its files came from, then its id, so that two
-    runs of one commit can be told apart, then the agent token that started it, if one did.
-    The id and the token are never what the log's limit cuts: a source too long to fit with
-    them is cut with an ellipsis."""
+    runs of one commit can be told apart, then the agent token that started it, if one did, then
+    `how`, which says how the entry came about. The id, the token, and `how` are never what the
+    log's limit cuts: a source too long to fit with them is cut with an ellipsis."""
     named = f", run {run_id}"
     if token:
         named += f", with the token {token}"
+    named += how
     room = audit.DETAIL_MOST - len(named)
     if len(source) > room:
         source = source[: room - 3] + "..."
@@ -1568,6 +1734,39 @@ def _probe(github: GitHub, token: str, names: list[str]) -> dict[str, bool | Non
     }
 
 
+def _source_of(run: Run) -> str:
+    """Where a run's files came from, as an audit entry says it."""
+    return f"{run.repository} at {run.commit[:7]}" if run.repository else run.app_name
+
+
+def _overdue(cutoff: datetime) -> list[str]:
+    """The runs awaiting approval that were made at or before `cutoff`, oldest first."""
+    return list(
+        Run.objects.filter(state=Run.State.AWAITING_APPROVAL, created_at__lte=cutoff)
+        .order_by("created_at", "id")
+        .values_list("id", flat=True)
+    )
+
+
+def _set_state(run_id: str, state: Run.State, reason: str) -> None:
+    """Move a run that still awaits approval to `state`."""
+    Run.objects.filter(id=run_id, state=Run.State.AWAITING_APPROVAL).update(
+        state=state, reason=reason
+    )
+
+
+def _answerer(by: int, run_id: str, within: list[str] | None) -> tuple[Person, Run]:
+    """The person `by` and the run, when they may answer it, or Refused: there is no such
+    run for them, it is not theirs to answer, or it is not awaiting approval."""
+    with transaction.atomic():
+        person, run = _visible(by, run_id, within)
+        if run.started_by != person.github_id:
+            raise Refused(approval.NOT_YOURS_TO_APPROVE)
+        if run.state != Run.State.AWAITING_APPROVAL:
+            raise Refused(approval.NOT_AWAITING)
+    return person, run
+
+
 def _stoppable(by: int, run_id: str, within: list[str] | None) -> tuple[Person, Run]:
     """The person `by` and the run, when they may see it and may stop it, or Refused."""
     with transaction.atomic():
@@ -1600,19 +1799,29 @@ def _encoded_screenshot(folder: Path, run_id: str, path: str) -> dict[str, str]:
 
 
 def _run_page(
-    by: int, run_id: str, place: int | None, stopping: bool, within: list[str] | None
+    by: int,
+    run_id: str,
+    place: int | None,
+    stopping: bool,
+    within: list[str] | None,
+    now: datetime,
 ) -> dict[str, object]:
     """The run's page for the person `by`, read as one snapshot, or Refused. The personas'
     files are read before the snapshot is opened."""
     personas = load_personas(load_devices())
     with transaction.atomic():
         person, run = _visible(by, run_id, within)
+        # Only the person who started a run awaiting approval answers it, and only they are
+        # told what they have spent today.
+        approves = run.state == Run.State.AWAITING_APPROVAL and run.started_by == person.github_id
         return page_of(
             run,
             place=place,
             may_stop=may_stop(person, run),
             stopping=stopping,
             personas=personas,
+            may_approve=approves,
+            spent_today=spent_by(person.github_id, _start_of_day(now)) if approves else None,
         )
 
 
@@ -1722,9 +1931,14 @@ def _make(
     commit: str = "",
     token_name: str = "",
     request_key: str = "",
+    allowance: Decimal | None = None,
+    awaiting: bool = False,
+    made_at: datetime | None = None,
 ) -> None:
     """Make the run's rows. Raises `_KeyTaken` when the person has a run with the request key
-    already, which the database's constraint catches however the calls interleave."""
+    already, which the database's constraint catches however the calls interleave. A run that
+    waits for approval is made then, by `made_at`, the orchestrator's clock, which the day it
+    may wait runs from."""
     run_id = fields["run_id"]
     try:
         with transaction.atomic():
@@ -1747,7 +1961,12 @@ def _make(
                 commit=commit,
                 token_name=token_name,
                 request_key=request_key,
+                allowance_usd=allowance,
+                state=Run.State.AWAITING_APPROVAL if awaiting else Run.State.QUEUED,
             )
+            if awaiting and made_at is not None:
+                # `created_at` is set as the row is made, so it is set again by the clock.
+                Run.objects.filter(id=run_id).update(created_at=made_at)
             if row.mode == Run.Mode.FULL:
                 for persona, device in checked.devices.items():
                     RunPersona.objects.create(run=row, persona=persona, device=device)
@@ -1758,6 +1977,35 @@ def _make(
         ):
             raise _KeyTaken from None
         raise  # pragma: no cover  # nothing else here breaks a constraint
+
+
+def _allowance_limit(token: str, asked: str | None, cap: Decimal) -> Decimal | None:
+    """What a start is judged against: the lower of the allowance it sent and the cap, none
+    when no token started it, and nothing when a token sent no allowance, so that a fault in
+    the web process makes runs wait and never spend."""
+    if not token:
+        return None
+    if asked is None:
+        return Decimal("0.00")
+    amount = allowance_of(asked, Decimal(MOST_DOLLARS))
+    return min(cap, amount if amount is not None else Decimal("0.00"))
+
+
+def _start_answer(run: Run, place: int, *, fresh: bool) -> dict[str, Any]:
+    """What a start says of its run: its id, its state, and its place, which is 0 for a run
+    that waits for approval. That one says too what it waits on and when it lapses. A run just
+    made is queued or awaiting approval, however quickly it has since begun. A retried start
+    finds the run as it is now, and says its state, with its reason once it has one."""
+    waiting = run.state == Run.State.AWAITING_APPROVAL
+    state = run.state if not fresh else (run.state if waiting else Run.State.QUEUED)
+    answer: dict[str, Any] = {"run_id": run.id, "state": str(state), "place": place}
+    if not fresh and run.reason and not waiting:
+        answer["reason"] = run.reason
+    if waiting:
+        answer["estimate_usd"] = f"{approval.estimate(run.mode, len(run.persona_ids)):.2f}"
+        answer["allowance_usd"] = f"{run.allowance_usd or Decimal(0):.2f}"
+        answer["lapses_at"] = approval.lapses_at(run.created_at).isoformat()
+    return answer
 
 
 def _unmake(run_id: str) -> None:
@@ -1804,12 +2052,14 @@ def _newest() -> list[dict[str, Any]]:
     ]
 
 
-def _cancel_queued(run_id: str) -> None:
+def _cancel_queued(run_id: str, why: str = CANCELLED) -> None:
+    """Cancel a run that was queued or awaiting approval, with `why`, once its slot in the
+    queue is taken."""
     with transaction.atomic():
-        Run.objects.filter(id=run_id, state=Run.State.QUEUED).update(
-            state=Run.State.CANCELLED, reason=CANCELLED, finished_at=timezone.now()
-        )
-        end_persona_rows(run_id, CANCELLED)
+        Run.objects.filter(
+            id=run_id, state__in=(Run.State.QUEUED, Run.State.AWAITING_APPROVAL)
+        ).update(state=Run.State.CANCELLED, reason=why, finished_at=timezone.now())
+        end_persona_rows(run_id, why)
 
 
 def _fail_row(run_id: str, why: str) -> None:
@@ -2105,11 +2355,21 @@ class PersonSpends:
         return spend
 
 
-async def _sweep_once(limits: Limits, results: Path) -> None:
-    """Sweep the old runs, keeping them for the days Settings says, else `limits` says, then
+async def _sweep_once(
+    limits: Limits, results: Path, *, lapse: Callable[[datetime], Awaitable[int]]
+) -> None:
+    """Lapse the runs nobody approved, then
+    sweep the old runs, keeping them for the days Settings says, else `limits` says, then
     prune the audit entries past their year, then delete the agent tokens past their expiry.
     Each step that fails is logged by its error's class and never stops the others; the next
     sweep tries again."""
+    try:
+        lapsed = await lapse(timezone.now())
+    except DatabaseError as error:
+        LOG.warning("the lapse failed (%s); the next one tries again", type(error).__name__)
+    else:
+        if lapsed:
+            LOG.info("the lapse cancelled %d runs nobody approved", lapsed)
     try:
         found = await sync_to_async(load)(limits)
         deleted = await sweep(found.retention_days, results, timezone.now())
@@ -2134,20 +2394,24 @@ async def _sweep_once(limits: Limits, results: Path) -> None:
             LOG.info("the token sweep deleted %d expired agent tokens", dropped)
 
 
-async def _sweep_hourly(limits: Limits, results: Path) -> None:
+async def _sweep_hourly(
+    limits: Limits, results: Path, lapse: Callable[[datetime], Awaitable[int]]
+) -> None:
     """Sweep once an hour, for as long as the service runs. A sweep that fails for any reason
     is logged by its class and frames, never its message, and tried again next hour: it must
     not stop the service and the runs under way."""
     while True:
         await asyncio.sleep(SWEEP_EVERY)
-        await _sweep_guarded(limits, results)
+        await _sweep_guarded(limits, results, lapse)
 
 
-async def _sweep_guarded(limits: Limits, results: Path) -> None:
+async def _sweep_guarded(
+    limits: Limits, results: Path, lapse: Callable[[datetime], Awaitable[int]]
+) -> None:
     """One sweep that never raises: a failure for any reason is logged by its class and
     frames, never its message."""
     try:
-        await _sweep_once(limits, results)
+        await _sweep_once(limits, results, lapse=lapse)
     except Exception as error:  # noqa: BLE001  # any kind, logged by class and frames
         LOG.warning(
             "the sweep failed (%s); the next one tries again\n%s",
@@ -2243,12 +2507,12 @@ async def run_service(
     # As Settings has them now, not only the environment's.
     orchestrator.queue.limits = effective_limits
     await recover(orchestrator.queue, runner, workspaces)
-    await _sweep_guarded(base, results)
+    await _sweep_guarded(base, results, orchestrator.lapse)
     async with listening(orchestrator, socket_path, callers=callers, group=socket_group) as server:
         LOG.info("the orchestrator is serving %s", socket_path)
         background = [
             asyncio.create_task(orchestrator.queue.serve()),
-            asyncio.create_task(_sweep_hourly(base, results)),
+            asyncio.create_task(_sweep_hourly(base, results, orchestrator.lapse)),
             asyncio.create_task(checks.run()),
         ]
         try:

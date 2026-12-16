@@ -21,7 +21,7 @@ from typing import Any, Final
 from urllib.parse import quote, urlsplit
 
 import pytest
-from playwright.async_api import Browser, BrowserContext, Page, Playwright, async_playwright
+from playwright.async_api import Browser, BrowserContext, Frame, Page, Playwright, async_playwright
 from playwright.async_api import Error as PlaywrightError
 
 from footfall.browsers import CONNECT_TIMEOUT_MS, LAUNCH_HEADER, connect_run_server, open_context
@@ -56,7 +56,9 @@ NETLOG: Final = ["disabled-by-default-netlog", "netlog"]
 HIDDEN_NAMES: Final = frozenset({0xFE08, 0xFE09, 0xFE0A, 0xFE0B, 0xFE0C, 0xFE0D, 0xFF02, 0xFFCE})
 ECH: Final = 0xFE0D
 PERSONA_FOR: Final = {"chromium": "low-vision", "webkit": "largest-text"}
-RUN_SERVER: Final = "http://127.0.0.1:3001/json"
+RUN_SERVER: Final = "http://127.0.0.1:3001/"
+# What run-server answers to any plain request. Playwright 1.66 dropped its `GET /json`.
+RUN_SERVER_SAYS: Final = "Running"
 ENGINES: Final = ("chromium", "webkit")
 
 
@@ -88,6 +90,14 @@ async def browsers(run: LiveRun) -> AsyncIterator[Browsers]:
     endpoint = await run.client.start_browsers(run.run_id, list(ASSETS), 1)
     async with async_playwright() as playwright:
         yield Browsers(run, f"http://{pages}", endpoint, address_of(endpoint), playwright)
+
+
+async def _says_run_server(page: Page | Frame) -> bool:
+    """Whether the page or frame shows run-server's own answer."""
+    try:
+        return (await page.inner_text("body", timeout=5_000)).strip() == RUN_SERVER_SAYS
+    except PlaywrightError:
+        return False
 
 
 async def _text(page: Page) -> str:
@@ -399,21 +409,21 @@ async def test_a_page_cannot_reach_run_server_on_loopback(
         context = await browsers.context(browser, engine)
         page = await context.new_page()
         await _goto(page, RUN_SERVER)
-        direct = "wsEndpointPath" in await _text(page)
+        direct = await _says_run_server(page)
         await _goto(page, browsers.app + "/redirect?to=run-server")
-        redirected = "wsEndpointPath" in await _text(page)
+        redirected = await _says_run_server(page)
         await _goto(page, browsers.app + "/frame?src=" + RUN_SERVER)
         await asyncio.sleep(2)
         framed = False
         for frame in page.frames[1:]:
             with contextlib.suppress(PlaywrightError):
-                framed = framed or "wsEndpointPath" in await frame.content()
+                framed = framed or await _says_run_server(frame)
         # The control: with no proxy, a page does reach run-server there, so the proxy,
         # through which even loopback goes, is what keeps a page from it.
         bare = await browser.new_context()
         control = await bare.new_page()
         await _goto(control, RUN_SERVER)
-        reachable = "wsEndpointPath" in await _text(control)
+        reachable = await _says_run_server(control)
     finally:
         await browser.close()
     assert (direct, redirected, framed) == (False, False, False)

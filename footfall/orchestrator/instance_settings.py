@@ -15,7 +15,7 @@ from typing import Final, Literal
 
 from django.db import transaction
 
-from footfall import audit, db  # noqa: F401  # configures Django before the models import
+from footfall import audit, db, spend  # noqa: F401  # configures Django before the models import
 from footfall.orchestrator.settings import MOST_RETENTION_DAYS, Limits, dollars, whole_number
 from footfall.personas import load_devices, load_personas
 from footfall.runner.spec import MAX_PERSONAS
@@ -30,6 +30,8 @@ NAMES: Final = (
     "queued_runs",
     "run_ceiling_usd",
     "day_ceiling_usd",
+    "default_allowance_usd",
+    "allowance_cap_usd",
     "team",
     "retention_days",
     "default_personas",
@@ -45,6 +47,7 @@ ENVIRONMENT: Final[Mapping[str, str]] = {
     "retention_days": "FOOTFALL_RETENTION_DAYS",
 }
 PERSON_DAY_CEILING_USD: Final = Decimal("25")
+DEFAULT_ALLOWANCE_USD: Final = Decimal("5.00")
 # What the orchestrator says to anyone but an admin who asks for a Settings operation.
 NOT_AN_ADMIN: Final = "Only an admin can do that."
 DEFAULT_ACTIONS: Final = 30
@@ -62,10 +65,17 @@ LABELS: Final[Mapping[str, str]] = {
     "default_personas": "Default personas",
     "run_ceiling_usd": "Cost ceiling for a run",
     "day_ceiling_usd": "Daily ceiling for this instance",
+    "default_allowance_usd": "Default allowance",
+    "allowance_cap_usd": "Highest allowance",
     "team": "Team that may sign in",
     "retention_days": "Days runs are kept",
 }
-_AMOUNTS: Final = ("run_ceiling_usd", "day_ceiling_usd")
+_AMOUNTS: Final = (
+    "run_ceiling_usd",
+    "day_ceiling_usd",
+    "default_allowance_usd",
+    "allowance_cap_usd",
+)
 
 _CENT: Final = Decimal("0.01")
 _MOST_DOLLARS_STORED: Final = Decimal("99999999.99")  # what ten digits with two decimals hold
@@ -87,6 +97,8 @@ class Effective:
     queued_runs: int
     run_ceiling_usd: Decimal
     day_ceiling_usd: Decimal
+    default_allowance_usd: Decimal
+    allowance_cap_usd: Decimal
     team: str
     retention_days: int
     default_personas: tuple[str, ...]
@@ -122,6 +134,8 @@ def resolve(row: InstanceSettings | None, team: str, base: Limits) -> Effective:
         "queued_runs": base.queued_runs,
         "run_ceiling_usd": base.run_ceiling_usd,
         "day_ceiling_usd": Decimal(str(base.day_ceiling_usd)),
+        "default_allowance_usd": DEFAULT_ALLOWANCE_USD,
+        "allowance_cap_usd": base.run_ceiling_usd,
         "team": "",
         "retention_days": base.retention_days,
         "default_personas": _every_persona(),
@@ -135,7 +149,9 @@ def resolve(row: InstanceSettings | None, team: str, base: Limits) -> Effective:
             values[name] = tuple(stored) if name == "default_personas" else stored
             sources[name] = "settings"
         else:
-            values[name] = defaults[name]
+            values[name] = (
+                values["run_ceiling_usd"] if name == "allowance_cap_usd" else defaults[name]
+            )
             sources[name] = "environment" if name in base.from_environment else "default"
     return Effective(sources=sources, **values)  # type: ignore[arg-type]
 
@@ -217,6 +233,15 @@ def parse(
             return _dollars(name, text, run_ceiling=True)
         case "day_ceiling_usd":
             return _dollars(name, text, run_ceiling=False)
+        case "default_allowance_usd" | "allowance_cap_usd":
+            amount = spend.allowance_of(text, Decimal(MOST_DOLLARS))
+            if amount is None:
+                raise _refuse(
+                    name,
+                    f"must be dollars from 0 to {MOST_DOLLARS}, with at most two decimal "
+                    f"places, not {text!r}.",
+                )
+            return amount
         case "model":
             if text.startswith("fake:"):
                 raise _refuse(name, "must be a Claude model, not a script.")

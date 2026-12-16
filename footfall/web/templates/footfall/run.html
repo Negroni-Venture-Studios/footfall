@@ -16,8 +16,18 @@
 {% endif %}</div>
 {% if message %}<p class="error" role="alert">{{ message }}</p>
 {% endif %}{% if reason %}<p class="error">{{ reason }}</p>
+{% endif %}{% if stopped_because %}<p class="lede">{{ stopped_because }}</p>
+{% endif %}{% if notice %}<section class="section panel narrow notice" aria-labelledby="approval-h">
+<h2 id="approval-h">{{ notice.heading }}</h2>
+{% for line in notice.lines %}<p>{{ line }}</p>
+{% endfor %}{% if notice.may_approve %}<form class="decide" method="post" action="/runs/{{ run.id }}/approve">
+{% csrf_token %}
+<button class="btn btn-primary" type="submit">Approve the run</button>
+<button class="btn btn-danger" type="submit" formaction="/runs/{{ run.id }}/drop">Drop the run</button>
+</form>
+{% endif %}</section>
 {% endif %}<div class="stats">
-{% for figure in figures %}<div class="stat"><div class="value">{{ figure.value }}{% if figure.small %}<small>{{ figure.small }}</small>{% endif %}</div><div class="caption">{{ figure.caption }}</div></div>
+{% for figure in figures %}<div class="stat"><div class="value">{% if figure.kind %}<span class="label label-{{ figure.kind }}">{{ figure.value }}</span>{% else %}{{ figure.value }}{% endif %}{% if figure.small %}<small>{{ figure.small }}</small>{% endif %}</div><div class="caption">{{ figure.caption }}</div></div>
 {% endfor %}</div>
 {% if tiles %}<section class="section" aria-labelledby="testers">
 <div class="section-head"><h2 id="testers">Testers</h2></div>
@@ -25,7 +35,11 @@
 {% for tile in tiles %}<li class="tester{% if tile.live %} live{% endif %}"><div class="tester-head"><span class="mono">{{ tile.persona }}</span><span class="label{% if tile.kind %} label-{{ tile.kind }}{% endif %}">{{ tile.status }}</span></div><p class="device">{{ tile.description }}</p><progress max="{{ tile.actions }}" value="{{ tile.step }}" aria-label="{{ tile.steps }}"></progress><p class="progress"><span>{{ tile.steps }}</span><span>{{ tile.findings }}</span></p></li>
 {% endfor %}</ul>
 </section>
-{% endif %}{% if groups or not ungrouped %}<section class="section" aria-labelledby="findings">
+{% endif %}{% if notice %}<section class="section" aria-labelledby="findings">
+<div class="section-head"><h2 id="findings">Findings</h2></div>
+<div class="problems"><p class="lede">Findings appear here once the run starts.</p></div>
+</section>
+{% elif groups or not ungrouped %}<section class="section" aria-labelledby="findings">
 <div class="section-head"><h2 id="findings">{{ findings_heading }}</h2></div>
 <p class="observations">{{ note }}</p>
 {% if groups %}<div class="problems">

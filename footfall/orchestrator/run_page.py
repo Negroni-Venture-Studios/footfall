@@ -32,6 +32,7 @@ from typing import Any, Final, get_args
 from django.db.models import Max
 
 from footfall import db  # noqa: F401  # configures Django before the models import
+from footfall.orchestrator import approval
 from footfall.orchestrator.records import when
 from footfall.personas import Persona
 from footfall.runs.models import Charge, Finding, FindingGroup, Person, Run, RunPersona, Step
@@ -124,13 +125,17 @@ def page_of(
     may_stop: bool,
     stopping: bool,
     personas: Mapping[str, Persona],
+    may_approve: bool = False,
+    spent_today: Decimal | None = None,
 ) -> dict[str, object]:
     """What the run's page shows, as plain JSON values. `place` is the run's place in the
     queue, which counts only while the run's row says it is queued: the queue may have let
     it go since. `may_stop` is whether the person who asks started the run or is an admin.
     `stopping` is whether someone has asked the run to stop, which counts only until it is
     over. Nobody may stop a run that is over or already stopping. `personas` are the personas
-    there are, by id.
+    there are, by id. `may_approve` is whether the person who asks started a run that awaits
+    approval, who then answers it on its page and does not stop it, and `spent_today` is what
+    they have spent today, given only to them.
 
     The testers come in the run's order of personas. A quick run has none. A persona since
     removed from the personas file is named by its id. The groups come most severe first,
@@ -187,6 +192,13 @@ def page_of(
         FindingGroup.objects.filter(run=run).order_by("pk"),
         key=lambda group: _RANK.get(group.severity, len(_RANK)),
     )
+    awaiting = None
+    if run.state == Run.State.AWAITING_APPROVAL:
+        awaiting = {
+            "estimate_usd": f"{approval.estimate(run.mode, len(run.persona_ids)):.2f}",
+            "allowance_usd": f"{run.allowance_usd or Decimal(0):.2f}",
+            "lapses_at": approval.lapses_at(run.created_at).isoformat(),
+        }
     return {
         "run": {
             "id": run.id,
@@ -204,7 +216,10 @@ def page_of(
             "place": place if run.state == Run.State.QUEUED else None,
             "cost_usd": float(spent),
             "merge_status": run.merge_status,
-            "may_stop": may_stop and not stopping and run.state not in Run.OVER,
+            "may_stop": may_stop and not may_approve and not stopping and run.state not in Run.OVER,
+            "awaiting": awaiting,
+            "may_approve": may_approve,
+            "spent_today_usd": None if spent_today is None else f"{spent_today:.2f}",
             "stopping": stopping and run.state not in Run.OVER,
             "max_actions": run.max_actions,
             "token_name": run.token_name,

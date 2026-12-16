@@ -8,14 +8,24 @@ that the service can keep it.
 """
 
 import math
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
+from decimal import Decimal
 from typing import Final
 
 from footfall.tester.pricing import Usage
 
-__all__ = ["MOST_DOLLARS", "DaySpend", "ModelCharge", "RunSpend", "is_amount", "is_cost_ceiling"]
+__all__ = [
+    "MOST_DOLLARS",
+    "DaySpend",
+    "ModelCharge",
+    "RunSpend",
+    "allowance_of",
+    "is_amount",
+    "is_cost_ceiling",
+]
 
 MOST_DOLLARS: Final = 1000  # far beyond the default personas' worst case, $12
 
@@ -33,6 +43,20 @@ def is_cost_ceiling(value: object) -> bool:
     if isinstance(value, bool) or not isinstance(value, int | float):
         return False
     return is_amount(value) and value <= MOST_DOLLARS and round(value, 2) == value
+
+
+_DOLLARS_TEXT: Final = re.compile(r"[0-9]+(\.[0-9]{1,2})?")
+
+
+def allowance_of(text: str, most: Decimal) -> Decimal | None:
+    """The amount in `text` to the cent, when it is dollars from 0 to `most` with at most two
+    decimal places, else None. Nothing is rounded."""
+    if not _DOLLARS_TEXT.fullmatch(text):
+        return None
+    amount = Decimal(text)
+    if amount > most:
+        return None
+    return amount.quantize(Decimal("0.01"))
 
 
 def _utc_now() -> datetime:

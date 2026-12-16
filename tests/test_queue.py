@@ -437,6 +437,67 @@ def test_a_run_needing_more_slots_than_may_run_at_once_is_refused() -> None:
         queue.submit(_id(0), 5)
 
 
+async def test_a_run_awaiting_approval_never_starts() -> None:
+    gates = Gates()
+    queue = Queue(LIMITS, gates.start)
+    held, waiting = _id(0), _id(1)
+    queue.await_approval(held, 2)
+    queue.submit(waiting, 3)
+    serving = await _serving(queue)
+    assert gates.started == [waiting]
+    await _stop(serving)
+
+
+def test_a_run_awaiting_approval_counts_towards_the_limit() -> None:
+    queue = Queue(Limits(12, 12, 2, 50.0, 14), Gates().start)
+    queue.submit(_id(0), 1)
+    queue.await_approval(_id(1), 1)
+    with pytest.raises(QueueFull, match="the queue already holds 2 runs"):
+        queue.submit(_id(2), 1)
+    with pytest.raises(QueueFull, match="the queue already holds 2 runs"):
+        queue.await_approval(_id(2), 1)
+
+
+def test_a_run_awaiting_approval_is_refused_the_slots_a_run_could_never_have() -> None:
+    queue = Queue(Limits(4, 3, 20, 50.0, 14), Gates().start)
+    with pytest.raises(ValueError, match="at most 3 personas may run at once"):
+        queue.await_approval(_id(0), 4)
+    with pytest.raises(ValueError, match="at least 1 slot"):
+        queue.await_approval(_id(0), 0)
+
+
+def test_take_awaiting_gives_the_slots_once() -> None:
+    queue = Queue(LIMITS, Gates().start)
+    queue.await_approval(_id(0), 3)
+    assert queue.take_awaiting(_id(0)) == 3
+    assert queue.take_awaiting(_id(0)) is None
+    assert queue.take_awaiting(_id(1)) is None
+
+
+def test_requeue_puts_the_run_at_the_back_past_the_limit() -> None:
+    queue = Queue(Limits(12, 12, 2, 50.0, 14), Gates().start)
+    queue.await_approval(_id(0), 1)
+    queue.submit(_id(1), 1)
+    assert queue.take_awaiting(_id(0)) == 1
+    queue.submit(_id(2), 1)  # the count the taken run freed goes to a run made meanwhile
+    assert queue.requeue(_id(0), 1) == 3
+    assert queue.place(_id(0)) == 3
+
+
+def test_cancel_takes_a_run_awaiting_approval() -> None:
+    queue = Queue(LIMITS, Gates().start)
+    queue.await_approval(_id(0), 2)
+    assert queue.cancel(_id(0)) is True
+    assert queue.take_awaiting(_id(0)) is None
+    assert queue.cancel(_id(0)) is False
+
+
+def test_a_run_awaiting_approval_has_no_place() -> None:
+    queue = Queue(LIMITS, Gates().start)
+    queue.await_approval(_id(0), 2)
+    assert queue.place(_id(0)) is None
+
+
 # ----------------------------------------------------------------- recovery
 
 
@@ -478,11 +539,17 @@ class _RecordingQueue(Queue):
     ) -> None:
         super().__init__(limits, start)
         self._submitted = submitted
+        self.order: list[tuple[str, str]] = []
 
     def submit(self, run_id: str, slots: int) -> int:
         place = super().submit(run_id, slots)
         self._submitted.append((run_id, slots))
+        self.order.append(("submitted", run_id))
         return place
+
+    def await_approval(self, run_id: str, slots: int) -> None:
+        super().await_approval(run_id, slots)
+        self.order.append(("held", run_id))
 
 
 class Recorder:
@@ -1091,3 +1158,45 @@ def test_remove_workspace_removes_a_real_run_folder_and_no_link(tmp_path: Path) 
     assert remove_workspace(root, _id(1)) is False
     assert not folder.exists()
     assert (outside / "app" / ".env").is_file()
+
+
+async def test_recover_holds_runs_awaiting_approval_again_in_the_order_they_were_made(
+    async_database: Path,
+) -> None:
+    kinds = ("queued", "awaiting_approval", "queued")
+    for n, state in enumerate(kinds):
+        await sync_to_async(_row)(n, state, personas=2)
+        await Run.objects.filter(id=_id(n)).aupdate(created_at=NOW - timedelta(hours=3 - n))
+    recorder = Recorder()
+    await recover(recorder.queue, FakeRunner(), NO_WORKSPACES)
+    assert recorder.queue.order == [
+        ("submitted", _id(0)),
+        ("held", _id(1)),
+        ("submitted", _id(2)),
+    ]
+    assert recorder.queue.place(_id(1)) is None
+    assert recorder.queue.take_awaiting(_id(1)) == 2
+
+
+async def test_a_run_awaiting_approval_still_counts_towards_the_limit_after_a_restart(
+    async_database: Path,
+) -> None:
+    for n, state in enumerate(("awaiting_approval", "queued", "queued")):
+        await sync_to_async(_row)(n, state, personas=1)
+        await Run.objects.filter(id=_id(n)).aupdate(created_at=NOW - timedelta(hours=3 - n))
+    recorder = Recorder(Limits(12, 12, 2, 50.0, 14))
+    await recover(recorder.queue, FakeRunner(), NO_WORKSPACES)
+    assert recorder.queue.order == [("held", _id(0)), ("submitted", _id(1))]
+    last = await Run.objects.aget(id=_id(2))
+    assert (last.state, last.reason) == ("failed", "the queue already holds 2 runs")
+    assert (await Run.objects.aget(id=_id(0))).state == "awaiting_approval"
+
+
+async def test_a_run_awaiting_approval_too_big_for_personas_at_once_is_failed_after_a_restart(
+    async_database: Path,
+) -> None:
+    await sync_to_async(_row)(0, "awaiting_approval", personas=4)
+    recorder = Recorder(Limits(2, 2, 20, 50.0, 14))
+    await recover(recorder.queue, FakeRunner(), NO_WORKSPACES)
+    failed = await Run.objects.aget(id=_id(0))
+    assert (failed.state, failed.reason) == ("failed", REASON)
