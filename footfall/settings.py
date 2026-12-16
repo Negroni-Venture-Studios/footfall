@@ -1,11 +1,11 @@
 """Django settings, for the orchestrator's models and migrations and for the web process's.
 
 One module serves both. Each process points the default connection at a file of its own and
-migrates only its own app there: the orchestrator the run database and `runs`, the web process
-its own database and `web`. The orchestrator and the other commands sign and hash nothing and
-have no `SECRET_KEY`. Only the web process reads `FOOTFALL_SECRET_KEY`, and it is kept out of
-`footfall.__main__.Settings`, whose `repr` would print it. The web settings below are ignored
-by the orchestrator.
+migrates only its own apps there: the orchestrator the run database and `runs`, the web process
+its own database and five apps: `contenttypes`, `auth`, `people`, `oauth2_provider`, and `web`.
+The orchestrator and the other commands sign and hash nothing and have no `SECRET_KEY`. Only the
+web process reads `FOOTFALL_SECRET_KEY`, and it is kept out of `footfall.__main__.Settings`,
+whose `repr` would print it. The web settings below are ignored by the orchestrator.
 """
 
 import os
@@ -15,7 +15,47 @@ from django.utils.csp import CSP
 
 from footfall.peers import ORCHESTRATOR_SOCKET_DEFAULT
 
-INSTALLED_APPS: Final = ["footfall.runs", "footfall.web"]
+# One list serves every process. `footfall.db` says which of these each one migrates.
+INSTALLED_APPS: Final = [
+    "django.contrib.contenttypes",
+    "django.contrib.auth",
+    "footfall.runs",
+    "footfall.web.people",
+    "oauth2_provider",
+    "footfall.web",
+]
+# The OAuth server's users are the people who sign in, keyed by their GitHub id.
+AUTH_USER_MODEL: Final = "people.Person"
+# The library's own clients table, named so that Django can resolve a key to it. Footfall does
+# not swap it.
+OAUTH2_PROVIDER_APPLICATION_MODEL: Final = "oauth2_provider.Application"
+OAUTH2_PROVIDER: Final = {
+    # The code grant and refresh, as oauthlib's web application server serves them.
+    "OAUTH2_SERVER_CLASS": "oauthlib.oauth2.WebApplicationServer",
+    "OAUTH2_VALIDATOR_CLASS": "footfall.web.oauth.Validator",
+    "SCOPES": {"runs": "Start and read runs", "read": "Read runs"},
+    "DEFAULT_SCOPES": ["runs"],
+    "ACCESS_TOKEN_EXPIRE_SECONDS": 3600,
+    "AUTHORIZATION_CODE_EXPIRE_SECONDS": 60,
+    # A refresh token rotates each time it is used. Using one twice revokes the family, with
+    # no grace period. One unused for 30 days is refused by `Validator.validate_refresh_token`,
+    # because the library's own setting only reclaims rows.
+    "ROTATE_REFRESH_TOKEN": True,
+    "REFRESH_TOKEN_REUSE_PROTECTION": True,
+    "REFRESH_TOKEN_GRACE_PERIOD_SECONDS": 0,
+    "REFRESH_TOKEN_EXPIRE_SECONDS": 30 * 24 * 60 * 60,
+    # Clients are public and use PKCE with S256 alone. Tokens are kept only as checksums.
+    "PKCE_REQUIRED": True,
+    "COMPLIANT_BCP_RFC9700_PKCE_METHOD": True,
+    "COMPLIANT_BCP_RFC9700_TOKEN_STORAGE": True,
+    "ALLOWED_REDIRECT_URI_SCHEMES": ["http", "https"],
+    "REQUEST_APPROVAL_PROMPT": "force",
+    "OIDC_ENABLED": False,
+    "CIMD_ENABLED": False,
+    "DCR_ENABLED": False,
+}
+# Where a person who is not signed in is sent.
+LOGIN_URL: Final = "/signin"
 USE_TZ: Final = True
 TIME_ZONE: Final = "UTC"
 DEFAULT_AUTO_FIELD: Final = "django.db.models.BigAutoField"
@@ -64,6 +104,7 @@ MIDDLEWARE: Final = [
     "django.middleware.csp.ContentSecurityPolicyMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
+    "footfall.web.middleware.PersonUser",
     "django.middleware.csrf.CsrfViewMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
     "footfall.web.middleware.OrchestratorDown",

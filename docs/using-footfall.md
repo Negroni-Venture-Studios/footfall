@@ -83,6 +83,20 @@ The page then shows the token once. Footfall keeps only its digest. Copy the tok
 
 The table shows each of your tokens with what it can do, its repositories, its allowance, when it expires, and when an agent last used it. **Revoke** ends a token with one click. Footfall revokes all your tokens when you lose access.
 
+## Connecting an app
+
+An app that cannot hold an agent token, such as Claude on the web or an app on your computer, asks to connect with a consent page. It opens in your browser and sends you to sign in through GitHub first, when you are not signed in. You come back to the page.
+
+The page names the app, says where it returns to, and says what it asks for. An app that returns to your own computer is called an app on this computer. Then you choose:
+
+1. Under **What it can do**, **Start and read runs** lets it start runs and read what they found. **Read runs** lets it read runs only. An app that asks only to read is offered only that.
+2. Under **Repositories**, tick the ones it may reach. None ticked means every repository you can read.
+3. In **Allowance, in dollars**, give the most a run may cost without your approval. Runs estimated above it wait until you approve them. The page starts at the default allowance in Settings and takes no more than the highest. A client that only reads takes none.
+
+**Approve** sends you back to the app with its permission. **Deny** sends you back with a refusal and keeps nothing. If Footfall refuses what you chose, the page shows why and keeps what you typed.
+
+Each approval is in the audit log. The app then works until you lose access, or for 30 days without use. Footfall asks GitHub about you at least hourly while it works. When you lose access, every app you approved stops at once, and you approve each again when you are let back in. A run an app starts says which app started it. An app can approve a run it started. A run that an agent token started is approved only on its own page. This page has no screenshot because no app can connect yet.
+
 ## Settings
 
 <picture>

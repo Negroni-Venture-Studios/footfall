@@ -3,7 +3,9 @@
 import asyncio
 import ipaddress
 import os
+import shutil
 import socket
+import sqlite3
 import tempfile
 from collections.abc import AsyncIterator, Callable, Iterator
 from pathlib import Path
@@ -199,12 +201,30 @@ def database(tmp_path: Path) -> Iterator[Path]:
         forget_the_database()
 
 
-@pytest.fixture
-def web_database(tmp_path: Path) -> Iterator[Path]:
-    """A fresh web database, migrated for the `web` app, in a file of the test's own, closed
-    afterwards. Only one database is open at a time: a test has this or `database`."""
-    file = tmp_path / "footfall-web.sqlite3"
+@pytest.fixture(scope="session")
+def migrated_web_database(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
+    """A web database migrated once for the whole session, which each test copies. Migrating
+    the web process's five apps for every test would make the web tests slow."""
+    file = tmp_path_factory.mktemp("web-template") / "template.sqlite3"
     db.setup(file, "web")
+    connections.close_all()
+    # The write-ahead log is folded into the file, so that a copy of the file alone is whole.
+    with sqlite3.connect(file) as connection:
+        connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    connection.close()
+    try:
+        yield file
+    finally:
+        forget_the_database()
+
+
+@pytest.fixture
+def web_database(tmp_path: Path, migrated_web_database: Path) -> Iterator[Path]:
+    """A fresh web database, migrated for the web process's apps, in a file of the test's own,
+    closed afterwards. Only one database is open at a time: a test has this or `database`."""
+    file = tmp_path / "footfall-web.sqlite3"
+    shutil.copyfile(migrated_web_database, file)
+    db.setup(file, "web")  # finds every migration applied, and sets the file's mode
     try:
         yield file
     finally:

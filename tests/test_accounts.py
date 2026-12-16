@@ -1657,3 +1657,125 @@ async def test_a_check_cannot_restore_a_token_holder_revoked_after_it_read_the_l
     assert not await Readable.objects.filter(person=mona).aexists()
     assert await AuditEvent.objects.filter(action="access_lost").acount() == 1
     assert await tokens_of(1001) == []
+
+
+# ---------------------------------------------------------------- OAuth callers
+
+LAPSED = Verdict(False, False, "mona is not a member of Negroni-Venture-Studios.", ())
+
+
+async def an_oauth_user(
+    person_id: int = 1001, login: str = "mona", used_days_ago: int = 29
+) -> Person:
+    """An allowed person with no session and no token, whose only claim on the check is that
+    an OAuth client used their access `used_days_ago` days before NOW."""
+    return await Person.objects.acreate(
+        github_id=person_id,
+        login=login,
+        allowed=True,
+        checked_at=NOW - timedelta(days=40),
+        oauth_used_at=NOW - timedelta(days=used_days_ago),
+    )
+
+
+async def test_the_check_covers_people_who_used_oauth_in_the_last_30_days() -> None:
+    await an_oauth_user(1001, "mona", used_days_ago=29)
+    await an_oauth_user(2002, "hubot", used_days_ago=31)
+    assert await sync_to_async(accounts_module._to_check)(NOW) == [(1001, "mona")]
+
+
+async def test_a_check_saves_the_verdict_of_an_oauth_user() -> None:
+    await an_oauth_user(1001, "mona", used_days_ago=29)
+    await an_oauth_user(2002, "hubot", used_days_ago=31)
+    await sync_to_async(accounts_module._save_check)(1001, "mona", LAPSED, NOW)
+    await sync_to_async(accounts_module._save_check)(2002, "hubot", LAPSED, NOW)
+    assert (await Person.objects.aget(github_id=1001)).allowed is False
+    assert (await Person.objects.aget(github_id=2002)).allowed is True
+
+
+def _by_a_check(person_id: int) -> None:
+    accounts_module._save_check(person_id, "mona", LAPSED, NOW)
+
+
+def _by_a_revocation(person_id: int) -> None:
+    accounts_module._revoke(person_id, NOW)
+
+
+def _by_the_apps_removal(person_id: int) -> None:
+    _end_access(InstallationGone("gone", deleted=False), NOW, None)
+
+
+def _by_a_sign_in(person_id: int) -> None:
+    accounts_module._save_sign_in(person_id, "mona", LAPSED, NOW)
+
+
+@pytest.mark.parametrize(
+    "refuse",
+    [_by_a_check, _by_a_revocation, _by_the_apps_removal, _by_a_sign_in],
+    ids=["a check", "a revocation", "the App's removal", "a sign-in"],
+)
+async def test_each_refusal_voids_earlier_oauth_tokens(refuse: Callable[[int], None]) -> None:
+    await an_oauth_user(1001, "mona", used_days_ago=2)
+    await sync_to_async(refuse)(1001)
+    mona = await Person.objects.aget(github_id=1001)
+    assert mona.allowed is False
+    assert mona.oauth_void_before == NOW
+    assert mona.oauth_used_at is None
+
+
+async def test_a_token_minted_between_a_checks_start_and_its_save_is_void() -> None:
+    await an_oauth_user(1001, "mona", used_days_ago=2)
+    saved = NOW + timedelta(minutes=2)
+    await sync_to_async(accounts_module._save_check)(1001, "mona", LAPSED, NOW, saved)
+    assert (await Person.objects.aget(github_id=1001)).oauth_void_before == saved
+
+
+async def test_a_refusal_then_an_allowed_sign_in_leaves_oauth_void_before_set() -> None:
+    await an_oauth_user(1001, "mona", used_days_ago=2)
+    await sync_to_async(accounts_module._save_sign_in)(1001, "mona", LAPSED, NOW)
+    back = Verdict(True, False, "", ())
+    await sync_to_async(accounts_module._save_sign_in)(1001, "mona", back, NOW + timedelta(hours=1))
+    mona = await Person.objects.aget(github_id=1001)
+    assert (mona.allowed, mona.oauth_void_before) == (True, NOW)
+
+
+async def test_oauth_person_records_use_at_most_once_a_minute(tmp_path: Path) -> None:
+    await Person.objects.acreate(github_id=1001, login="mona", allowed=True, checked_at=NOW)
+    clock = [NOW]
+    with github_fake() as fake:
+        subject = Accounts(client_for(fake), tmp_path / "keys", clock=lambda: clock[0])
+        await subject.oauth_person(1001)
+        clock[0] = NOW + timedelta(seconds=30)
+        await subject.oauth_person(1001)
+        assert (await Person.objects.aget(github_id=1001)).oauth_used_at == NOW
+        clock[0] = NOW + timedelta(seconds=61)
+        await subject.oauth_person(1001)
+    assert (await Person.objects.aget(github_id=1001)).oauth_used_at == NOW + timedelta(seconds=61)
+
+
+async def test_oauth_person_records_no_use_for_a_refused_person(tmp_path: Path) -> None:
+    await Person.objects.acreate(github_id=1001, login="mona", allowed=False, checked_at=NOW)
+    with github_fake() as fake:
+        answer = await accounts(fake, tmp_path).oauth_person(1001)
+    assert answer["allowed"] is False
+    assert (await Person.objects.aget(github_id=1001)).oauth_used_at is None
+
+
+async def test_oauth_person_answers_void_before(tmp_path: Path) -> None:
+    await Person.objects.acreate(github_id=1001, login="mona", allowed=True, checked_at=NOW)
+    await Person.objects.acreate(
+        github_id=2002,
+        login="hubot",
+        allowed=True,
+        checked_at=NOW,
+        oauth_void_before=NOW - timedelta(hours=3),
+    )
+    with github_fake() as fake:
+        subject = accounts(fake, tmp_path)
+        assert (await subject.oauth_person(1001))["void_before"] is None
+        answer = await subject.oauth_person(2002)
+        assert answer["void_before"] == (NOW - timedelta(hours=3)).isoformat()
+        assert answer["login"] == "hubot"
+        assert answer == {**await subject.person(2002), "void_before": answer["void_before"]}
+        with pytest.raises(AccountsError, match=r"^There is no person 5\.$"):
+            await subject.oauth_person(5)

@@ -1,6 +1,7 @@
 """Opening a database: Django is configured once, and each process points it at a file of its
 own and migrates its own app there. The orchestrator keeps the run database and the `runs`
-app; the web process keeps its own database and the `web` app."""
+app; the web process keeps its own database and five apps: the contenttypes and auth tables
+that Django's user model needs, `people`, the OAuth server's `oauth2_provider`, and `web`."""
 
 import os
 import stat
@@ -16,6 +17,10 @@ os.environ.setdefault("DJANGO_SETTINGS_MODULE", "footfall.settings")
 django.setup()
 
 type App = Literal["runs", "web"]
+
+# What the web process migrates into its own database, in this order. The orchestrator
+# migrates `runs` alone.
+WEB_APPS: Final = ("contenttypes", "auth", "people", "oauth2_provider", "web")
 
 _FILE_MODE: Final = 0o600  # the owner's alone
 # No link is followed at the path's last step, and a FIFO put in the file's place cannot hold
@@ -47,8 +52,9 @@ def _own(database: Path) -> None:
 
 
 def setup(database: Path, app: App) -> None:
-    """Point Django at `database`, a SQLite file, and bring `app`'s tables in it up to date.
-    The other app's tables are never made there.
+    """Point Django at `database`, a SQLite file, and bring `app`'s tables in it up to date:
+    the `runs` table for the orchestrator, and those of `WEB_APPS` for the web process. The
+    other process's tables are never made there.
 
     A second call, which tests make with a file of their own, closes this thread's
     connection and switches to the new file. Django's connections belong to the thread that
@@ -58,7 +64,8 @@ def setup(database: Path, app: App) -> None:
     connections.close_all()
     _own(database)
     connections["default"].settings_dict["NAME"] = str(database)
-    call_command("migrate", app, verbosity=0, interactive=False)
+    for label in WEB_APPS if app == "web" else (app,):
+        call_command("migrate", label, verbosity=0, interactive=False)
 
 
 def read_write_uri(database: Path) -> str:

@@ -1,0 +1,15 @@
+{% extends "footfall/card.html" %}
+{% block title %}{% if host %}Connect {{ host }} to Footfall{% else %}Connect an app on this computer to Footfall{% endif %}{% endblock %}
+{% block tabs %}{% endblock %}
+{% block card_class %} wide{% endblock %}
+{% block card %}
+<h1>{% if host %}Connect <span class="mono">{{ host }}</span> to Footfall{% else %}Connect an app on this computer to Footfall{% endif %}</h1>
+{% if reason %}<p class="error" role="alert">{{ reason }}</p>{% endif %}
+<p>It calls itself {{ client }}. It asks to {% if may_start %}start and read runs{% else %}read runs{% endif %} as {{ login }}.</p>
+<form class="form" method="post" action="/oauth/authorize">{% csrf_token %}{% for field in form.hidden_fields %}{{ field }}{% endfor %}
+<fieldset class="field"><legend>What it can do</legend><div class="choices">{% for value, label, checked in offered %}<label class="check"><input type="radio" name="scope" value="{{ value }}"{% if checked %} checked{% endif %}><span>{{ label }}</span></label>{% endfor %}</div></fieldset>
+<fieldset class="field"><legend>Repositories</legend><div class="choices">{% for name, ticked in repositories %}<label class="check"><input type="checkbox" name="repositories" value="{{ name }}"{% if ticked %} checked{% endif %}><span class="mono">{{ name }}</span></label>{% endfor %}</div><p class="source">None ticked means every repository you can read.</p></fieldset>
+{% if may_start %}<div class="field"><label for="allowance">Allowance, in dollars</label><input id="allowance" name="allowance" type="text" inputmode="decimal" value="{{ allowance }}" placeholder="{{ allowance_default }}" aria-describedby="allowance-hint"><p class="hint" id="allowance-hint">Runs estimated above this wait until you approve them. At most ${{ allowance_most }}.</p></div>{% endif %}
+<div class="form-foot"><button class="btn" type="submit">Deny</button><button class="btn btn-primary" type="submit" name="allow" value="yes">Approve</button></div>
+</form>
+{% endblock %}

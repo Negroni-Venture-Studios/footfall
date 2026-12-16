@@ -41,6 +41,7 @@ from footfall.orchestrator.approval import (
     DECLINED,
     NOT_AWAITING,
     NOT_YOURS_TO_APPROVE,
+    ON_ITS_PAGE,
     UNAPPROVED,
     WAITS,
 )
@@ -50,6 +51,7 @@ from footfall.orchestrator.client import (
     AppsView,
     AuditEntry,
     Awaiting,
+    ClientApproved,
     FindingView,
     GroupView,
     HostsView,
@@ -58,6 +60,7 @@ from footfall.orchestrator.client import (
     OrchestratorError,
     OrchestratorRefused,
     OrchestratorUnreachable,
+    PersonAccess,
     PersonaChoice,
     PersonaLine,
     PersonasView,
@@ -1005,6 +1008,8 @@ def test_the_default_callers_are_the_orchestrators_own_user_and_the_web_process(
         "run_results",
         "approve",
         "drop",
+        "oauth_person",
+        "approve_client",
     } == OPERATIONS
     assert {
         "start_from_github",
@@ -1034,9 +1039,11 @@ def test_the_default_callers_are_the_orchestrators_own_user_and_the_web_process(
         "run_results",
         "approve",
         "drop",
+        "oauth_person",
+        "approve_client",
     } == WEB_OPERATIONS
-    assert len(OPERATIONS) == 33
-    assert len(WEB_OPERATIONS) == 27
+    assert len(OPERATIONS) == 35
+    assert len(WEB_OPERATIONS) == 29
 
 
 # ---------------------------------------------------------------- the GitHub operations
@@ -3306,6 +3313,7 @@ def from_github(**changes: Any) -> dict[str, Any]:
         "model": None,
         "request_key": None,
         "token": None,
+        "client": None,
         "allowance": None,
         "within": None,
     }
@@ -3727,14 +3735,82 @@ async def test_dropping_a_run_cancels_it_as_declined(workspaces: Path, tmp_path:
 async def test_an_answer_through_a_client_names_it(workspaces: Path, tmp_path: Path) -> None:
     with github_fake() as fake:
         async with waiting_live(workspaces, tmp_path, fake) as live:
-            one = await start_with(live, 5, "4.00")
-            two = await start_with(live, 6, "4.00")
+            one = await start_with(live, 5, "4.00", token=None, client="Claude")
+            two = await start_with(live, 6, "4.00", token=None, client="Claude")
             await answer(live, "approve", one.run_id, through="desk")
             await answer(live, "drop", two.run_id, through="desk")
             [approved] = await entries("run_approved")
             [declined] = await entries("run_declined")
-            assert approved.detail.endswith(", with the token ci-checks, through desk")
-            assert declined.detail.endswith(", with the token ci-checks, through desk")
+            assert approved.detail.endswith(", with the client Claude, through desk")
+            assert declined.detail.endswith(", with the client Claude, through desk")
+
+
+async def test_a_client_start_over_its_allowance_waits(workspaces: Path, tmp_path: Path) -> None:
+    with github_fake() as fake:
+        async with github_live(workspaces, tmp_path, fake) as live:
+            started = await start_with(live, 5, "3.25", token=None, client="Claude")
+            assert started.state == "awaiting_approval"
+            assert started.awaiting is not None
+            assert started.awaiting.allowance_usd == "3.25"
+            run = await Run.objects.aget(id=started.run_id)
+            assert (run.client_name, run.token_name) == ("Claude", "")
+            entry = await AuditEvent.objects.aget(action="run_started")
+            assert entry.detail.endswith(
+                f", run {started.run_id}, with the client Claude, awaiting approval"
+            )
+
+
+async def test_a_client_start_with_no_allowance_is_judged_against_nothing(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    with github_fake() as fake:
+        async with github_live(workspaces, tmp_path, fake) as live:
+            started = await start_with(live, 1, None, token=None, client="Claude")
+            assert started.state == "awaiting_approval"
+            assert started.awaiting is not None
+            assert started.awaiting.allowance_usd == "0.00"
+
+
+async def test_a_start_names_a_token_or_a_client_not_both(workspaces: Path, tmp_path: Path) -> None:
+    with github_fake() as fake:
+        async with github_live(workspaces, tmp_path, fake) as live:
+            assert await refusal_of(live, token="ci-checks", client="Claude") == (
+                "A run is started with a token or through a client, not both."
+            )
+            for bad in ("", "x" * 65, "two\nlines"):
+                reply = await request(live.socket, "start_from_github", **from_github(client=bad))
+                assert reply == {
+                    "ok": False,
+                    "error": "client must be 1 to 64 characters naming the client that "
+                    "started the run, or null",
+                }
+
+
+async def test_a_client_cannot_answer_for_a_run_a_token_started(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    with github_fake() as fake:
+        async with waiting_live(workspaces, tmp_path, fake) as live:
+            started = await start_with(live, 5, "4.00")
+            for op in ("approve", "drop"):
+                reply = await answer(live, op, started.run_id, through="Claude")
+                assert reply == {"ok": False, "error": ON_ITS_PAGE}
+            assert (await Run.objects.aget(id=started.run_id)).state == "awaiting_approval"
+            assert not await entries("run_approved")
+            assert not await entries("run_declined")
+            reply = await answer(live, "approve", started.run_id, through=None)
+            assert reply["ok"] is True
+
+
+async def test_a_client_answers_for_a_run_a_client_started(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    with github_fake() as fake:
+        async with waiting_live(workspaces, tmp_path, fake) as live:
+            started = await start_with(live, 5, "4.00", token=None, client="Claude")
+            reply = await answer(live, "approve", started.run_id, through="Claude")
+            assert reply["ok"] is True
+            assert (await Run.objects.aget(id=started.run_id)).state == "queued"
 
 
 async def test_only_the_person_who_started_a_run_may_answer_it(
@@ -5210,6 +5286,15 @@ async def findings_and_testers(run_id: str, findings: int, testers: int) -> None
         )
 
 
+async def test_the_runs_answers_name_the_client(people_live: Live, world: World) -> None:
+    await Run.objects.filter(id=world.walkers).aupdate(client_name="Claude")
+    listed = {one.id: one for one in await people_live.client.runs_for(WALKER)}
+    assert listed[world.walkers].client_name == "Claude"
+    page = await people_live.client.run_page(WALKER, world.walkers, within=None)
+    assert page.run.client_name == "Claude"
+    assert listed[world.hoppers].client_name == ""
+
+
 async def test_runs_for_and_run_page_answer_the_token_name(people_live: Live, world: World) -> None:
     await Run.objects.filter(id=world.walkers).aupdate(token_name="ci-checks")
     listed = {one.id: one for one in await people_live.client.runs_for(WALKER)}
@@ -6196,6 +6281,137 @@ async def test_make_token_refuses_an_allowance_above_the_cap_from_settings(
         )
         [row] = (await live.client.tokens(2)).tokens
         assert row.allowance_usd == "7.50"
+
+
+@pytest.mark.parametrize("by", [3, 4], ids=["no longer allowed", "unknown"])
+async def test_approve_client_refuses_a_refused_person(admin_live: Live, by: int) -> None:
+    reply = await request(
+        admin_live.socket,
+        "approve_client",
+        by=by,
+        client="Claude",
+        returns_to="claude.ai",
+        scope="runs",
+        repositories=[],
+        allowance="",
+    )
+    assert reply == {"ok": False, "error": NO_ACCESS}
+    assert not await AuditEvent.objects.aexists()
+
+
+async def test_approve_client_uses_the_cap_and_default_from_settings(workspaces: Path) -> None:
+    await an_admin_and_others()
+    await Readable.objects.acreate(person_id=2, repository="acme/shop")
+    await InstanceSettings.objects.acreate(
+        id=1, default_allowance_usd=Decimal("3.25"), allowance_cap_usd=Decimal("7.50")
+    )
+    callers = {os.getuid(): WEB_OPERATIONS}
+    async with serving(
+        workspaces, FakeExecute(), serve_queue=False, callers=callers, clock=lambda: NOW
+    ) as live:
+        approved = await live.client.approve_client(
+            2,
+            client="Claude",
+            returns_to="claude.ai",
+            scope="runs",
+            repositories=["ACME/shop"],
+            allowance="",
+        )
+        assert approved == ClientApproved("runs", ("acme/shop",), "3.25")
+        with pytest.raises(OrchestratorRefused, match=r"from 0 to 7\.50"):
+            await live.client.approve_client(
+                2,
+                client="Claude",
+                returns_to="claude.ai",
+                scope="runs",
+                repositories=[],
+                allowance="7.51",
+            )
+    assert await audit_rows() == [
+        ("client_approved", 2, "octocat", "Claude, returning to claude.ai, start and read runs")
+    ]
+
+
+@pytest.mark.parametrize(
+    ("op", "fields", "rule"),
+    [
+        (
+            "approve_client",
+            {"client": "C" * 65},
+            "client must be 1 to 64 printable characters naming the client",
+        ),
+        (
+            "approve_client",
+            {"client": ""},
+            "client must be 1 to 64 printable characters naming the client",
+        ),
+        (
+            "approve_client",
+            {"returns_to": "h" * 254},
+            "returns_to must be 1 to 253 printable characters naming where the client returns",
+        ),
+        ("oauth_person", {"id": "2"}, "id must be a whole number from 1 to 9223372036854775807"),
+    ],
+)
+async def test_the_two_operations_check_their_fields(
+    admin_live: Live, op: str, fields: dict[str, Any], rule: str
+) -> None:
+    whole: dict[str, Any] = (
+        {
+            "by": 2,
+            "client": "Claude",
+            "returns_to": "claude.ai",
+            "scope": "runs",
+            "repositories": [],
+            "allowance": "",
+        }
+        if op == "approve_client"
+        else {"id": 2}
+    )
+    reply = await request(admin_live.socket, op, **{**whole, **fields})
+    assert reply == {"ok": False, "error": rule}
+
+
+async def test_a_missing_id_is_refused(admin_live: Live) -> None:
+    assert await request(admin_live.socket, "oauth_person") == {
+        "ok": False,
+        "error": "missing field: id",
+    }
+
+
+async def test_oauth_person_reaches_the_client_as_a_person_access(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    await Person.objects.acreate(
+        github_id=2,
+        login="octocat",
+        allowed=True,
+        checked_at=NOW,
+        oauth_void_before=NOW - timedelta(hours=1),
+    )
+    await Readable.objects.acreate(person_id=2, repository="acme/shop")
+    callers = {os.getuid(): WEB_OPERATIONS}
+    with github_fake() as fake:
+        accounts = Accounts(client_for(fake), tmp_path / "keys", clock=lambda: NOW)
+        async with serving(
+            workspaces,
+            FakeExecute(),
+            serve_queue=False,
+            callers=callers,
+            accounts=accounts,
+            clock=lambda: NOW,
+        ) as live:
+            access = await live.client.oauth_person(2)
+    assert access == PersonAccess(
+        2,
+        "octocat",
+        True,
+        False,
+        NOW.isoformat(),
+        ["acme/shop"],
+        void_before=(NOW - timedelta(hours=1)).isoformat(),
+    )
+    assert (await Person.objects.aget(github_id=2)).oauth_used_at == NOW
 
 
 async def test_settings_lists_the_two_allowances(admin_live: Live) -> None:

@@ -361,6 +361,7 @@ def test_the_run_says_who_started_it_and_what_it_has_cost() -> None:
         "stopping": False,  # it is over
         "max_actions": 30,
         "token_name": "",
+        "client_name": "",
         "awaiting": None,
         "may_approve": False,
         "spent_today_usd": None,

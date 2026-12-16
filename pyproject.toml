@@ -23,6 +23,8 @@ dependencies = [
     "playwright==1.66.0",
     # django-oauth-toolkit 3.4.2 supports Django 6.0 and not yet 6.1.
     "django>=6.0.11,<6.1",
+    # The OAuth server for the MCP endpoint. 3.5 moves its modules (django-oauth-toolkit#1765).
+    "django-oauth-toolkit==3.4.2",
     # Django's own, declared because Footfall imports sync_to_async from it.
     "asgiref>=3.13,<4",
     # Serves the web process. Without its `standard` extra, so no uvloop or httptools.
@@ -81,6 +83,7 @@ extend-exclude = [
     "docs/specs",
     "footfall/runs/migrations",
     "footfall/web/migrations",
+    "footfall/web/people/migrations",
 ]
 
 [tool.ruff.lint]
@@ -117,6 +120,16 @@ strict = true
 warn_unreachable = true
 plugins = ["mypy_django_plugin.main"]
 files = ["conftest.py", "footfall", "tests", "scripts", "stdmcp/src", "stdmcp/tests"]
+
+# django-oauth-toolkit and oauthlib ship no py.typed. Stub packages would be new dependencies,
+# so mypy reads them as untyped, and the modules of Footfall's own that subclass them may.
+[[tool.mypy.overrides]]
+module = ["oauth2_provider", "oauth2_provider.*", "oauthlib", "oauthlib.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["footfall.web.oauth", "footfall.web.consent", "footfall.web.oauth_views"]
+disallow_subclassing_any = false
 
 [tool.django-stubs]
 django_settings_module = "footfall.settings"

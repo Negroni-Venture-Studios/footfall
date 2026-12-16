@@ -135,6 +135,15 @@ def test_the_run_database_has_the_runs_tables_and_no_others(database: Path) -> N
 
 def test_the_web_database_has_the_web_tables_and_no_others(web_database: Path) -> None:
     tables = set(connection.introspection.table_names())
-    assert {"django_migrations", "web_setupcode"} <= tables
-    assert {name for name in tables if not name.startswith(("web_", "django_"))} == set()
+    assert {
+        "django_migrations",
+        "web_setupcode",
+        "people_person",
+        "oauth2_provider_accesstoken",
+    } <= tables
+    assert {
+        name
+        for name in tables
+        if not name.startswith(("web_", "django_", "auth_", "people_", "oauth2_provider_"))
+    } == set()
     assert stat.S_IMODE(web_database.stat().st_mode) == 0o600

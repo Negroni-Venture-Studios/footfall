@@ -10,11 +10,13 @@ from footfall.orchestrator.client import (
     AuditEntry,
     AuditPage,
     Awaiting,
+    ClientApproved,
     FindingView,
     GroupView,
     HostsView,
     KeyView,
     OrchestratorError,
+    PersonAccess,
     PersonaLine,
     PersonSpend,
     RunListing,
@@ -27,6 +29,8 @@ from footfall.orchestrator.client import (
     TokenRow,
     TokensView,
     parse_audit_page,
+    parse_client_approved,
+    parse_person_access,
     parse_run_page,
     parse_runs,
     parse_settings,
@@ -376,3 +380,72 @@ def test_a_page_without_the_notice_parses_with_the_defaults() -> None:
         None,
     )
     assert replace(parsed.run) == RUN_PAGE.run
+
+
+OAUTH_PERSON_REPLY: dict[str, Any] = {
+    "id": 583231,
+    "login": "octocat",
+    "allowed": True,
+    "admin": False,
+    "checked_at": "2026-12-16T09:00:00+00:00",
+    "repositories": ["acme/shop"],
+    "void_before": "2026-12-15T09:00:00+00:00",
+}
+
+
+def test_an_oauth_person_reply_parses_without_a_socket() -> None:
+    assert parse_person_access(OAUTH_PERSON_REPLY) == PersonAccess(
+        583231,
+        "octocat",
+        True,
+        False,
+        "2026-12-16T09:00:00+00:00",
+        ["acme/shop"],
+        void_before="2026-12-15T09:00:00+00:00",
+    )
+    plain = {k: v for k, v in OAUTH_PERSON_REPLY.items() if k != "void_before"}
+    assert parse_person_access(plain).void_before is None
+    assert parse_person_access({**plain, "void_before": None}).void_before is None
+
+
+def test_a_client_approval_reply_parses_without_a_socket() -> None:
+    reply = {"scope": "runs", "repositories": ["acme/shop"], "allowance": "3.25"}
+    assert parse_client_approved(reply) == ClientApproved("runs", ("acme/shop",), "3.25")
+    assert parse_client_approved({**reply, "allowance": None}).allowance_usd is None
+
+
+@pytest.mark.parametrize(
+    "parse, reply",
+    [
+        (parse_person_access, {**OAUTH_PERSON_REPLY, "allowed": "yes"}),
+        (parse_person_access, {**OAUTH_PERSON_REPLY, "repositories": ["acme/shop", 7]}),
+        (parse_person_access, {**OAUTH_PERSON_REPLY, "void_before": 7}),
+        (parse_client_approved, {"scope": "runs", "repositories": [], "allowance": 3}),
+        (parse_client_approved, {"repositories": [], "allowance": None}),
+        (parse_client_approved, {"scope": "runs", "repositories": "acme/shop", "allowance": None}),
+        (parse_client_approved, "garbled"),
+    ],
+    ids=[
+        "a flag that is not one",
+        "a number in the list",
+        "a void time that is not text",
+        "an allowance that is not text",
+        "no scope",
+        "repositories that are not a list",
+        "not an object",
+    ],
+)
+def test_a_garbled_oauth_reply_is_an_orchestrator_error(parse: Any, reply: object) -> None:
+    with pytest.raises(OrchestratorError):
+        parse(reply)
+
+
+def test_the_clients_name_parses_on_a_listing_and_a_page_and_defaults_to_empty() -> None:
+    listing = parse_runs([{**LISTING_REPLY[0], "client_name": "Claude"}])
+    assert listing[0].client_name == "Claude"
+    assert parse_runs(LISTING_REPLY)[0].client_name == ""
+    page = parse_run_page(
+        {**RUN_PAGE_REPLY, "run": {**RUN_PAGE_REPLY["run"], "client_name": "Claude"}}
+    )
+    assert page.run.client_name == "Claude"
+    assert parse_run_page(RUN_PAGE_REPLY).run.client_name == ""

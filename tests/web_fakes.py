@@ -1,4 +1,4 @@
-"""A stand-in for the orchestrator, for the web process's tests: it answers the twenty-five calls
+"""A stand-in for the orchestrator, for the web process's tests: it answers the calls
 the web process makes from state a test sets, and records each call."""
 
 import asyncio
@@ -10,6 +10,7 @@ from footfall.orchestrator.client import (
     App,
     AppsView,
     AuditPage,
+    ClientApproved,
     OrchestratorError,
     OrchestratorRefused,
     OrchestratorUnreachable,
@@ -73,6 +74,9 @@ class FakeOrchestrator:
     )
     results: dict[str, dict[str, Any]] = field(default_factory=dict)  # what `run_results` gives
     holders: dict[str, TokenHolder] = field(default_factory=dict)  # what `agent_token` gives
+    approved: ClientApproved | None = (
+        None  # what `approve_client` gives; None takes what it is told
+    )
     taken: bool = True  # what `deliver` gives: whether the orchestrator took the delivery
     stalls: bool = False  # makes `deliver` wait for ever, as an orchestrator that never answers
     down: bool = False
@@ -109,6 +113,34 @@ class FakeOrchestrator:
     async def person(self, person_id: int) -> PersonAccess:
         self._call("person", id=person_id)
         return self.people[person_id]
+
+    async def oauth_person(self, person_id: int) -> PersonAccess:
+        self._call("oauth_person", id=person_id)
+        return self.people[person_id]
+
+    async def approve_client(
+        self,
+        by: int,
+        *,
+        client: str,
+        returns_to: str,
+        scope: str,
+        repositories: Sequence[str],
+        allowance: str,
+    ) -> ClientApproved:
+        self._call(
+            "approve_client",
+            by=by,
+            client=client,
+            returns_to=returns_to,
+            scope=scope,
+            repositories=list(repositories),
+            allowance=allowance,
+        )
+        if self.approved is not None:
+            return self.approved
+        kept = (allowance or self.allowance_default) if scope == "runs" else None
+        return ClientApproved(scope, tuple(name.lower() for name in repositories), kept)
 
     async def audit(self, action: str) -> None:
         self._call("audit", action=action)
@@ -152,6 +184,7 @@ class FakeOrchestrator:
         model: str | None = None,
         request_key: str | None = None,
         token: str | None = None,
+        client: str | None = None,
         allowance: str | None = None,
         within: Sequence[str] | None = None,
     ) -> Started:
@@ -169,6 +202,7 @@ class FakeOrchestrator:
             model=model,
             request_key=request_key,
             token=token,
+            client=client,
             allowance=allowance,
             within=None if within is None else list(within),
         )

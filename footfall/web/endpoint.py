@@ -22,6 +22,7 @@ from typing import Any, Final
 
 from asgiref.sync import async_to_sync, sync_to_async
 from django.conf import settings
+from django.db import connections
 from django.http import HttpRequest, HttpResponse
 from django.utils.crypto import salted_hmac
 from django.views.decorators.csrf import csrf_exempt
@@ -32,7 +33,7 @@ from footfall.orchestrator.client import OrchestratorError, OrchestratorRefused,
 from footfall.runs.models import RUN_ID_PATTERN
 from footfall.tester.model import REQUESTABLE
 from footfall.token_value import PREFIX, digest
-from footfall.web import orchestrator, tools
+from footfall.web import oauth, orchestrator, tools
 from footfall.web.run_tasks import RunTasks, approval_asked, approval_in
 from footfall.web.tools import Caller, ToolRefused
 from stdmcp import (
@@ -145,13 +146,16 @@ async def _holder(value: str) -> TokenHolder:
 
 # stdmcp calls authorise before it applies the address's rate limit. Each made-up footfall_
 # value therefore costs the orchestrator one indexed lookup of its digest. A flood of them
-# still loads the orchestrator.
+# still loads the orchestrator. A made-up value of any other kind costs one indexed lookup in
+# the web database, and no call to the orchestrator.
 def authorise(token: str) -> Caller | None:
-    """The caller a bearer token speaks for, or None for a value that is not a token of
-    Footfall's, one the orchestrator does not know, and one that has expired. A fault of the
-    orchestrator is raised."""
+    """The caller a bearer token speaks for: an agent token, which starts with `footfall_`, or an
+    OAuth access token. None for a value that is neither, one that is not known, and one that
+    has expired. A fault of the orchestrator is raised."""
     if not token.startswith(PREFIX):
-        return None
+        # An OAuth access token. An unknown one costs one indexed lookup in the web database
+        # and no call to the orchestrator.
+        return oauth.caller_for(token, wait=ORCHESTRATOR_WAIT)
     try:
         holder = ask(_holder, digest(token))
     except OrchestratorRefused:
@@ -420,6 +424,23 @@ def _error(code: int, message: str) -> dict[str, object]:
     return {"jsonrpc": "2.0", "id": None, "error": {"code": code, "message": message}}
 
 
+def _closing[**P, R](function: Callable[P, R]) -> Callable[P, R]:
+    """`function`, for a thread of asgiref's pool, closing that thread's database connections
+    when it returns. Looking up an OAuth token opens one there, and Django closes only the
+    request's own thread's connections at its end."""
+
+    def closing(*args: P.args, **kwargs: P.kwargs) -> R:
+        try:
+            return function(*args, **kwargs)
+        finally:
+            connections.close_all()
+
+    return closing
+
+
+_answer_and_close = _closing(answer)
+
+
 @csrf_exempt
 async def mcp(request: HttpRequest) -> HttpResponse:
     if request.method != "POST":
@@ -438,7 +459,7 @@ async def mcp(request: HttpRequest) -> HttpResponse:
     except (ValueError, RecursionError):
         return _json(400, _error(-32700, "Parse error"))
     try:
-        reply = await sync_to_async(answer, thread_sensitive=False)(
+        reply = await sync_to_async(_answer_and_close, thread_sensitive=False)(
             app(),
             request.headers,
             message,

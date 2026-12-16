@@ -14,7 +14,7 @@ and lets each ask only for its own ops.
      "brief": "default", "focus": null, "model": "...", "cost_ceiling_usd": 12}
     {"op": "start_from_github", "by": 583231, "repository": "owner/name", "ref": "",
      "mode": "quick", "brief": "default", "focus": null, "personas": [], "model": null,
-     "request_key": null, "token": null, "allowance": null, "within": null}
+     "request_key": null, "token": null, "client": null, "allowance": null, "within": null}
     {"op": "status", "run_id": "r_..."}
     {"op": "results", "run_id": "r_..."}
     {"op": "cancel", "run_id": "r_..."}
@@ -35,6 +35,7 @@ and lets each ask only for its own ops.
     {"op": "install", "installation_id": 12345}
     {"op": "sign_in", "code": "...", "verifier": "...", "redirect_uri": "https://..."}
     {"op": "person", "id": 583231}
+    {"op": "oauth_person", "id": 583231}
     {"op": "audit", "action": "setup_code_used"}
     {"op": "deliver", "event": "...", "delivery": "...", "signature": "sha256=...", "body": "..."}
     {"op": "settings", "by": 583231}
@@ -47,6 +48,8 @@ and lets each ask only for its own ops.
      "repositories": ["owner/name"], "expires": "30", "allowance": "5", "digest": "..."}
     {"op": "revoke_token", "by": 583231, "token": 7}
     {"op": "agent_token", "digest": "..."}
+    {"op": "approve_client", "by": 583231, "client": "Claude", "returns_to": "claude.ai",
+     "scope": "runs", "repositories": [], "allowance": ""}
 
     {"ok": true, "result": ...}
     {"ok": false, "error": "..."}
@@ -72,10 +75,16 @@ The five from `settings` to `audit_log` serve Settings and the audit log. Each n
 `by` who asks, and is refused unless they are an allowed admin, which is checked in the
 transaction of the work.
 
-The last four serve agent tokens (see `footfall.agent_tokens`). `tokens`, `make_token` and
+Four serve agent tokens (see `footfall.agent_tokens`). `tokens`, `make_token` and
 `revoke_token` serve the Tokens page. Each names the person `by` who asks, is refused unless
 they are allowed, and touches only their own tokens. `agent_token` finds whom a token speaks
 for. Each carries a token's SHA-256 digest and never its value, and no digest is logged.
+
+The last two serve the OAuth server in the web process (see `footfall.client_approvals`).
+`approve_client` checks and records what a person approved for a client on the consent page,
+and answers what it accepted. `oauth_person` answers as `person` does, with when the person
+was last refused, and records that a client used their access. Neither carries a token, a
+code, or a verifier.
 """
 
 import asyncio
@@ -110,7 +119,7 @@ from django.db.models import Count
 from django.utils import timezone
 
 # Importing footfall.db configures Django, which the models need before they are imported.
-from footfall import agent_tokens, anthropic_key, audit, db
+from footfall import agent_tokens, anthropic_key, audit, client_approvals, db
 from footfall.access import InstallationGone
 from footfall.accounts import Accounts, AccountsError
 from footfall.agent_tokens import TokenRefused, drop_expired
@@ -249,6 +258,7 @@ _CALLBACK_MOST: Final = 2000
 _REF_MOST: Final = 255
 _REQUEST_KEY_PATTERN: Final = re.compile(r"[A-Za-z0-9._-]{1,64}")
 _HELD_BY_ANOTHER: Final = "That request key belongs to another run. Use a new one."
+_TOKEN_OR_CLIENT: Final = "A run is started with a token or through a client, not both."  # noqa: S105
 _BRIEF_PATTERN: Final = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")  # as `footfall.manifest` names it
 _GITHUB_DOWN: Final = "GitHub did not answer. Try again in a minute."
 # The events the web process may add to the audit log: the two the first-run page records.
@@ -402,6 +412,14 @@ def _is_optional_client_name(value: object) -> bool:
     )
 
 
+def _is_client(value: object) -> bool:
+    return isinstance(value, str) and 1 <= len(value) <= 64 and value.isprintable()
+
+
+def _is_returns_to(value: object) -> bool:
+    return isinstance(value, str) and 1 <= len(value) <= 253 and value.isprintable()
+
+
 def _is_within(value: object) -> bool:
     return value is None or _is_repositories(value)
 
@@ -462,6 +480,15 @@ _THROUGH = (
     _is_optional_client_name,
     "must be 1 to 64 characters naming the client that answered, or null",
 )
+_CLIENT = (_is_client, "must be 1 to 64 printable characters naming the client")
+_RETURNS_TO = (
+    _is_returns_to,
+    "must be 1 to 253 printable characters naming where the client returns",
+)
+_CLIENT_OR_NULL = (
+    _is_optional_client_name,
+    "must be 1 to 64 characters naming the client that started the run, or null",
+)
 _WITHIN = (_is_within, "must be a list of up to 100 repositories, or null")
 _WEB_ACTION = (_is_web_action, f"must be one of {', '.join(sorted(WEB_ACTIONS))}")
 _SCREENSHOT = (
@@ -498,6 +525,7 @@ _OPS: Final[Mapping[str, Mapping[str, tuple[Callable[[object], bool], str]]]] = 
         "model": _MODEL,
         "request_key": _REQUEST_KEY,
         "token": _TOKEN_NAME,
+        "client": _CLIENT_OR_NULL,
         "allowance": _ALLOWANCE,
         "within": _WITHIN,
     },
@@ -540,6 +568,15 @@ _OPS: Final[Mapping[str, Mapping[str, tuple[Callable[[object], bool], str]]]] = 
     },
     "revoke_token": {"by": _ID, "token": _ID},
     "agent_token": {"digest": _DIGEST},
+    "oauth_person": {"id": _ID},
+    "approve_client": {
+        "by": _ID,
+        "client": _CLIENT,
+        "returns_to": _RETURNS_TO,
+        "scope": _TEXT,
+        "repositories": _REPOSITORIES,
+        "allowance": _TEXT,
+    },
 }
 
 OPERATIONS: Final = frozenset(_OPS)
@@ -572,6 +609,8 @@ WEB_OPERATIONS: Final = frozenset(
         "apps",
         "personas",
         "run_results",
+        "oauth_person",
+        "approve_client",
     }
 )
 
@@ -829,6 +868,10 @@ class Orchestrator:
                 return await sync_to_async(self._revoke_token)(fields["by"], fields["token"])
             case "agent_token":
                 return await sync_to_async(self._agent_token)(fields["digest"])
+            case "oauth_person":
+                return await self._github().oauth_person(fields["id"])
+            case "approve_client":
+                return await sync_to_async(self._approve_client)(fields)
             case _:
                 raise AssertionError(op)
 
@@ -977,6 +1020,25 @@ class Orchestrator:
                 raise Refused(str(refused)) from None
         return {}
 
+    def _approve_client(self, fields: Mapping[str, Any]) -> dict[str, object]:
+        with transaction.atomic():
+            person = _viewer(fields["by"])
+            found = load(self._base)
+            try:
+                return client_approvals.approve(
+                    person,
+                    client=fields["client"],
+                    returns_to=fields["returns_to"],
+                    scope=fields["scope"],
+                    repositories=fields["repositories"],
+                    allowance=fields["allowance"],
+                    cap=found.allowance_cap_usd,
+                    default=found.default_allowance_usd,
+                    now=self._clock(),
+                )
+            except TokenRefused as refused:
+                raise Refused(str(refused)) from None
+
     def _agent_token(self, digest: str) -> dict[str, object]:
         with transaction.atomic():
             try:
@@ -1079,7 +1141,10 @@ class Orchestrator:
         within: list[str] | None = fields["within"]
         key: str | None = fields["request_key"]
         token: str = fields["token"] or ""
+        client: str = fields["client"] or ""
         asked: str | None = fields["allowance"]
+        if token and client:
+            raise Refused(_TOKEN_OR_CLIENT)
         if within is not None and repository.lower() not in {one.lower() for one in within}:
             raise Refused(CANNOT_READ.format(repository=repository))
         if key is not None:
@@ -1111,7 +1176,7 @@ class Orchestrator:
         quick = made["mode"] == Run.Mode.QUICK
         if not quick:
             await self._refuse_a_reached_ceiling(by)
-        limit = _allowance_limit(token, asked, found.allowance_cap_usd)
+        limit = _allowance_limit(token or client, asked, found.allowance_cap_usd)
         holds = approval.waits(made["mode"], len(made["personas"]), limit)
         try:
             await sync_to_async(_make)(
@@ -1123,6 +1188,7 @@ class Orchestrator:
                 ref=resolved.ref,
                 commit=resolved.commit,
                 token_name=token,
+                client_name=client,
                 request_key=key or "",
                 allowance=limit,
                 awaiting=holds,
@@ -1153,7 +1219,9 @@ class Orchestrator:
             at=self._clock(),
             person_id=by,
             login=person.login,
-            detail=_run_detail(source, run_id, token, ", awaiting approval" if holds else ""),
+            detail=_run_detail(
+                source, run_id, token, ", awaiting approval" if holds else "", client
+            ),
         )
         if holds:
             LOG.info("run %s of %s is awaiting approval", run_id, repository)
@@ -1532,7 +1600,7 @@ class Orchestrator:
                 at=now,
                 person_id=None,
                 login="",
-                detail=_run_detail(_source_of(run), run_id, run.token_name),
+                detail=_run_detail(_source_of(run), run_id, run.token_name, client=run.client_name),
             )
             LOG.info("run %s lapsed: nobody approved it", run_id)
             lapsed += 1
@@ -1553,7 +1621,9 @@ class Orchestrator:
         """The person and the run an approval or a drop is for, after the overdue runs lapse,
         or Refused: no such run, not theirs to answer, or not awaiting approval."""
         await self.lapse(self._clock())
-        return await sync_to_async(_answerer)(fields["by"], fields["run_id"], fields["within"])
+        return await sync_to_async(_answerer)(
+            fields["by"], fields["run_id"], fields["within"], fields["through"]
+        )
 
     async def approve(self, fields: Mapping[str, Any]) -> dict[str, Any]:
         """Approve a run awaiting approval, for the person who started it. The approval is
@@ -1611,7 +1681,7 @@ class Orchestrator:
             at=self._clock(),
             person_id=person.github_id,
             login=person.login,
-            detail=_run_detail(_source_of(run), run.id, run.token_name, how),
+            detail=_run_detail(_source_of(run), run.id, run.token_name, how, run.client_name),
         )
 
     async def screenshot(
@@ -1651,14 +1721,17 @@ class Orchestrator:
         await asyncio.to_thread(remove_workspace, self._workspaces, run_id)
 
 
-def _run_detail(source: str, run_id: str, token: str = "", how: str = "") -> str:
+def _run_detail(source: str, run_id: str, token: str = "", how: str = "", client: str = "") -> str:
     """An audit entry's detail for a run: where its files came from, then its id, so that two
-    runs of one commit can be told apart, then the agent token that started it, if one did, then
-    `how`, which says how the entry came about. The id, the token, and `how` are never what the
-    log's limit cuts: a source too long to fit with them is cut with an ellipsis."""
+    runs of one commit can be told apart, then the agent token or the OAuth client that started
+    it, if one did, then `how`, which says how the entry came about. The id, the token, the
+    client, and `how` are never what the log's limit cuts: a source too long to fit with them
+    is cut with an ellipsis."""
     named = f", run {run_id}"
     if token:
         named += f", with the token {token}"
+    if client:
+        named += f", with the client {client}"
     named += how
     room = audit.DETAIL_MOST - len(named)
     if len(source) > room:
@@ -1755,13 +1828,18 @@ def _set_state(run_id: str, state: Run.State, reason: str) -> None:
     )
 
 
-def _answerer(by: int, run_id: str, within: list[str] | None) -> tuple[Person, Run]:
+def _answerer(
+    by: int, run_id: str, within: list[str] | None, through: str | None = None
+) -> tuple[Person, Run]:
     """The person `by` and the run, when they may answer it, or Refused: there is no such
-    run for them, it is not theirs to answer, or it is not awaiting approval."""
+    run for them, it is not theirs to answer, a client answers a run that an agent token
+    started, which only its page answers, or it is not awaiting approval."""
     with transaction.atomic():
         person, run = _visible(by, run_id, within)
         if run.started_by != person.github_id:
             raise Refused(approval.NOT_YOURS_TO_APPROVE)
+        if through is not None and run.token_name:
+            raise Refused(approval.ON_ITS_PAGE)
         if run.state != Run.State.AWAITING_APPROVAL:
             raise Refused(approval.NOT_AWAITING)
     return person, run
@@ -1862,6 +1940,7 @@ def _runs_for(by: int) -> list[dict[str, Any]]:
             "findings": findings.get(run.id, 0),
             "testers": testers.get(run.id, 0),
             "token_name": run.token_name,
+            "client_name": run.client_name,
         }
         for run in rows
     ]
@@ -1930,6 +2009,7 @@ def _make(
     ref: str = "",
     commit: str = "",
     token_name: str = "",
+    client_name: str = "",
     request_key: str = "",
     allowance: Decimal | None = None,
     awaiting: bool = False,
@@ -1960,6 +2040,7 @@ def _make(
                 ref=ref,
                 commit=commit,
                 token_name=token_name,
+                client_name=client_name,
                 request_key=request_key,
                 allowance_usd=allowance,
                 state=Run.State.AWAITING_APPROVAL if awaiting else Run.State.QUEUED,
@@ -1979,11 +2060,11 @@ def _make(
         raise  # pragma: no cover  # nothing else here breaks a constraint
 
 
-def _allowance_limit(token: str, asked: str | None, cap: Decimal) -> Decimal | None:
+def _allowance_limit(starter: str, asked: str | None, cap: Decimal) -> Decimal | None:
     """What a start is judged against: the lower of the allowance it sent and the cap, none
-    when no token started it, and nothing when a token sent no allowance, so that a fault in
-    the web process makes runs wait and never spend."""
-    if not token:
+    when no token and no client started it, and nothing when a token or a client sent no
+    allowance, so that a fault in the web process makes runs wait and never spend."""
+    if not starter:
         return None
     if asked is None:
         return Decimal("0.00")
@@ -1993,9 +2074,10 @@ def _allowance_limit(token: str, asked: str | None, cap: Decimal) -> Decimal | N
 
 def _start_answer(run: Run, place: int, *, fresh: bool) -> dict[str, Any]:
     """What a start says of its run: its id, its state, and its place, which is 0 for a run
-    that waits for approval. That one says too what it waits on and when it lapses. A run just
-    made is queued or awaiting approval, however quickly it has since begun. A retried start
-    finds the run as it is now, and says its state, with its reason once it has one."""
+    that waits for approval (the tool's answer leaves it out). That one says too what it waits
+    on and when it lapses. A run just made is queued or awaiting approval, however quickly it
+    has since begun. A retried start finds the run as it is now, and says its state, with its
+    reason once it has one."""
     waiting = run.state == Run.State.AWAITING_APPROVAL
     state = run.state if not fresh else (run.state if waiting else Run.State.QUEUED)
     answer: dict[str, Any] = {"run_id": run.id, "state": str(state), "place": place}

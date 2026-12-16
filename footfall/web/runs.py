@@ -119,6 +119,7 @@ class _Row:
     by: str
     started: str
     token: str = ""
+    client: str = ""
 
 
 @dataclass(frozen=True)
@@ -256,6 +257,7 @@ def _row(run: RunListing) -> _Row:
         by=by,
         started=_when(run.created_at),
         token=run.token_name,
+        client=run.client_name,
     )
 
 
@@ -376,12 +378,16 @@ class _Meta:
     who: str
     token: str
     when: str
+    client: str = ""
 
     @property
     def text(self) -> str:
         """The line as plain text."""
-        with_token = f" with the token {self.token}" if self.token else ""
-        return f"{self.who}{with_token} {self.when}"
+        if self.token:
+            how = f" with the token {self.token}"
+        else:
+            how = f" through {self.client}" if self.client else ""
+        return f"{self.who}{how} {self.when}"
 
 
 def _meta(run: RunPage) -> _Meta:
@@ -394,12 +400,12 @@ def _meta(run: RunPage) -> _Meta:
         who = f"Started by {summary.started_by_login or 'someone Footfall no longer knows'}"
     started = f"at {_at(summary.created_at)}."
     if summary.finished_at is None:
-        return _Meta(who, summary.token_name, started)
+        return _Meta(who, summary.token_name, started, summary.client_name)
     ended = "Finished" if summary.state == "finished" else "Ended"
     began = datetime.fromisoformat(summary.created_at).astimezone(UTC)
     end = datetime.fromisoformat(summary.finished_at).astimezone(UTC)
     when = f"{end:%H:%M}" if end.date() == began.date() else _at(summary.finished_at)
-    return _Meta(who, summary.token_name, f"{started} {ended} at {when}.")
+    return _Meta(who, summary.token_name, f"{started} {ended} at {when}.", summary.client_name)
 
 
 def _figures(run: RunPage) -> list[_Figure]:
@@ -477,8 +483,9 @@ def _notice(run: RunPage) -> _Notice | None:
         "you" if summary.may_approve else (summary.started_by_login or "the person who started it")
     )
     verb = "approve" if summary.may_approve else "approves"
+    whose = "client's" if summary.client_name else "token's"
     lines = [
-        f"The run's estimate of ${waiting.estimate_usd} is above the token's allowance of "
+        f"The run's estimate of ${waiting.estimate_usd} is above the {whose} allowance of "
         f"${waiting.allowance_usd}. It waits until {who} {verb} it."
     ]
     if summary.may_approve and summary.spent_today_usd is not None:

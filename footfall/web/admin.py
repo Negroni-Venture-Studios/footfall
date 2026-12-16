@@ -49,6 +49,7 @@ _ACTIONS: Final = {
     "run_lapsed": "Run lapsed",
     "token_made": "Token made",
     "token_revoked": "Token revoked",
+    "client_approved": "Client approved",
 }
 _ADMINS_ONLY: Final = "Only an admin can see this page."
 # A read refused because the person is no longer an admin, which the orchestrator checks again.

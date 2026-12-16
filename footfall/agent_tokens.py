@@ -27,12 +27,15 @@ __all__ = [
     "EXPIRIES",
     "NAME_PATTERN",
     "SCOPES",
+    "WHAT",
     "TokenRefused",
+    "allowance_from",
     "drop_expired",
     "holds_token",
     "listing",
     "look_up",
     "make",
+    "readable_by",
     "revoke",
     "revoke_all",
 ]
@@ -42,7 +45,7 @@ SCOPES: Final = ("runs", "read")
 EXPIRIES: Final = {"30": 30, "90": 90, "365": 365, "never": None}
 _CENT: Final = Decimal("0.01")
 _USE_EVERY: Final = timedelta(minutes=1)  # the most often a lookup records a token's use
-_WHAT: Final = {"runs": "start and read runs", "read": "read runs"}
+WHAT: Final = {"runs": "start and read runs", "read": "read runs"}
 _BAD_NAME: Final = "A token's name must be 1 to 64 letters, digits, dots, hyphens, and underscores."
 _NOT_THERE: Final = "There is no such token."
 _NOT_VALID: Final = "That token is not valid."
@@ -64,7 +67,7 @@ def _usd(value: Decimal | None) -> str | None:
     return None if value is None else f"{value:.2f}"
 
 
-def _readable(person: Person) -> dict[str, str]:
+def readable_by(person: Person) -> dict[str, str]:
     """The repositories the person can read, by their lower-cased names."""
     names = Readable.objects.filter(person=person).values_list("repository", flat=True)
     return {name.lower(): name for name in names}
@@ -97,7 +100,7 @@ def listing(person: Person, now: datetime, cap: Decimal) -> list[dict[str, objec
     ]
 
 
-def _allowance(text: str, cap: Decimal, default: Decimal) -> Decimal:
+def allowance_from(text: str, cap: Decimal, default: Decimal) -> Decimal:
     """Dollars from 0 to `cap` with at most two decimal places, or `default` for blank text,
     or the cap when that is lower."""
     text = text.strip()
@@ -139,7 +142,7 @@ def make(
         raise TokenRefused("Choose what the token can do.")
     if expires not in EXPIRIES:
         raise TokenRefused("Choose when the token expires.")
-    readable = _readable(person)
+    readable = readable_by(person)
     for repository in repositories:
         if repository.lower() not in readable:
             raise TokenRefused(f"You cannot read {repository} on GitHub.")
@@ -149,7 +152,7 @@ def make(
         name=name,
         digest=digest,
         scope=scope,
-        allowance_usd=_allowance(allowance, cap, default) if scope == "runs" else None,
+        allowance_usd=allowance_from(allowance, cap, default) if scope == "runs" else None,
         made_at=now,
         expires_at=None if days is None else now + timedelta(days=days),
     )
@@ -162,7 +165,7 @@ def make(
         at=now,
         person_id=person.github_id,
         login=person.login,
-        detail=f"{name}, {_WHAT[scope]}",
+        detail=f"{name}, {WHAT[scope]}",
     )
     return token.id
 
@@ -210,7 +213,7 @@ def look_up(digest: str, now: datetime) -> dict[str, object]:
     )
     if token is None:
         raise TokenRefused(_NOT_VALID)
-    readable = _readable(token.person)
+    readable = readable_by(token.person)
     listed = [one.repository.lower() for one in token.repositories.all()]
     if listed:
         reached = [readable[name] for name in listed if name in readable]

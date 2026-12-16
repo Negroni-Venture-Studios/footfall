@@ -4,6 +4,9 @@ Import `footfall.db` before this module, or call its `setup`: it configures Djan
 models cannot be imported until that is done.
 """
 
+from typing import ClassVar
+
+from django.conf import settings
 from django.contrib.sessions.backends.base import SessionBase
 from django.contrib.sessions.base_session import AbstractBaseSession
 from django.db import models
@@ -30,3 +33,26 @@ class PersonSession(AbstractBaseSession):
         from footfall.web.sessions import SessionStore
 
         return SessionStore
+
+
+class ClientApproval(models.Model):
+    """What a person approved for an OAuth client on the consent page. There is one row for each
+    person and client, and the latest approval governs every token the client holds for that
+    person. `repositories` is empty for every repository the person can read, and
+    `allowance_usd` is null for a client that may only read."""
+
+    person = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    application = models.ForeignKey(
+        settings.OAUTH2_PROVIDER_APPLICATION_MODEL, on_delete=models.CASCADE
+    )
+    scope = models.CharField(max_length=16)
+    repositories = models.JSONField(default=list)
+    allowance_usd = models.DecimalField(max_digits=10, decimal_places=2, null=True)
+    approved_at = models.DateTimeField()
+
+    class Meta:
+        constraints: ClassVar = [
+            models.UniqueConstraint(
+                fields=["person", "application"], name="one_approval_for_each_client"
+            ),
+        ]

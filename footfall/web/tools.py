@@ -88,8 +88,8 @@ class ToolRefused(Exception):
 
 @dataclass(frozen=True)
 class Caller:
-    """Who calls: one agent token. `repositories` are those the token reaches, which are all
-    of the person's when `limited` is false."""
+    """Who calls: one agent token or one approved OAuth client. `repositories` are those it
+    reaches, which are all of the person's when `limited` is false."""
 
     person: int
     login: str
@@ -101,6 +101,8 @@ class Caller:
     allowance_usd: str | None = None
     # Whether the caller may answer a question about starting a run. A token never may.
     may_approve: bool = False
+    # The name of the OAuth client that calls, which an agent token's caller has none of.
+    client: str = ""
 
     @property
     def within(self) -> tuple[str, ...] | None:
@@ -191,7 +193,8 @@ async def start_run(
             personas=personas,
             model=model,
             request_key=request_key,
-            token=caller.token,
+            token=caller.token or None,
+            client=caller.client or None,
             allowance=caller.allowance_usd,
             within=within,
         )
@@ -206,20 +209,25 @@ async def start_run(
         if started.reason:
             answer["reason"] = clean_text(started.reason, REASON_MOST)
         return answer
-    return _awaiting_answer(started.run_id, caller.login, started.awaiting)
+    return _awaiting_answer(
+        started.run_id, caller.login, started.awaiting, by_client=bool(caller.client)
+    )
 
 
-def awaiting_message(*, login: str, page: str, awaiting: Awaiting) -> str:
+def awaiting_message(*, login: str, page: str, awaiting: Awaiting, by_client: bool = False) -> str:
     """What an agent is told of a run waiting for approval: why, who approves it, where, and
-    when Footfall cancels it."""
+    when Footfall cancels it. The allowance is the client's or the token's."""
+    whose = "client's" if by_client else "token's"
     return (
-        f"The run's estimate of ${awaiting.estimate_usd} is above the token's allowance of "
+        f"The run's estimate of ${awaiting.estimate_usd} is above the {whose} allowance of "
         f"${awaiting.allowance_usd}. It waits until {login} approves it on its page, {page}. "
         f"Footfall cancels it at {said_until(awaiting.lapses_at)} if nobody approves it."
     )
 
 
-def _awaiting_answer(run_id: str, login: str, awaiting: Awaiting) -> dict[str, object]:
+def _awaiting_answer(
+    run_id: str, login: str, awaiting: Awaiting, *, by_client: bool = False
+) -> dict[str, object]:
     page = page_address(run_id)
     return {
         "run_id": run_id,
@@ -228,7 +236,7 @@ def _awaiting_answer(run_id: str, login: str, awaiting: Awaiting) -> dict[str, o
         "estimate_usd": awaiting.estimate_usd,
         "allowance_usd": awaiting.allowance_usd,
         "approve_by": awaiting.lapses_at,
-        "message": awaiting_message(login=login, page=page, awaiting=awaiting),
+        "message": awaiting_message(login=login, page=page, awaiting=awaiting, by_client=by_client),
     }
 
 
@@ -278,7 +286,8 @@ async def answer_approval(
             f"{page_address(run_id)}."
         )
     client = orchestrator.connect()
-    through = caller.token or "a client"
+    # The orchestrator refuses an empty `through`, so a caller with neither name is "a client".
+    through = caller.client or caller.token or "a client"
     try:
         if approved is True:
             await client.approve(caller.person, run_id, within=caller.within, through=through)
@@ -321,7 +330,9 @@ def status_of(page: RunPage) -> dict[str, object]:
     if run.state in ("failed", "cancelled"):
         answer["reason"] = clean_text(run.reason, REASON_MOST)
     if run.state == "awaiting_approval" and run.awaiting is not None:
-        waiting = _awaiting_answer(run.id, run.started_by_login, run.awaiting)
+        waiting = _awaiting_answer(
+            run.id, run.started_by_login, run.awaiting, by_client=bool(run.client_name)
+        )
         for name in ("estimate_usd", "allowance_usd", "approve_by", "message"):
             answer[name] = waiting[name]
     return answer

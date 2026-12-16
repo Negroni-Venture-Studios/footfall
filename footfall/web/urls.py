@@ -2,7 +2,19 @@
 
 from django.urls import path, register_converter
 
-from footfall.web import admin, chrome, endpoint, runs, setup, signin, tokens, views, webhook
+from footfall.web import (
+    admin,
+    chrome,
+    consent,
+    endpoint,
+    oauth_views,
+    runs,
+    setup,
+    signin,
+    tokens,
+    views,
+    webhook,
+)
 
 register_converter(runs.RunId, "run")
 
@@ -35,5 +47,10 @@ urlpatterns = [
     path("theme", chrome.theme),
     path("github/webhook", webhook.receive),
     path("mcp", endpoint.mcp),
+    path("oauth/authorize", consent.ConsentView.as_view()),
+    path("oauth/token", oauth_views.TokenView.as_view()),
+    path("oauth/revoke", oauth_views.RevokeView.as_view()),
+    path(".well-known/oauth-authorization-server", oauth_views.authorization_server),
+    path(".well-known/oauth-protected-resource/mcp", oauth_views.protected_resource),
     path("health", views.health),
 ]

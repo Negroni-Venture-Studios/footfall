@@ -13,7 +13,7 @@ from django.utils import timezone
 from django.views.decorators.http import require_http_methods
 
 from footfall.orchestrator.client import OrchestratorRefused, PersonAccess
-from footfall.web import chrome, orchestrator
+from footfall.web import chrome, oauth, orchestrator
 from footfall.web.app import authorize_url, callback_url, challenge, is_code
 from footfall.web.pages import page, redirect
 from footfall.web.sessions import PERSON, end_expired_sessions, end_sessions_of
@@ -21,6 +21,8 @@ from footfall.web.setup import SETUP
 
 SIGN_IN_STATE: Final = "sign_in_state"
 SIGN_IN_VERIFIER: Final = "sign_in_verifier"
+# Where the consent page sends a person who is not signed in, so that they return to it.
+SIGN_IN_NEXT: Final = "sign_in_next"
 SIGN_IN_LENGTH: Final = timedelta(minutes=10)  # GitHub's code lasts ten minutes
 _AGAIN: Final = "Sign in again."
 
@@ -41,6 +43,7 @@ def current_person(request: HttpRequest) -> PersonAccess | None:
         access = None
     if access is None or not access.allowed:
         end_sessions_of(person_id)
+        oauth.forget_tokens_of(person_id)
         request.session.flush()
         return None
     chrome.remember(request, access)
@@ -64,6 +67,7 @@ def signin_github(request: HttpRequest) -> HttpResponse:
     if not app.installed or app.client_id is None:
         return redirect("/setup")
     end_expired_sessions()
+    oauth.clear_expired()
     state = secrets.token_urlsafe(32)
     verifier = secrets.token_urlsafe(48)
     request.session[SIGN_IN_STATE] = state
@@ -79,6 +83,7 @@ async def signin_callback(request: HttpRequest) -> HttpResponse:
     follows. The code, the state, and the verifier are never logged or shown."""
     expected = await request.session.apop(SIGN_IN_STATE, None)
     verifier = await request.session.apop(SIGN_IN_VERIFIER, None)
+    back = await request.session.apop(SIGN_IN_NEXT, None)
     given = request.GET.get("state", "")
     if (
         not isinstance(expected, str)
@@ -99,6 +104,7 @@ async def signin_callback(request: HttpRequest) -> HttpResponse:
         return _failed(request, str(refusal))
     if not signed_in.allowed:
         await sync_to_async(end_sessions_of)(signed_in.id)
+        await sync_to_async(oauth.forget_tokens_of)(signed_in.id)
         await request.session.aflush()  # its row is gone, and saving it would be an error
         return page(request, "footfall/refused.html", {"reason": signed_in.reason}, status=403)
     await request.session.acycle_key()
@@ -107,7 +113,7 @@ async def signin_callback(request: HttpRequest) -> HttpResponse:
     await request.session.aset_expiry(
         timezone.now() + timedelta(seconds=settings.SESSION_COOKIE_AGE)
     )
-    return redirect("/")
+    return redirect(chrome.local_path(back) if isinstance(back, str) else "/")
 
 
 @require_http_methods(["POST"])

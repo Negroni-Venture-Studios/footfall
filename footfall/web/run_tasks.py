@@ -101,7 +101,9 @@ def _state(page: RunPage, days: int, caller: Caller, dismissed: bool = False) ->
         )
 
     if run.state == "awaiting_approval" and run.awaiting is not None:
-        if caller.may_approve and run.may_approve and not dismissed:
+        # A run an agent token started is approved only on its page, whoever asks.
+        asks = caller.may_approve and caller.scope == "runs"
+        if asks and run.may_approve and not run.token_name and not dismissed:
             return TaskState(
                 run.id,
                 "input_required",
@@ -112,7 +114,10 @@ def _state(page: RunPage, days: int, caller: Caller, dismissed: bool = False) ->
                 poll_ms=POLL_MS,
             )
         message = awaiting_message(
-            login=run.started_by_login, page=page_address(run.id), awaiting=run.awaiting
+            login=run.started_by_login,
+            page=page_address(run.id),
+            awaiting=run.awaiting,
+            by_client=bool(run.client_name),
         )
         return task("working", message=message)
     if run.state in _WORKING:
@@ -197,14 +202,13 @@ class RunTasks:
         """Take the answer to a run's question: yes approves it and no drops it. A question the
         person dismissed leaves the run waiting, and the task goes back to working. False for a
         caller that may not approve, and for a run it cannot answer."""
-        if not isinstance(caller, Caller) or not caller.may_approve:
+        if not isinstance(caller, Caller) or not caller.may_approve or caller.scope != "runs":
             return False
         if not RUN_ID_PATTERN.fullmatch(task_id):
             return False
         approved = approval_in(answers)
-        # Pull request 8 must also refuse a client's approval of a run that an agent token
-        # started. The spec says those are approved only on their page. Here every caller that
-        # may approve is a client, and none exists yet.
+        # A run an agent token started is approved only on its page. The orchestrator refuses
+        # a client's answer for one, so the answer below fails and the task stays as it is.
         if approved is None:
             self._dismissed.add((caller, task_id))
             return True
