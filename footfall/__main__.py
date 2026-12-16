@@ -467,12 +467,10 @@ def _web(settings: Settings) -> int:
         # requests open their own, in a thread of their own.
         connections.close_all()
     # Imported here so that no other command loads Uvicorn.
-    import uvicorn
-
-    from footfall.web.server import log_paths_only, web_config
+    from footfall.web.server import log_paths_only, serve, web_config
 
     log_paths_only()  # before Uvicorn logs a request, whose query can hold a code
-    asyncio.run(uvicorn.Server(web_config()).serve())
+    asyncio.run(serve(web_config()))
     return 0
 
 

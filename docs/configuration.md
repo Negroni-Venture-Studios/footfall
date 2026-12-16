@@ -29,6 +29,7 @@ A value set in Settings comes first. Where Settings has none, the orchestrator u
 | Daily ceiling for this instance | $50 | `FOOTFALL_DAILY_SPEND_USD` |
 | Default allowance | $5, from $0 to $1,000 | |
 | Highest allowance | The cost ceiling for a run, from $0 to $1,000 | |
+| Allowed clients | Any client | |
 | Team that may sign in | The whole organisation | |
 | Days runs are kept | 14 | `FOOTFALL_RETENTION_DAYS` |
 
@@ -84,6 +85,6 @@ Footfall's tests set `FOOTFALL_HOME` and `FOOTFALL_BIN`. A server leaves them un
 
 ## What Footfall never logs
 
-Footfall never logs the Anthropic key, the App's keys, the secret key, a GitHub token, or the throwaway password and authenticator secret for an app's sign-in. [What Footfall protects against](security.md) says where each is kept and who can read it.
+Footfall never logs the Anthropic key, the App's keys, the secret key, a GitHub token, or the throwaway password and authenticator secret for an app's sign-in. It never logs a client's metadata document or registration, or an OAuth token, code, or verifier. [What Footfall protects against](security.md) says where each is kept and who can read it.
 
 [Writing a manifest and briefs](manifest.md#signing-in) describes the settings an app's seed step receives.

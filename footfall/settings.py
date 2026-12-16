@@ -51,7 +51,12 @@ OAUTH2_PROVIDER: Final = {
     "ALLOWED_REDIRECT_URI_SCHEMES": ["http", "https"],
     "REQUEST_APPROVAL_PROMPT": "force",
     "OIDC_ENABLED": False,
-    "CIMD_ENABLED": False,
+    # Clients connect with a client ID metadata document, which the orchestrator fetches for
+    # the web process, and Settings may list the hosts they may come from. Footfall serves
+    # registration itself, so the library's registration views are never routed.
+    "CIMD_ENABLED": True,
+    "CIMD_METADATA_FETCHER": "footfall.web.clients.OrchestratorFetcher",
+    "CIMD_REGISTRATION_PERMISSION_CLASSES": ("footfall.web.clients.ListedHosts",),
     "DCR_ENABLED": False,
 }
 # Where a person who is not signed in is sent.

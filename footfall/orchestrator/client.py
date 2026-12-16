@@ -24,10 +24,11 @@ import os
 import shutil
 import sys
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Final, TextIO, cast
 
+from footfall.client_metadata import NAME_MOST, REDIRECTS_MOST, redirect_fit
 from footfall.manifest import load_brief, load_manifest, require_listed
 from footfall.orchestrator.doctor import Check
 from footfall.orchestrator.export import (
@@ -60,6 +61,7 @@ __all__ = [
     "App",
     "Awaiting",
     "ClientApproved",
+    "ClientDocument",
     "FindingView",
     "GroupView",
     "HostsView",
@@ -175,6 +177,19 @@ class PersonAccess:
     repositories: list[str]
     # When the person was last refused, as ISO 8601, or None. Only `oauth_person` answers it.
     void_before: str | None = None
+    # The hosts Settings lists as allowed clients, none for any client. Only `oauth_person`
+    # answers it, and it must.
+    allowed_clients: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ClientDocument:
+    """What the orchestrator kept of a client's metadata document: the client's name, which may
+    be empty, its redirect addresses, and how many seconds to keep them."""
+
+    name: str
+    redirect_uris: tuple[str, ...]
+    max_age: int
 
 
 @dataclass(frozen=True)
@@ -821,6 +836,33 @@ def parse_person_access(value: object) -> PersonAccess:
     )
 
 
+def parse_oauth_person(value: object) -> PersonAccess:
+    """A reply to `oauth_person`: as `person`'s, and the hosts Settings lists as allowed
+    clients, which it must carry, so that a fault never reads as an open list."""
+    data = _object(value)
+    hosts = data.get("allowed_clients")
+    if not isinstance(hosts, list) or not all(isinstance(host, str) for host in hosts):
+        raise OrchestratorError(_GARBLED)
+    return replace(parse_person_access(data), allowed_clients=tuple(hosts))
+
+
+def parse_client_document(value: object) -> ClientDocument:
+    """A reply to `client_document`. The name and addresses must meet the rules for a client's
+    metadata again, and the lifetime must be one the orchestrator gives."""
+    data = _object(value)
+    name = _text(data, "name")
+    uris = _texts(data.get("redirect_uris"))
+    max_age = _whole(data, "max_age")
+    if (
+        len(name) > NAME_MOST
+        or not 1 <= len(uris) <= REDIRECTS_MOST
+        or not all(redirect_fit(uri) for uri in uris)
+        or not 300 <= max_age <= 86400
+    ):
+        raise OrchestratorError(_GARBLED)
+    return ClientDocument(name, tuple(uris), max_age)
+
+
 def parse_client_approved(value: object) -> ClientApproved:
     """A reply to `approve_client`: what the orchestrator accepted."""
     data = _object(value)
@@ -1113,7 +1155,20 @@ class OrchestratorClient:
     async def oauth_person(self, person_id: int) -> PersonAccess:
         """What `person` finds, with when the person was last refused. It records that an OAuth
         client used the person's access."""
-        return parse_person_access(await self._call("oauth_person", id=person_id))
+        return parse_oauth_person(await self._call("oauth_person", id=person_id))
+
+    async def allowed_clients(self) -> tuple[str, ...]:
+        """The hosts Settings lists as allowed clients, or none, which allows any."""
+        data = _object(await self._call("allowed_clients"))
+        hosts = data.get("hosts")
+        if not isinstance(hosts, list) or not all(isinstance(host, str) for host in hosts):
+            raise OrchestratorError(_GARBLED)
+        return tuple(hosts)
+
+    async def client_document(self, url: str) -> ClientDocument:
+        """The metadata document at `url`, which the orchestrator fetches. It refuses with one
+        message whatever the reason."""
+        return parse_client_document(await self._call("client_document", url=url))
 
     async def approve_client(
         self,
@@ -1138,6 +1193,10 @@ class OrchestratorClient:
                 allowance=allowance,
             )
         )
+
+    async def revoke_client(self, by: int, *, client: str, returns_to: str) -> None:
+        """Record that the person `by` revoked an OAuth client, which returned to `returns_to`."""
+        await self._call("revoke_client", by=by, client=client, returns_to=returns_to)
 
     async def audit(self, action: str) -> None:
         """Add an event of the web process's own to the audit log. It carries no detail."""

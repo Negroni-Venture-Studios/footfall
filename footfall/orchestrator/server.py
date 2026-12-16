@@ -36,6 +36,9 @@ and lets each ask only for its own ops.
     {"op": "sign_in", "code": "...", "verifier": "...", "redirect_uri": "https://..."}
     {"op": "person", "id": 583231}
     {"op": "oauth_person", "id": 583231}
+    {"op": "revoke_client", "by": 583231, "client": "Claude", "returns_to": "claude.ai"}
+    {"op": "allowed_clients"}
+    {"op": "client_document", "url": "https://claude.ai/oauth/client-metadata"}
     {"op": "audit", "action": "setup_code_used"}
     {"op": "deliver", "event": "...", "delivery": "...", "signature": "sha256=...", "body": "..."}
     {"op": "settings", "by": 583231}
@@ -83,8 +86,17 @@ for. Each carries a token's SHA-256 digest and never its value, and no digest is
 The last two serve the OAuth server in the web process (see `footfall.client_approvals`).
 `approve_client` checks and records what a person approved for a client on the consent page,
 and answers what it accepted. `oauth_person` answers as `person` does, with when the person
-was last refused, and records that a client used their access. Neither carries a token, a
-code, or a verifier.
+was last refused, and the hosts Settings lists as allowed clients, and records that a client
+used their access. `allowed_clients` answers those hosts alone, for the consent page and the
+permission check before a first fetch. Neither carries a token, a code, or a verifier.
+
+`revoke_client` records that a person revoked an OAuth client, before the web process deletes
+its tokens, codes, and approval.
+
+`client_document` fetches the metadata document of an OAuth client from its address (see
+`footfall.orchestrator.client_documents`) and answers the client's name, its redirect
+addresses, and how many seconds the web process may keep them. It refuses, with one message
+whatever the reason, a document it will not use.
 """
 
 import asyncio
@@ -125,9 +137,10 @@ from footfall.accounts import Accounts, AccountsError
 from footfall.agent_tokens import TokenRefused, drop_expired
 from footfall.audit import prune
 from footfall.github import REPOSITORY_PATTERN, GitHub, GitHubError
+from footfall.hosts import Resolver
 from footfall.keyfiles import KeyFileError
 from footfall.manifest import Brief, Manifest, ManifestError, load_brief, load_manifest
-from footfall.orchestrator import approval
+from footfall.orchestrator import approval, client_documents
 from footfall.orchestrator.checks import CheckLoop, Deliveries
 from footfall.orchestrator.doctor import Check, sandbox_checks
 from footfall.orchestrator.from_github import (
@@ -146,6 +159,7 @@ from footfall.orchestrator.instance_settings import (
     PERSON_DAY_CEILING_USD,
     Effective,
     SettingsRefused,
+    allowed_clients,
     change,
     load,
     person_ceiling,
@@ -213,9 +227,12 @@ from footfall.token_value import DIGEST_PATTERN
 from footfall.webhook import BODY_MOST, DELIVERY, ENCODED_MOST, EVENT, SIGNATURE
 
 __all__ = [
+    "BUSY_DOCUMENT",
     "MAX_REQUEST",
     "OPERATIONS",
+    "UNUSABLE_DOCUMENT",
     "WEB_OPERATIONS",
+    "Busy",
     "Orchestrator",
     "PersonSpends",
     "Refused",
@@ -248,6 +265,18 @@ _READ_TIMEOUT: Final = 30.0
 # executor for up to some minutes, and that executor has few threads (eight on a 4 vCPU
 # host), which every other `to_thread` call shares.
 MOST_DOWNLOADS: Final = 2
+# The fetches of clients' metadata documents that run at once, which is also the threads of the
+# executor their lookups use. A client may name a host whose DNS never answers. The fetch's
+# deadline abandons the wait and not the thread, so the lookups have an executor of their own,
+# and a fetch past the bound is refused at once. Fetches are rare, made when a client is first
+# seen and about once a day for each client, so 4 serves a burst of clients and holds the
+# threads a stuck lookup can keep to 4. A host also has at most one lookup at a time, counting
+# one whose fetch has timed out and whose thread still runs, so that one host that never
+# answers cannot take the other slots.
+DOCUMENTS_AT_ONCE: Final = 4
+# What the orchestrator says of a client document it will not use, whatever the reason.
+UNUSABLE_DOCUMENT: Final = "Footfall could not use that client's metadata document."
+BUSY_DOCUMENT: Final = client_documents.BUSY_DOCUMENT
 # Free bytes the workspaces' disk keeps beyond the room that the downloads under way may take.
 DISK_RESERVE: Final = 2 * 1024**3
 _DISCARD_LIMIT: Final = 1024 * 1024
@@ -416,6 +445,10 @@ def _is_client(value: object) -> bool:
     return isinstance(value, str) and 1 <= len(value) <= 64 and value.isprintable()
 
 
+def _is_document_url(value: object) -> bool:
+    return isinstance(value, str) and 1 <= len(value) <= 255
+
+
 def _is_returns_to(value: object) -> bool:
     return isinstance(value, str) and 1 <= len(value) <= 253 and value.isprintable()
 
@@ -488,6 +521,10 @@ _RETURNS_TO = (
 _CLIENT_OR_NULL = (
     _is_optional_client_name,
     "must be 1 to 64 characters naming the client that started the run, or null",
+)
+_DOCUMENT_URL = (
+    _is_document_url,
+    "must be 1 to 255 characters naming a client's metadata document",
 )
 _WITHIN = (_is_within, "must be a list of up to 100 repositories, or null")
 _WEB_ACTION = (_is_web_action, f"must be one of {', '.join(sorted(WEB_ACTIONS))}")
@@ -569,6 +606,9 @@ _OPS: Final[Mapping[str, Mapping[str, tuple[Callable[[object], bool], str]]]] = 
     "revoke_token": {"by": _ID, "token": _ID},
     "agent_token": {"digest": _DIGEST},
     "oauth_person": {"id": _ID},
+    "allowed_clients": {},
+    "revoke_client": {"by": _ID, "client": _CLIENT, "returns_to": _RETURNS_TO},
+    "client_document": {"url": _DOCUMENT_URL},
     "approve_client": {
         "by": _ID,
         "client": _CLIENT,
@@ -611,6 +651,9 @@ WEB_OPERATIONS: Final = frozenset(
         "run_results",
         "oauth_person",
         "approve_client",
+        "allowed_clients",
+        "client_document",
+        "revoke_client",
     }
 )
 
@@ -630,6 +673,11 @@ def default_callers() -> dict[int, frozenset[str]]:
 
 class Refused(Exception):
     """A request the orchestrator will not carry out. Its message says why."""
+
+
+class Busy(Refused):
+    """A document fetch refused for want of capacity. It is no verdict on the client or its
+    document, so nothing is recorded against either."""
 
 
 class _KeyTaken(Exception):
@@ -754,8 +802,20 @@ class Orchestrator:
         disk_free: Callable[[Path], int] = _free_bytes,
         results: Path = RESULTS,
         monotonic: Callable[[], float] = monotonic,
+        resolver: Resolver | None = None,
+        exchange: client_documents.Exchange = client_documents.exchange,
     ) -> None:
         self._base = limits
+        self._lookups = ThreadPoolExecutor(
+            max_workers=DOCUMENTS_AT_ONCE, thread_name_prefix="document"
+        )
+        # The hosts a lookup thread is still running for.
+        self._looking: set[str] = set()
+        # The document fetches under way, by address.
+        self._fetching: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._resolver = self._look_up if resolver is None else resolver
+        self._documents = asyncio.Semaphore(DOCUMENTS_AT_ONCE)
+        self._exchange = exchange
         self._monotonic = monotonic
         # Whether each repository has a manifest, as GitHub last said, and when. Keyed by the
         # lower-cased name. An answer GitHub did not give is not kept.
@@ -869,11 +929,78 @@ class Orchestrator:
             case "agent_token":
                 return await sync_to_async(self._agent_token)(fields["digest"])
             case "oauth_person":
-                return await self._github().oauth_person(fields["id"])
+                person = await self._github().oauth_person(fields["id"])
+                hosts = await sync_to_async(allowed_clients)()
+                return {**person, "allowed_clients": list(hosts)}
+            case "revoke_client":
+                return await sync_to_async(self._revoke_client)(fields)
+            case "allowed_clients":
+                return {"hosts": list(await sync_to_async(allowed_clients)())}
+            case "client_document":
+                return await self._client_document(fields["url"])
             case "approve_client":
                 return await sync_to_async(self._approve_client)(fields)
             case _:
                 raise AssertionError(op)
+
+    async def _look_up(self, host: str, port: int) -> list[str]:
+        """Resolve a document's host on the executor of document lookups. A host with a lookup
+        still running, one whose fetch timed out included, is not looked up again. Nor is a host
+        when as many lookups as the executor has threads are running: it would queue behind
+        them, wait out the fetch's deadline, and fail as an ordinary refusal."""
+        if host in self._looking or len(self._looking) >= DOCUMENTS_AT_ONCE:
+            LOG.info("client document refused: reason=capacity host=%s", host)
+            raise client_documents.LookupBusy(host)
+        loop = asyncio.get_running_loop()
+
+        def done(_: object) -> None:
+            with contextlib.suppress(RuntimeError):  # the loop has closed
+                loop.call_soon_threadsafe(self._looking.discard, host)
+
+        self._looking.add(host)
+        work = self._lookups.submit(
+            functools.partial(socket.getaddrinfo, host, port, type=socket.SOCK_STREAM)
+        )
+        work.add_done_callback(done)
+        return [str(info[4][0]) for info in await asyncio.wrap_future(work)]
+
+    async def _client_document(self, url: str) -> dict[str, Any]:
+        """The document at `url`. A fetch of an address that another is still fetching waits
+        for that fetch's answer, so that two people connecting a new client at once are both
+        answered, and neither is refused as busy."""
+        running = self._fetching.get(url)
+        if running is None:
+            running = asyncio.ensure_future(self._fetch_document(url))
+            self._fetching[url] = running
+
+            def done(task: "asyncio.Future[dict[str, Any]]") -> None:
+                self._fetching.pop(url, None)
+                if not task.cancelled():
+                    task.exception()  # read, so that a fetch nobody awaits logs nothing
+
+            running.add_done_callback(done)
+        # Shielded, so that one caller that gives up does not cancel the fetch for the others.
+        return await asyncio.shield(running)
+
+    async def _fetch_document(self, url: str) -> dict[str, Any]:
+        if self._documents.locked():
+            LOG.info("client document refused: reason=capacity")
+            raise Busy(BUSY_DOCUMENT)
+        async with self._documents:
+            hosts = await sync_to_async(allowed_clients)()
+            try:
+                document = await client_documents.fetch(
+                    url, allowed=hosts, resolver=self._resolver, exchange=self._exchange
+                )
+            except client_documents.DocumentBusy:
+                raise Busy(BUSY_DOCUMENT) from None
+            except client_documents.DocumentRefused:
+                raise Refused(UNUSABLE_DOCUMENT) from None
+        return {
+            "name": document.name,
+            "redirect_uris": list(document.redirect_uris),
+            "max_age": document.max_age,
+        }
 
     async def _deliver(self, fields: Mapping[str, Any]) -> dict[str, bool]:
         if self._deliveries is None:
@@ -894,8 +1021,8 @@ class Orchestrator:
             today = _start_of_day(now)
             values = {
                 name: {
-                    "value": _text_of(getattr(found, name)),
-                    "set": _text_of(getattr(found, name))
+                    "value": _text_of(getattr(found, name), name),
+                    "set": _text_of(getattr(found, name), name)
                     if found.sources[name] == "settings"
                     else "",
                     "source": found.sources[name],
@@ -1038,6 +1165,16 @@ class Orchestrator:
                 )
             except TokenRefused as refused:
                 raise Refused(str(refused)) from None
+
+    def _revoke_client(self, fields: Mapping[str, Any]) -> dict[str, object]:
+        with transaction.atomic():
+            client_approvals.revoke(
+                _viewer(fields["by"]),
+                client=fields["client"],
+                returns_to=fields["returns_to"],
+                now=self._clock(),
+            )
+            return {}
 
     def _agent_token(self, digest: str) -> dict[str, object]:
         with transaction.atomic():
@@ -1946,11 +2083,14 @@ def _runs_for(by: int) -> list[dict[str, Any]]:
     ]
 
 
-def _text_of(value: object) -> str:
-    """A value as Settings shows it: an amount with two decimals, a list with commas."""
+def _text_of(value: object, name: str = "") -> str:
+    """A value as Settings shows it: an amount with two decimals, a list with commas, and the
+    allowed clients one host on each line."""
     match value:
         case Decimal():
             return f"{value:.2f}"
+        case tuple() | list() if name == "allowed_clients":
+            return "\n".join(value)
         case tuple() | list():
             return ", ".join(value)
     return str(value)

@@ -16,6 +16,7 @@ from tests.oauth_flows import (
     CLAUDE_CALLBACK,
     LOCAL_CALLBACK,
     STATE,
+    approve,
     asked,
     claude_client,
     local_client,
@@ -34,6 +35,7 @@ from tests.web_fakes import FakeOrchestrator
 __all__ = ["orchestrator", "the_domain"]  # the autouse fixtures of the web tests
 
 SHOP, API = "acme/shop", "acme/api"
+CLIENT_CALLS = ("allowed_clients", "client_document")
 AUTHORIZE = "/oauth/authorize"
 OCTOCAT_CAN_READ = PersonAccess(
     OCTOCAT, "octocat", True, True, "2026-12-07T10:00:00+00:00", [API, SHOP]
@@ -152,7 +154,7 @@ def test_the_page_shows_the_mockups_content(client: Client, known: FakeOrchestra
     )
     assert "csrfmiddlewaretoken" in body
     assert calls(known, "person") == [{"id": OCTOCAT}]
-    assert [name for name, _ in known.calls] == ["person", "tokens"]
+    assert [name for name, _ in known.calls] == ["allowed_clients", "person", "tokens"]
 
 
 def test_a_loopback_client_is_an_app_on_this_computer(
@@ -386,7 +388,9 @@ def test_a_request_footfall_cannot_return_shows_fixed_copy(
         ) in body
         shown = without_the_toggles_way_back(body)
         assert "evil" not in shown and "no-such-client" not in shown
-        assert [name for name, _ in known.calls] == ["person"]
+        # An address as a client_id is fetched as a metadata document, and refused.
+        others = [name for name, _ in known.calls if name not in CLIENT_CALLS]
+        assert others == ["person"]
 
 
 @pytest.mark.parametrize(
@@ -467,3 +471,14 @@ def test_an_approval_the_orchestrator_refuses_for_the_person_is_not_kept(
     response = client.post(AUTHORIZE, approval_form(app, CLAUDE_CALLBACK))
     assert response.status_code == 400
     assert not ClientApproval.objects.exists()
+
+
+def test_an_approval_keeps_where_the_client_returns(
+    client: Client, known: FakeOrchestrator
+) -> None:
+    signed_in(client, known)
+    claude, code = claude_client(), local_client()
+    approve(client, claude, CLAUDE_CALLBACK)
+    approve(client, code, LOCAL_CALLBACK)
+    kept = {a.application.name: a.returns_to for a in ClientApproval.objects.all()}
+    assert kept == {"Claude": "claude.ai", "Claude Code": ""}

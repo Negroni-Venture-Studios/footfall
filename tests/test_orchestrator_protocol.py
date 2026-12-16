@@ -14,6 +14,7 @@ import stat
 import tarfile
 import tempfile
 import threading
+import time
 from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
@@ -36,7 +37,7 @@ from footfall.github import GitHub
 from footfall.keyfiles import write_key
 from footfall.manifest import MAX_NAME_LENGTH
 from footfall.orchestrator import client as orchestrator_client
-from footfall.orchestrator import server
+from footfall.orchestrator import client_documents, server
 from footfall.orchestrator.approval import (
     DECLINED,
     NOT_AWAITING,
@@ -52,6 +53,7 @@ from footfall.orchestrator.client import (
     AuditEntry,
     Awaiting,
     ClientApproved,
+    ClientDocument,
     FindingView,
     GroupView,
     HostsView,
@@ -78,6 +80,7 @@ from footfall.orchestrator.client import (
     submit_folder,
     wait_for,
 )
+from footfall.orchestrator.client_documents import BUSY_DOCUMENT
 from footfall.orchestrator.doctor import Check
 from footfall.orchestrator.from_github import SHORT_OF_DISK
 from footfall.orchestrator.instance_settings import NAMES
@@ -99,6 +102,7 @@ from footfall.orchestrator.server import (
     MAX_REQUEST,
     NO_KEY,
     OPERATIONS,
+    UNUSABLE_DOCUMENT,
     WEB_OPERATIONS,
     PersonSpends,
     day_spend,
@@ -145,6 +149,7 @@ from tests.orchestrator_fakes import (
     wait_for_socket,
     workspace_for,
 )
+from tests.test_client_documents import CALLBACK, PUBLIC, URL, Canned, answers, document, served
 
 pytestmark = pytest.mark.usefixtures("async_database")
 
@@ -1010,6 +1015,9 @@ def test_the_default_callers_are_the_orchestrators_own_user_and_the_web_process(
         "drop",
         "oauth_person",
         "approve_client",
+        "allowed_clients",
+        "client_document",
+        "revoke_client",
     } == OPERATIONS
     assert {
         "start_from_github",
@@ -1041,9 +1049,12 @@ def test_the_default_callers_are_the_orchestrators_own_user_and_the_web_process(
         "drop",
         "oauth_person",
         "approve_client",
+        "allowed_clients",
+        "client_document",
+        "revoke_client",
     } == WEB_OPERATIONS
-    assert len(OPERATIONS) == 35
-    assert len(WEB_OPERATIONS) == 29
+    assert len(OPERATIONS) == 38
+    assert len(WEB_OPERATIONS) == 32
 
 
 # ---------------------------------------------------------------- the GitHub operations
@@ -6414,6 +6425,50 @@ async def test_oauth_person_reaches_the_client_as_a_person_access(
     assert (await Person.objects.aget(github_id=2)).oauth_used_at == NOW
 
 
+async def test_oauth_person_answers_the_allowed_clients(workspaces: Path, tmp_path: Path) -> None:
+    await Person.objects.acreate(github_id=2, login="octocat", allowed=True, checked_at=NOW)
+    await InstanceSettings.objects.acreate(id=1, allowed_clients=["claude.ai", "zed.example"])
+    callers = {os.getuid(): WEB_OPERATIONS}
+    with github_fake() as fake:
+        accounts = Accounts(client_for(fake), tmp_path / "keys", clock=lambda: NOW)
+        async with serving(
+            workspaces,
+            FakeExecute(),
+            serve_queue=False,
+            callers=callers,
+            accounts=accounts,
+            clock=lambda: NOW,
+        ) as live:
+            access = await live.client.oauth_person(2)
+    assert access.allowed_clients == ("claude.ai", "zed.example")
+
+
+async def test_allowed_clients_answers_what_settings_lists(admin_live: Live) -> None:
+    assert await admin_live.client.allowed_clients() == ()
+    await InstanceSettings.objects.acreate(id=1, allowed_clients=["claude.ai", "zed.example"])
+    assert await admin_live.client.allowed_clients() == ("claude.ai", "zed.example")
+    assert await request(admin_live.socket, "allowed_clients") == {
+        "ok": True,
+        "result": {"hosts": ["claude.ai", "zed.example"]},
+    }
+
+
+async def test_settings_shows_the_allowed_clients_one_on_each_line(admin_live: Live) -> None:
+    reply = await request(admin_live.socket, "settings", by=1)
+    assert reply["result"]["values"]["allowed_clients"] == {
+        "value": "",
+        "set": "",
+        "source": "default",
+    }
+    await InstanceSettings.objects.acreate(id=1, allowed_clients=["claude.ai", "zed.example"])
+    reply = await request(admin_live.socket, "settings", by=1)
+    assert reply["result"]["values"]["allowed_clients"] == {
+        "value": "claude.ai\nzed.example",
+        "set": "claude.ai\nzed.example",
+        "source": "settings",
+    }
+
+
 async def test_settings_lists_the_two_allowances(admin_live: Live) -> None:
     await InstanceSettings.objects.acreate(id=1, default_allowance_usd=Decimal("3.25"))
     reply = await request(admin_live.socket, "settings", by=1)
@@ -6752,3 +6807,349 @@ async def test_apps_gives_null_for_every_repository_when_the_app_is_gone(
             fake.fail[f"/repos/{SHOP}"] = (401, {})
             view = await live.client.apps(WALKER, None)
     assert [one.manifest for one in view.apps] == [None, None, None]
+
+
+# ---------------------------------------------------------------- client documents
+
+
+async def document_live(
+    workspaces: Path, tmp_path: Path, raw: bytes | None = None, *addresses: str
+) -> tuple[Any, Canned, list[str]]:
+    """The arguments of `serving` for a document: its resolver, its exchange, and the names
+    the resolver was asked for."""
+    asked: list[str] = []
+    resolves = answers(*(addresses or (PUBLIC,)))
+
+    async def resolver(host: str, port: int) -> list[str]:
+        asked.append(host)
+        return await resolves(host, port)
+
+    canned = Canned(
+        served(document(), headers={"Cache-Control": "max-age=3600"}) if raw is None else raw
+    )
+    return resolver, canned, asked
+
+
+async def test_client_document_answers_the_document(workspaces: Path, tmp_path: Path) -> None:
+    resolver, canned, _ = await document_live(workspaces, tmp_path)
+    callers = {os.getuid(): WEB_OPERATIONS}
+    async with serving(
+        workspaces,
+        FakeExecute(),
+        serve_queue=False,
+        callers=callers,
+        resolver=resolver,
+        exchange=canned,
+    ) as live:
+        found = await live.client.client_document(URL)
+    assert found == ClientDocument("Claude", (CALLBACK,), 3600)
+    assert [call[:2] for call in canned.calls] == [(PUBLIC, "claude.ai")]
+
+
+@pytest.mark.parametrize(
+    ("url", "addresses", "raw"),
+    [
+        ("http://claude.ai/x", (PUBLIC,), None),
+        (URL, ("10.0.0.5",), None),
+        (URL, (PUBLIC,), served(document(), status="404 Not Found")),
+    ],
+    ids=["an address Footfall cannot fetch", "a private address", "a 404"],
+)
+async def test_client_document_refuses_with_one_message(
+    workspaces: Path, tmp_path: Path, url: str, addresses: tuple[str, ...], raw: bytes | None
+) -> None:
+    resolver, canned, _ = await document_live(workspaces, tmp_path, raw, *addresses)
+    async with serving(
+        workspaces, FakeExecute(), serve_queue=False, resolver=resolver, exchange=canned
+    ) as live:
+        with pytest.raises(OrchestratorRefused) as refused:
+            await live.client.client_document(url)
+    assert (
+        str(refused.value)
+        == UNUSABLE_DOCUMENT
+        == ("Footfall could not use that client's metadata document.")
+    )
+
+
+async def test_client_document_holds_to_the_allowed_clients(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    await InstanceSettings.objects.acreate(id=1, allowed_clients=["zed.example"])
+    resolver, canned, asked = await document_live(workspaces, tmp_path)
+    async with serving(
+        workspaces, FakeExecute(), serve_queue=False, resolver=resolver, exchange=canned
+    ) as live:
+        with pytest.raises(OrchestratorRefused, match="could not use"):
+            await live.client.client_document(URL)
+    assert asked == []
+    assert canned.calls == []
+
+
+async def test_client_document_fetches_within_the_librarys_five_seconds(
+    workspaces: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[dict[str, Any]] = []
+    real = client_documents.fetch
+
+    async def spy(url: str, **options: Any) -> Any:
+        seen.append(options)
+        return await real(url, **options)
+
+    monkeypatch.setattr(client_documents, "fetch", spy)
+    resolver, canned, _ = await document_live(workspaces, tmp_path)
+    async with serving(
+        workspaces, FakeExecute(), serve_queue=False, resolver=resolver, exchange=canned
+    ) as live:
+        await live.client.client_document(URL)
+    assert len(seen) == 1
+    assert "within" not in seen[0]
+
+
+@pytest.mark.parametrize("url", ["", "u" * 256, 7])
+async def test_client_document_checks_its_field(admin_live: Live, url: object) -> None:
+    reply = await request(admin_live.socket, "client_document", url=url)
+    assert reply == {
+        "ok": False,
+        "error": "url must be 1 to 255 characters naming a client's metadata document",
+    }
+
+
+STUCK = "https://stuck.example/client.json"
+OTHER_ON_STUCK = "https://stuck.example/other.json"
+
+
+class Lookups:
+    """A replacement for `socket.getaddrinfo` that never answers for the hosts in `stuck`, until
+    `release` is set, and gives a public address for any other."""
+
+    def __init__(self, *stuck: str) -> None:
+        self.stuck = set(stuck)
+        self.release = threading.Event()
+        self.started = threading.Semaphore(0)
+        self.asked: list[str] = []
+
+    def __call__(self, host: str, port: int, **options: Any) -> list[Any]:
+        self.asked.append(host)
+        if host in self.stuck or host.startswith("h"):
+            self.started.release()
+            self.release.wait(10)
+            raise OSError("never answered")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (PUBLIC, port))]
+
+
+def a_document_on(host: str) -> tuple[str, bytes]:
+    url = f"https://{host}/client.json"
+    return url, served(document(client_id=url))
+
+
+class ByHost:
+    """An exchange that answers each host with its own document."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    async def __call__(self, address: str, host: str, request: bytes) -> bytes:
+        self.calls.append(host)
+        path = request.split(b" ")[1].decode()
+        return served(document(client_id=f"https://{host}{path}"))
+
+
+async def test_stuck_lookups_cannot_use_up_the_shared_executor(
+    workspaces: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A client may name a host whose DNS never answers. The fetch's deadline abandons the wait
+    but not the thread, so the lookups run on a bounded executor of their own, and the fetches
+    past the bound fail at once."""
+    lookups = Lookups()
+    monkeypatch.setattr(socket, "getaddrinfo", lookups)
+    orchestrator = server.Orchestrator(LIMITS, workspaces=workspaces, execute=FakeExecute())
+    bound = server.DOCUMENTS_AT_ONCE
+    fetches = [
+        asyncio.create_task(
+            orchestrator.answer("client_document", {"url": f"https://h{n}.example/x"})
+        )
+        for n in range(bound + 2)
+    ]
+    try:
+        await asyncio.sleep(0.3)
+        refused = [one for one in fetches if one.done()]
+        assert len(refused) == 2
+        for one in refused:
+            with pytest.raises(server.Busy, match="busy"):
+                one.result()
+        assert all(not one.done() for one in fetches if one not in refused)
+        for _ in range(bound):
+            assert lookups.started.acquire(timeout=1)
+        # The shared executor is free for everything else the orchestrator does.
+        loop = asyncio.get_running_loop()
+        assert await asyncio.wait_for(loop.run_in_executor(None, lambda: 7), 1) == 7
+    finally:
+        lookups.release.set()
+        for one in fetches:
+            one.cancel()
+        await asyncio.gather(*fetches, return_exceptions=True)
+
+
+async def test_one_stuck_host_cannot_stop_a_fetch_for_another(
+    workspaces: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lookups = Lookups("stuck.example")
+    monkeypatch.setattr(socket, "getaddrinfo", lookups)
+    by_host = ByHost()
+    orchestrator = server.Orchestrator(
+        LIMITS, workspaces=workspaces, execute=FakeExecute(), exchange=by_host
+    )
+    stuck = asyncio.create_task(orchestrator.answer("client_document", {"url": STUCK}))
+    try:
+        await asyncio.sleep(0.2)
+        assert lookups.asked == ["stuck.example"]
+        for _ in range(server.DOCUMENTS_AT_ONCE + 1):
+            url, _raw = a_document_on("claude.ai")
+            found: Any = await orchestrator.answer("client_document", {"url": url})
+            assert found["name"] == "Claude"
+    finally:
+        lookups.release.set()
+        stuck.cancel()
+        await asyncio.gather(stuck, return_exceptions=True)
+
+
+async def test_a_second_fetch_for_a_stuck_host_is_refused_at_once_for_capacity(
+    workspaces: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    lookups = Lookups("stuck.example")
+    monkeypatch.setattr(socket, "getaddrinfo", lookups)
+    orchestrator = server.Orchestrator(
+        LIMITS, workspaces=workspaces, execute=FakeExecute(), exchange=ByHost()
+    )
+    first = asyncio.create_task(orchestrator.answer("client_document", {"url": STUCK}))
+    try:
+        await asyncio.sleep(0.2)
+        assert lookups.asked == ["stuck.example"]
+        # The first fetch's wait is abandoned, as at its deadline, and its thread runs on.
+        first.cancel()
+        await asyncio.gather(first, return_exceptions=True)
+        started = time.monotonic()
+        with caplog.at_level(logging.INFO), pytest.raises(server.Busy) as refused:
+            await orchestrator.answer("client_document", {"url": OTHER_ON_STUCK})
+        assert time.monotonic() - started < 0.5
+        assert str(refused.value) == BUSY_DOCUMENT
+        assert "capacity" in caplog.text
+        assert lookups.asked == ["stuck.example"]
+        # Once the lookup ends, the host is fetched again.
+        lookups.stuck.clear()
+        lookups.release.set()
+        await asyncio.sleep(0.2)
+        again: Any = await orchestrator.answer("client_document", {"url": OTHER_ON_STUCK})
+        assert again["name"] == "Claude"
+    finally:
+        lookups.release.set()
+
+
+# ---------------------------------------------------------------- revoking a client
+
+
+async def test_revoke_client_records_the_revocation(workspaces: Path) -> None:
+    await an_admin_and_others()
+    callers = {os.getuid(): WEB_OPERATIONS}
+    async with serving(
+        workspaces, FakeExecute(), serve_queue=False, callers=callers, clock=lambda: NOW
+    ) as live:
+        await live.client.revoke_client(2, client="Claude", returns_to="claude.ai")
+        await live.client.revoke_client(2, client="Claude Code", returns_to="this computer")
+    assert await audit_rows() == [
+        ("client_revoked", 2, "octocat", "Claude, returning to claude.ai"),
+        ("client_revoked", 2, "octocat", "Claude Code, returning to this computer"),
+    ]
+
+
+@pytest.mark.parametrize("by", [3, 4], ids=["no longer allowed", "unknown"])
+async def test_revoke_client_refuses_a_refused_person(admin_live: Live, by: int) -> None:
+    reply = await request(
+        admin_live.socket, "revoke_client", by=by, client="Claude", returns_to="claude.ai"
+    )
+    assert reply == {"ok": False, "error": NO_ACCESS}
+    assert not await AuditEvent.objects.aexists()
+
+
+@pytest.mark.parametrize(
+    ("fields", "rule"),
+    [
+        ({"client": ""}, "client must be 1 to 64 printable characters naming the client"),
+        ({"client": "C" * 65}, "client must be 1 to 64 printable characters naming the client"),
+        ({"client": "Cl\x00ude"}, "client must be 1 to 64 printable characters naming the client"),
+        (
+            {"returns_to": ""},
+            "returns_to must be 1 to 253 printable characters naming where the client returns",
+        ),
+        (
+            {"returns_to": "h" * 254},
+            "returns_to must be 1 to 253 printable characters naming where the client returns",
+        ),
+    ],
+)
+async def test_revoke_client_checks_its_fields(
+    admin_live: Live, fields: dict[str, Any], rule: str
+) -> None:
+    whole = {"by": 2, "client": "Claude", "returns_to": "claude.ai"}
+    reply = await request(admin_live.socket, "revoke_client", **{**whole, **fields})
+    assert reply == {"ok": False, "error": rule}
+    assert not await AuditEvent.objects.aexists()
+
+
+async def test_a_lookup_that_would_queue_behind_stuck_threads_is_refused_as_busy(
+    workspaces: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Behind four stuck threads a lookup would wait out the fetch's deadline and fail as an
+    ordinary refusal, which backs off an innocent client for a minute."""
+    lookups = Lookups()
+    monkeypatch.setattr(socket, "getaddrinfo", lookups)
+    orchestrator = server.Orchestrator(
+        LIMITS, workspaces=workspaces, execute=FakeExecute(), exchange=ByHost()
+    )
+    stuck = [
+        asyncio.create_task(
+            orchestrator.answer("client_document", {"url": f"https://h{n}.example/x"})
+        )
+        for n in range(server.DOCUMENTS_AT_ONCE)
+    ]
+    try:
+        await asyncio.sleep(0.3)
+        assert len(lookups.asked) == server.DOCUMENTS_AT_ONCE
+        for one in stuck:  # their waits are abandoned, as at the deadline, and the threads run on
+            one.cancel()
+        await asyncio.gather(*stuck, return_exceptions=True)
+        url, _raw = a_document_on("claude.ai")
+        started = time.monotonic()
+        with pytest.raises(server.Busy):
+            await orchestrator.answer("client_document", {"url": url})
+        assert time.monotonic() - started < 0.5
+        assert "claude.ai" not in lookups.asked
+    finally:
+        lookups.release.set()
+
+
+async def test_two_fetches_of_one_new_client_at_once_share_one_fetch(
+    workspaces: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two people connecting the same new client within moments: the second waits for the
+    first's answer, and is not refused as busy."""
+
+    def slow(host: str, port: int, **options: Any) -> list[Any]:
+        time.sleep(0.2)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (PUBLIC, port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", slow)
+    by_host = ByHost()
+    orchestrator = server.Orchestrator(
+        LIMITS, workspaces=workspaces, execute=FakeExecute(), exchange=by_host
+    )
+    url, _raw = a_document_on("claude.ai")
+    first, second = await asyncio.gather(
+        orchestrator.answer("client_document", {"url": url}),
+        orchestrator.answer("client_document", {"url": url}),
+    )
+    assert first == second
+    assert by_host.calls == ["claude.ai"]
+    # Once it has finished, a later fetch is a fetch of its own.
+    await orchestrator.answer("client_document", {"url": url})
+    assert by_host.calls == ["claude.ai", "claude.ai"]

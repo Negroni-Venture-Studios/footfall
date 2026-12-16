@@ -15,6 +15,9 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 - Settings holds the default allowance for a new token and the highest allowance a token may have.
 - Footfall runs an OAuth server for the MCP endpoint. A person approves each client on a consent page and chooses what it can do, its repositories, and its allowance.
 - The Runs list and a run's page say which client started a run. A client cannot approve a run that an agent token started.
+- Claude and other OAuth clients connect by themselves, with a client ID metadata document that the orchestrator fetches or by registering. Each address may register 10 clients an hour.
+- Settings can list the clients allowed to connect. Footfall then accepts metadata documents only from those hosts and refuses registration.
+- The Tokens page lists the clients each person approved. Revoking one ends its access at once. Clients unused for 30 days are deleted.
 
 ### Changed
 

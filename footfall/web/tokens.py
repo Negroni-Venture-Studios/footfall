@@ -7,11 +7,14 @@ is only a view of what the orchestrator holds."""
 
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from decimal import Decimal
 from typing import Final
 
 from asgiref.sync import async_to_sync
+from django.db import transaction
 from django.http import HttpRequest, HttpResponse
 from django.views.decorators.http import require_http_methods
+from oauth2_provider.models import AccessToken, Grant, RefreshToken
 
 from footfall.orchestrator.client import (
     OrchestratorError,
@@ -22,7 +25,8 @@ from footfall.orchestrator.client import (
 )
 from footfall.orchestrator.visible import NO_ACCESS
 from footfall.token_value import digest, new_value
-from footfall.web import orchestrator
+from footfall.web import oauth, orchestrator
+from footfall.web.models import ClientApproval
 from footfall.web.pages import RefusalPage, page, redirect, turned_away
 from footfall.web.signin import current_person
 
@@ -53,6 +57,11 @@ _MONTHS: Final = (
 )
 _INCOMPLETE: Final = "Fill in every field of the form, then make the token."
 _NO_SUCH_TOKEN: Final = "There is no such token."  # noqa: S105  # a message, not a secret
+_NO_SUCH_CLIENT: Final = "There is no such client."
+_THIS_COMPUTER: Final = "this computer"
+# What the orchestrator says when it refuses the entry's `client` or `returns_to` field.
+_FIELD_REFUSALS: Final = ("client must be ", "returns_to must be ")
+_RETURNS_TO_MOST: Final = 253  # what the orchestrator takes for where a client returns
 _ID_MOST: Final = 2**63 - 1  # the largest id the orchestrator takes
 _SIGN_IN_AGAIN: Final = {NO_ACCESS: RefusalPage("footfall/signin.html", NO_ACCESS, 403)}
 
@@ -67,6 +76,20 @@ class _Row:
     repositories: tuple[str, ...]
     allowance: str
     expires: str
+    last_used: str
+
+
+@dataclass(frozen=True)
+class _ClientRow:
+    """An approved client as a row of the page."""
+
+    id: int
+    name: str
+    returns_to: str
+    can: str
+    repositories: tuple[str, ...]
+    allowance: str
+    approved: str
     last_used: str
 
 
@@ -110,6 +133,40 @@ def _row(token: TokenRow) -> _Row:
     )
 
 
+def _client_rows(person: int, allowance_most: str) -> list[_ClientRow]:
+    """The person's approved clients, the newest approval first. An allowance shows at no more
+    than the highest allowance, as a token's does."""
+    rows = []
+    approvals = ClientApproval.objects.filter(person_id=person).select_related("application")
+    for approval in approvals.order_by("-approved_at", "-id"):
+        uris = approval.application.redirect_uris.split()
+        if approval.allowance_usd is None:
+            allowance = "None"
+        else:
+            allowance = f"${min(approval.allowance_usd, Decimal(allowance_most)):.2f}"
+        rows.append(
+            _ClientRow(
+                id=approval.id,
+                name=oauth.client_name(approval.application, uris[0] if uris else ""),
+                returns_to=approval.returns_to or _THIS_COMPUTER,
+                can=_CAN.get(approval.scope, approval.scope),
+                repositories=tuple(approval.repositories),
+                allowance=allowance,
+                approved=_day(approval.approved_at),
+                last_used=_minute(
+                    None if approval.last_used_at is None else approval.last_used_at.isoformat()
+                ),
+            )
+        )
+    return rows
+
+
+def _day(at: datetime) -> str:
+    """A day as the page shows an approval, in UTC: `2 Dec`."""
+    moment = at.astimezone(UTC)
+    return f"{moment.day} {_MONTHS[moment.month - 1]}"
+
+
 def _render(
     request: HttpRequest,
     person: PersonAccess,
@@ -136,6 +193,8 @@ def _render(
     context = {
         "listed": view is not None,
         "rows": [] if view is None else [_row(token) for token in view.tokens],
+        "clients": [] if view is None else _client_rows(person.id, view.allowance_most),
+        "this_computer": _THIS_COMPUTER,
         "repositories": person.repositories,
         "typed": typed or _BLANK,
         "expiries": _EXPIRIES,
@@ -193,4 +252,48 @@ def revoke(request: HttpRequest, token: int) -> HttpResponse:
         if str(refusal) == _NO_SUCH_TOKEN:
             return _render(request, person, status=404, gone=_NO_SUCH_TOKEN)
         return turned_away(request, refusal, _SIGN_IN_AGAIN)
+    return redirect("/tokens", status=303)
+
+
+@require_http_methods(["POST"])
+def revoke_client(request: HttpRequest, approval: int) -> HttpResponse:
+    """Revoke a client the person approved with one click and come back to the page.
+
+    The orchestrator records the revocation first, and an entry it refuses for its fields does
+    not stop the revocation. Any other refusal, a refusal of the person included, and an
+    orchestrator that does not answer, delete nothing and show the page that says to try
+    again, or the sign-in page for a person it refuses. Then, in one transaction,
+    the person's access tokens, refresh tokens, and codes for that client go, and the approval.
+    Other people's stay, and the client's own row stays.
+    """
+    person = current_person(request)
+    if person is None:
+        return redirect("/signin")
+    found = (
+        ClientApproval.objects.select_related("application")
+        .filter(pk=approval, person_id=person.id)
+        .first()
+        if 1 <= approval <= _ID_MOST
+        else None
+    )
+    if found is None:
+        return _render(request, person, status=404, gone=_NO_SUCH_CLIENT)
+    uris = found.application.redirect_uris.split()
+    try:
+        async_to_sync(orchestrator.connect().revoke_client)(
+            person.id,
+            client=oauth.client_name(found.application, uris[0] if uris else ""),
+            returns_to=(found.returns_to or _THIS_COMPUTER)[:_RETURNS_TO_MOST],
+        )
+    except OrchestratorRefused as refusal:
+        # Only a refusal of one of the entry's fields, which the cuts above should prevent,
+        # lets the revocation go on, so that it never leaves a client's tokens working. A
+        # refusal of the person, a failure of the run database, and any other refusal
+        # delete nothing, and the person is told to try again.
+        if not str(refusal).startswith(_FIELD_REFUSALS):
+            return turned_away(request, refusal, _SIGN_IN_AGAIN)
+    with transaction.atomic():
+        for model in (AccessToken, RefreshToken, Grant):
+            model.objects.filter(user_id=person.id, application=found.application).delete()
+        found.delete()
     return redirect("/tokens", status=303)

@@ -83,6 +83,8 @@ The page then shows the token once. Footfall keeps only its digest. Copy the tok
 
 The table shows each of your tokens with what it can do, its repositories, its allowance, when it expires, and when an agent last used it. **Revoke** ends a token with one click. Footfall revokes all your tokens when you lose access.
 
+Under **Approved clients** the page lists each app you approved, such as Claude, with where it returns to, what it can do, its repositories, its allowance, when you approved it, and when it last called Footfall. **Revoke** ends that app's access at once: its tokens and the approval go. Other people's approvals of the same app stay. The app asks you to approve it again the next time it connects. Footfall deletes an app that nobody has used for 30 days.
+
 ## Connecting an app
 
 An app that cannot hold an agent token, such as Claude on the web or an app on your computer, asks to connect with a consent page. It opens in your browser and sends you to sign in through GitHub first, when you are not signed in. You come back to the page.
@@ -95,7 +97,7 @@ The page names the app, says where it returns to, and says what it asks for. An 
 
 **Approve** sends you back to the app with its permission. **Deny** sends you back with a refusal and keeps nothing. If Footfall refuses what you chose, the page shows why and keeps what you typed.
 
-Each approval is in the audit log. The app then works until you lose access, or for 30 days without use. Footfall asks GitHub about you at least hourly while it works. When you lose access, every app you approved stops at once, and you approve each again when you are let back in. A run an app starts says which app started it. An app can approve a run it started. A run that an agent token started is approved only on its own page. This page has no screenshot because no app can connect yet.
+Each approval is in the audit log. The app then works until you lose access, or for 30 days without use. Footfall asks GitHub about you at least hourly while it works. When you lose access, every app you approved stops at once, and you approve each again when you are let back in. A run an app starts says which app started it. An app can approve a run it started. A run that an agent token started is approved only on its own page.
 
 ## Settings
 
@@ -111,7 +113,7 @@ Only admins see Settings.
 - **Anthropic key** holds the key that full runs use. Paste the key and click **Add the key**, or **Replace the key** once there is one. The page shows only the key's last four characters.
 - **Runs** holds the model, how many personas a run may have, how many run at once, how long the queue may be, how many actions each persona may take, and the personas a run uses by default.
 - **Spending** holds the ceilings for a run and for the whole instance each day.
-- **Agents** holds the default allowance for a new token and the highest allowance a token may have.
+- **Agents** holds the default allowance for a new token and the highest allowance a token may have. It also holds the allowed clients, one host on each line. When it lists hosts, Footfall accepts only apps from them, such as `claude.ai`, and refuses apps that register themselves. Leave it empty to allow any app.
 - **People** lists what each person has spent, with each person's own daily ceiling.
 - **Access and records** holds the team that may sign in and how many days Footfall keeps each run.
 - **GitHub App** links to the App's settings on GitHub.
