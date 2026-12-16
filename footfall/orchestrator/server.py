@@ -133,7 +133,7 @@ from footfall.accounts import Accounts, AccountsError
 from footfall.agent_tokens import TokenRefused, drop_expired
 from footfall.audit import prune
 from footfall.github import REPOSITORY_PATTERN, GitHub, GitHubError
-from footfall.hosts import Resolver, system_resolver
+from footfall.hosts import Resolver, pooled_resolver
 from footfall.keyfiles import KeyFileError
 from footfall.manifest import Brief, Manifest, ManifestError, load_brief, load_manifest
 from footfall.orchestrator import approval, client_documents
@@ -259,6 +259,13 @@ _READ_TIMEOUT: Final = 30.0
 # executor for up to some minutes, and that executor has few threads (eight on a 4 vCPU
 # host), which every other `to_thread` call shares.
 MOST_DOWNLOADS: Final = 2
+# The fetches of clients' metadata documents that run at once, which is also the threads of the
+# executor their lookups use. A client may name a host whose DNS never answers. The fetch's
+# deadline abandons the wait and not the thread, so the lookups have an executor of their own,
+# and a fetch past the bound is refused at once. Fetches are rare, made when a client is first
+# seen and about once a day for each client, so 4 serves a burst of clients and holds the
+# threads a stuck lookup can keep to 4.
+DOCUMENTS_AT_ONCE: Final = 4
 # What the orchestrator says of a client document it will not use, whatever the reason.
 UNUSABLE_DOCUMENT: Final = "Footfall could not use that client's metadata document."
 # Free bytes the workspaces' disk keeps beyond the room that the downloads under way may take.
@@ -779,11 +786,15 @@ class Orchestrator:
         disk_free: Callable[[Path], int] = _free_bytes,
         results: Path = RESULTS,
         monotonic: Callable[[], float] = monotonic,
-        resolver: Resolver = system_resolver,
+        resolver: Resolver | None = None,
         exchange: client_documents.Exchange = client_documents.exchange,
     ) -> None:
         self._base = limits
-        self._resolver = resolver
+        self._lookups = ThreadPoolExecutor(
+            max_workers=DOCUMENTS_AT_ONCE, thread_name_prefix="document"
+        )
+        self._resolver = pooled_resolver(self._lookups) if resolver is None else resolver
+        self._documents = asyncio.Semaphore(DOCUMENTS_AT_ONCE)
         self._exchange = exchange
         self._monotonic = monotonic
         # Whether each repository has a manifest, as GitHub last said, and when. Keyed by the
@@ -911,13 +922,16 @@ class Orchestrator:
                 raise AssertionError(op)
 
     async def _client_document(self, url: str) -> dict[str, Any]:
-        hosts = await sync_to_async(allowed_clients)()
-        try:
-            document = await client_documents.fetch(
-                url, allowed=hosts, resolver=self._resolver, exchange=self._exchange
-            )
-        except client_documents.DocumentRefused:
-            raise Refused(UNUSABLE_DOCUMENT) from None
+        if self._documents.locked():
+            raise Refused(UNUSABLE_DOCUMENT)
+        async with self._documents:
+            hosts = await sync_to_async(allowed_clients)()
+            try:
+                document = await client_documents.fetch(
+                    url, allowed=hosts, resolver=self._resolver, exchange=self._exchange
+                )
+            except client_documents.DocumentRefused:
+                raise Refused(UNUSABLE_DOCUMENT) from None
         return {
             "name": document.name,
             "redirect_uris": list(document.redirect_uris),

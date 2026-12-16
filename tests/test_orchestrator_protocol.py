@@ -6908,3 +6908,45 @@ async def test_client_document_checks_its_field(admin_live: Live, url: object) -
         "ok": False,
         "error": "url must be 1 to 255 characters naming a client's metadata document",
     }
+
+
+async def test_stuck_lookups_cannot_use_up_the_shared_executor(
+    workspaces: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A client may name a host whose DNS never answers. The fetch's deadline abandons the wait
+    but not the thread, so the lookups run on a bounded executor of their own, and the fetches
+    past the bound fail at once."""
+    release = threading.Event()
+    started = threading.Semaphore(0)
+
+    def stuck(*args: Any, **kwargs: Any) -> list[Any]:
+        started.release()
+        release.wait(10)
+        raise OSError("never answered")
+
+    monkeypatch.setattr(socket, "getaddrinfo", stuck)
+    orchestrator = server.Orchestrator(LIMITS, workspaces=workspaces, execute=FakeExecute())
+    bound = server.DOCUMENTS_AT_ONCE
+    fetches = [
+        asyncio.create_task(orchestrator.answer("client_document", {"url": URL}))
+        for _ in range(bound + 2)
+    ]
+    try:
+        await asyncio.sleep(0.3)
+        refused = [one for one in fetches if one.done()]
+        assert len(refused) == 2
+        for one in refused:
+            with pytest.raises(server.Refused, match="could not use"):
+                one.result()
+        assert all(not one.done() for one in fetches if one not in refused)
+        # The fetches that hold a slot are stuck in lookups of their own pool.
+        for _ in range(bound):
+            assert started.acquire(timeout=1)
+        # The shared executor is free for everything else the orchestrator does.
+        loop = asyncio.get_running_loop()
+        assert await asyncio.wait_for(loop.run_in_executor(None, lambda: 7), 1) == 7
+    finally:
+        release.set()
+        for one in fetches:
+            one.cancel()
+        await asyncio.gather(*fetches, return_exceptions=True)
