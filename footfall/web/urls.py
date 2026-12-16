@@ -7,6 +7,7 @@ from footfall.web import (
     chrome,
     consent,
     endpoint,
+    oauth_views,
     runs,
     setup,
     signin,
@@ -47,5 +48,9 @@ urlpatterns = [
     path("github/webhook", webhook.receive),
     path("mcp", endpoint.mcp),
     path("oauth/authorize", consent.ConsentView.as_view()),
+    path("oauth/token", oauth_views.TokenView.as_view()),
+    path("oauth/revoke", oauth_views.RevokeView.as_view()),
+    path(".well-known/oauth-authorization-server", oauth_views.authorization_server),
+    path(".well-known/oauth-protected-resource/mcp", oauth_views.protected_resource),
     path("health", views.health),
 ]

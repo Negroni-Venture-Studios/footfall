@@ -449,9 +449,11 @@ def _web(settings: Settings) -> int:
         return 2
     try:
         db.setup(settings.web_database, "web")
-        from footfall.web.sessions import end_expired_sessions  # needs Django set up
+        from footfall.web.oauth import clear_expired  # needs Django set up
+        from footfall.web.sessions import end_expired_sessions
 
         end_expired_sessions()
+        clear_expired()
     except DatabaseError as error:
         # The class alone: the database's message can quote a path.
         print(

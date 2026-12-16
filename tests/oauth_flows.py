@@ -1,13 +1,18 @@
 """The steps of an OAuth connection, which the consent, token, and endpoint tests share. Every
 value is made up: the clients are rows a test makes, and the verifier is not a secret."""
 
+import json
 from collections.abc import Sequence
-from urllib.parse import parse_qs, urlparse
+from dataclasses import replace
+from typing import Any
+from urllib.parse import parse_qs, urlencode, urlparse
 
 from django.test import Client
 from oauth2_provider.models import Application
 
 from footfall.web.app import challenge as pkce_challenge
+from tests.test_web import OCTOCAT, sign_in
+from tests.web_fakes import FakeOrchestrator
 
 CLAUDE_CALLBACK = "https://claude.ai/api/mcp/auth_callback"
 LOCAL_CALLBACK = "http://localhost:54321/callback"
@@ -87,3 +92,49 @@ def approve(
     assert answer.status_code == 302, answer.content
     found = parse_qs(urlparse(answer["Location"]).query)
     return found["code"][0]
+
+
+def exchange(
+    client: Client, app: Application, code: str, redirect_uri: str, verifier: str = VERIFIER
+) -> Any:
+    """Swap a code for tokens at the token endpoint, as a public client does."""
+    return post_token(
+        client,
+        {
+            "grant_type": "authorization_code",
+            "client_id": app.client_id,
+            "code": code,
+            "redirect_uri": redirect_uri,
+            "code_verifier": verifier,
+        },
+    )
+
+
+def refresh(client: Client, app: Application, refresh_token: str) -> Any:
+    """Swap a refresh token for new tokens."""
+    return post_token(
+        client,
+        {"grant_type": "refresh_token", "client_id": app.client_id, "refresh_token": refresh_token},
+    )
+
+
+def post_token(client: Client, fields: dict[str, str]) -> Any:
+    """A form-encoded post to the token endpoint, as every client sends one."""
+    return client.post(
+        "/oauth/token", urlencode(fields), content_type="application/x-www-form-urlencoded"
+    )
+
+
+def connect(client: Client, orchestrator: FakeOrchestrator, app: Application) -> dict[str, Any]:
+    """Sign octocat in, approve `app` for start and read, and return the token response.
+    Octocat can read two repositories, and the allowance is the fake's default."""
+    sign_in(client, orchestrator)
+    orchestrator.people[OCTOCAT] = replace(
+        orchestrator.people[OCTOCAT], repositories=["acme/api", "acme/shop"]
+    )
+    uri = LOCAL_CALLBACK if app.client_id == LOCAL_ID else CLAUDE_CALLBACK
+    code = approve(client, app, uri)
+    answer = exchange(client, app, code, uri)
+    assert answer.status_code == 200, answer.content
+    tokens: dict[str, Any] = json.loads(answer.content)
+    return tokens

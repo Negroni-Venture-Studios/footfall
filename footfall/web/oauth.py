@@ -7,16 +7,21 @@ the resource are, and which scopes exist. Nothing here logs a token, a code, or 
 
 import unicodedata
 from collections.abc import Iterable
+from datetime import timedelta
 from typing import Any, Final
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from django.conf import settings
+from django.utils import timezone
 from oauth2_provider.models import Application
+from oauth2_provider.models import clear_expired as clear_library_expired
 from oauth2_provider.oauth2_validators import OAuth2Validator
 
 __all__ = [
+    "REFRESH_LAPSES",
     "SCOPES",
     "Validator",
+    "clear_expired",
     "client_name",
     "issuer",
     "redirect_allowed",
@@ -26,6 +31,8 @@ __all__ = [
 ]
 
 SCOPES: Final = ("runs", "read")
+# A refresh token unused for this long is refused, whatever the library's own lapse says.
+REFRESH_LAPSES: Final = timedelta(days=30)
 _LOOPBACK: Final = frozenset({"127.0.0.1", "::1", "localhost"})
 _DEFAULT_PORT: Final = {"http": 80, "https": 443}
 _NAME_MOST: Final = 64
@@ -98,6 +105,12 @@ def with_issuer(uri: str) -> str:
     return urlunsplit(parts._replace(query=urlencode(query)))
 
 
+def clear_expired() -> None:
+    """Delete the expired tokens and codes, as the web process does with expired sessions: when
+    it starts and at each sign-in."""
+    clear_library_expired()
+
+
 def client_name(application: Application, uri: str) -> str:
     """The client's name on one line: a control character is a space, a format character such as
     one that reverses the text is dropped, runs of space are one, and the name is cut to 64
@@ -139,3 +152,13 @@ class Validator(OAuth2Validator):
         known = [scope for scope in scopes if scope in SCOPES]
         request.scopes = known or ["runs"]
         return True
+
+    def validate_refresh_token(
+        self, refresh_token: str, client: Any, request: Any, *args: Any, **kwargs: Any
+    ) -> bool:
+        """Refuse a refresh token made more than 30 days ago. The library's own lapse counts
+        from when its access token expired, which is an hour later."""
+        if not super().validate_refresh_token(refresh_token, client, request, *args, **kwargs):
+            return False
+        made = request.refresh_token_instance.created
+        return bool(made > timezone.now() - REFRESH_LAPSES)

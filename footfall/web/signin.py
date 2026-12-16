@@ -13,7 +13,7 @@ from django.utils import timezone
 from django.views.decorators.http import require_http_methods
 
 from footfall.orchestrator.client import OrchestratorRefused, PersonAccess
-from footfall.web import chrome, orchestrator
+from footfall.web import chrome, oauth, orchestrator
 from footfall.web.app import authorize_url, callback_url, challenge, is_code
 from footfall.web.pages import page, redirect
 from footfall.web.sessions import PERSON, end_expired_sessions, end_sessions_of
@@ -66,6 +66,7 @@ def signin_github(request: HttpRequest) -> HttpResponse:
     if not app.installed or app.client_id is None:
         return redirect("/setup")
     end_expired_sessions()
+    oauth.clear_expired()
     state = secrets.token_urlsafe(32)
     verifier = secrets.token_urlsafe(48)
     request.session[SIGN_IN_STATE] = state
