@@ -34,6 +34,7 @@ __all__ = [
     "REFRESH_LAPSES",
     "SCOPES",
     "USE_EVERY",
+    "ConsentValidator",
     "Validator",
     "allowed_person",
     "caller_for",
@@ -238,7 +239,26 @@ def client_name(application: Application, uri: str) -> str:
 
 
 class Validator(OAuth2Validator):
-    """The library's validator with the rules the spec fixes."""
+    """The library's validator with the rules the spec fixes.
+
+    It never fetches a client's metadata document: a `client_id` that is not already stored is
+    an unknown client. The token and revocation endpoints use it. The library loads a client
+    before it checks a code, so a client that fetched there would let anyone store a client
+    with a made-up code, and no code can exist for a client that was never stored, because
+    codes are issued only at consent. `ConsentValidator` is the one that fetches.
+    """
+
+    fetches = False
+
+    def _load_application(self, client_id: str, request: Any) -> Any:
+        if not self.fetches:
+            try:
+                known = Application.objects.filter(client_id=client_id).exists()
+            except ValueError:  # a character the database cannot hold
+                return None
+            if not known:
+                return None
+        return super()._load_application(client_id, request)
 
     def validate_redirect_uri(
         self, client_id: str, redirect_uri: str, request: Any, *args: Any, **kwargs: Any
@@ -294,3 +314,10 @@ class Validator(OAuth2Validator):
             forget_tokens_of(person_id, before=datetime.fromisoformat(str(access.void_before)))
             return False
         return True
+
+
+class ConsentValidator(Validator):
+    """The validator of the consent page, where a client's metadata document is fetched the
+    first time the client is seen."""
+
+    fetches = True

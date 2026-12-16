@@ -48,8 +48,10 @@ __all__ = [
     "ListedHosts",
     "OrchestratorFetcher",
     "Window",
+    "admit_first_sight",
     "allowed_hosts",
     "client_allowed",
+    "is_first_sight",
     "listed",
     "register",
     "registrations",
@@ -167,6 +169,7 @@ REGISTRATIONS_AN_HOUR: Final = 10
 # sweep deletes a registration nobody has approved after 24 hours.
 UNAPPROVED_MOST: Final = 1000
 UNAPPROVED_WITHIN: Final = timedelta(hours=24)
+_UNAPPROVED_WAIT: Final = 3600
 # A registered or fetched client with no activity for this long is deleted.
 UNUSED_FOR: Final = timedelta(days=30)
 _TOO_MANY_UNUSED: Final = (
@@ -260,6 +263,38 @@ def registrations() -> Window:
     return Window(REGISTRATIONS_AN_HOUR, _HOUR)
 
 
+def _unapproved() -> int:
+    """How many registered or fetched clients nobody has approved were made in the last 24
+    hours."""
+    count: int = Application.objects.filter(
+        registration_source__in=(
+            Application.RegistrationSource.DCR,
+            Application.RegistrationSource.CIMD,
+        ),
+        clientapproval__isnull=True,
+        created__gte=timezone.now() - UNAPPROVED_WITHIN,
+    ).count()
+    return count
+
+
+def is_first_sight(client_id: str) -> bool:
+    """Whether `client_id` is the address of a metadata document that Footfall has not stored,
+    so that the library would fetch it."""
+    return client_id[:8].lower() == "https://" and not (
+        Application.objects.filter(client_id=client_id).exists()
+    )
+
+
+def admit_first_sight(address: str) -> float:
+    """Count the first sight of a client against the address, in the window that registrations
+    use, and against the cap on clients nobody has approved. Answers 0, or the seconds to wait,
+    and counts nothing then."""
+    wait = registrations().admit(address)
+    if wait:
+        return wait
+    return _UNAPPROVED_WAIT if _unapproved() >= UNAPPROVED_MOST else 0.0
+
+
 def _refusal(status: int, error: str, description: str) -> JsonResponse:
     response = JsonResponse({"error": error, "error_description": description}, status=status)
     response["Cache-Control"] = "no-store"
@@ -283,14 +318,9 @@ def register(request: HttpRequest) -> HttpResponse:
         response = _refusal(429, "invalid_request", _TOO_MANY)
         response["Retry-After"] = str(math.ceil(wait))
         return response
-    unapproved = Application.objects.filter(
-        registration_source=Application.RegistrationSource.DCR,
-        clientapproval__isnull=True,
-        created__gte=timezone.now() - UNAPPROVED_WITHIN,
-    ).count()
-    if unapproved >= UNAPPROVED_MOST:
+    if _unapproved() >= UNAPPROVED_MOST:
         response = _refusal(429, "invalid_request", _TOO_MANY_UNUSED)
-        response["Retry-After"] = "3600"
+        response["Retry-After"] = str(_UNAPPROVED_WAIT)
         return response
     length = request.META.get("CONTENT_LENGTH", "")
     if length.isdigit() and int(length) > REGISTRATION_MOST:
@@ -372,7 +402,10 @@ def sweep(now: datetime | None = None) -> int:
         )
     )
     unapproved = Application.objects.filter(
-        registration_source=Application.RegistrationSource.DCR,
+        registration_source__in=(
+            Application.RegistrationSource.DCR,
+            Application.RegistrationSource.CIMD,
+        ),
         created__lt=now - UNAPPROVED_WITHIN,
         clientapproval__isnull=True,
     )

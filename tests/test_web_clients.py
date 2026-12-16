@@ -634,10 +634,14 @@ def test_a_fetched_client_unused_for_30_days_goes_and_is_fetched_again(
     assert len(fetched(claude)) == 2
 
 
-def test_a_fetched_client_unapproved_for_a_day_stays_until_30_days(now: Any) -> None:
-    fetched_client = a_registered_client(now, age=5 * DAY, source="cimd")
-    assert clients.sweep(now) == 0
-    assert Application.objects.filter(pk=fetched_client.pk).exists()
+def test_a_fetched_client_nobody_approved_goes_after_24_hours(now: Any) -> None:
+    fresh = a_registered_client(now, age=23 * DAY // 24, source="cimd", name="Fresh")
+    stale = a_registered_client(now, age=25 * DAY // 24, source="cimd", name="Stale")
+    kept = a_registered_client(now, age=5 * DAY, source="cimd", name="Kept")
+    approved_by_octocat(kept, approved=now - DAY, used=now - DAY)
+    assert clients.sweep(now) == 1
+    assert set(Application.objects.all()) == {fresh, kept}
+    assert not Application.objects.filter(pk=stale.pk).exists()
 
 
 def test_a_client_made_by_hand_is_never_swept(now: Any) -> None:
@@ -663,3 +667,78 @@ def test_the_sweep_deletes_expired_codes(now: Any) -> None:
         )
     clients.sweep(now)
     assert list(Grant.objects.values_list("code", flat=True)) == ["live"]
+
+
+# ---------------------------------------------------------------- first sight
+
+TOKEN_FORM = {
+    "grant_type": "authorization_code",
+    "code": "nothing",
+    "redirect_uri": CLAUDE_CALLBACK,
+    "code_verifier": "a" * 43,
+}
+
+
+def a_document_at(orchestrator: FakeOrchestrator, n: int) -> str:
+    url = f"https://claude.ai/oauth/probe-{n}"
+    orchestrator.documents[url] = ClientDocument("Probe", (CLAUDE_CALLBACK,), 3600)
+    return url
+
+
+def test_the_token_endpoint_never_fetches_a_client(
+    client: Client, claude: FakeOrchestrator
+) -> None:
+    for n in range(5):
+        url = a_document_at(claude, n)
+        answer = client.post("/oauth/token", {**TOKEN_FORM, "client_id": url})
+        assert json.loads(answer.content)["error"] == "invalid_client"
+        revoked = client.post("/oauth/revoke", {"client_id": url, "token": "nothing"})
+        assert revoked.status_code in (200, 400, 401)
+    assert not Application.objects.exists()
+    assert fetched(claude) == []
+
+
+def test_the_11th_first_sight_from_one_address_in_an_hour_is_refused(
+    client: Client, claude: FakeOrchestrator
+) -> None:
+    sign_in(client, claude)
+    for n in range(10):
+        url = a_document_at(claude, n)
+        shown = client.get(AUTHORIZE, asked(Unseen(url), CLAUDE_CALLBACK), REMOTE_ADDR=FIRST)
+        assert shown.status_code == 200
+    url = a_document_at(claude, 10)
+    refused = client.get(AUTHORIZE, asked(Unseen(url), CLAUDE_CALLBACK), REMOTE_ADDR=FIRST)
+    assert refused.status_code == 429
+    assert 3590 <= int(refused["Retry-After"]) <= 3600
+    assert Application.objects.count() == 10
+    assert len(fetched(claude)) == 10
+    again = a_document_at(claude, 3)
+    seen = client.get(AUTHORIZE, asked(Unseen(again), CLAUDE_CALLBACK), REMOTE_ADDR=FIRST)
+    assert seen.status_code == 200  # a client already stored is not a first sight
+    other = client.get(
+        AUTHORIZE, asked(Unseen(a_document_at(claude, 11)), CLAUDE_CALLBACK), REMOTE_ADDR=SECOND
+    )
+    assert other.status_code == 200
+
+
+def test_the_cap_on_unapproved_clients_counts_registrations_and_fetched_clients_together(
+    client: Client, claude: FakeOrchestrator, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(clients, "UNAPPROVED_MOST", 3)
+    sign_in(client, claude)
+    assert register(client, registration(), "203.0.113.1").status_code == 201
+    assert register(client, registration(), "203.0.113.2").status_code == 201
+    first = client.get(
+        AUTHORIZE,
+        asked(Unseen(a_document_at(claude, 0)), CLAUDE_CALLBACK),
+        REMOTE_ADDR="203.0.113.3",
+    )
+    assert first.status_code == 200
+    second = client.get(
+        AUTHORIZE,
+        asked(Unseen(a_document_at(claude, 1)), CLAUDE_CALLBACK),
+        REMOTE_ADDR="203.0.113.4",
+    )
+    assert second.status_code == 429
+    assert register(client, registration(), "203.0.113.5").status_code == 429
+    assert Application.objects.count() == 3

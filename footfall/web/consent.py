@@ -6,6 +6,7 @@ code is issued, and what a request that cannot be returned to gets: a page of fi
 Nothing here logs a code, a verifier, or a token.
 """
 
+import math
 import re
 from decimal import Decimal
 from typing import Any, Final
@@ -57,16 +58,18 @@ class ConsentForm(AllowForm):
     allowance = forms.CharField(required=False, max_length=32)
 
 
-def _refused(request: HttpRequest, *, unlisted: bool = False) -> HttpResponse:
+def _refused(request: HttpRequest, *, unlisted: bool = False, wait: float = 0) -> HttpResponse:
     """The page for a request Footfall cannot send back to the client, or, when `unlisted`, for
     a client that Settings does not allow. It says nothing the client sent."""
     response = render(
         request,
         "footfall/consent_refused.html",
         {"unlisted": unlisted},
-        status=403 if unlisted else 400,
+        status=403 if unlisted else 429 if wait else 400,
     )
     response["Cache-Control"] = "no-store"
+    if wait:
+        response["Retry-After"] = str(math.ceil(wait))
     return response
 
 
@@ -74,7 +77,7 @@ class ConsentView(AuthorizationView):
     template_name = "footfall/consent.html"
     form_class = ConsentForm
     server_class = WebApplicationServer
-    validator_class = oauth.Validator
+    validator_class = oauth.ConsentValidator
     skip_authorization_completely = False
 
     def dispatch(self, request: HttpRequest, *args: Any, **kwargs: Any) -> HttpResponse:
@@ -139,7 +142,17 @@ class ConsentView(AuthorizationView):
     # ------------------------------------------------------------------ the page
 
     def get(self, request: HttpRequest, *args: Any, **kwargs: Any) -> HttpResponse:
-        """Show the page. It never reads `approval_prompt` or `prompt`, and never skips."""
+        """Show the page. It never reads `approval_prompt` or `prompt`, and never skips.
+
+        The first sight of a client whose document Footfall would fetch counts against the
+        address, in the window that registrations use, and against the cap on clients nobody
+        has approved. Past either, nothing is fetched, and the page of fixed words answers 429.
+        """
+        sent = request.GET.get("client_id", "")
+        if clients.is_first_sight(sent) and (
+            wait := clients.admit_first_sight(request.META.get("REMOTE_ADDR", ""))
+        ):
+            return _refused(request, wait=wait)
         try:
             scopes, credentials = self.validate_authorization_request(request)
         except OAuthToolkitError as error:
