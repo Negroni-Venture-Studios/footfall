@@ -18,12 +18,14 @@ import threading
 import time
 from collections import OrderedDict, deque
 from collections.abc import Callable, Collection
+from datetime import timedelta
 from typing import Any, Final
 from urllib.parse import urlsplit
 
 from asgiref.sync import async_to_sync
 from django.core.cache import cache
 from django.http import HttpRequest, HttpResponse, JsonResponse
+from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 from oauth2_provider.cimd import BACKOFF_CACHE_PREFIX, CIMDError
@@ -36,10 +38,10 @@ from footfall.web import orchestrator
 
 __all__ = [
     "FETCH_WAIT",
-    "OVERALL_AN_HOUR",
     "REGISTRATIONS_AN_HOUR",
     "REGISTRATION_MOST",
     "UNAPPROVED_MOST",
+    "UNAPPROVED_WITHIN",
     "ListedHosts",
     "OrchestratorFetcher",
     "Window",
@@ -156,12 +158,11 @@ class ListedHosts:
 
 
 REGISTRATIONS_AN_HOUR: Final = 10
-# Registrations an hour across every address. It stands in for the hundreds of addresses of one
-# holder, and no one instance has more than a few clients connecting in an hour.
-OVERALL_AN_HOUR: Final = 100
-# Registered clients nobody has approved, kept until they are swept. Past it, registration is
-# refused.
+# Registered clients nobody has approved and that were made in the last 24 hours. Past it,
+# registration is refused until some are older, so that it clears itself without a sweep. The
+# sweep deletes a registration nobody has approved after 24 hours.
 UNAPPROVED_MOST: Final = 1000
+UNAPPROVED_WITHIN: Final = timedelta(hours=24)
 _TOO_MANY_UNUSED: Final = (
     "Footfall holds as many unused registrations as it will keep. Try again later."
 )
@@ -192,8 +193,7 @@ def _counted(address: str) -> str:
 
 
 class Window:
-    """How many times each address has done something in the last `seconds`, and how many
-    times all of them have, when `overall_most` is given.
+    """How many times each address has done something in the last `seconds`.
 
     An address is counted as `_counted` gives. The table holds at most `addresses_most`
     addresses. When it is full of addresses still inside their hour, a new address is refused
@@ -207,27 +207,22 @@ class Window:
         most: int,
         seconds: float,
         *,
-        overall_most: int | None = None,
         addresses_most: int = 10_000,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._most = most
         self._seconds = seconds
-        self._overall_most = overall_most
         self._addresses_most = addresses_most
         self._clock = clock
         self._lock = threading.Lock()
         # Ordered by when each address was last counted, so the oldest is first.
         self._times: OrderedDict[str, deque[float]] = OrderedDict()
-        self._all: deque[float] = deque()
 
     def admit(self, address: str) -> float:
         """Count `address` and answer 0, or answer the seconds until it may and count nothing."""
         key = _counted(address)
         with self._lock:
             now = self._clock()
-            while self._all and self._all[0] + self._seconds <= now:
-                self._all.popleft()
             while self._times:
                 oldest = next(iter(self._times.values()))
                 if oldest[-1] + self._seconds > now:
@@ -240,8 +235,6 @@ class Window:
             waits = [0.0]
             if times is not None and len(times) >= self._most:
                 waits.append(times[0] + self._seconds - now)
-            if self._overall_most is not None and len(self._all) >= self._overall_most:
-                waits.append(self._all[0] + self._seconds - now)
             if times is None and len(self._times) >= self._addresses_most:
                 oldest = next(iter(self._times.values()))
                 waits.append(oldest[-1] + self._seconds - now)
@@ -252,14 +245,13 @@ class Window:
                 times = self._times[key] = deque()
             times.append(now)
             self._times.move_to_end(key)
-            self._all.append(now)
             return 0.0
 
 
 @functools.cache
 def registrations() -> Window:
     """The window of registrations, made once for the process."""
-    return Window(REGISTRATIONS_AN_HOUR, _HOUR, overall_most=OVERALL_AN_HOUR)
+    return Window(REGISTRATIONS_AN_HOUR, _HOUR)
 
 
 def _refusal(status: int, error: str, description: str) -> JsonResponse:
@@ -286,7 +278,9 @@ def register(request: HttpRequest) -> HttpResponse:
         response["Retry-After"] = str(math.ceil(wait))
         return response
     unapproved = Application.objects.filter(
-        registration_source=Application.RegistrationSource.DCR, clientapproval__isnull=True
+        registration_source=Application.RegistrationSource.DCR,
+        clientapproval__isnull=True,
+        created__gte=timezone.now() - UNAPPROVED_WITHIN,
     ).count()
     if unapproved >= UNAPPROVED_MOST:
         response = _refusal(429, "invalid_request", _TOO_MANY_UNUSED)

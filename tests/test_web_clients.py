@@ -404,18 +404,15 @@ def test_an_ipv6_address_counts_by_its_64_and_an_ipv4_address_by_itself() -> Non
     assert window.admit("::ffff:203.0.113.9") == 3600  # an IPv4 address written in IPv6
 
 
-def test_the_overall_limit_holds_across_many_addresses() -> None:
-    now = [0.0]
-    window = clients.Window(10, 3600, overall_most=100, clock=lambda: now[0])
-    assert [window.admit(f"203.0.113.{n}") for n in range(100)] == [0] * 100
-    assert window.admit("198.51.100.1") == 3600
-    now[0] = 3600
-    assert window.admit("198.51.100.1") == 0
+def test_nothing_limits_registrations_overall_beyond_the_address_and_the_cap() -> None:
+    window = clients.Window(10, 3600, clock=lambda: 0.0)
+    assert [window.admit(f"203.0.113.{n}") for n in range(150)] == [0.0] * 150
+    assert not hasattr(clients, "OVERALL_AN_HOUR")
 
 
 def test_a_full_table_refuses_new_addresses_and_never_resets_a_live_count() -> None:
     now = [0.0]
-    window = clients.Window(1, 3600, overall_most=100, addresses_most=2, clock=lambda: now[0])
+    window = clients.Window(1, 3600, addresses_most=2, clock=lambda: now[0])
     assert window.admit("203.0.113.1") == 0
     now[0] = 10
     assert window.admit("203.0.113.2") == 0
@@ -427,11 +424,9 @@ def test_a_full_table_refuses_new_addresses_and_never_resets_a_live_count() -> N
     assert window.admit("203.0.113.2") > 0  # the second is still inside its hour
 
 
-def test_the_overall_limit_of_the_process_is_100_an_hour(client: Client) -> None:
-    assert clients.OVERALL_AN_HOUR == 100
-    for n in range(100):
+def test_many_addresses_may_each_register_up_to_the_cap(client: Client) -> None:
+    for n in range(120):
         assert register(client, registration(), f"203.0.113.{n}").status_code == 201
-    assert register(client, registration(), "198.51.100.99").status_code == 429
 
 
 def test_registered_clients_nobody_has_approved_are_capped(
@@ -453,6 +448,20 @@ def test_registered_clients_nobody_has_approved_are_capped(
         person=holder, application=first, scope="runs", approved_at=timezone.now()
     )
     assert register(client, registration(), "203.0.113.51").status_code == 201
+
+
+def test_an_unapproved_registration_older_than_24_hours_no_longer_counts_to_the_cap(
+    client: Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(clients, "UNAPPROVED_MOST", 2)
+    for n in range(2):
+        assert register(client, registration(), f"203.0.113.{n}").status_code == 201
+    assert register(client, registration(), "203.0.113.50").status_code == 429
+    old = Application.objects.order_by("created").first()
+    assert old is not None
+    Application.objects.filter(pk=old.pk).update(created=timezone.now() - timedelta(hours=25))
+    assert register(client, registration(), "203.0.113.51").status_code == 201
+    assert register(client, registration(), "203.0.113.52").status_code == 429
 
 
 def test_registration_is_closed_while_settings_lists_clients(
