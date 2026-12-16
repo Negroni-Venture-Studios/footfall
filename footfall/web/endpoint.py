@@ -32,7 +32,7 @@ from footfall.orchestrator.client import OrchestratorError, OrchestratorRefused,
 from footfall.runs.models import RUN_ID_PATTERN
 from footfall.tester.model import REQUESTABLE
 from footfall.token_value import PREFIX, digest
-from footfall.web import orchestrator, tools
+from footfall.web import oauth, orchestrator, tools
 from footfall.web.run_tasks import RunTasks, approval_asked, approval_in
 from footfall.web.tools import Caller, ToolRefused
 from stdmcp import (
@@ -145,13 +145,16 @@ async def _holder(value: str) -> TokenHolder:
 
 # stdmcp calls authorise before it applies the address's rate limit. Each made-up footfall_
 # value therefore costs the orchestrator one indexed lookup of its digest. A flood of them
-# still loads the orchestrator.
+# still loads the orchestrator. A made-up value of any other kind costs one indexed lookup in
+# the web database, and no call to the orchestrator.
 def authorise(token: str) -> Caller | None:
-    """The caller a bearer token speaks for, or None for a value that is not a token of
-    Footfall's, one the orchestrator does not know, and one that has expired. A fault of the
-    orchestrator is raised."""
+    """The caller a bearer token speaks for: an agent token, which starts with `footfall_`, or an
+    OAuth access token. None for a value that is neither, one that is not known, and one that
+    has expired. A fault of the orchestrator is raised."""
     if not token.startswith(PREFIX):
-        return None
+        # An OAuth access token. An unknown one costs one indexed lookup in the web database
+        # and no call to the orchestrator.
+        return oauth.caller_for(token, wait=ORCHESTRATOR_WAIT)
     try:
         holder = ask(_holder, digest(token))
     except OrchestratorRefused:

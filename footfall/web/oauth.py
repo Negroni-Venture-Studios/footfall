@@ -5,24 +5,37 @@ redirect addresses a client may use, where it returns to, how it is named, what 
 the resource are, and which scopes exist. Nothing here logs a token, a code, or a verifier.
 """
 
+import asyncio
+import hashlib
 import unicodedata
 from collections.abc import Iterable
-from datetime import timedelta
+from datetime import datetime, timedelta
+from decimal import Decimal
 from typing import Any, Final
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+from asgiref.sync import async_to_sync
 from django.conf import settings
 from django.utils import timezone
-from oauth2_provider.models import Application
+from oauth2_provider.models import AccessToken, Application, Grant, RefreshToken
 from oauth2_provider.models import clear_expired as clear_library_expired
 from oauth2_provider.oauth2_validators import OAuth2Validator
+
+from footfall.orchestrator.client import OrchestratorRefused, PersonAccess
+from footfall.web import orchestrator
+from footfall.web.models import ClientApproval
+from footfall.web.sessions import end_sessions_of
+from footfall.web.tools import Caller
 
 __all__ = [
     "REFRESH_LAPSES",
     "SCOPES",
     "Validator",
+    "allowed_person",
+    "caller_for",
     "clear_expired",
     "client_name",
+    "forget_tokens_of",
     "issuer",
     "redirect_allowed",
     "resource",
@@ -111,6 +124,88 @@ def clear_expired() -> None:
     clear_library_expired()
 
 
+def forget_tokens_of(person_id: int, before: datetime | None = None) -> None:
+    """Delete the person's access tokens, refresh tokens, and codes, or only those made before
+    `before`. Their approvals stay, for the Tokens page to list."""
+    for model in (AccessToken, RefreshToken, Grant):
+        held = model.objects.filter(user_id=person_id)
+        (held if before is None else held.filter(created__lt=before)).delete()
+
+
+def allowed_person(person_id: int, wait: float | None = None) -> PersonAccess | None:
+    """What the orchestrator says of a person an OAuth token or code speaks for, and that it
+    has seen them use it: None for one it refuses or does not know, whose tokens and codes are
+    then deleted and whose sessions end. An orchestrator that does not answer raises, and
+    nothing is deleted. `wait` is how many seconds to give it."""
+
+    async def ask() -> PersonAccess:
+        async with asyncio.timeout(wait):
+            return await orchestrator.connect().oauth_person(person_id)
+
+    try:
+        access = async_to_sync(ask)()
+    except OrchestratorRefused:
+        access = None
+    if access is None or not access.allowed:
+        forget_tokens_of(person_id)
+        end_sessions_of(person_id)
+        return None
+    return access
+
+
+def _voided(access: PersonAccess, made: datetime) -> bool:
+    """Whether something made at `made` is from before the person's last refusal."""
+    return access.void_before is not None and made < datetime.fromisoformat(access.void_before)
+
+
+def caller_for(token: str, wait: float | None = None) -> Caller | None:
+    """The caller an OAuth access token speaks for, or None for one that is unknown, has
+    expired, was issued for another resource, has no approval behind it, or is of a person
+    the orchestrator refuses or last refused after it was made. The token is looked up by its
+    checksum, which costs one indexed query in the web database and no call to the
+    orchestrator. A token made before the person's last refusal is deleted with the
+    person's others of that age. An orchestrator that does not answer raises."""
+    found = (
+        AccessToken.objects.select_related("application")
+        .filter(token_checksum=hashlib.sha256(token.encode()).hexdigest())
+        .first()
+    )
+    if found is None or found.is_expired() or resource() not in found.resource:
+        return None
+    approval = ClientApproval.objects.filter(
+        person_id=found.user_id, application_id=found.application_id
+    ).first()
+    if approval is None:
+        return None
+    access = allowed_person(found.user_id, wait)
+    if access is None:
+        return None
+    if _voided(access, found.created):
+        forget_tokens_of(found.user_id, before=datetime.fromisoformat(str(access.void_before)))
+        return None
+    readable = {name.lower(): name for name in access.repositories}
+    listed = [name.lower() for name in approval.repositories]
+    reaches = (
+        [readable[name] for name in listed if name in readable]
+        if listed
+        else list(readable.values())
+    )
+    runs = "runs" in found.scope.split() and approval.scope == "runs"
+    allowance: Decimal | None = approval.allowance_usd if runs else None
+    uris = found.application.redirect_uris.split()
+    return Caller(
+        person=found.user_id,
+        login=access.login,
+        token="",
+        scope="runs" if runs else "read",
+        limited=bool(listed),
+        repositories=tuple(sorted(reaches)),
+        allowance_usd=None if allowance is None else f"{allowance:.2f}",
+        may_approve=True,
+        client=client_name(found.application, uris[0] if uris else ""),
+    )
+
+
 def client_name(application: Application, uri: str) -> str:
     """The client's name on one line: a control character is a space, a format character such as
     one that reverses the text is dropped, runs of space are one, and the name is cut to 64
@@ -161,4 +256,26 @@ class Validator(OAuth2Validator):
         if not super().validate_refresh_token(refresh_token, client, request, *args, **kwargs):
             return False
         made = request.refresh_token_instance.created
-        return bool(made > timezone.now() - REFRESH_LAPSES)
+        if made <= timezone.now() - REFRESH_LAPSES:
+            return False
+        return self._person_allows(request.user.pk, made)
+
+    def validate_code(
+        self, client_id: str, code: str, client: Any, request: Any, *args: Any, **kwargs: Any
+    ) -> bool:
+        """Accept a code of a person the orchestrator still lets in, made after their last
+        refusal. A code the library refuses is not looked into."""
+        if not super().validate_code(client_id, code, client, request, *args, **kwargs):
+            return False
+        made = Grant.objects.get(code=code, application=client).created
+        return self._person_allows(request.user.pk, made)
+
+    @staticmethod
+    def _person_allows(person_id: int, made: datetime) -> bool:
+        access = allowed_person(person_id)
+        if access is None:
+            return False
+        if _voided(access, made):
+            forget_tokens_of(person_id, before=datetime.fromisoformat(str(access.void_before)))
+            return False
+        return True

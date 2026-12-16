@@ -3,6 +3,7 @@
 import hashlib
 import json
 import logging
+from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,8 @@ from django.urls import URLPattern, get_resolver
 from django.utils import timezone
 from oauth2_provider.models import AccessToken, Application, Grant, RefreshToken
 
+from footfall.orchestrator.client import SignIn
+from footfall.web.models import ClientApproval
 from tests.oauth_flows import (
     CLAUDE_CALLBACK,
     LOCAL_CALLBACK,
@@ -26,7 +29,7 @@ from tests.oauth_flows import (
     post_token,
     refresh,
 )
-from tests.test_web import DOMAIN, orchestrator, the_domain
+from tests.test_web import DOMAIN, OCTOCAT, orchestrator, start_sign_in, the_domain
 from tests.web_fakes import FakeOrchestrator
 
 __all__ = ["orchestrator", "the_domain"]  # the autouse fixtures of the web tests
@@ -355,3 +358,67 @@ def test_the_local_client_is_not_confused_with_the_hosted_one(
         (401, "invalid_client"),
     }
     assert Application.objects.count() == 2
+
+
+def refuse_octocat(orchestrator: FakeOrchestrator) -> None:
+    orchestrator.people[OCTOCAT] = replace(orchestrator.people[OCTOCAT], allowed=False)
+
+
+def nothing_is_left() -> bool:
+    return not (
+        AccessToken.objects.exists() or RefreshToken.objects.exists() or Grant.objects.exists()
+    )
+
+
+def test_a_refused_person_cannot_refresh(client: Client, orchestrator: FakeOrchestrator) -> None:
+    app = claude_client()
+    tokens = connect(client, orchestrator, app)
+    refuse_octocat(orchestrator)
+    answer = refresh(client, app, tokens["refresh_token"])
+    assert (answer.status_code, body_of(answer)["error"]) == (400, "invalid_grant")
+    assert nothing_is_left()
+    assert ClientApproval.objects.count() == 1
+
+
+def test_a_refused_person_cannot_swap_a_code(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    app = claude_client()
+    connect(client, orchestrator, app)
+    code = approve(client, app, CLAUDE_CALLBACK)
+    refuse_octocat(orchestrator)
+    answer = exchange(client, app, code, CLAUDE_CALLBACK)
+    assert (answer.status_code, body_of(answer)["error"]) == (400, "invalid_grant")
+    assert nothing_is_left()
+
+
+def test_a_token_and_a_code_made_before_a_refusal_are_void_when_the_person_returns(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    app = claude_client()
+    tokens = connect(client, orchestrator, app)
+    code = approve(client, app, CLAUDE_CALLBACK)
+    later = (timezone.now() + timedelta(minutes=1)).isoformat()
+    orchestrator.people[OCTOCAT] = replace(orchestrator.people[OCTOCAT], void_before=later)
+    assert exchange(client, app, code, CLAUDE_CALLBACK).status_code == 400
+    assert refresh(client, app, tokens["refresh_token"]).status_code == 400
+
+
+def test_a_refused_person_loses_their_oauth_tokens_on_their_next_page(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    connect(client, orchestrator, claude_client())
+    refuse_octocat(orchestrator)
+    assert client.get("/runs").status_code == 302
+    assert nothing_is_left()
+
+
+def test_a_refused_sign_in_deletes_their_oauth_tokens(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    connect(client, orchestrator, claude_client())
+    orchestrator.sign_ins["no"] = SignIn(OCTOCAT, "octocat", False, False, "You left the team.")
+    state = start_sign_in(client)
+    answer = client.get("/signin/callback", {"code": "no", "state": state})
+    assert answer.status_code == 403
+    assert nothing_is_left()

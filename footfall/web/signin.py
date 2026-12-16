@@ -43,6 +43,7 @@ def current_person(request: HttpRequest) -> PersonAccess | None:
         access = None
     if access is None or not access.allowed:
         end_sessions_of(person_id)
+        oauth.forget_tokens_of(person_id)
         request.session.flush()
         return None
     chrome.remember(request, access)
@@ -103,6 +104,7 @@ async def signin_callback(request: HttpRequest) -> HttpResponse:
         return _failed(request, str(refusal))
     if not signed_in.allowed:
         await sync_to_async(end_sessions_of)(signed_in.id)
+        await sync_to_async(oauth.forget_tokens_of)(signed_in.id)
         await request.session.aflush()  # its row is gone, and saving it would be an error
         return page(request, "footfall/refused.html", {"reason": signed_in.reason}, status=403)
     await request.session.acycle_key()
