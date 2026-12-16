@@ -27,6 +27,8 @@ A value set in Settings comes first. Where Settings has none, the orchestrator u
 | Default personas | Every persona | |
 | Cost ceiling for a run | $12, from $0.01 to $1,000 | `FOOTFALL_RUN_COST_CEILING_USD` |
 | Daily ceiling for this instance | $50 | `FOOTFALL_DAILY_SPEND_USD` |
+| Default allowance | $5, from $0 to $1,000 | |
+| Highest allowance | The cost ceiling for a run, from $0 to $1,000 | |
 | Team that may sign in | The whole organisation | |
 | Days runs are kept | 14 | `FOOTFALL_RETENTION_DAYS` |
 
