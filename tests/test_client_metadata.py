@@ -137,6 +137,55 @@ def test_a_document_must_name_its_own_address() -> None:
         assert refused.value.error == "invalid_client_metadata"
 
 
+# Claude's own metadata document, as Claude's web, desktop, and mobile apps served it on
+# 16 December 2026. It lists a grant that Footfall does not serve.
+CLAUDE = "https://claude.ai/oauth/mcp-oauth-client-metadata"
+CLAUDES_DOCUMENT = {
+    "client_id": CLAUDE,
+    "client_name": "Claude",
+    "client_uri": "https://claude.ai",
+    "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"],
+    "grant_types": [
+        "authorization_code",
+        "refresh_token",
+        "urn:ietf:params:oauth:grant-type:jwt-bearer",
+    ],
+    "response_types": ["code"],
+    "token_endpoint_auth_method": "none",
+}
+
+
+def test_a_document_may_list_grants_footfall_does_not_serve() -> None:
+    """A client serves one document to every server, so it lists every grant it uses anywhere.
+    Footfall ignores the grants it does not serve."""
+    assert judge(CLAUDES_DOCUMENT, client_id=CLAUDE) == ClientMetadata(
+        "Claude", ("https://claude.ai/api/mcp/auth_callback",)
+    )
+
+
+def test_a_registration_may_list_only_the_grants_footfall_serves() -> None:
+    """A registration is made to Footfall alone, so it lists only what Footfall serves."""
+    kept = judge(CLAUDES_DOCUMENT)
+    assert isinstance(kept, Refusal)
+    assert kept.error == "invalid_client_metadata"
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"grant_types": ["refresh_token", "urn:ietf:params:oauth:grant-type:jwt-bearer"]},
+        {"grant_types": ["authorization_code", 7]},
+        {"grant_types": "authorization_code"},
+        {"response_types": ["code", "token"]},
+    ],
+    ids=["no code grant", "a grant that is not text", "not a list", "a token response"],
+)
+def test_a_document_still_needs_the_code_grant_and_response(fields: dict[str, object]) -> None:
+    kept = judge({**CLAUDES_DOCUMENT, **fields}, client_id=CLAUDE)
+    assert isinstance(kept, Refusal)
+    assert kept.error == "invalid_client_metadata"
+
+
 def test_no_refusal_repeats_what_it_was_given() -> None:
     marker = "zed-marker-31"
     cases: list[object] = [

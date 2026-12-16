@@ -345,6 +345,10 @@ def test_a_registration_that_wants_a_secret_is_refused(client: Client, method: s
         ({"redirect_uris": ["https://zed.example;script-src/cb"]}, "invalid_redirect_uri"),
         ({"grant_types": ["client_credentials"]}, "invalid_client_metadata"),
         ({"grant_types": ["implicit"]}, "invalid_client_metadata"),
+        (
+            {"grant_types": ["authorization_code", "urn:ietf:params:oauth:grant-type:jwt-bearer"]},
+            "invalid_client_metadata",
+        ),
         ({"response_types": ["token"]}, "invalid_client_metadata"),
     ],
 )
