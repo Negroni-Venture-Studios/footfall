@@ -614,7 +614,7 @@ def own_address() -> str:
 REDIRECTS: Final = {
     "listed": "https://example.com/",
     "unlisted": "https://pypi.org/simple/",
-    "run-server": "http://127.0.0.1:3001/json",
+    "run-server": "http://127.0.0.1:3001/",
 }
 _PAGES: Final[dict[str, str]] = {
     "/": "<!doctype html><title>Probe</title><h1>Probe</h1>",
