@@ -111,6 +111,41 @@ def test_the_browser_install_drops_microsofts_package_repository() -> None:
     assert still in step
 
 
+# A step that fetches Ubuntu's package lists names the command once, in a shell function, and
+# calls it up to three times, half a minute apart.
+THREE_TRIES = re.compile(
+    r"^ +(?P<name>[a-z_]+)\(\) \{ (?P<command>[^\n]+); \}\n"
+    r" +(?P=name) \|\| \{ sleep 30; (?P=name); \} \|\| \{ sleep 30; (?P=name); \}$",
+    re.MULTILINE,
+)
+FETCHES_PACKAGE_LISTS = ("apt-get update", "playwright install --with-deps")
+
+
+def test_every_fetch_of_ubuntus_package_lists_is_tried_three_times() -> None:
+    """A server behind archive.ubuntu.com part-way through a sync serves package lists that do
+    not match its index, and apt fails with "Mirror sync in progress?". Another server usually
+    answers, so each step that fetches the lists tries three times, half a minute apart.
+    """
+    found = 0
+    for workflow in WORKFLOWS:
+        for step in workflow.read_text().split("\n      - ")[1:]:
+            lines = [
+                line
+                for line in step.splitlines()
+                if any(fetch in line for fetch in FETCHES_PACKAGE_LISTS)
+            ]
+            if not lines:
+                continue
+            found += len(lines)
+            wrapped = [m["command"] for m in THREE_TRIES.finditer(step)]
+            for line in lines:
+                assert any(command in line for command in wrapped), (
+                    f"{workflow.name}: {line.strip()} is not tried three times"
+                )
+            assert len(lines) == len(wrapped), f"{workflow.name}: a fetch runs outside its tries"
+    assert found >= 3, "the browsers' install, the lint job's apt, and gVisor's apt"
+
+
 def _step(job: str, name: str) -> str:
     """The text of the step called NAME in JOB, up to the next step or the end of the job."""
     return job.split(f"- name: {name}\n", 1)[1].split("\n      - ", 1)[0]
