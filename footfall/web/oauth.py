@@ -178,6 +178,8 @@ def caller_for(token: str, wait: float | None = None) -> Caller | None:
         .filter(token_checksum=digest(token))
         .first()
     )
+    # An empty resource list fails the last test too. The library reads one as unrestricted,
+    # but Footfall never issues one.
     if found is None or found.is_expired() or resource() not in found.resource:
         return None
     approval = ClientApproval.objects.filter(
@@ -306,7 +308,9 @@ class Validator(OAuth2Validator):
     def _person_allows(person_id: int, made: datetime, application: Application) -> bool:
         """Whether the person is still let in, and `application` is still a client Settings
         allows. A client it no longer allows is refused and its tokens are kept, so that
-        clearing the list lets it back."""
+        clearing the list lets it back. It passes no wait, so a code swap or a refresh waits as
+        long as the orchestrator does. Only the endpoint gives up after `ORCHESTRATOR_WAIT` and
+        answers 503."""
         access = allowed_person(person_id)
         if access is None or not client_allowed(application, access.allowed_clients):
             return False

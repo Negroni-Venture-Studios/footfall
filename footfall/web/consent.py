@@ -231,6 +231,8 @@ class ConsentView(AuthorizationView):
         data = form.cleaned_data
         application = Application.objects.filter(client_id=data["client_id"]).first()
         uri = data["redirect_uri"]
+        # The posted address is checked against the registered ones first, because the library's
+        # deny path redirects to the form's address without checking it.
         if application is None or not oauth.redirect_allowed(
             uri, application.redirect_uris.split()
         ):
