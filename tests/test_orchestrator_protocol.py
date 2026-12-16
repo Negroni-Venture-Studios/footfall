@@ -14,6 +14,7 @@ import stat
 import tarfile
 import tempfile
 import threading
+import time
 from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
@@ -79,6 +80,7 @@ from footfall.orchestrator.client import (
     submit_folder,
     wait_for,
 )
+from footfall.orchestrator.client_documents import BUSY_DOCUMENT
 from footfall.orchestrator.doctor import Check
 from footfall.orchestrator.from_github import SHORT_OF_DISK
 from footfall.orchestrator.instance_settings import NAMES
@@ -6910,43 +6912,130 @@ async def test_client_document_checks_its_field(admin_live: Live, url: object) -
     }
 
 
+STUCK = "https://stuck.example/client.json"
+
+
+class Lookups:
+    """A replacement for `socket.getaddrinfo` that never answers for the hosts in `stuck`, until
+    `release` is set, and gives a public address for any other."""
+
+    def __init__(self, *stuck: str) -> None:
+        self.stuck = set(stuck)
+        self.release = threading.Event()
+        self.started = threading.Semaphore(0)
+        self.asked: list[str] = []
+
+    def __call__(self, host: str, port: int, **options: Any) -> list[Any]:
+        self.asked.append(host)
+        if host in self.stuck or host.startswith("h"):
+            self.started.release()
+            self.release.wait(10)
+            raise OSError("never answered")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (PUBLIC, port))]
+
+
+def a_document_on(host: str) -> tuple[str, bytes]:
+    url = f"https://{host}/client.json"
+    return url, served(document(client_id=url))
+
+
+class ByHost:
+    """An exchange that answers each host with its own document."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    async def __call__(self, address: str, host: str, request: bytes) -> bytes:
+        self.calls.append(host)
+        return a_document_on(host)[1]
+
+
 async def test_stuck_lookups_cannot_use_up_the_shared_executor(
     workspaces: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A client may name a host whose DNS never answers. The fetch's deadline abandons the wait
     but not the thread, so the lookups run on a bounded executor of their own, and the fetches
     past the bound fail at once."""
-    release = threading.Event()
-    started = threading.Semaphore(0)
-
-    def stuck(*args: Any, **kwargs: Any) -> list[Any]:
-        started.release()
-        release.wait(10)
-        raise OSError("never answered")
-
-    monkeypatch.setattr(socket, "getaddrinfo", stuck)
+    lookups = Lookups()
+    monkeypatch.setattr(socket, "getaddrinfo", lookups)
     orchestrator = server.Orchestrator(LIMITS, workspaces=workspaces, execute=FakeExecute())
     bound = server.DOCUMENTS_AT_ONCE
     fetches = [
-        asyncio.create_task(orchestrator.answer("client_document", {"url": URL}))
-        for _ in range(bound + 2)
+        asyncio.create_task(
+            orchestrator.answer("client_document", {"url": f"https://h{n}.example/x"})
+        )
+        for n in range(bound + 2)
     ]
     try:
         await asyncio.sleep(0.3)
         refused = [one for one in fetches if one.done()]
         assert len(refused) == 2
         for one in refused:
-            with pytest.raises(server.Refused, match="could not use"):
+            with pytest.raises(server.Busy, match="busy"):
                 one.result()
         assert all(not one.done() for one in fetches if one not in refused)
-        # The fetches that hold a slot are stuck in lookups of their own pool.
         for _ in range(bound):
-            assert started.acquire(timeout=1)
+            assert lookups.started.acquire(timeout=1)
         # The shared executor is free for everything else the orchestrator does.
         loop = asyncio.get_running_loop()
         assert await asyncio.wait_for(loop.run_in_executor(None, lambda: 7), 1) == 7
     finally:
-        release.set()
+        lookups.release.set()
         for one in fetches:
             one.cancel()
         await asyncio.gather(*fetches, return_exceptions=True)
+
+
+async def test_one_stuck_host_cannot_stop_a_fetch_for_another(
+    workspaces: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lookups = Lookups("stuck.example")
+    monkeypatch.setattr(socket, "getaddrinfo", lookups)
+    by_host = ByHost()
+    orchestrator = server.Orchestrator(
+        LIMITS, workspaces=workspaces, execute=FakeExecute(), exchange=by_host
+    )
+    stuck = asyncio.create_task(orchestrator.answer("client_document", {"url": STUCK}))
+    try:
+        await asyncio.sleep(0.2)
+        assert lookups.asked == ["stuck.example"]
+        for _ in range(server.DOCUMENTS_AT_ONCE + 1):
+            url, _raw = a_document_on("claude.ai")
+            found: Any = await orchestrator.answer("client_document", {"url": url})
+            assert found["name"] == "Claude"
+    finally:
+        lookups.release.set()
+        stuck.cancel()
+        await asyncio.gather(stuck, return_exceptions=True)
+
+
+async def test_a_second_fetch_for_a_stuck_host_is_refused_at_once_for_capacity(
+    workspaces: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    lookups = Lookups("stuck.example")
+    monkeypatch.setattr(socket, "getaddrinfo", lookups)
+    orchestrator = server.Orchestrator(
+        LIMITS, workspaces=workspaces, execute=FakeExecute(), exchange=ByHost()
+    )
+    first = asyncio.create_task(orchestrator.answer("client_document", {"url": STUCK}))
+    try:
+        await asyncio.sleep(0.2)
+        assert lookups.asked == ["stuck.example"]
+        # The first fetch's wait is abandoned, as at its deadline, and its thread runs on.
+        first.cancel()
+        await asyncio.gather(first, return_exceptions=True)
+        started = time.monotonic()
+        with caplog.at_level(logging.INFO), pytest.raises(server.Busy) as refused:
+            await orchestrator.answer("client_document", {"url": STUCK})
+        assert time.monotonic() - started < 0.5
+        assert str(refused.value) == BUSY_DOCUMENT
+        assert "capacity" in caplog.text
+        assert lookups.asked == ["stuck.example"]
+        # Once the lookup ends, the host is fetched again.
+        lookups.stuck.clear()
+        lookups.release.set()
+        await asyncio.sleep(0.2)
+        again: Any = await orchestrator.answer("client_document", {"url": STUCK})
+        assert again["name"] == "Claude"
+    finally:
+        lookups.release.set()

@@ -28,11 +28,14 @@ __all__ = [
     "AGE_LEAST",
     "AGE_MOST",
     "BODY_MOST",
+    "BUSY_DOCUMENT",
     "FETCH_SECONDS",
     "RAW_MOST",
     "Document",
+    "DocumentBusy",
     "DocumentRefused",
     "Exchange",
+    "LookupBusy",
     "document_url",
     "exchange",
     "fetch",
@@ -43,6 +46,9 @@ BODY_MOST: Final = 16 * 1024
 RAW_MOST: Final = 32 * 1024
 AGE_LEAST: Final = 300
 AGE_MOST: Final = 86400
+# What the orchestrator answers when it cannot take a fetch for want of capacity. It says
+# nothing of the client's document, so the web process keeps no backoff against the client.
+BUSY_DOCUMENT: Final = "Footfall is busy fetching metadata documents. Try again shortly."
 _URL_MOST: Final = 255
 _PORT: Final = 443
 _AUTHORITY: Final = re.compile(r"(?P<host>[a-z0-9.-]+)(?::(?P<port>[0-9]+))?")
@@ -55,6 +61,16 @@ type Exchange = Callable[[str, str, bytes], Awaitable[bytes]]
 
 class DocumentRefused(Exception):
     """A document Footfall will not use. The message is a fixed reason, for the log."""
+
+
+class DocumentBusy(DocumentRefused):
+    """A fetch refused for want of capacity: a lookup for the host is still running. It says
+    nothing of the document."""
+
+
+class LookupBusy(Exception):
+    """A resolver raises this for a host that it still has a lookup running for, even one whose
+    fetch has timed out."""
 
 
 @dataclass(frozen=True)
@@ -192,6 +208,8 @@ async def _fetch(
         raise DocumentRefused("the host is not on the allow list")
     try:
         address = await resolve_public(host, _PORT, resolver)
+    except LookupBusy as error:
+        raise DocumentBusy("a lookup for the host is still running") from error
     except HostError as error:
         raise DocumentRefused("the host does not lead to a public address") from error
     request = (
@@ -216,11 +234,13 @@ async def fetch(
     """
     hosts: list[str] = []
     reason = "the document could not be fetched"
+    busy = False
     try:
         async with asyncio.timeout(within):
             return await _fetch(url, allowed, resolver, exchange, hosts)
     except DocumentRefused as error:
         reason = str(error)
+        busy = isinstance(error, DocumentBusy)
     except TimeoutError:
         reason = "the fetch took too long"
     except ssl.SSLError:
@@ -228,4 +248,4 @@ async def fetch(
     except (OSError, http.client.HTTPException, ValueError):
         reason = "the connection or the answer failed"
     log.info("client document refused: host=%s reason=%s", hosts[0] if hosts else "-", reason)
-    raise DocumentRefused(reason)
+    raise (DocumentBusy if busy else DocumentRefused)(reason)

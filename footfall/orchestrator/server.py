@@ -133,7 +133,7 @@ from footfall.accounts import Accounts, AccountsError
 from footfall.agent_tokens import TokenRefused, drop_expired
 from footfall.audit import prune
 from footfall.github import REPOSITORY_PATTERN, GitHub, GitHubError
-from footfall.hosts import Resolver, pooled_resolver
+from footfall.hosts import Resolver
 from footfall.keyfiles import KeyFileError
 from footfall.manifest import Brief, Manifest, ManifestError, load_brief, load_manifest
 from footfall.orchestrator import approval, client_documents
@@ -223,10 +223,12 @@ from footfall.token_value import DIGEST_PATTERN
 from footfall.webhook import BODY_MOST, DELIVERY, ENCODED_MOST, EVENT, SIGNATURE
 
 __all__ = [
+    "BUSY_DOCUMENT",
     "MAX_REQUEST",
     "OPERATIONS",
     "UNUSABLE_DOCUMENT",
     "WEB_OPERATIONS",
+    "Busy",
     "Orchestrator",
     "PersonSpends",
     "Refused",
@@ -264,10 +266,13 @@ MOST_DOWNLOADS: Final = 2
 # deadline abandons the wait and not the thread, so the lookups have an executor of their own,
 # and a fetch past the bound is refused at once. Fetches are rare, made when a client is first
 # seen and about once a day for each client, so 4 serves a burst of clients and holds the
-# threads a stuck lookup can keep to 4.
+# threads a stuck lookup can keep to 4. A host also has at most one lookup at a time, counting
+# one whose fetch has timed out and whose thread still runs, so that one host that never
+# answers cannot take the other slots.
 DOCUMENTS_AT_ONCE: Final = 4
 # What the orchestrator says of a client document it will not use, whatever the reason.
 UNUSABLE_DOCUMENT: Final = "Footfall could not use that client's metadata document."
+BUSY_DOCUMENT: Final = client_documents.BUSY_DOCUMENT
 # Free bytes the workspaces' disk keeps beyond the room that the downloads under way may take.
 DISK_RESERVE: Final = 2 * 1024**3
 _DISCARD_LIMIT: Final = 1024 * 1024
@@ -664,6 +669,11 @@ class Refused(Exception):
     """A request the orchestrator will not carry out. Its message says why."""
 
 
+class Busy(Refused):
+    """A document fetch refused for want of capacity. It is no verdict on the client or its
+    document, so nothing is recorded against either."""
+
+
 class _KeyTaken(Exception):
     """The person already has a run with the request key."""
 
@@ -793,7 +803,9 @@ class Orchestrator:
         self._lookups = ThreadPoolExecutor(
             max_workers=DOCUMENTS_AT_ONCE, thread_name_prefix="document"
         )
-        self._resolver = pooled_resolver(self._lookups) if resolver is None else resolver
+        # The hosts a lookup thread is still running for.
+        self._looking: set[str] = set()
+        self._resolver = self._look_up if resolver is None else resolver
         self._documents = asyncio.Semaphore(DOCUMENTS_AT_ONCE)
         self._exchange = exchange
         self._monotonic = monotonic
@@ -921,15 +933,37 @@ class Orchestrator:
             case _:
                 raise AssertionError(op)
 
+    async def _look_up(self, host: str, port: int) -> list[str]:
+        """Resolve a document's host on the executor of document lookups. A host with a lookup
+        still running, one whose fetch timed out included, is not looked up again."""
+        if host in self._looking:
+            LOG.info("client document refused: reason=capacity host=%s", host)
+            raise client_documents.LookupBusy(host)
+        loop = asyncio.get_running_loop()
+
+        def done(_: object) -> None:
+            with contextlib.suppress(RuntimeError):  # the loop has closed
+                loop.call_soon_threadsafe(self._looking.discard, host)
+
+        self._looking.add(host)
+        work = self._lookups.submit(
+            functools.partial(socket.getaddrinfo, host, port, type=socket.SOCK_STREAM)
+        )
+        work.add_done_callback(done)
+        return [str(info[4][0]) for info in await asyncio.wrap_future(work)]
+
     async def _client_document(self, url: str) -> dict[str, Any]:
         if self._documents.locked():
-            raise Refused(UNUSABLE_DOCUMENT)
+            LOG.info("client document refused: reason=capacity")
+            raise Busy(BUSY_DOCUMENT)
         async with self._documents:
             hosts = await sync_to_async(allowed_clients)()
             try:
                 document = await client_documents.fetch(
                     url, allowed=hosts, resolver=self._resolver, exchange=self._exchange
                 )
+            except client_documents.DocumentBusy:
+                raise Busy(BUSY_DOCUMENT) from None
             except client_documents.DocumentRefused:
                 raise Refused(UNUSABLE_DOCUMENT) from None
         return {
