@@ -116,6 +116,8 @@ h1.page-title .at { color: var(--text-2); }
 .section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 0.5rem 1rem; flex-wrap: wrap; margin-bottom: 0.9rem; }
 .section-head h2, h2.section-title { font-size: 1.1rem; font-weight: 500; letter-spacing: -0.01em; }
 .section-head p, .lede { font-size: 0.875rem; color: var(--text-2); }
+/* With nothing listed under it, a section's hint goes under its heading instead of alone at the far right. */
+.section-head:has(+ p) { flex-direction: column; align-items: flex-start; }
 .observations { font-size: 0.85rem; color: var(--text-3); margin-bottom: 1rem; max-width: 52rem; }
 
 /* ---------- Buttons ---------- */
