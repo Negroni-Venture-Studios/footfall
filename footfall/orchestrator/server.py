@@ -811,6 +811,8 @@ class Orchestrator:
         )
         # The hosts a lookup thread is still running for.
         self._looking: set[str] = set()
+        # The document fetches under way, by address.
+        self._fetching: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._resolver = self._look_up if resolver is None else resolver
         self._documents = asyncio.Semaphore(DOCUMENTS_AT_ONCE)
         self._exchange = exchange
@@ -943,8 +945,10 @@ class Orchestrator:
 
     async def _look_up(self, host: str, port: int) -> list[str]:
         """Resolve a document's host on the executor of document lookups. A host with a lookup
-        still running, one whose fetch timed out included, is not looked up again."""
-        if host in self._looking:
+        still running, one whose fetch timed out included, is not looked up again. Nor is a host
+        when as many lookups as the executor has threads are running: it would queue behind
+        them, wait out the fetch's deadline, and fail as an ordinary refusal."""
+        if host in self._looking or len(self._looking) >= DOCUMENTS_AT_ONCE:
             LOG.info("client document refused: reason=capacity host=%s", host)
             raise client_documents.LookupBusy(host)
         loop = asyncio.get_running_loop()
@@ -961,6 +965,24 @@ class Orchestrator:
         return [str(info[4][0]) for info in await asyncio.wrap_future(work)]
 
     async def _client_document(self, url: str) -> dict[str, Any]:
+        """The document at `url`. A fetch of an address that another is still fetching waits
+        for that fetch's answer, so that two people connecting a new client at once are both
+        answered, and neither is refused as busy."""
+        running = self._fetching.get(url)
+        if running is None:
+            running = asyncio.ensure_future(self._fetch_document(url))
+            self._fetching[url] = running
+
+            def done(task: "asyncio.Future[dict[str, Any]]") -> None:
+                self._fetching.pop(url, None)
+                if not task.cancelled():
+                    task.exception()  # read, so that a fetch nobody awaits logs nothing
+
+            running.add_done_callback(done)
+        # Shielded, so that one caller that gives up does not cancel the fetch for the others.
+        return await asyncio.shield(running)
+
+    async def _fetch_document(self, url: str) -> dict[str, Any]:
         if self._documents.locked():
             LOG.info("client document refused: reason=capacity")
             raise Busy(BUSY_DOCUMENT)

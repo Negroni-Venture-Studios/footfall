@@ -6915,6 +6915,7 @@ async def test_client_document_checks_its_field(admin_live: Live, url: object) -
 
 
 STUCK = "https://stuck.example/client.json"
+OTHER_ON_STUCK = "https://stuck.example/other.json"
 
 
 class Lookups:
@@ -6949,7 +6950,8 @@ class ByHost:
 
     async def __call__(self, address: str, host: str, request: bytes) -> bytes:
         self.calls.append(host)
-        return a_document_on(host)[1]
+        path = request.split(b" ")[1].decode()
+        return served(document(client_id=f"https://{host}{path}"))
 
 
 async def test_stuck_lookups_cannot_use_up_the_shared_executor(
@@ -7028,7 +7030,7 @@ async def test_a_second_fetch_for_a_stuck_host_is_refused_at_once_for_capacity(
         await asyncio.gather(first, return_exceptions=True)
         started = time.monotonic()
         with caplog.at_level(logging.INFO), pytest.raises(server.Busy) as refused:
-            await orchestrator.answer("client_document", {"url": STUCK})
+            await orchestrator.answer("client_document", {"url": OTHER_ON_STUCK})
         assert time.monotonic() - started < 0.5
         assert str(refused.value) == BUSY_DOCUMENT
         assert "capacity" in caplog.text
@@ -7037,7 +7039,7 @@ async def test_a_second_fetch_for_a_stuck_host_is_refused_at_once_for_capacity(
         lookups.stuck.clear()
         lookups.release.set()
         await asyncio.sleep(0.2)
-        again: Any = await orchestrator.answer("client_document", {"url": STUCK})
+        again: Any = await orchestrator.answer("client_document", {"url": OTHER_ON_STUCK})
         assert again["name"] == "Claude"
     finally:
         lookups.release.set()
@@ -7092,3 +7094,62 @@ async def test_revoke_client_checks_its_fields(
     reply = await request(admin_live.socket, "revoke_client", **{**whole, **fields})
     assert reply == {"ok": False, "error": rule}
     assert not await AuditEvent.objects.aexists()
+
+
+async def test_a_lookup_that_would_queue_behind_stuck_threads_is_refused_as_busy(
+    workspaces: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Behind four stuck threads a lookup would wait out the fetch's deadline and fail as an
+    ordinary refusal, which backs off an innocent client for a minute."""
+    lookups = Lookups()
+    monkeypatch.setattr(socket, "getaddrinfo", lookups)
+    orchestrator = server.Orchestrator(
+        LIMITS, workspaces=workspaces, execute=FakeExecute(), exchange=ByHost()
+    )
+    stuck = [
+        asyncio.create_task(
+            orchestrator.answer("client_document", {"url": f"https://h{n}.example/x"})
+        )
+        for n in range(server.DOCUMENTS_AT_ONCE)
+    ]
+    try:
+        await asyncio.sleep(0.3)
+        assert len(lookups.asked) == server.DOCUMENTS_AT_ONCE
+        for one in stuck:  # their waits are abandoned, as at the deadline, and the threads run on
+            one.cancel()
+        await asyncio.gather(*stuck, return_exceptions=True)
+        url, _raw = a_document_on("claude.ai")
+        started = time.monotonic()
+        with pytest.raises(server.Busy):
+            await orchestrator.answer("client_document", {"url": url})
+        assert time.monotonic() - started < 0.5
+        assert "claude.ai" not in lookups.asked
+    finally:
+        lookups.release.set()
+
+
+async def test_two_fetches_of_one_new_client_at_once_share_one_fetch(
+    workspaces: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two people connecting the same new client within moments: the second waits for the
+    first's answer, and is not refused as busy."""
+
+    def slow(host: str, port: int, **options: Any) -> list[Any]:
+        time.sleep(0.2)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (PUBLIC, port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", slow)
+    by_host = ByHost()
+    orchestrator = server.Orchestrator(
+        LIMITS, workspaces=workspaces, execute=FakeExecute(), exchange=by_host
+    )
+    url, _raw = a_document_on("claude.ai")
+    first, second = await asyncio.gather(
+        orchestrator.answer("client_document", {"url": url}),
+        orchestrator.answer("client_document", {"url": url}),
+    )
+    assert first == second
+    assert by_host.calls == ["claude.ai"]
+    # Once it has finished, a later fetch is a fetch of its own.
+    await orchestrator.answer("client_document", {"url": url})
+    assert by_host.calls == ["claude.ai", "claude.ai"]
