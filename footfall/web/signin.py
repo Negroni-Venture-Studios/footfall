@@ -21,6 +21,8 @@ from footfall.web.setup import SETUP
 
 SIGN_IN_STATE: Final = "sign_in_state"
 SIGN_IN_VERIFIER: Final = "sign_in_verifier"
+# Where the consent page sends a person who is not signed in, so that they return to it.
+SIGN_IN_NEXT: Final = "sign_in_next"
 SIGN_IN_LENGTH: Final = timedelta(minutes=10)  # GitHub's code lasts ten minutes
 _AGAIN: Final = "Sign in again."
 
@@ -79,6 +81,7 @@ async def signin_callback(request: HttpRequest) -> HttpResponse:
     follows. The code, the state, and the verifier are never logged or shown."""
     expected = await request.session.apop(SIGN_IN_STATE, None)
     verifier = await request.session.apop(SIGN_IN_VERIFIER, None)
+    back = await request.session.apop(SIGN_IN_NEXT, None)
     given = request.GET.get("state", "")
     if (
         not isinstance(expected, str)
@@ -107,7 +110,7 @@ async def signin_callback(request: HttpRequest) -> HttpResponse:
     await request.session.aset_expiry(
         timezone.now() + timedelta(seconds=settings.SESSION_COOKIE_AGE)
     )
-    return redirect("/")
+    return redirect(chrome.local_path(back) if isinstance(back, str) else "/")
 
 
 @require_http_methods(["POST"])

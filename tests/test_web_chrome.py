@@ -53,6 +53,23 @@ def test_a_next_that_leaves_footfall_goes_home(client: Client, away: str) -> Non
     assert client.post("/theme", {"next": away})["Location"] == "/"
 
 
+@pytest.mark.parametrize(
+    ("text", "kept"),
+    [
+        ("/runs", True),
+        ("/audit?before=40", True),
+        ("//evil.example/x", False),
+        ("https://evil.example/", False),
+        ("/\\evil.example", False),
+        ("", False),
+        ("/" + "a" * 4096, False),
+        ("/" + "a" * 4095, True),
+    ],
+)
+def test_local_path_keeps_only_paths_on_footfall(text: str, kept: bool) -> None:
+    assert chrome.local_path(text) == (text if kept else "/")
+
+
 def test_the_toggle_takes_only_post(client: Client) -> None:
     assert client.get("/theme").status_code == 405
 
