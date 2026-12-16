@@ -32,7 +32,7 @@ from django.views.decorators.http import require_http_methods
 from oauth2_provider.cimd import BACKOFF_CACHE_PREFIX, CIMDError
 from oauth2_provider.models import AccessToken, Application, Grant, RefreshToken, clear_expired
 
-from footfall.client_metadata import MetadataRefused, check
+from footfall.client_metadata import Refusal, judge
 from footfall.orchestrator.client import OrchestratorError, OrchestratorRefused
 from footfall.orchestrator.client_documents import BUSY_DOCUMENT
 from footfall.web import orchestrator
@@ -338,10 +338,9 @@ def register(request: HttpRequest) -> HttpResponse:
         body = json.loads(raw.decode("utf-8"))
     except ValueError:
         return _refusal(400, "invalid_client_metadata", _NOT_JSON)
-    try:
-        kept = check(body)
-    except MetadataRefused as refusal:
-        return _refusal(400, refusal.error, str(refusal))
+    kept = judge(body)
+    if isinstance(kept, Refusal):
+        return _refusal(400, kept.error, kept.description)
     grants = ["authorization_code"]
     if "refresh_token" in body.get("grant_types", []):
         grants.append("refresh_token")

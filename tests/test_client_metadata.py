@@ -2,7 +2,14 @@
 
 import pytest
 
-from footfall.client_metadata import ClientMetadata, MetadataRefused, check, redirect_fit
+from footfall.client_metadata import (
+    ClientMetadata,
+    MetadataRefused,
+    Refusal,
+    check,
+    judge,
+    redirect_fit,
+)
 
 DOCUMENT = "https://claude.ai/oauth/footfall-test-client-metadata"
 CALLBACK = "https://zed.example/cb"
@@ -102,6 +109,21 @@ def test_metadata_outside_the_rules_is_refused(metadata: object, error: str) -> 
     with pytest.raises(MetadataRefused) as refused:
         check(metadata)
     assert refused.value.error == error
+
+
+@pytest.mark.parametrize(("metadata", "error"), REFUSED)
+def test_judging_answers_the_refusal_check_raises(metadata: object, error: str) -> None:
+    """The registration view takes the refusal as a value, so no exception's text reaches its
+    answer."""
+    with pytest.raises(MetadataRefused) as refused:
+        check(metadata)
+    assert judge(metadata) == Refusal(error, str(refused.value))
+
+
+def test_judging_keeps_what_check_keeps() -> None:
+    assert judge(_with(client_id=DOCUMENT), client_id=DOCUMENT) == check(
+        _with(client_id=DOCUMENT), client_id=DOCUMENT
+    )
 
 
 def test_a_document_must_name_its_own_address() -> None:

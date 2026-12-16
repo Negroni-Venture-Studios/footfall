@@ -21,7 +21,9 @@ __all__ = [
     "REDIRECT_MOST",
     "ClientMetadata",
     "MetadataRefused",
+    "Refusal",
     "check",
+    "judge",
     "redirect_fit",
 ]
 
@@ -103,21 +105,39 @@ def redirect_fit(uri: str) -> bool:
         return False
 
 
+@dataclass(frozen=True)
+class Refusal:
+    """Why a client's metadata breaks the rules: the code RFC 7591 gives it, and fixed words
+    that never repeat the input."""
+
+    error: str
+    description: str
+
+
 def check(metadata: object, *, client_id: str | None = None) -> ClientMetadata:
-    """The metadata a client may have, or `MetadataRefused`.
+    """The metadata a client may have, or `MetadataRefused`. `judge` says the same as a value."""
+    kept = judge(metadata, client_id=client_id)
+    if isinstance(kept, Refusal):
+        raise MetadataRefused(kept.error, kept.description)
+    return kept
+
+
+def judge(metadata: object, *, client_id: str | None = None) -> ClientMetadata | Refusal:
+    """The metadata a client may have, or why it may not. The registration view answers with
+    the refusal, so it takes it as a value rather than an exception.
 
     With `client_id`, the metadata's own `client_id` must equal it, as a fetched document's
     must. `scope` and every field Footfall does not know are ignored.
     """
     if not isinstance(metadata, dict):
-        raise MetadataRefused("invalid_client_metadata", _NOT_OBJECT)
+        return Refusal("invalid_client_metadata", _NOT_OBJECT)
     uris = metadata.get("redirect_uris")
     if (
         not isinstance(uris, list)
         or not 1 <= len(uris) <= REDIRECTS_MOST
         or not all(isinstance(uri, str) and redirect_fit(uri) for uri in uris)
     ):
-        raise MetadataRefused("invalid_redirect_uri", _REDIRECTS)
+        return Refusal("invalid_redirect_uri", _REDIRECTS)
     grants = metadata.get("grant_types", ["authorization_code"])
     if (
         not isinstance(grants, list)
@@ -126,16 +146,16 @@ def check(metadata: object, *, client_id: str | None = None) -> ClientMetadata:
         or not set(grants) <= _GRANTS
         or metadata.get("response_types", ["code"]) != ["code"]
     ):
-        raise MetadataRefused("invalid_client_metadata", _GRANT_OR_RESPONSE)
+        return Refusal("invalid_client_metadata", _GRANT_OR_RESPONSE)
     if (
         metadata.get("token_endpoint_auth_method", "none") != "none"
         or "client_secret" in metadata
         or "client_secret_expires_at" in metadata
     ):
-        raise MetadataRefused("invalid_client_metadata", _PUBLIC_ONLY)
+        return Refusal("invalid_client_metadata", _PUBLIC_ONLY)
     name = metadata.get("client_name", "")
     if not isinstance(name, str) or len(name) > NAME_MOST:
-        raise MetadataRefused("invalid_client_metadata", _NAME)
+        return Refusal("invalid_client_metadata", _NAME)
     if client_id is not None and metadata.get("client_id") != client_id:
-        raise MetadataRefused("invalid_client_metadata", _CLIENT_ID)
+        return Refusal("invalid_client_metadata", _CLIENT_ID)
     return ClientMetadata(name, tuple(uris))
