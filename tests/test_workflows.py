@@ -96,6 +96,21 @@ def test_the_browser_install_fetches_from_archive_ubuntu_com() -> None:
     assert "exit 1" in step
 
 
+def test_the_browser_install_drops_microsofts_package_repository() -> None:
+    """GitHub's runners list Microsoft's package repository, which has answered apt with 403 and
+    failed the browsers' install. Footfall needs nothing from it. The step before the install
+    removes it and fails if it is still listed.
+    """
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+    job = ci.split("\n  test:\n", 1)[1].split("\n  security:\n", 1)[0]
+    before = job.split("- name: Install Chromium and WebKit", 1)[0]
+    step = before.rsplit("\n      - name: ", 1)[1]
+    listed = "grep -l 'packages\\.microsoft\\.com' /etc/apt/sources.list.d/*"
+    assert f"{{ {listed} 2>/dev/null || true; }} | xargs -r sudo rm -f" in step
+    still = "grep -rqs 'packages\\.microsoft\\.com' /etc/apt/sources.list /etc/apt/sources.list.d"
+    assert still in step
+
+
 def _step(job: str, name: str) -> str:
     """The text of the step called NAME in JOB, up to the next step or the end of the job."""
     return job.split(f"- name: {name}\n", 1)[1].split("\n      - ", 1)[0]
@@ -159,3 +174,25 @@ def test_an_action_has_one_commit_in_every_workflow() -> None:
             commits.setdefault(action, set()).add(commit)
     assert commits
     assert {action: found for action, found in commits.items() if len(found) > 1} == {}
+
+
+def test_isolation_skips_only_what_the_changes_job_rules_out() -> None:
+    """A pull request made only of documents and static files skips isolation and masks.
+    A push to main runs them, and so does a changes job that failed or said nothing.
+    """
+    workflow = (ROOT / ".github" / "workflows" / "isolation.yml").read_text()
+    runs = "if: ${{ !cancelled() && needs.changes.outputs.isolation != 'false' }}"
+    changes = workflow.split("\n  changes:\n", 1)[1].split("\n  isolation:\n", 1)[0]
+    isolation = workflow.split("\n  isolation:\n", 1)[1].split("\n  masks:\n", 1)[0]
+    masks = workflow.split("\n  masks:\n", 1)[1]
+    assert "    needs: changes\n" in isolation
+    assert runs in isolation
+    assert "    needs: [changes, isolation]\n" in masks
+    assert runs in masks
+    assert "fetch-depth: 2" in changes
+    assert 'if [ "$EVENT" != pull_request ]; then' in changes
+    # Without --no-renames, a file moved into docs/ would list only its new path.
+    command = (
+        "git diff --no-renames --name-only HEAD^1 HEAD | python3 -I scripts/isolation_needed.py"
+    )
+    assert command in changes
