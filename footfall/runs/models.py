@@ -79,6 +79,8 @@ class Run(models.Model):
     # The name of the agent token that started the run, and the key the agent gave to make a
     # second request for the same run safe. Both are blank when there is none.
     token_name = models.CharField(max_length=64, blank=True, default="")
+    # The name of the OAuth client that started the run, which a token never also did.
+    client_name = models.CharField(max_length=64, blank=True, default="")
     request_key = models.CharField(max_length=64, blank=True, default="")
     # The allowance of the token that started the run, as the run was judged against it: the
     # lower of the token's and the cap's at its start. Null when no token started it.

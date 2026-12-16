@@ -376,6 +376,8 @@ class RunListing:
     testers: int
     # The name of the agent token that started the run; blank when no token did.
     token_name: str = ""
+    # The name of the OAuth client that started the run; blank when none did.
+    client_name: str = ""
 
 
 @dataclass(frozen=True)
@@ -407,6 +409,8 @@ class RunSummary:
     max_actions: int
     # The name of the agent token that started the run; blank when no token did.
     token_name: str = ""
+    # The name of the OAuth client that started the run; blank when none did.
+    client_name: str = ""
     # For a run awaiting approval: its estimate, the allowance it was judged against, and when
     # it lapses. `may_approve` is true only for the person who started it, who is then also
     # told `spent_today_usd`, and who does not stop it.
@@ -682,6 +686,7 @@ def parse_runs(value: object) -> list[RunListing]:
             findings=_whole(line, "findings"),
             testers=_whole(line, "testers"),
             token_name=_text(line, "token_name"),
+            client_name=_optional_text(line, "client_name") or "",
         )
         for line in map(_object, _list(value))
     ]
@@ -713,6 +718,7 @@ def parse_run_page(value: object) -> RunPage:
             stopping=_bool(run, "stopping"),
             max_actions=_whole(run, "max_actions"),
             token_name=_text(run, "token_name"),
+            client_name=_optional_text(run, "client_name") or "",
             awaiting=_awaiting(run.get("awaiting")),
             may_approve=bool(_optional_bool(run, "may_approve")),
             spent_today_usd=_optional_text(run, "spent_today_usd"),
@@ -914,6 +920,7 @@ class OrchestratorClient:
         model: str | None = None,
         request_key: str | None = None,
         token: str | None = None,
+        client: str | None = None,
         allowance: str | None = None,
         within: Sequence[str] | None = None,
     ) -> Started:
@@ -924,8 +931,9 @@ class OrchestratorClient:
         checks that they may read it, and downloads the files when the run leaves the queue.
         No personas are the manifest's, and no model is the instance's. A second request with
         the same `request_key` from the same person gives the first run. `token` is the name
-        of the agent token that asks, and `within` is the repositories it may reach, or None
-        for all of the person's."""
+        of the agent token that asks, `client` the name of the OAuth client that asks (never
+        both), and `within` is the repositories it may reach, or None for all of the
+        person's."""
         result = _object(
             await self._call(
                 "start_from_github",
@@ -939,6 +947,7 @@ class OrchestratorClient:
                 model=model,
                 request_key=request_key,
                 token=token,
+                client=client,
                 allowance=allowance,
                 within=_listed(within),
             )

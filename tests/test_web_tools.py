@@ -158,6 +158,7 @@ async def test_start_run_passes_every_argument_and_the_tokens_name(
             "model": "claude-opus-5-5",
             "request_key": "k-1",
             "token": "ci-checks",
+            "client": None,
             "allowance": None,
             "within": [SHOP],
         }
@@ -598,6 +599,33 @@ async def test_start_run_sends_the_tokens_allowance(orchestrator: FakeOrchestrat
     await start_run(replace(CALLER, allowance_usd="3.25"), repo=SHOP)
     (sent,) = calls(orchestrator, "start_from_github")
     assert sent["allowance"] == "3.25"
+
+
+CLIENT = replace(CALLER, token="", client="Claude", allowance_usd="3.25", may_approve=True)
+
+
+async def test_a_client_starts_a_run_as_a_client(orchestrator: FakeOrchestrator) -> None:
+    await start_run(CLIENT, repo=SHOP)
+    (sent,) = calls(orchestrator, "start_from_github")
+    assert (sent["token"], sent["client"], sent["allowance"]) == (None, "Claude", "3.25")
+
+
+async def test_a_client_is_told_of_the_clients_allowance(orchestrator: FakeOrchestrator) -> None:
+    orchestrator.started = Started(RUN, 0, "awaiting_approval", WAITING)
+    answer = await start_run(CLIENT, repo=SHOP)
+    assert "is above the client's allowance of $3.25." in str(answer["message"])
+    assert "token" not in str(answer["message"])
+    assert answer["message"] == awaiting_message(
+        login="octocat", page=f"https://{DOMAIN}/runs/{RUN}", awaiting=WAITING, by_client=True
+    )
+
+
+async def test_an_answer_through_a_client_names_the_client(orchestrator: FakeOrchestrator) -> None:
+    orchestrator.pages[RUN] = waiting_page()
+    await answer_approval(CLIENT, run_id=RUN, approved=True)
+    await answer_approval(CLIENT, run_id=RUN, approved=False)
+    assert [fields["through"] for fields in calls(orchestrator, "approve")] == ["Claude"]
+    assert [fields["through"] for fields in calls(orchestrator, "drop")] == ["Claude"]
 
 
 async def test_start_run_answers_a_queued_run_with_its_state(

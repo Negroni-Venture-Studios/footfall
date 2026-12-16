@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 from django.test import Client
 
-from footfall.orchestrator.approval import DECLINED, UNAPPROVED
+from footfall.orchestrator.approval import DECLINED, ON_ITS_PAGE, UNAPPROVED
 from footfall.orchestrator.client import Awaiting, OrchestratorError, RunPage
 from footfall.orchestrator.visible import NO_SUCH_RUN
 from footfall.tester.report import OBSERVATIONS
@@ -290,6 +290,45 @@ def test_an_awaiting_run_asks_a_caller_that_may_approve(orchestrator: FakeOrches
         "properties": {"approve": {"type": "boolean", "title": "Start the run"}},
         "required": ["approve"],
     }
+
+
+def test_a_client_is_never_asked_about_a_run_a_token_started(
+    orchestrator: FakeOrchestrator,
+) -> None:
+    orchestrator.pages[RUN] = waiting(token_name="ci-checks")
+    found = RunTasks().get(replace(ASKER, token="", client="Claude"), RUN)
+    assert found is not None
+    assert (found.status, found.questions) == ("working", ())
+    assert found.message == awaiting_message(
+        login="octocat", page=page_address(RUN), awaiting=WAITING
+    )
+
+
+def test_a_client_is_asked_about_a_run_a_client_started_and_told_of_its_allowance(
+    orchestrator: FakeOrchestrator,
+) -> None:
+    orchestrator.pages[RUN] = waiting(client_name="Claude")
+    found = RunTasks().get(replace(ASKER, token="", client="Claude"), RUN)
+    assert found is not None
+    assert (found.status, len(found.questions)) == ("input_required", 1)
+    dismissed = RunTasks()
+    caller = replace(CALLER, token="", client="Claude", may_approve=False)
+    working = dismissed.get(caller, RUN)
+    assert working is not None
+    assert "the client's allowance" in str(working.message)
+
+
+def test_a_clients_answer_for_a_run_a_token_started_is_refused(
+    orchestrator: FakeOrchestrator,
+) -> None:
+    orchestrator.pages[RUN] = waiting(token_name="ci-checks")
+    orchestrator.refusals["approve"] = ON_ITS_PAGE
+    store = RunTasks()
+    caller = replace(ASKER, token="", client="Claude")
+    assert store.answer(caller, RUN, {APPROVE: Answer("accept", {"approve": True})}) is False
+    found = store.get(caller, RUN)
+    assert found is not None
+    assert found.status == "working"
 
 
 def test_an_answer_of_yes_approves_and_no_drops(orchestrator: FakeOrchestrator) -> None:

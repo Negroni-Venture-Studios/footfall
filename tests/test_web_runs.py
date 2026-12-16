@@ -201,6 +201,47 @@ def test_the_runs_list_says_which_token_started_a_run(
     ) in row_of(body, FROM_GITHUB.id)
 
 
+def test_the_list_says_which_client_started_a_run(
+    client: Client, signed_in: FakeOrchestrator
+) -> None:
+    signed_in.runs = [replace(FROM_GITHUB, client_name="Claude")]
+    body = unescape(client.get("/runs").content.decode())
+    assert (
+        '<td class="muted" data-label="By">hubot<span class="sub">through Claude</span></td>'
+    ) in row_of(body, FROM_GITHUB.id)
+
+
+def test_a_runs_page_says_which_client_started_it(
+    client: Client, signed_in: FakeOrchestrator
+) -> None:
+    signed_in.pages[SNUG.id] = replace(SNUG_PAGE, run=replace(SNUG_PAGE.run, client_name="Claude"))
+    body = client.get(run_address()).content.decode()
+    assert "<span>Started by hubot through Claude at 15:02 UTC on 9 December 2026.</span>" in body
+    assert "with the token" not in body
+
+
+def test_a_clients_name_is_escaped_in_both_pages(
+    client: Client, signed_in: FakeOrchestrator
+) -> None:
+    signed_in.runs = [replace(FROM_GITHUB, client_name="<i>")]
+    signed_in.pages[SNUG.id] = replace(SNUG_PAGE, run=replace(SNUG_PAGE.run, client_name="<i>"))
+    for body in (
+        client.get("/runs").content.decode(),
+        client.get(run_address()).content.decode(),
+    ):
+        assert "through &lt;i&gt;" in body
+        assert "<i>" not in body
+
+
+def test_the_notice_names_the_clients_allowance(
+    client: Client, signed_in: FakeOrchestrator
+) -> None:
+    signed_in.pages[SNUG.id] = awaiting_page(token_name="", client_name="Claude")
+    body = unescape(client.get(run_address()).content.decode())
+    assert "<p>The run's estimate of $7.00 is above the client's allowance of $3.25." in body
+    assert "token's allowance" not in body
+
+
 def test_a_tokens_name_is_escaped_in_both_pages(
     client: Client, signed_in: FakeOrchestrator
 ) -> None:
@@ -403,6 +444,7 @@ def test_starting_a_run_redirects_to_its_page(client: Client, signed_in: FakeOrc
             "model": None,
             "request_key": None,
             "token": None,
+            "client": None,
             "allowance": None,
             "within": None,
         }

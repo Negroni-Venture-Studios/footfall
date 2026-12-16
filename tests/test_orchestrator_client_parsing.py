@@ -438,3 +438,14 @@ def test_a_client_approval_reply_parses_without_a_socket() -> None:
 def test_a_garbled_oauth_reply_is_an_orchestrator_error(parse: Any, reply: object) -> None:
     with pytest.raises(OrchestratorError):
         parse(reply)
+
+
+def test_the_clients_name_parses_on_a_listing_and_a_page_and_defaults_to_empty() -> None:
+    listing = parse_runs([{**LISTING_REPLY[0], "client_name": "Claude"}])
+    assert listing[0].client_name == "Claude"
+    assert parse_runs(LISTING_REPLY)[0].client_name == ""
+    page = parse_run_page(
+        {**RUN_PAGE_REPLY, "run": {**RUN_PAGE_REPLY["run"], "client_name": "Claude"}}
+    )
+    assert page.run.client_name == "Claude"
+    assert parse_run_page(RUN_PAGE_REPLY).run.client_name == ""

@@ -1,8 +1,8 @@
 """When a run waits for approval, and the words for why it ended without one.
 
 A full run is estimated at a dollar for each persona, which is each persona's cost ceiling. It
-waits when its estimate is above the allowance of the token that started it, and lapses a day
-after it was made if nobody approves it. Nothing here touches the database or the queue.
+waits when its estimate is above the allowance of the token or client that started it, and lapses
+a day after it was made if nobody approves it. Nothing here touches the database or the queue.
 """
 
 from datetime import datetime, timedelta
@@ -13,6 +13,7 @@ __all__ = [
     "DECLINED",
     "NOT_AWAITING",
     "NOT_YOURS_TO_APPROVE",
+    "ON_ITS_PAGE",
     "PERSONA_ESTIMATE_USD",
     "UNAPPROVED",
     "WAITS",
@@ -29,6 +30,8 @@ UNAPPROVED: Final = "nobody approved the run within a day"
 # What the orchestrator tells someone who answers a run that is not theirs, or not waiting.
 NOT_YOURS_TO_APPROVE: Final = "Only the person who started this run can approve or drop it."
 NOT_AWAITING: Final = "This run is no longer waiting for approval."
+# What a client is told when it answers a run that an agent token started.
+ON_ITS_PAGE: Final = "A run started with an agent token is approved only on its page."
 
 
 def estimate(mode: str, personas: int) -> Decimal:

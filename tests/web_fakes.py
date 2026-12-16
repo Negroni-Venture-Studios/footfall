@@ -184,6 +184,7 @@ class FakeOrchestrator:
         model: str | None = None,
         request_key: str | None = None,
         token: str | None = None,
+        client: str | None = None,
         allowance: str | None = None,
         within: Sequence[str] | None = None,
     ) -> Started:
@@ -201,6 +202,7 @@ class FakeOrchestrator:
             model=model,
             request_key=request_key,
             token=token,
+            client=client,
             allowance=allowance,
             within=None if within is None else list(within),
         )
