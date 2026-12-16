@@ -50,6 +50,7 @@ class Orchestrator(Protocol):
         model: str | None = None,
         request_key: str | None = None,
         token: str | None = None,
+        allowance: str | None = None,
         within: Sequence[str] | None = None,
     ) -> Started: ...
     async def runs_for(self, by: int) -> list[RunListing]: ...

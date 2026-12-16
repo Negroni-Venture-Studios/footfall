@@ -14,7 +14,7 @@ and lets each ask only for its own ops.
      "brief": "default", "focus": null, "model": "...", "cost_ceiling_usd": 12}
     {"op": "start_from_github", "by": 583231, "repository": "owner/name", "ref": "",
      "mode": "quick", "brief": "default", "focus": null, "personas": [], "model": null,
-     "request_key": null, "token": null, "within": null}
+     "request_key": null, "token": null, "allowance": null, "within": null}
     {"op": "status", "run_id": "r_..."}
     {"op": "results", "run_id": "r_..."}
     {"op": "cancel", "run_id": "r_..."}
@@ -116,6 +116,7 @@ from footfall.audit import prune
 from footfall.github import REPOSITORY_PATTERN, GitHub, GitHubError
 from footfall.keyfiles import KeyFileError
 from footfall.manifest import Brief, Manifest, ManifestError, load_brief, load_manifest
+from footfall.orchestrator import approval
 from footfall.orchestrator.checks import CheckLoop, Deliveries
 from footfall.orchestrator.doctor import Check, sandbox_checks
 from footfall.orchestrator.from_github import (
@@ -193,7 +194,7 @@ from footfall.runs.models import (
     RunPersona,
     new_run_id,
 )
-from footfall.spend import MOST_DOLLARS, DaySpend, is_cost_ceiling
+from footfall.spend import MOST_DOLLARS, DaySpend, allowance_of, is_cost_ceiling
 from footfall.tarball import UNREADABLE, TarballError, extract
 from footfall.tester.loop import Budget
 from footfall.tester.model import REQUESTABLE, ModelSpecError, model_from_spec
@@ -387,6 +388,12 @@ def _is_optional_token_name(value: object) -> bool:
     )
 
 
+def _is_optional_allowance(value: object) -> bool:
+    return value is None or (
+        isinstance(value, str) and allowance_of(value, Decimal(MOST_DOLLARS)) is not None
+    )
+
+
 def _is_within(value: object) -> bool:
     return value is None or _is_repositories(value)
 
@@ -439,6 +446,10 @@ _TOKEN_NAME = (
     _is_optional_token_name,
     "must be 1 to 64 letters, digits, dots, hyphens, and underscores, or null",
 )
+_ALLOWANCE = (
+    _is_optional_allowance,
+    f"must be dollars from 0 to {MOST_DOLLARS} with at most two decimal places, or null",
+)
 _WITHIN = (_is_within, "must be a list of up to 100 repositories, or null")
 _WEB_ACTION = (_is_web_action, f"must be one of {', '.join(sorted(WEB_ACTIONS))}")
 _SCREENSHOT = (
@@ -475,6 +486,7 @@ _OPS: Final[Mapping[str, Mapping[str, tuple[Callable[[object], bool], str]]]] = 
         "model": _MODEL,
         "request_key": _REQUEST_KEY,
         "token": _TOKEN_NAME,
+        "allowance": _ALLOWANCE,
         "within": _WITHIN,
     },
     "status": {"run_id": _RUN},
@@ -1046,6 +1058,7 @@ class Orchestrator:
         within: list[str] | None = fields["within"]
         key: str | None = fields["request_key"]
         token: str = fields["token"] or ""
+        asked: str | None = fields["allowance"]
         if within is not None and repository.lower() not in {one.lower() for one in within}:
             raise Refused(CANNOT_READ.format(repository=repository))
         if key is not None:
@@ -1077,6 +1090,8 @@ class Orchestrator:
         quick = made["mode"] == Run.Mode.QUICK
         if not quick:
             await self._refuse_a_reached_ceiling(by)
+        limit = _allowance_limit(token, asked, found.allowance_cap_usd)
+        holds = approval.waits(made["mode"], len(made["personas"]), limit)
         try:
             await sync_to_async(_make)(
                 made,
@@ -1088,6 +1103,9 @@ class Orchestrator:
                 commit=resolved.commit,
                 token_name=token,
                 request_key=key or "",
+                allowance=limit,
+                awaiting=holds,
+                made_at=self._clock(),
             )
         except _KeyTaken:
             # Another request with the same key made its run while this one read GitHub.
@@ -1095,8 +1113,13 @@ class Orchestrator:
             if held is None:  # pragma: no cover  # the run was swept in that moment
                 raise Refused(_HELD_BY_ANOTHER) from None
             return held
+        slots = 1 if quick else len(made["personas"])
         try:
-            place = self.queue.submit(run_id, 1 if quick else len(made["personas"]))
+            if holds:
+                self.queue.await_approval(run_id, slots)
+                place = 0
+            else:
+                place = self.queue.submit(run_id, slots)
         except (QueueFull, ValueError) as refusal:
             await sync_to_async(_unmake)(run_id)
             self._cancels.pop(run_id, None)
@@ -1109,10 +1132,13 @@ class Orchestrator:
             at=self._clock(),
             person_id=by,
             login=person.login,
-            detail=_run_detail(source, run_id, token),
+            detail=_run_detail(source, run_id, token, ", awaiting approval" if holds else ""),
         )
-        LOG.info("run %s of %s is queued at place %d", run_id, repository, place)
-        return {"run_id": run_id, "place": place}
+        if holds:
+            LOG.info("run %s of %s is awaiting approval", run_id, repository)
+        else:
+            LOG.info("run %s of %s is queued at place %d", run_id, repository, place)
+        return _start_answer(await Run.objects.aget(id=run_id), place)
 
     async def _held(self, by: int, key: str, repository: str) -> dict[str, Any] | None:
         """The run the person `by` started with this request key, as a start answers it, or
@@ -1123,7 +1149,7 @@ class Orchestrator:
             return None
         if run.repository.lower() != repository.lower():
             raise Refused(_HELD_BY_ANOTHER)
-        return {"run_id": run.id, "place": self.queue.place(run.id) or 0}
+        return _start_answer(run, self.queue.place(run.id) or 0)
 
     async def apps(self, by: int, within: list[str] | None) -> dict[str, object]:
         """The repositories the person `by` can read and that `within` allows, at most
@@ -1489,14 +1515,15 @@ class Orchestrator:
         await asyncio.to_thread(remove_workspace, self._workspaces, run_id)
 
 
-def _run_detail(source: str, run_id: str, token: str = "") -> str:
+def _run_detail(source: str, run_id: str, token: str = "", how: str = "") -> str:
     """An audit entry's detail for a run: where its files came from, then its id, so that two
-    runs of one commit can be told apart, then the agent token that started it, if one did.
-    The id and the token are never what the log's limit cuts: a source too long to fit with
-    them is cut with an ellipsis."""
+    runs of one commit can be told apart, then the agent token that started it, if one did, then
+    `how`, which says how the entry came about. The id, the token, and `how` are never what the
+    log's limit cuts: a source too long to fit with them is cut with an ellipsis."""
     named = f", run {run_id}"
     if token:
         named += f", with the token {token}"
+    named += how
     room = audit.DETAIL_MOST - len(named)
     if len(source) > room:
         source = source[: room - 3] + "..."
@@ -1725,9 +1752,14 @@ def _make(
     commit: str = "",
     token_name: str = "",
     request_key: str = "",
+    allowance: Decimal | None = None,
+    awaiting: bool = False,
+    made_at: datetime | None = None,
 ) -> None:
     """Make the run's rows. Raises `_KeyTaken` when the person has a run with the request key
-    already, which the database's constraint catches however the calls interleave."""
+    already, which the database's constraint catches however the calls interleave. A run that
+    waits for approval is made then, by `made_at`, the orchestrator's clock, which the day it
+    may wait runs from."""
     run_id = fields["run_id"]
     try:
         with transaction.atomic():
@@ -1750,7 +1782,12 @@ def _make(
                 commit=commit,
                 token_name=token_name,
                 request_key=request_key,
+                allowance_usd=allowance,
+                state=Run.State.AWAITING_APPROVAL if awaiting else Run.State.QUEUED,
             )
+            if awaiting and made_at is not None:
+                # `created_at` is set as the row is made, so it is set again by the clock.
+                Run.objects.filter(id=run_id).update(created_at=made_at)
             if row.mode == Run.Mode.FULL:
                 for persona, device in checked.devices.items():
                     RunPersona.objects.create(run=row, persona=persona, device=device)
@@ -1761,6 +1798,31 @@ def _make(
         ):
             raise _KeyTaken from None
         raise  # pragma: no cover  # nothing else here breaks a constraint
+
+
+def _allowance_limit(token: str, asked: str | None, cap: Decimal) -> Decimal | None:
+    """What a start is judged against: the lower of the allowance it sent and the cap, none
+    when no token started it, and nothing when a token sent no allowance, so that a fault in
+    the web process makes runs wait and never spend."""
+    if not token:
+        return None
+    if asked is None:
+        return Decimal("0.00")
+    amount = allowance_of(asked, Decimal(MOST_DOLLARS))
+    return min(cap, amount if amount is not None else Decimal("0.00"))
+
+
+def _start_answer(run: Run, place: int) -> dict[str, Any]:
+    """What a start says of its run: its id, its state, and its place, which is 0 for a run
+    that waits for approval. That one says too what it waits on and when it lapses."""
+    waiting = run.state == Run.State.AWAITING_APPROVAL
+    state = Run.State.AWAITING_APPROVAL if waiting else Run.State.QUEUED
+    answer: dict[str, Any] = {"run_id": run.id, "state": state.value, "place": place}
+    if waiting:
+        answer["estimate_usd"] = f"{approval.estimate(run.mode, len(run.persona_ids)):.2f}"
+        answer["allowance_usd"] = f"{run.allowance_usd or Decimal(0):.2f}"
+        answer["lapses_at"] = approval.lapses_at(run.created_at).isoformat()
+    return answer
 
 
 def _unmake(run_id: str) -> None:

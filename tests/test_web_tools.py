@@ -147,6 +147,7 @@ async def test_start_run_passes_every_argument_and_the_tokens_name(
             "model": "claude-opus-5-5",
             "request_key": "k-1",
             "token": "ci-checks",
+            "allowance": None,
             "within": [SHOP],
         }
     ]

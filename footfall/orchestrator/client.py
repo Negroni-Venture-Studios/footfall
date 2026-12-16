@@ -58,6 +58,7 @@ from footfall.workspace import (
 __all__ = [
     "OVER",
     "App",
+    "Awaiting",
     "FindingView",
     "GroupView",
     "HostsView",
@@ -81,6 +82,7 @@ __all__ = [
     "checks_line",
     "export_results",
     "failure_of",
+    "parse_started",
     "parse_token_holder",
     "parse_tokens",
     "results_table",
@@ -115,9 +117,21 @@ class OrchestratorRefused(OrchestratorError):
 
 
 @dataclass(frozen=True)
+class Awaiting:
+    """What a run waiting for approval is waiting on: its estimate and the allowance it was
+    judged against, each in dollars, and when it is cancelled if nobody approves it."""
+
+    estimate_usd: str
+    allowance_usd: str
+    lapses_at: str
+
+
+@dataclass(frozen=True)
 class Started:
     run_id: str
     place: int
+    state: str = "queued"
+    awaiting: Awaiting | None = None
 
 
 @dataclass(frozen=True)
@@ -721,6 +735,19 @@ def _token_row(value: object) -> TokenRow:
     )
 
 
+def parse_started(value: object) -> Started:
+    """A reply to a start. A run that waits for approval has no place, and says what it waits
+    on. An older reply with no state is a queued run."""
+    data = _object(value)
+    state = _optional_text(data, "state") or "queued"
+    awaiting = None
+    if state == "awaiting_approval":
+        awaiting = Awaiting(
+            _text(data, "estimate_usd"), _text(data, "allowance_usd"), _text(data, "lapses_at")
+        )
+    return Started(_text(data, "run_id"), _whole(data, "place"), state, awaiting)
+
+
 def parse_tokens(value: object) -> TokensView:
     """A reply to `tokens`: a person's agent tokens and the bounds of a new one's allowance."""
     data = _object(value)
@@ -805,7 +832,7 @@ class OrchestratorClient:
                 cost_ceiling_usd=cost_ceiling_usd,
             )
         )
-        return Started(_text(result, "run_id"), _whole(result, "place"))
+        return parse_started(result)
 
     async def start_from_github(
         self,
@@ -820,15 +847,18 @@ class OrchestratorClient:
         model: str | None = None,
         request_key: str | None = None,
         token: str | None = None,
+        allowance: str | None = None,
         within: Sequence[str] | None = None,
     ) -> Started:
         """Ask for a run of `repository` at `ref` (empty for its default branch), started by
-        the person whose GitHub id is `by`, and return its place. The orchestrator checks that
-        they may read it, and downloads the files when the run leaves the queue. No personas
-        are the manifest's, and no model is the instance's. A second request with the same
-        `request_key` from the same person gives the first run. `token` is the name of the
-        agent token that asks, and `within` is the repositories it may reach, or None for
-        all of the person's."""
+        the person whose GitHub id is `by`, and return its place, or what it waits on when its
+        estimate is above `allowance`, the dollars the token that asks may spend without
+        approval. A token's start with no allowance is judged against nothing. The orchestrator
+        checks that they may read it, and downloads the files when the run leaves the queue.
+        No personas are the manifest's, and no model is the instance's. A second request with
+        the same `request_key` from the same person gives the first run. `token` is the name
+        of the agent token that asks, and `within` is the repositories it may reach, or None
+        for all of the person's."""
         result = _object(
             await self._call(
                 "start_from_github",
@@ -842,10 +872,11 @@ class OrchestratorClient:
                 model=model,
                 request_key=request_key,
                 token=token,
+                allowance=allowance,
                 within=_listed(within),
             )
         )
-        return Started(_text(result, "run_id"), _whole(result, "place"))
+        return parse_started(result)
 
     async def status(self, run_id: str) -> RunStatus:
         result = _object(await self._call("status", run_id=run_id))

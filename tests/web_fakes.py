@@ -152,6 +152,7 @@ class FakeOrchestrator:
         model: str | None = None,
         request_key: str | None = None,
         token: str | None = None,
+        allowance: str | None = None,
         within: Sequence[str] | None = None,
     ) -> Started:
         self._call(
@@ -168,6 +169,7 @@ class FakeOrchestrator:
             model=model,
             request_key=request_key,
             token=token,
+            allowance=allowance,
             within=None if within is None else list(within),
         )
         return self.started

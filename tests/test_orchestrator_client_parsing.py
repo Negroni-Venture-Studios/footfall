@@ -8,6 +8,7 @@ import pytest
 from footfall.orchestrator.client import (
     AuditEntry,
     AuditPage,
+    Awaiting,
     FindingView,
     GroupView,
     HostsView,
@@ -20,6 +21,7 @@ from footfall.orchestrator.client import (
     RunSummary,
     SettingsView,
     SettingValue,
+    Started,
     TokenHolder,
     TokenRow,
     TokensView,
@@ -27,6 +29,7 @@ from footfall.orchestrator.client import (
     parse_run_page,
     parse_runs,
     parse_settings,
+    parse_started,
     parse_token_holder,
     parse_tokens,
 )
@@ -323,3 +326,25 @@ def test_a_garbled_tokens_reply_is_refused(reply: dict[str, Any]) -> None:
 def test_a_garbled_token_holder_reply_is_refused(reply: dict[str, Any]) -> None:
     with pytest.raises(OrchestratorError):
         parse_token_holder(reply)
+
+
+def test_an_answer_for_a_run_awaiting_approval_parses_with_its_estimate() -> None:
+    reply = {
+        "run_id": RUN,
+        "state": "awaiting_approval",
+        "place": 0,
+        "estimate_usd": "5.00",
+        "allowance_usd": "4.00",
+        "lapses_at": "2026-12-12T09:30:00+00:00",
+    }
+    assert parse_started(reply) == Started(
+        RUN,
+        0,
+        "awaiting_approval",
+        Awaiting("5.00", "4.00", "2026-12-12T09:30:00+00:00"),
+    )
+
+
+def test_an_answer_for_a_queued_run_parses_as_before() -> None:
+    assert parse_started({"run_id": RUN, "place": 3}) == Started(RUN, 3, "queued", None)
+    assert parse_started({"run_id": RUN, "state": "queued", "place": 3}) == Started(RUN, 3)

@@ -42,6 +42,7 @@ from footfall.orchestrator.client import (
     AppLine,
     AppsView,
     AuditEntry,
+    Awaiting,
     FindingView,
     GroupView,
     HostsView,
@@ -60,6 +61,7 @@ from footfall.orchestrator.client import (
     SettingsView,
     SettingValue,
     SignIn,
+    Started,
     TokenHolder,
     TokenRow,
     TokensView,
@@ -3293,6 +3295,7 @@ def from_github(**changes: Any) -> dict[str, Any]:
         "model": None,
         "request_key": None,
         "token": None,
+        "allowance": None,
         "within": None,
     }
     fields.update(changes)
@@ -3471,6 +3474,145 @@ async def test_a_long_source_is_cut_before_the_token_is(workspaces: Path, tmp_pa
             entry = await AuditEvent.objects.aget(action="run_started")
             assert len(entry.detail) == audit_module.DETAIL_MOST
             assert entry.detail.endswith(f"x..., run {started.run_id}, with the token ci-checks")
+
+
+# ---------------------------------------------------------------- runs that wait for approval
+
+ALL_PERSONAS = list(load_personas(load_devices()))
+
+
+async def start_with(live: Live, personas: int, allowance: str | None, **more: Any) -> Any:
+    """A start by `octocat` with the token ci-checks, of the first `personas` personas."""
+    return await live.client.start_from_github(
+        by=WALKER,
+        repository=SHOP,
+        ref="",
+        mode=more.pop("mode", "full"),
+        brief="default",
+        focus=None,
+        personas=ALL_PERSONAS[:personas],
+        token=more.pop("token", "ci-checks"),
+        allowance=allowance,
+        **more,
+    )
+
+
+async def test_a_start_over_its_allowance_waits_for_approval(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    with github_fake() as fake:
+        async with github_live(workspaces, tmp_path, fake) as live:
+            started = await start_with(live, 5, "4.00")
+            assert started == Started(
+                started.run_id,
+                0,
+                "awaiting_approval",
+                Awaiting("5.00", "4.00", (NOW + timedelta(days=1)).isoformat()),
+            )
+            run = await Run.objects.aget(id=started.run_id)
+            assert (run.state, run.allowance_usd) == ("awaiting_approval", Decimal("4.00"))
+            assert run.created_at == NOW
+            assert live.orchestrator.queue.place(started.run_id) is None
+            assert live.orchestrator.queue.take_awaiting(started.run_id) == 5
+            entry = await AuditEvent.objects.aget(action="run_started")
+            assert entry.detail.endswith(
+                f", run {started.run_id}, with the token ci-checks, awaiting approval"
+            )
+
+
+async def test_a_start_at_its_allowance_is_queued(workspaces: Path, tmp_path: Path) -> None:
+    with github_fake() as fake:
+        async with github_live(workspaces, tmp_path, fake) as live:
+            started = await start_with(live, 4, "4.00")
+            assert (started.state, started.place, started.awaiting) == ("queued", 1, None)
+            run = await Run.objects.aget(id=started.run_id)
+            assert (run.state, run.allowance_usd) == ("queued", Decimal("4.00"))
+            entry = await AuditEvent.objects.aget(action="run_started")
+            assert entry.detail.endswith(", with the token ci-checks")
+
+
+async def test_a_quick_start_never_waits(workspaces: Path, tmp_path: Path) -> None:
+    with github_fake() as fake:
+        async with github_live(workspaces, tmp_path, fake) as live:
+            started = await start_with(live, 12, "0", mode="quick")
+            assert (started.state, started.place) == ("queued", 1)
+
+
+async def test_a_start_with_no_token_never_waits(workspaces: Path, tmp_path: Path) -> None:
+    with github_fake() as fake:
+        async with github_live(workspaces, tmp_path, fake) as live:
+            started = await start_with(live, 12, None, token=None)
+            assert (started.state, started.place) == ("queued", 1)
+            assert (await Run.objects.aget(id=started.run_id)).allowance_usd is None
+
+
+async def test_a_token_start_with_no_allowance_is_judged_against_nothing(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    with github_fake() as fake:
+        async with github_live(workspaces, tmp_path, fake) as live:
+            started = await start_with(live, 1, None)
+            assert started.state == "awaiting_approval"
+            assert started.awaiting is not None
+            assert started.awaiting.allowance_usd == "0.00"
+
+
+async def test_an_allowance_above_the_cap_is_judged_at_the_cap(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    with github_fake() as fake:
+        async with github_live(workspaces, tmp_path, fake) as live:
+            await InstanceSettings.objects.acreate(id=1, allowance_cap_usd=Decimal("4.00"))
+            started = await start_with(live, 5, "9.00")
+            assert started.awaiting is not None
+            assert started.awaiting.allowance_usd == "4.00"
+            assert (await Run.objects.aget(id=started.run_id)).allowance_usd == Decimal("4.00")
+
+
+@pytest.mark.parametrize("bad", ["-1", "1.234", "1000.01", "1e3", 5])
+async def test_a_start_refuses_an_allowance_that_is_not_dollars(
+    workspaces: Path, tmp_path: Path, bad: object
+) -> None:
+    with github_fake() as fake:
+        async with github_live(workspaces, tmp_path, fake) as live:
+            reply = await request(
+                live.socket, "start_from_github", **from_github(token="ci-checks", allowance=bad)
+            )
+            assert reply == {
+                "ok": False,
+                "error": "allowance must be dollars from 0 to 1000 with at most two decimal "
+                "places, or null",
+            }
+            assert not await Run.objects.aexists()
+
+
+async def test_a_held_request_key_answers_a_run_awaiting_approval_as_its_start_did(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    with github_fake() as fake:
+        async with github_live(workspaces, tmp_path, fake) as live:
+            first = await start_with(live, 5, "4.00", request_key="k-wait")
+            second = await start_with(live, 5, "4.00", request_key="k-wait")
+            assert second == first
+            assert second.state == "awaiting_approval"
+            assert await Run.objects.acount() == 1
+
+
+async def test_a_start_that_would_wait_is_refused_when_the_queue_is_full(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    with github_fake() as fake:
+        async with github_live(
+            workspaces, tmp_path, fake, limits=Limits(12, 12, 1, 50.0, 14)
+        ) as live:
+            await start_with(live, 5, "4.00")
+            with pytest.raises(OrchestratorRefused, match="the queue already holds 1 runs"):
+                await start_with(live, 6, "4.00")
+            assert await Run.objects.acount() == 1
+
+
+def test_the_audit_actions_include_approval_decline_and_lapse() -> None:
+    assert {"run_approved", "run_declined", "run_lapsed"} <= set(AuditEvent.Action.values)
 
 
 async def test_a_second_start_with_the_same_request_key_gives_the_first_run(
