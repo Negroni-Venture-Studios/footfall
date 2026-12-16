@@ -1,14 +1,14 @@
 # The browser image: Playwright's run-server, which the tester connects to.
 # The tag and the npm install name the Playwright release of the driver inside
 # the playwright package that uv.lock pins. playwright-python numbers its own
-# releases. Its 1.65.3 bundles 1.65.2. run-server refuses a client of another
+# releases. Its 1.66.0 bundles 1.66.0. run-server refuses a client of another
 # minor release. The npm package must match the browsers baked into the image.
 # tests/test_images.py checks it.
 
-FROM mcr.microsoft.com/playwright:v1.65.2-noble@sha256:d25b33f3d4d72b7cdc149823ebe8ced8df5d9cd2ceb543cfc92e1bfac071d2e5
+FROM mcr.microsoft.com/playwright:v1.66.0-noble@sha256:34fd38488e4367bb217f88795119f8f07eb2822ee8684d7f24d3430945319bbe
 
 # No install scripts: the base image has the browsers already, and nothing fetched here runs.
-RUN npm install --global --ignore-scripts playwright@1.65.2
+RUN npm install --global --ignore-scripts playwright@1.66.0
 
 # The gate in front of run-server, which the runner starts with each run's path.
 COPY images/browsers/gate.js /opt/footfall/gate.js

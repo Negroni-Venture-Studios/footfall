@@ -2,8 +2,8 @@
 // Footfall's gate in front of Playwright's run-server, in the browser container.
 //
 // The container listens on the run's network, which the app containers under test share.
-// run-server launches a browser for any client that reaches it, and it gives its secret
-// path to anyone who asks `GET /json`. So the container's port is this gate's. It passes on
+// run-server launches a browser for any client that reaches it. So the container's port is
+// this gate's. It passes on
 // only a WebSocket upgrade whose request target is exactly the run's path, compared in
 // constant time, to run-server on 127.0.0.1, byte for byte but for its Host header, which
 // names loopback, as run-server requires. Every other request gets an empty 404.
