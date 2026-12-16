@@ -6,7 +6,7 @@ from decimal import Decimal
 import pytest
 
 from footfall.agent_tokens import TokenRefused
-from footfall.client_approvals import approve
+from footfall.client_approvals import approve, revoke
 from footfall.runs.models import AuditEvent, Person, Readable
 
 pytestmark = pytest.mark.usefixtures("database")
@@ -87,3 +87,11 @@ def test_an_approval_refuses_an_unknown_scope() -> None:
         _approve(_person(), scope="admin")
     assert str(refused.value) == "Choose what the client can do."
     assert _audit() == []
+
+
+def test_a_revocation_names_the_client_and_where_it_returned() -> None:
+    person = _person()
+    revoke(person, client="Claude", returns_to="claude.ai", now=NOW)
+    assert _audit() == [
+        ("client_revoked", OCTOCAT, "octocat", "Claude, returning to claude.ai"),
+    ]

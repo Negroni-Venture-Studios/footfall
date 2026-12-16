@@ -41,6 +41,11 @@ GOOD_AND_BAD: dict[str, tuple[str, object, str]] = {
         "nobody-of-that-name",
     ),
     "max_actions": ("45", 45, "201"),
+    "allowed_clients": (
+        "claude.ai, zed.example",
+        ["claude.ai", "zed.example"],
+        "https://claude.ai",
+    ),
 }
 
 
@@ -406,3 +411,59 @@ def test_a_changed_allowance_is_recorded_in_the_audit_log() -> None:
     assert entry.action == AuditEvent.Action.SETTING_CHANGED
     assert entry.detail.startswith("Default allowance: ")
     assert "$3.25" in entry.detail
+
+
+def _allowed(text: str) -> object:
+    return parse("allowed_clients", text, persona_ids=PERSONA_IDS, organisation=True)
+
+
+def test_allowed_clients_take_one_host_on_each_line() -> None:
+    assert _allowed("claude.ai\r\nZed.example\n\n") == ["claude.ai", "zed.example"]
+    assert _allowed("claude.ai, zed.example") == ["claude.ai", "zed.example"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["https://claude.ai", "claude.ai/x", "*.claude.ai", "localhost", "10.0.0.1", "claude.ai;x"],
+)
+def test_allowed_clients_refuse_what_is_not_a_host_name(text: str) -> None:
+    with pytest.raises(SettingsRefused) as refused:
+        _allowed(text)
+    assert str(refused.value) == f"Allowed clients holds '{text}', which is not a host name."
+
+
+def test_allowed_clients_refuse_a_host_listed_twice() -> None:
+    with pytest.raises(SettingsRefused) as refused:
+        _allowed("claude.ai\nCLAUDE.AI")
+    assert str(refused.value) == "Allowed clients lists 'claude.ai' twice."
+
+
+def test_allowed_clients_list_at_most_20_hosts() -> None:
+    assert len(_allowed("\n".join(f"h{n}.example" for n in range(1, 21)))) == 20  # type: ignore[arg-type]
+    with pytest.raises(SettingsRefused) as refused:
+        _allowed("\n".join(f"h{n}.example" for n in range(1, 22)))
+    assert str(refused.value) == "Allowed clients must list at most 20 hosts."
+
+
+@pytest.mark.usefixtures("database")
+def test_an_allowed_clients_change_names_what_was_added_and_removed() -> None:
+    InstanceSettings.objects.create(allowed_clients=["zed.example"])
+
+    change(1, "octocat", {"allowed_clients": "claude.ai"}, load_limits({}), now=NOW)
+
+    assert (
+        AuditEvent.objects.get().detail == "Allowed clients: added claude.ai; removed zed.example"
+    )
+    assert InstanceSettings.objects.get().allowed_clients == ["claude.ai"]
+
+
+@pytest.mark.usefixtures("database")
+def test_clearing_the_allowed_clients_says_any_client() -> None:
+    InstanceSettings.objects.create(allowed_clients=["zed.example"])
+
+    changed = change(1, "octocat", {"allowed_clients": " "}, load_limits({}), now=NOW)
+
+    assert changed == ["allowed_clients"]
+    assert AuditEvent.objects.get().detail == "Allowed clients: back to any client"
+    assert InstanceSettings.objects.get().allowed_clients is None
+    assert resolve(InstanceSettings.objects.get(), "", load_limits({})).allowed_clients == ()

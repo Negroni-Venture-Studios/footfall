@@ -15,14 +15,17 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from asgiref.sync import async_to_sync
 from django.conf import settings
+from django.db.models import Q
 from django.utils import timezone
 from oauth2_provider.models import AccessToken, Application, Grant, RefreshToken
 from oauth2_provider.models import clear_expired as clear_library_expired
 from oauth2_provider.oauth2_validators import OAuth2Validator
 
+from footfall.client_metadata import LOOPBACK
 from footfall.orchestrator.client import OrchestratorRefused, PersonAccess
 from footfall.token_value import digest
 from footfall.web import orchestrator
+from footfall.web.clients import client_allowed
 from footfall.web.models import ClientApproval
 from footfall.web.sessions import end_sessions_of
 from footfall.web.tools import Caller
@@ -30,6 +33,8 @@ from footfall.web.tools import Caller
 __all__ = [
     "REFRESH_LAPSES",
     "SCOPES",
+    "USE_EVERY",
+    "ConsentValidator",
     "Validator",
     "allowed_person",
     "caller_for",
@@ -46,9 +51,10 @@ __all__ = [
 SCOPES: Final = ("runs", "read")
 # A refresh token unused for this long is refused, whatever the library's own lapse says.
 REFRESH_LAPSES: Final = timedelta(days=30)
-_LOOPBACK: Final = frozenset({"127.0.0.1", "::1", "localhost"})
 _DEFAULT_PORT: Final = {"http": 80, "https": 443}
 _NAME_MOST: Final = 64
+# How often a call marks its approval used.
+USE_EVERY: Final = timedelta(minutes=1)
 
 
 def issuer() -> str:
@@ -86,7 +92,7 @@ def redirect_allowed(uri: str, registered: Iterable[str]) -> bool:
     if given is None:
         return False
     scheme, host, port, path, query = given
-    loopback = scheme == "http" and host in _LOOPBACK
+    loopback = scheme == "http" and host in LOOPBACK
     if scheme == "http" and not loopback:
         return False
     for entry in registered:
@@ -106,7 +112,7 @@ def returns_to(uri: str) -> str | None:
         host = urlsplit(uri).hostname or ""
     except ValueError:
         return ""
-    return None if host in _LOOPBACK else host
+    return None if host in LOOPBACK else host
 
 
 def with_issuer(uri: str) -> str:
@@ -172,6 +178,8 @@ def caller_for(token: str, wait: float | None = None) -> Caller | None:
         .filter(token_checksum=digest(token))
         .first()
     )
+    # An empty resource list fails the last test too. The library reads one as unrestricted,
+    # but Footfall never issues one.
     if found is None or found.is_expired() or resource() not in found.resource:
         return None
     approval = ClientApproval.objects.filter(
@@ -180,7 +188,7 @@ def caller_for(token: str, wait: float | None = None) -> Caller | None:
     if approval is None:
         return None
     access = allowed_person(found.user_id, wait)
-    if access is None:
+    if access is None or not client_allowed(found.application, access.allowed_clients):
         return None
     if _voided(access, found.created):
         forget_tokens_of(found.user_id, before=datetime.fromisoformat(str(access.void_before)))
@@ -192,6 +200,10 @@ def caller_for(token: str, wait: float | None = None) -> Caller | None:
         if listed
         else list(readable.values())
     )
+    now = timezone.now()
+    ClientApproval.objects.filter(pk=approval.pk).filter(
+        Q(last_used_at__isnull=True) | Q(last_used_at__lt=now - USE_EVERY)
+    ).update(last_used_at=now)
     runs = "runs" in found.scope.split() and approval.scope == "runs"
     allowance: Decimal | None = approval.allowance_usd if runs else None
     uris = found.application.redirect_uris.split()
@@ -212,7 +224,7 @@ def caller_for(token: str, wait: float | None = None) -> Caller | None:
 def client_name(application: Application, uri: str) -> str:
     """The client's name on one line: a control character is a space, a format character such as
     one that reverses the text is dropped, runs of space are one, and the name is cut to 64
-    characters. A client with no name is called by the host of its callback."""
+    characters. A client with no name is called by the host of its callback, cut to the same."""
     kept = []
     for character in application.name:
         category = unicodedata.category(character)
@@ -223,13 +235,32 @@ def client_name(application: Application, uri: str) -> str:
     if name:
         return name
     try:
-        return urlsplit(uri).hostname or "An app"
+        return (urlsplit(uri).hostname or "An app")[:_NAME_MOST]
     except ValueError:
         return "An app"
 
 
 class Validator(OAuth2Validator):
-    """The library's validator with the rules the spec fixes."""
+    """The library's validator with the rules the spec fixes.
+
+    It never fetches a client's metadata document: a `client_id` that is not already stored is
+    an unknown client. The token and revocation endpoints use it. The library loads a client
+    before it checks a code, so a client that fetched there would let anyone store a client
+    with a made-up code, and no code can exist for a client that was never stored, because
+    codes are issued only at consent. `ConsentValidator` is the one that fetches.
+    """
+
+    fetches = False
+
+    def _load_application(self, client_id: str, request: Any) -> Any:
+        if not self.fetches:
+            try:
+                known = Application.objects.filter(client_id=client_id).exists()
+            except ValueError:  # a character the database cannot hold
+                return None
+            if not known:
+                return None
+        return super()._load_application(client_id, request)
 
     def validate_redirect_uri(
         self, client_id: str, redirect_uri: str, request: Any, *args: Any, **kwargs: Any
@@ -261,7 +292,7 @@ class Validator(OAuth2Validator):
         made = request.refresh_token_instance.created
         if made <= timezone.now() - REFRESH_LAPSES:
             return False
-        return self._person_allows(request.user.pk, made)
+        return self._person_allows(request.user.pk, made, client)
 
     def validate_code(
         self, client_id: str, code: str, client: Any, request: Any, *args: Any, **kwargs: Any
@@ -271,14 +302,26 @@ class Validator(OAuth2Validator):
         if not super().validate_code(client_id, code, client, request, *args, **kwargs):
             return False
         made = Grant.objects.get(code=code, application=client).created
-        return self._person_allows(request.user.pk, made)
+        return self._person_allows(request.user.pk, made, client)
 
     @staticmethod
-    def _person_allows(person_id: int, made: datetime) -> bool:
+    def _person_allows(person_id: int, made: datetime, application: Application) -> bool:
+        """Whether the person is still let in, and `application` is still a client Settings
+        allows. A client it no longer allows is refused and its tokens are kept, so that
+        clearing the list lets it back. It passes no wait, so a code swap or a refresh waits as
+        long as the orchestrator does. Only the endpoint gives up after `ORCHESTRATOR_WAIT` and
+        answers 503."""
         access = allowed_person(person_id)
-        if access is None:
+        if access is None or not client_allowed(application, access.allowed_clients):
             return False
         if _voided(access, made):
             forget_tokens_of(person_id, before=datetime.fromisoformat(str(access.void_before)))
             return False
         return True
+
+
+class ConsentValidator(Validator):
+    """The validator of the consent page, where a client's metadata document is fetched the
+    first time the client is seen."""
+
+    fetches = True

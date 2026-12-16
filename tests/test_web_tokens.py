@@ -4,15 +4,23 @@ import dataclasses
 import hashlib
 import logging
 import re
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
 from django.conf import settings
 from django.test import Client
+from django.utils import timezone
+from oauth2_provider.models import AccessToken, Application, Grant, RefreshToken
 
-from footfall.orchestrator.client import TokenRow
+from footfall.orchestrator.client import OrchestratorUnreachable, TokenRow
 from footfall.orchestrator.visible import NO_ACCESS
+from footfall.token_value import new_value
+from footfall.web import oauth
+from footfall.web.models import ClientApproval
+from footfall.web.people.models import Person
+from tests.oauth_flows import CLAUDE_CALLBACK, claude_client, connect, local_client
 from tests.test_web import DOMAIN, OCTOCAT, READABLE, orchestrator, sign_in, the_domain
 from tests.web_fakes import FakeOrchestrator
 
@@ -110,7 +118,7 @@ def test_the_page_lists_each_token_as_the_mockup_does(
         'action="/tokens/8/revoke"',
     ):
         assert cell in dashboard
-    assert "Approved clients" not in body
+    assert body.index("Agent tokens") < body.index("Approved clients") < body.index("Make a token")
 
 
 def test_a_person_with_no_tokens_is_told_so(client: Client, signed_in: FakeOrchestrator) -> None:
@@ -293,12 +301,18 @@ def test_the_forms_need_the_csrf_token(client: Client, signed_in: FakeOrchestrat
     )
     checking.cookies = client.cookies
     token = client.cookies[settings.CSRF_COOKIE_NAME].value
-    for address, form in (("/tokens", FORM), ("/tokens/7/revoke", {})):
+    approval = a_client_approval(claude_client())
+    for address, form in (
+        ("/tokens", FORM),
+        ("/tokens/7/revoke", {}),
+        (f"/tokens/clients/{approval.id}/revoke", {}),
+    ):
         assert checking.post(address, form).status_code == 403
         allowed = checking.post(address, {**form, "csrfmiddlewaretoken": token})
         assert allowed.status_code in (200, 303)
     assert len(calls(signed_in, "make_token")) == 1
     assert len(calls(signed_in, "revoke_token")) == 1
+    assert len(calls(signed_in, "revoke_client")) == 1
 
 
 def test_signed_out_people_go_to_sign_in(client: Client, orchestrator: FakeOrchestrator) -> None:
@@ -320,3 +334,300 @@ def test_no_value_or_digest_reaches_the_log(
     [value] = VALUE.findall(body)
     assert value not in caplog.text
     assert hashlib.sha256(value.encode()).hexdigest() not in caplog.text
+
+
+# ---------------------------------------------------------------- approved clients
+
+
+def a_client_approval(
+    app: Application,
+    *,
+    person: int = OCTOCAT,
+    scope: str = "runs",
+    repositories: tuple[str, ...] = (),
+    allowance: str | None = "3.25",
+    approved: datetime = datetime(2026, 12, 2, 9, 0, tzinfo=UTC),
+    used: datetime | None = None,
+    returns_to: str = "claude.ai",
+) -> ClientApproval:
+    holder, _ = Person.objects.get_or_create(github_id=person, defaults={"login": f"p{person}"})
+    return ClientApproval.objects.create(
+        person=holder,
+        application=app,
+        scope=scope,
+        repositories=list(repositories),
+        allowance_usd=allowance,
+        approved_at=approved,
+        last_used_at=used,
+        returns_to=returns_to,
+    )
+
+
+def clients_section(body: str) -> str:
+    start = body.index('<section class="section" aria-labelledby="clients-h">')
+    return body[start : body.index("</section>", start)]
+
+
+def client_row(body: str, name: str) -> str:
+    for row in clients_section(body).split("<tr>")[1:]:
+        if f'<th scope="row" class="full">{name}</th>' in row:
+            return row[: row.index("</tr>")]
+    raise AssertionError(f"no row for {name}")
+
+
+def test_the_page_lists_approved_clients_as_the_mockup_does(
+    client: Client, signed_in: FakeOrchestrator
+) -> None:
+    signed_in.allowance_most = "7.50"
+    claude = a_client_approval(claude_client(), used=datetime(2026, 12, 10, 11, 40, tzinfo=UTC))
+    code = a_client_approval(
+        local_client(),
+        repositories=("acme/shop",),
+        allowance="9.00",
+        approved=datetime(2026, 12, 8, 9, 0, tzinfo=UTC),
+        returns_to="",
+    )
+    body = client.get("/tokens").content.decode()
+    part = clients_section(body)
+    assert '<h2 id="clients-h">Approved clients</h2>' in part
+    assert "Agents you approved when they asked to sign in, such as Claude." in part
+    assert part.index("Claude Code") < part.index(">Claude<")
+    row = client_row(body, "Claude Code")
+    for shown in (
+        "this computer",
+        '<span class="mono">acme/shop</span>',
+        "$7.50",
+        "8 Dec",
+        "Never",
+    ):
+        assert shown in row
+    row = client_row(body, "Claude")
+    for shown in (
+        '<span class="mono">claude.ai</span>',
+        "Start and read runs",
+        "Every repository you can read",
+        "$3.25",
+        "2 Dec",
+        "10 Dec 11:40",
+        f'action="/tokens/clients/{claude.id}/revoke"',
+        'aria-label="Revoke Claude"',
+    ):
+        assert shown in row
+    assert f'action="/tokens/clients/{code.id}/revoke"' in client_row(body, "Claude Code")
+
+
+def test_a_read_approval_shows_no_allowance(client: Client, signed_in: FakeOrchestrator) -> None:
+    a_client_approval(claude_client(), scope="read", allowance=None)
+    row = client_row(client.get("/tokens").content.decode(), "Claude")
+    assert 'data-label="Allowance">None<' in row
+    assert "Read runs" in row
+
+
+def test_a_person_with_no_approved_clients_is_told_so(
+    client: Client, signed_in: FakeOrchestrator
+) -> None:
+    part = clients_section(client.get("/tokens").content.decode())
+    assert "No clients yet." in part
+
+
+def test_only_the_persons_own_approvals_are_listed(
+    client: Client, signed_in: FakeOrchestrator
+) -> None:
+    a_client_approval(claude_client(), person=7)
+    part = clients_section(client.get("/tokens").content.decode())
+    assert "No clients yet." in part
+    assert "Claude" not in part.replace("such as Claude", "")
+
+
+def an_other_person_holding(app: Application) -> ClientApproval:
+    """Person 7's approval of `app`, with an access token, a refresh token, and a code."""
+    other = a_client_approval(app, person=7)
+    access = AccessToken.objects.create(
+        user_id=7,
+        token=new_value(),
+        application=app,
+        expires=timezone.now() + timedelta(hours=1),
+        scope="runs",
+        resource=[oauth.resource()],
+    )
+    RefreshToken.objects.create(user_id=7, token=new_value(), application=app, access_token=access)
+    Grant.objects.create(
+        user_id=7,
+        code=new_value(),
+        application=app,
+        expires=timezone.now() + timedelta(minutes=1),
+        redirect_uri=CLAUDE_CALLBACK,
+        scope="runs",
+    )
+    return other
+
+
+def holdings(person: int) -> tuple[int, int, int, int]:
+    return (
+        AccessToken.objects.filter(user_id=person).count(),
+        RefreshToken.objects.filter(user_id=person).count(),
+        Grant.objects.filter(user_id=person).count(),
+        ClientApproval.objects.filter(person_id=person).count(),
+    )
+
+
+def test_revoking_a_client_ends_its_access_and_keeps_others(
+    client: Client, signed_in: FakeOrchestrator
+) -> None:
+    app = claude_client()
+    tokens = connect(client, signed_in, app)
+    signed_in.calls.clear()
+    an_other_person_holding(app)
+    mine = ClientApproval.objects.get(person_id=OCTOCAT)
+    assert holdings(OCTOCAT)[0] == 1
+
+    answer = client.post(f"/tokens/clients/{mine.id}/revoke")
+
+    assert (answer.status_code, answer["Location"]) == (303, "/tokens")
+    assert holdings(OCTOCAT) == (0, 0, 0, 0)
+    assert oauth.caller_for(tokens["access_token"]) is None
+    assert holdings(7) == (1, 1, 1, 1)
+    assert Application.objects.filter(pk=app.pk).exists()
+    assert calls(signed_in, "revoke_client") == [
+        {"by": OCTOCAT, "client": "Claude", "returns_to": "claude.ai"}
+    ]
+
+
+def test_revoking_an_app_on_this_computer_says_so(
+    client: Client, signed_in: FakeOrchestrator
+) -> None:
+    approval = a_client_approval(local_client(), returns_to="")
+    client.post(f"/tokens/clients/{approval.id}/revoke")
+    assert calls(signed_in, "revoke_client") == [
+        {"by": OCTOCAT, "client": "Claude Code", "returns_to": "this computer"}
+    ]
+
+
+@pytest.mark.parametrize("which", ["other", "zero", "huge"])
+def test_revoking_a_client_that_is_not_the_persons_finds_none(
+    client: Client, signed_in: FakeOrchestrator, which: str
+) -> None:
+    other = an_other_person_holding(claude_client())
+    found = {"other": other.id, "zero": 0, "huge": 2**63}[which]
+    answer = client.post(f"/tokens/clients/{found}/revoke")
+    assert answer.status_code == 404
+    assert "There is no such client." in answer.content.decode()
+    assert holdings(7) == (1, 1, 1, 1)
+    assert calls(signed_in, "revoke_client") == []
+
+
+def test_revoking_without_the_orchestrator_deletes_nothing(
+    client: Client, signed_in: FakeOrchestrator
+) -> None:
+    app = claude_client()
+    tokens = connect(client, signed_in, app)
+    mine = ClientApproval.objects.get()
+
+    async def unreachable(*args: Any, **kwargs: Any) -> None:
+        raise OrchestratorUnreachable("nothing answers")
+
+    signed_in.revoke_client = unreachable  # type: ignore[method-assign]
+    answer = client.post(f"/tokens/clients/{mine.id}/revoke")
+    assert answer.status_code == 503
+    assert holdings(OCTOCAT)[0] == 1
+    assert oauth.caller_for(tokens["access_token"]) is not None
+
+
+def test_a_refused_person_who_revokes_is_sent_to_sign_in(
+    client: Client, signed_in: FakeOrchestrator
+) -> None:
+    app = claude_client()
+    connect(client, signed_in, app)
+    mine = ClientApproval.objects.get()
+    signed_in.refusals["revoke_client"] = NO_ACCESS
+    answer = client.post(f"/tokens/clients/{mine.id}/revoke")
+    assert answer.status_code == 403
+    assert holdings(OCTOCAT)[0] == 1
+
+
+def test_a_client_with_a_300_character_hostname_is_revoked(
+    client: Client, signed_in: FakeOrchestrator
+) -> None:
+    long = "a" * 300
+    app = claude_client()
+    Application.objects.filter(pk=app.pk).update(
+        name="", redirect_uris=f"https://{long}.example/cb"
+    )
+    app.refresh_from_db()
+    tokens = connect(client, signed_in, app, redirect_uri=f"https://{long}.example/cb")
+    mine = ClientApproval.objects.get()
+    ClientApproval.objects.filter(pk=mine.pk).update(returns_to=f"{long}.example")
+    signed_in.calls.clear()
+
+    answer = client.post(f"/tokens/clients/{mine.id}/revoke")
+
+    assert (answer.status_code, answer["Location"]) == (303, "/tokens")
+    (sent,) = calls(signed_in, "revoke_client")
+    assert 1 <= len(str(sent["client"])) <= 64
+    assert 1 <= len(str(sent["returns_to"])) <= 253
+    assert holdings(OCTOCAT) == (0, 0, 0, 0)
+    assert oauth.caller_for(tokens["access_token"]) is None
+
+
+def test_a_refusal_for_a_field_still_revokes(client: Client, signed_in: FakeOrchestrator) -> None:
+    app = claude_client()
+    tokens = connect(client, signed_in, app)
+    mine = ClientApproval.objects.get()
+    signed_in.refusals["revoke_client"] = "client must be 1 to 64 printable characters"
+    answer = client.post(f"/tokens/clients/{mine.id}/revoke")
+    assert (answer.status_code, answer["Location"]) == (303, "/tokens")
+    assert holdings(OCTOCAT) == (0, 0, 0, 0)
+    assert oauth.caller_for(tokens["access_token"]) is None
+
+
+def test_an_orchestrator_that_does_not_answer_deletes_nothing_and_says_to_try_again(
+    client: Client, signed_in: FakeOrchestrator
+) -> None:
+    tokens = connect(client, signed_in, claude_client())
+    mine = ClientApproval.objects.get()
+
+    async def unreachable(*args: Any, **kwargs: Any) -> None:
+        raise OrchestratorUnreachable("nothing answers")
+
+    signed_in.revoke_client = unreachable  # type: ignore[method-assign]
+    answer = client.post(f"/tokens/clients/{mine.id}/revoke")
+    assert answer.status_code == 503
+    assert "Try again in a minute." in answer.content.decode()
+    assert holdings(OCTOCAT)[0] == 1
+    assert oauth.caller_for(tokens["access_token"]) is not None
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    ["The run database failed.", "Something unexpected went wrong.", "client is not a field"],
+)
+def test_any_other_refusal_of_the_entry_deletes_nothing_and_says_to_try_again(
+    client: Client, signed_in: FakeOrchestrator, refusal: str
+) -> None:
+    tokens = connect(client, signed_in, claude_client())
+    mine = ClientApproval.objects.get()
+    signed_in.refusals["revoke_client"] = refusal
+    answer = client.post(f"/tokens/clients/{mine.id}/revoke")
+    assert answer.status_code == 503
+    assert "Try again in a minute." in answer.content.decode()
+    assert holdings(OCTOCAT)[0] == 1
+    assert oauth.caller_for(tokens["access_token"]) is not None
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        "client must be 1 to 64 printable characters naming the client",
+        "returns_to must be 1 to 253 printable characters naming where the client returns",
+    ],
+)
+def test_a_refusal_of_the_entrys_fields_still_revokes(
+    client: Client, signed_in: FakeOrchestrator, refusal: str
+) -> None:
+    tokens = connect(client, signed_in, claude_client())
+    mine = ClientApproval.objects.get()
+    signed_in.refusals["revoke_client"] = refusal
+    answer = client.post(f"/tokens/clients/{mine.id}/revoke")
+    assert (answer.status_code, answer["Location"]) == (303, "/tokens")
+    assert holdings(OCTOCAT) == (0, 0, 0, 0)
+    assert oauth.caller_for(tokens["access_token"]) is None

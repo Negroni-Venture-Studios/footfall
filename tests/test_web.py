@@ -60,6 +60,11 @@ def orchestrator(monkeypatch: pytest.MonkeyPatch) -> FakeOrchestrator:
     """The orchestrator the web process reaches, which the setup page now asks."""
     fake = FakeOrchestrator()
     monkeypatch.setattr(web_orchestrator, "connect", lambda: fake)
+    # Each test starts with empty windows of registrations and first sights.
+    from footfall.web import clients
+
+    clients.registrations.cache_clear()
+    clients.first_sights.cache_clear()
     return fake
 
 

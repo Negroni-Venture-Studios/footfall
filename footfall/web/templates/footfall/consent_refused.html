@@ -3,5 +3,5 @@
 {% block tabs %}{% endblock %}
 {% block card %}
 <h1>This app cannot connect</h1>
-<p>Footfall cannot check where this app wants to return. Ask its makers to check how it connects.</p>
+{% if unlisted %}<p>An admin has listed the apps that may connect to this Footfall. This app is not on the list.</p>{% elif waiting %}<p>You have connected {{ most }} new apps in the last hour. Try again later.</p>{% else %}<p>Footfall cannot check where this app wants to return. Ask its makers to check how it connects.</p>{% endif %}
 {% endblock %}

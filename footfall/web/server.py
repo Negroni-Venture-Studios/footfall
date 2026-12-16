@@ -1,12 +1,18 @@
-"""Serving the web process under Uvicorn."""
+"""Serving the web process under Uvicorn, and its hourly sweep of clients nobody uses."""
 
+import asyncio
+import contextlib
 import logging
+from collections.abc import Callable
 from typing import Final
 
 import uvicorn
+from asgiref.sync import sync_to_async
 
 WEB_PORT: Final = 8000
 ACCESS_LOG: Final = "uvicorn.access"
+SWEEP_EVERY: Final = 3600.0
+LOG = logging.getLogger(__name__)
 
 
 class PathsOnly(logging.Filter):
@@ -49,3 +55,49 @@ def web_config(*, host: str = "0.0.0.0", port: int = WEB_PORT) -> uvicorn.Config
         log_config=None,
         access_log=True,
     )
+
+
+def _swept(sweep: Callable[[], object] | None) -> None:
+    """One sweep, in a thread that Django closes no connection of, so that it closes its own
+    before and after. `None` is `footfall.web.clients.sweep`, imported when it first runs, as
+    importing it needs Django set up."""
+    from django.db import close_old_connections
+
+    close_old_connections()
+    try:
+        if sweep is None:
+            from footfall.web.clients import sweep as clients_sweep
+
+            clients_sweep()
+        else:
+            sweep()
+    finally:
+        close_old_connections()
+
+
+async def _sweeping(every: float, sweep: Callable[[], object] | None) -> None:
+    """Sweep once now, then every `every` seconds. A sweep that fails is logged by its class
+    alone, as a database's message can quote a path, and the next still runs."""
+    while True:
+        try:
+            await sync_to_async(_swept)(sweep)
+        except Exception as error:  # noqa: BLE001  # a failed sweep must not stop the server
+            LOG.warning("the sweep of unused clients failed (%s)", type(error).__name__)
+        await asyncio.sleep(every)
+
+
+async def serve(
+    config: uvicorn.Config,
+    *,
+    every: float = SWEEP_EVERY,
+    sweep: Callable[[], object] | None = None,
+) -> None:
+    """Serve Uvicorn and, beside it, sweep once at the start and then every `every` seconds
+    until Uvicorn stops."""
+    sweeping = asyncio.create_task(_sweeping(every, sweep))
+    try:
+        await uvicorn.Server(config).serve()
+    finally:
+        sweeping.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await sweeping

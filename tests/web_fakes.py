@@ -3,7 +3,7 @@ the web process makes from state a test sets, and records each call."""
 
 import asyncio
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from footfall.orchestrator.client import (
@@ -11,6 +11,7 @@ from footfall.orchestrator.client import (
     AppsView,
     AuditPage,
     ClientApproved,
+    ClientDocument,
     OrchestratorError,
     OrchestratorRefused,
     OrchestratorUnreachable,
@@ -26,6 +27,9 @@ from footfall.orchestrator.client import (
     TokensView,
 )
 from footfall.orchestrator.run_page import NO_SUCH_SCREENSHOT
+from footfall.orchestrator.server import _CLIENT as SERVER_CLIENT
+from footfall.orchestrator.server import _RETURNS_TO as SERVER_RETURNS_TO
+from footfall.orchestrator.server import UNUSABLE_DOCUMENT
 from footfall.orchestrator.visible import NO_SUCH_RUN
 
 NO_APP = App(
@@ -54,6 +58,8 @@ class FakeOrchestrator:
     app: App = NO_APP
     creates: App | None = None  # what `create_app` returns, and then what `github` reports
     people: dict[int, PersonAccess] = field(default_factory=dict)
+    allowed: tuple[str, ...] = ()  # what `allowed_clients` gives
+    documents: dict[str, ClientDocument] = field(default_factory=dict)  # by address
     sign_ins: dict[str, SignIn] = field(default_factory=dict)
     refusals: dict[str, str] = field(default_factory=dict)
     settings_view: SettingsView | None = None  # what `settings` gives
@@ -116,7 +122,17 @@ class FakeOrchestrator:
 
     async def oauth_person(self, person_id: int) -> PersonAccess:
         self._call("oauth_person", id=person_id)
-        return self.people[person_id]
+        return replace(self.people[person_id], allowed_clients=self.allowed)
+
+    async def allowed_clients(self) -> tuple[str, ...]:
+        self._call("allowed_clients")
+        return self.allowed
+
+    async def client_document(self, url: str) -> ClientDocument:
+        self._call("client_document", url=url)
+        if url not in self.documents:
+            raise OrchestratorRefused(UNUSABLE_DOCUMENT)
+        return self.documents[url]
 
     async def approve_client(
         self,
@@ -141,6 +157,16 @@ class FakeOrchestrator:
             return self.approved
         kept = (allowance or self.allowance_default) if scope == "runs" else None
         return ClientApproved(scope, tuple(name.lower() for name in repositories), kept)
+
+    async def revoke_client(self, by: int, *, client: str, returns_to: str) -> None:
+        self._call("revoke_client", by=by, client=client, returns_to=returns_to)
+        # What the orchestrator's operation checks of its fields.
+        for name, value, (fits, rule) in (
+            ("client", client, SERVER_CLIENT),
+            ("returns_to", returns_to, SERVER_RETURNS_TO),
+        ):
+            if not fits(value):
+                raise OrchestratorRefused(f"{name} {rule}")
 
     async def audit(self, action: str) -> None:
         self._call("audit", action=action)

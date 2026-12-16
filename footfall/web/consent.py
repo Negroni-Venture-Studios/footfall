@@ -6,6 +6,7 @@ code is issued, and what a request that cannot be returned to gets: a page of fi
 Nothing here logs a code, a verifier, or a token.
 """
 
+import math
 import re
 from decimal import Decimal
 from typing import Any, Final
@@ -27,7 +28,7 @@ from oauthlib.oauth2 import WebApplicationServer
 from oauthlib.oauth2.rfc6749.errors import CustomOAuth2Error
 
 from footfall.orchestrator.client import OrchestratorRefused
-from footfall.web import chrome, oauth, orchestrator
+from footfall.web import chrome, clients, oauth, orchestrator
 from footfall.web.models import ClientApproval
 from footfall.web.pages import redirect as redirect_to
 from footfall.web.sessions import PERSON, end_expired_sessions
@@ -57,11 +58,19 @@ class ConsentForm(AllowForm):
     allowance = forms.CharField(required=False, max_length=32)
 
 
-def _refused(request: HttpRequest) -> HttpResponse:
-    """The page for a request Footfall cannot send back to the client. It says nothing the
-    client sent."""
-    response = render(request, "footfall/consent_refused.html", status=400)
+def _refused(request: HttpRequest, *, unlisted: bool = False, wait: float = 0) -> HttpResponse:
+    """The page for a request Footfall cannot send back to the client, when `unlisted` for a
+    client that Settings does not allow, and when `wait` for a person who has met too many new
+    clients this hour. It says nothing the client sent."""
+    response = render(
+        request,
+        "footfall/consent_refused.html",
+        {"unlisted": unlisted, "waiting": bool(wait), "most": clients.FIRST_SIGHTS_AN_HOUR},
+        status=403 if unlisted else 429 if wait else 400,
+    )
     response["Cache-Control"] = "no-store"
+    if wait:
+        response["Retry-After"] = str(math.ceil(wait))
     return response
 
 
@@ -69,8 +78,19 @@ class ConsentView(AuthorizationView):
     template_name = "footfall/consent.html"
     form_class = ConsentForm
     server_class = WebApplicationServer
-    validator_class = oauth.Validator
+    validator_class = oauth.ConsentValidator
     skip_authorization_completely = False
+
+    def dispatch(self, request: HttpRequest, *args: Any, **kwargs: Any) -> HttpResponse:
+        """Refuse a client that Settings does not allow before anything else, before the
+        library fetches its document or the person is asked to sign in. An orchestrator that
+        does not answer leaves the page unavailable."""
+        sent = request.POST if request.method == "POST" else request.GET
+        self.allowed = clients.allowed_hosts()
+        if not clients.listed(sent.get("client_id", ""), self.allowed):
+            return _refused(request, unlisted=True)
+        response: HttpResponse = super().dispatch(request, *args, **kwargs)
+        return response
 
     def handle_no_permission(self) -> HttpResponse:
         """Keep where the person was going, and send them to sign in. A session that holds
@@ -123,7 +143,20 @@ class ConsentView(AuthorizationView):
     # ------------------------------------------------------------------ the page
 
     def get(self, request: HttpRequest, *args: Any, **kwargs: Any) -> HttpResponse:
-        """Show the page. It never reads `approval_prompt` or `prompt`, and never skips."""
+        """Show the page. It never reads `approval_prompt` or `prompt`, and never skips.
+
+        A document is fetched only here, so only for a person who has signed in, and the first
+        sight of a client counts against that person, 10 an hour. It shares nothing with
+        registrations. Past the limit nothing is fetched, and the page of fixed words answers
+        429.
+        """
+        viewer = chrome.viewer(request)
+        if viewer is None:  # the person is found when the user is read, so this is not reached
+            return self.handle_no_permission()
+        if clients.is_first_sight(request.GET.get("client_id", "")) and (
+            wait := clients.admit_first_sight(viewer.id)
+        ):
+            return _refused(request, wait=wait)
         try:
             scopes, credentials = self.validate_authorization_request(request)
         except OAuthToolkitError as error:
@@ -132,6 +165,8 @@ class ConsentView(AuthorizationView):
         if (unfit := self._unfit(credentials, asked)) is not None:
             return self.error_response(unfit, None)
         application = Application.objects.get(client_id=credentials["client_id"])
+        if not clients.client_allowed(application, self.allowed):
+            return _refused(request, unlisted=True)
         self.oauth2_data = {
             "redirect_uri": credentials["redirect_uri"],
             "scopes": scopes,
@@ -197,10 +232,14 @@ class ConsentView(AuthorizationView):
         data = form.cleaned_data
         application = Application.objects.filter(client_id=data["client_id"]).first()
         uri = data["redirect_uri"]
+        # The posted address is checked against the registered ones first, because the library's
+        # deny path redirects to the form's address without checking it.
         if application is None or not oauth.redirect_allowed(
             uri, application.redirect_uris.split()
         ):
             return _refused(request)
+        if not clients.client_allowed(application, self.allowed):
+            return _refused(request, unlisted=True)
         try:
             scopes, credentials = self.validate_authorization_request(request)
         except OAuthToolkitError as error:
@@ -241,6 +280,7 @@ class ConsentView(AuthorizationView):
                         None if approved.allowance_usd is None else Decimal(approved.allowance_usd)
                     ),
                     "approved_at": timezone.now(),
+                    "returns_to": oauth.returns_to(uri) or "",
                 },
             )
         asked = {
