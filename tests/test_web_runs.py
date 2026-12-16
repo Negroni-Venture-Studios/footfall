@@ -16,7 +16,14 @@ from django.db import connections
 from django.test import Client
 from django.urls import reverse
 
+from footfall.orchestrator.approval import (
+    DECLINED,
+    NOT_AWAITING,
+    NOT_YOURS_TO_APPROVE,
+    UNAPPROVED,
+)
 from footfall.orchestrator.client import (
+    Awaiting,
     FindingView,
     GroupView,
     HostsView,
@@ -27,6 +34,7 @@ from footfall.orchestrator.client import (
     RunSummary,
     Started,
 )
+from footfall.orchestrator.run import CANCELLED
 from footfall.orchestrator.run_page import NO_SUCH_SCREENSHOT
 from footfall.orchestrator.visible import NO_ACCESS, NO_SUCH_RUN, NOT_YOURS
 from footfall.tester.report import OBSERVATIONS
@@ -1779,3 +1787,190 @@ def test_the_run_routes_are_named_so_that_an_address_is_built_from_the_run_s_id(
         reverse("screenshot", kwargs={"run_id": run_id, "path": "walker/03.jpg"})
         == f"/runs/{run_id}/screenshots/walker/03.jpg"
     )
+
+
+# ---------------------------------------------------------------- A run awaiting approval
+
+LAPSES = "2026-12-11T15:02:00+00:00"
+APPROVE_BY_YOU = "The run's estimate of $7.00 is above the token's allowance of $3.25."
+
+
+def awaiting_page(**run: Any) -> RunPage:
+    """Snug's page as a run awaiting approval, started by octocat with the token ci-checks, the
+    page its starter sees unless the test says otherwise."""
+    fields: dict[str, Any] = {
+        "state": "awaiting_approval",
+        "started_by_login": "octocat",
+        "token_name": "ci-checks",
+        "started_at": None,
+        "cost_usd": 0.0,
+        "may_stop": False,
+        "may_approve": True,
+        "spent_today_usd": "1.85",
+        "awaiting": Awaiting("7.00", "3.25", LAPSES),
+    }
+    fields.update(run)
+    return replace(
+        SNUG_PAGE,
+        run=replace(SNUG, **fields),
+        testers=[PersonaLine(f"tester-{n}", "Laptop", "waiting", 0, 0) for n in range(7)],
+        done=0,
+        groups=[],
+        ungrouped=[],
+        hosts=None,
+    )
+
+
+def test_an_awaiting_run_shows_its_starter_the_notice(
+    client: Client, signed_in: FakeOrchestrator
+) -> None:
+    signed_in.pages[SNUG.id] = awaiting_page()
+    body = unescape(client.get(run_address()).content.decode())
+    assert '<h2 id="approval-h">Waiting for your approval</h2>' in body
+    assert '<section class="section panel narrow notice" aria-labelledby="approval-h">' in body
+    assert f"<p>{APPROVE_BY_YOU} It waits until you approve it.</p>" in body
+    assert "<p>You have spent $1.85 today.</p>" in body
+    assert "<p>Footfall cancels it at 15:02 UTC on 11 December if nobody approves it.</p>" in body
+    form = re.search(r'<form class="decide".*?</form>', body, re.DOTALL)
+    assert form is not None
+    assert f'method="post" action="/runs/{SNUG.id}/approve"' in form[0]
+    assert 'name="csrfmiddlewaretoken"' in form[0]
+    assert form[0].index("Approve the run") < form[0].index("Drop the run")
+    assert '<button class="btn btn-primary" type="submit">Approve the run</button>' in form[0]
+    assert (
+        f'<button class="btn btn-danger" type="submit" formaction="/runs/{SNUG.id}/drop">'
+        "Drop the run</button>"
+    ) in form[0]
+    assert "Stop the run" not in body
+
+
+def test_an_awaiting_run_tells_others_who_must_approve_it(
+    client: Client, signed_in: FakeOrchestrator
+) -> None:
+    signed_in.pages[SNUG.id] = awaiting_page(may_approve=False, spent_today_usd=None)
+    body = unescape(client.get(run_address()).content.decode())
+    assert '<h2 id="approval-h">Waiting for approval</h2>' in body
+    assert f"<p>{APPROVE_BY_YOU} It waits until octocat approves it.</p>" in body
+    assert "You have spent" not in body
+    assert "Footfall cancels it at 15:02 UTC on 11 December if nobody approves it." in body
+    assert "Approve the run" not in body
+    assert "<form" not in body.split("</header>")[1]
+    signed_in.pages[SNUG.id] = awaiting_page(may_approve=False, spent_today_usd=None, may_stop=True)
+    body = client.get(run_address()).content.decode()
+    assert "Stop the run" in body
+    assert f'action="/runs/{SNUG.id}/stop"' in body
+    assert "Approve the run" not in body
+
+
+def test_an_awaiting_run_has_its_estimate_and_does_not_refresh(
+    client: Client, signed_in: FakeOrchestrator
+) -> None:
+    signed_in.pages[SNUG.id] = awaiting_page()
+    body = client.get(run_address()).content.decode()
+    stats = body[body.index('<div class="stats">') :]
+    assert stats.startswith(
+        '<div class="stats">\n<div class="stat"><div class="value">'
+        '<span class="label label-warn">Awaiting approval</span></div>'
+        '<div class="caption">State</div></div>'
+    )
+    assert '<div class="value">None</div><div class="caption">Findings</div>' in stats
+    assert '<div class="value">$7.00</div><div class="caption">Estimate</div>' in stats
+    assert (
+        '<div class="value">0<small>of 7</small></div><div class="caption">Testers done</div>'
+        in stats
+    )
+    assert 'http-equiv="refresh"' not in body
+    assert "Refresh every" not in body
+    assert "This page refreshes" not in body
+
+
+def test_an_awaiting_runs_findings_appear_once_it_starts(
+    client: Client, signed_in: FakeOrchestrator
+) -> None:
+    signed_in.pages[SNUG.id] = awaiting_page()
+    body = client.get(run_address()).content.decode()
+    assert '<p class="lede">Findings appear here once the run starts.</p>' in body
+    assert 'class="observations"' not in body
+    assert '<p class="lede">The hosts appear here when the run ends.</p>' in body
+
+
+def test_approving_posts_to_the_orchestrator_and_comes_back(
+    client: Client, signed_in: FakeOrchestrator
+) -> None:
+    signed_in.pages[SNUG.id] = awaiting_page()
+    checking, token = csrf_client(client, run_address())
+    assert checking.post(f"{run_address()}/approve").status_code == 403
+    assert not calls(signed_in, "approve")
+    response = checking.post(f"{run_address()}/approve", {"csrfmiddlewaretoken": token})
+    assert (response.status_code, response["Location"]) == (302, run_address())
+    assert response["Cache-Control"] == "no-store"
+    assert calls(signed_in, "approve") == [
+        {"by": OCTOCAT, "run_id": SNUG.id, "within": None, "through": None}
+    ]
+
+
+def test_dropping_posts_to_the_orchestrator_and_comes_back(
+    client: Client, signed_in: FakeOrchestrator
+) -> None:
+    signed_in.pages[SNUG.id] = awaiting_page()
+    checking, token = csrf_client(client, run_address())
+    assert checking.post(f"{run_address()}/drop").status_code == 403
+    assert not calls(signed_in, "drop")
+    response = checking.post(f"{run_address()}/drop", {"csrfmiddlewaretoken": token})
+    assert (response.status_code, response["Location"]) == (302, run_address())
+    assert response["Cache-Control"] == "no-store"
+    assert calls(signed_in, "drop") == [
+        {"by": OCTOCAT, "run_id": SNUG.id, "within": None, "through": None}
+    ]
+
+
+@pytest.mark.parametrize("answer", ["approve", "drop"])
+def test_an_answer_refused_as_not_yours_shows_why(
+    client: Client, signed_in: FakeOrchestrator, answer: str
+) -> None:
+    signed_in.pages[SNUG.id] = awaiting_page(may_approve=False)
+    signed_in.refusals[answer] = NOT_YOURS_TO_APPROVE
+    response = client.post(f"{run_address()}/{answer}")
+    body = unescape(response.content.decode())
+    assert response.status_code == 403
+    assert response["Cache-Control"] == "no-store"
+    assert f'<p class="error" role="alert">{NOT_YOURS_TO_APPROVE}</p>' in body
+
+
+@pytest.mark.parametrize("answer", ["approve", "drop"])
+def test_a_second_click_on_approve_comes_back_to_the_run(
+    client: Client, signed_in: FakeOrchestrator, answer: str
+) -> None:
+    signed_in.refusals[answer] = NOT_AWAITING
+    response = client.post(f"{run_address()}/{answer}")
+    assert (response.status_code, response["Location"]) == (302, run_address())
+    assert response["Cache-Control"] == "no-store"
+
+
+@pytest.mark.parametrize("answer", ["approve", "drop"])
+def test_approve_and_drop_take_only_post(
+    client: Client, signed_in: FakeOrchestrator, answer: str
+) -> None:
+    assert client.get(f"{run_address()}/{answer}").status_code == 405
+
+
+def test_the_runs_list_labels_an_awaiting_run(client: Client, signed_in: FakeOrchestrator) -> None:
+    signed_in.runs = [replace(FROM_GITHUB, state="awaiting_approval", findings=0, testers=7)]
+    body = client.get("/runs").content.decode()
+    row = row_of(body, FROM_GITHUB.id)
+    assert '<span class="label label-warn">Awaiting approval</span>' in row
+    assert '<td class="r" data-label="Findings">None</td>' in row
+
+
+def test_a_declined_or_lapsed_run_says_why(client: Client, signed_in: FakeOrchestrator) -> None:
+    for reason, said in (
+        (DECLINED, "Stopped: the run was declined."),
+        (UNAPPROVED, "Stopped: nobody approved the run within a day."),
+    ):
+        signed_in.pages[SNUG.id] = a_page(state="cancelled", reason=reason, may_stop=False)
+        body = client.get(run_address()).content.decode()
+        assert f'<p class="lede">{said}</p>' in body
+    signed_in.pages[SNUG.id] = a_page(state="cancelled", reason=CANCELLED, may_stop=False)
+    body = client.get(run_address()).content.decode()
+    assert "Stopped:" not in body
+    assert "the run was cancelled" not in body

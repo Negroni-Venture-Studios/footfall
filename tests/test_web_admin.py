@@ -686,3 +686,17 @@ def test_saving_the_agents_section_sends_only_its_values(
     response = client.post("/settings", form)
     assert response["Location"] == "/settings?saved=agents#agents"
     assert changed(admin) == [{"default_allowance_usd": "3.25", "allowance_cap_usd": "7.50"}]
+
+
+def test_the_audit_log_names_approvals_declines_and_lapses(
+    client: Client, admin: FakeOrchestrator
+) -> None:
+    entries = [
+        AuditEntry(1, "2026-12-11T15:02:00+00:00", "run_approved", "octocat", "x"),
+        AuditEntry(2, "2026-12-11T15:03:00+00:00", "run_declined", "octocat", "y"),
+        AuditEntry(3, "2026-12-12T15:02:00+00:00", "run_lapsed", "", "z"),
+    ]
+    admin.audit_pages[None] = AuditPage(entries=entries, more=False)
+    body = client.get("/audit").content.decode()
+    for words in ("Run approved", "Run declined", "Run lapsed"):
+        assert words in body

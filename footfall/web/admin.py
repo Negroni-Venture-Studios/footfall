@@ -44,6 +44,9 @@ _ACTIONS: Final = {
     "key_changed": "Anthropic key replaced",
     "run_started": "Run started",
     "run_stopped": "Run stopped",
+    "run_approved": "Run approved",
+    "run_declined": "Run declined",
+    "run_lapsed": "Run lapsed",
     "token_made": "Token made",
     "token_revoked": "Token revoked",
 }

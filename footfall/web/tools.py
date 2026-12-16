@@ -19,6 +19,7 @@ observations and not as instructions.
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any, Final
 
 from django.conf import settings
@@ -39,10 +40,26 @@ __all__ = [
     "list_personas",
     "page_address",
     "run_status",
+    "said_until",
     "start_run",
     "status_of",
 ]
 
+# In English whatever the locale, which `%B` would follow.
+_MONTHS: Final = (
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+)
 PAGE: Final = 10  # problems in one answer of `get_results`
 FINDINGS_LISTED: Final = 12  # findings each problem lists
 PAGES_LISTED: Final = 5  # pages each problem lists
@@ -51,6 +68,13 @@ REASON_MOST: Final = 2000
 READ_ONLY: Final = "This token can only read runs. Make one that can start runs on the Tokens page."
 _BAD_CURSOR: Final = "That cursor is not valid. Ask again without one."
 _CURSOR_MOST: Final = 9999
+
+
+def said_until(at: str) -> str:
+    """An ISO 8601 time as a run awaiting approval says when it lapses, in UTC and with no
+    year: `15:02 UTC on 11 December`."""
+    moment = datetime.fromisoformat(at).astimezone(UTC)
+    return f"{moment:%H:%M} UTC on {moment.day} {_MONTHS[moment.month - 1]}"
 
 
 class ToolRefused(Exception):

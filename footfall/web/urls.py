@@ -25,6 +25,8 @@ urlpatterns = [
     path("runs", runs.runs_page, name="runs"),
     path("runs/<run:run_id>", runs.run_view, name="run"),
     path("runs/<run:run_id>/stop", runs.stop_view, name="stop"),
+    path("runs/<run:run_id>/approve", runs.approve_view, name="approve"),
+    path("runs/<run:run_id>/drop", runs.drop_view, name="drop"),
     path("runs/<run:run_id>/screenshots/<path:path>", runs.screenshot_view, name="screenshot"),
     path("tokens", tokens.tokens_page),
     path("tokens/<int:token>/revoke", tokens.revoke),
