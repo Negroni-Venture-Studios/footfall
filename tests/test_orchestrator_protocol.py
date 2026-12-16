@@ -50,6 +50,7 @@ from footfall.orchestrator.client import (
     AppsView,
     AuditEntry,
     Awaiting,
+    ClientApproved,
     FindingView,
     GroupView,
     HostsView,
@@ -58,6 +59,7 @@ from footfall.orchestrator.client import (
     OrchestratorError,
     OrchestratorRefused,
     OrchestratorUnreachable,
+    PersonAccess,
     PersonaChoice,
     PersonaLine,
     PersonasView,
@@ -1005,6 +1007,8 @@ def test_the_default_callers_are_the_orchestrators_own_user_and_the_web_process(
         "run_results",
         "approve",
         "drop",
+        "oauth_person",
+        "approve_client",
     } == OPERATIONS
     assert {
         "start_from_github",
@@ -1034,9 +1038,11 @@ def test_the_default_callers_are_the_orchestrators_own_user_and_the_web_process(
         "run_results",
         "approve",
         "drop",
+        "oauth_person",
+        "approve_client",
     } == WEB_OPERATIONS
-    assert len(OPERATIONS) == 33
-    assert len(WEB_OPERATIONS) == 27
+    assert len(OPERATIONS) == 35
+    assert len(WEB_OPERATIONS) == 29
 
 
 # ---------------------------------------------------------------- the GitHub operations
@@ -6196,6 +6202,137 @@ async def test_make_token_refuses_an_allowance_above_the_cap_from_settings(
         )
         [row] = (await live.client.tokens(2)).tokens
         assert row.allowance_usd == "7.50"
+
+
+@pytest.mark.parametrize("by", [3, 4], ids=["no longer allowed", "unknown"])
+async def test_approve_client_refuses_a_refused_person(admin_live: Live, by: int) -> None:
+    reply = await request(
+        admin_live.socket,
+        "approve_client",
+        by=by,
+        client="Claude",
+        returns_to="claude.ai",
+        scope="runs",
+        repositories=[],
+        allowance="",
+    )
+    assert reply == {"ok": False, "error": NO_ACCESS}
+    assert not await AuditEvent.objects.aexists()
+
+
+async def test_approve_client_uses_the_cap_and_default_from_settings(workspaces: Path) -> None:
+    await an_admin_and_others()
+    await Readable.objects.acreate(person_id=2, repository="acme/shop")
+    await InstanceSettings.objects.acreate(
+        id=1, default_allowance_usd=Decimal("3.25"), allowance_cap_usd=Decimal("7.50")
+    )
+    callers = {os.getuid(): WEB_OPERATIONS}
+    async with serving(
+        workspaces, FakeExecute(), serve_queue=False, callers=callers, clock=lambda: NOW
+    ) as live:
+        approved = await live.client.approve_client(
+            2,
+            client="Claude",
+            returns_to="claude.ai",
+            scope="runs",
+            repositories=["ACME/shop"],
+            allowance="",
+        )
+        assert approved == ClientApproved("runs", ("acme/shop",), "3.25")
+        with pytest.raises(OrchestratorRefused, match=r"from 0 to 7\.50"):
+            await live.client.approve_client(
+                2,
+                client="Claude",
+                returns_to="claude.ai",
+                scope="runs",
+                repositories=[],
+                allowance="7.51",
+            )
+    assert await audit_rows() == [
+        ("client_approved", 2, "octocat", "Claude, returning to claude.ai, start and read runs")
+    ]
+
+
+@pytest.mark.parametrize(
+    ("op", "fields", "rule"),
+    [
+        (
+            "approve_client",
+            {"client": "C" * 65},
+            "client must be 1 to 64 printable characters naming the client",
+        ),
+        (
+            "approve_client",
+            {"client": ""},
+            "client must be 1 to 64 printable characters naming the client",
+        ),
+        (
+            "approve_client",
+            {"returns_to": "h" * 254},
+            "returns_to must be 1 to 253 printable characters naming where the client returns",
+        ),
+        ("oauth_person", {"id": "2"}, "id must be a whole number from 1 to 9223372036854775807"),
+    ],
+)
+async def test_the_two_operations_check_their_fields(
+    admin_live: Live, op: str, fields: dict[str, Any], rule: str
+) -> None:
+    whole: dict[str, Any] = (
+        {
+            "by": 2,
+            "client": "Claude",
+            "returns_to": "claude.ai",
+            "scope": "runs",
+            "repositories": [],
+            "allowance": "",
+        }
+        if op == "approve_client"
+        else {"id": 2}
+    )
+    reply = await request(admin_live.socket, op, **{**whole, **fields})
+    assert reply == {"ok": False, "error": rule}
+
+
+async def test_a_missing_id_is_refused(admin_live: Live) -> None:
+    assert await request(admin_live.socket, "oauth_person") == {
+        "ok": False,
+        "error": "missing field: id",
+    }
+
+
+async def test_oauth_person_reaches_the_client_as_a_person_access(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    await Person.objects.acreate(
+        github_id=2,
+        login="octocat",
+        allowed=True,
+        checked_at=NOW,
+        oauth_void_before=NOW - timedelta(hours=1),
+    )
+    await Readable.objects.acreate(person_id=2, repository="acme/shop")
+    callers = {os.getuid(): WEB_OPERATIONS}
+    with github_fake() as fake:
+        accounts = Accounts(client_for(fake), tmp_path / "keys", clock=lambda: NOW)
+        async with serving(
+            workspaces,
+            FakeExecute(),
+            serve_queue=False,
+            callers=callers,
+            accounts=accounts,
+            clock=lambda: NOW,
+        ) as live:
+            access = await live.client.oauth_person(2)
+    assert access == PersonAccess(
+        2,
+        "octocat",
+        True,
+        False,
+        NOW.isoformat(),
+        ["acme/shop"],
+        void_before=(NOW - timedelta(hours=1)).isoformat(),
+    )
+    assert (await Person.objects.aget(github_id=2)).oauth_used_at == NOW
 
 
 async def test_settings_lists_the_two_allowances(admin_live: Live) -> None:

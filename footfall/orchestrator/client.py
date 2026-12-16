@@ -59,6 +59,7 @@ __all__ = [
     "OVER",
     "App",
     "Awaiting",
+    "ClientApproved",
     "FindingView",
     "GroupView",
     "HostsView",
@@ -172,6 +173,19 @@ class PersonAccess:
     admin: bool
     checked_at: str
     repositories: list[str]
+    # When the person was last refused, as ISO 8601, or None. Only `oauth_person` answers it.
+    void_before: str | None = None
+
+
+@dataclass(frozen=True)
+class ClientApproved:
+    """What the orchestrator accepted when a person approved an OAuth client: the scope, the
+    repositories as GitHub spells them (none for all the person can read), and the allowance
+    in dollars, which a read approval does not have."""
+
+    scope: str
+    repositories: tuple[str, ...]
+    allowance_usd: str | None
 
 
 @dataclass(frozen=True)
@@ -784,6 +798,33 @@ def parse_tokens(value: object) -> TokensView:
     )
 
 
+def parse_person_access(value: object) -> PersonAccess:
+    """A reply to `person` or `oauth_person`: what the last check found for a person."""
+    data = _object(value)
+    names = _list(data.get("repositories"))
+    if not all(isinstance(name, str) for name in names):
+        raise OrchestratorError(_GARBLED)
+    return PersonAccess(
+        id=_whole(data, "id"),
+        login=_text(data, "login"),
+        allowed=_bool(data, "allowed"),
+        admin=_bool(data, "admin"),
+        checked_at=_text(data, "checked_at"),
+        repositories=names,
+        void_before=_optional_text(data, "void_before"),
+    )
+
+
+def parse_client_approved(value: object) -> ClientApproved:
+    """A reply to `approve_client`: what the orchestrator accepted."""
+    data = _object(value)
+    return ClientApproved(
+        scope=_text(data, "scope"),
+        repositories=tuple(_texts(data.get("repositories"))),
+        allowance_usd=_optional_text(data, "allowance"),
+    )
+
+
 def parse_token_holder(value: object) -> TokenHolder:
     """A reply to `agent_token`: whom the token speaks for, and what it reaches."""
     data = _object(value)
@@ -1058,17 +1099,35 @@ class OrchestratorClient:
 
     async def person(self, person_id: int) -> PersonAccess:
         """What the last check found for a person."""
-        data = _object(await self._call("person", id=person_id))
-        names = _list(data.get("repositories"))
-        if not all(isinstance(name, str) for name in names):
-            raise OrchestratorError(_GARBLED)
-        return PersonAccess(
-            id=_whole(data, "id"),
-            login=_text(data, "login"),
-            allowed=_bool(data, "allowed"),
-            admin=_bool(data, "admin"),
-            checked_at=_text(data, "checked_at"),
-            repositories=names,
+        return parse_person_access(await self._call("person", id=person_id))
+
+    async def oauth_person(self, person_id: int) -> PersonAccess:
+        """What `person` finds, with when the person was last refused. It records that an OAuth
+        client used the person's access."""
+        return parse_person_access(await self._call("oauth_person", id=person_id))
+
+    async def approve_client(
+        self,
+        by: int,
+        *,
+        client: str,
+        returns_to: str,
+        scope: str,
+        repositories: Sequence[str],
+        allowance: str,
+    ) -> ClientApproved:
+        """Check and record what the person `by` approved for an OAuth client, which returns to
+        `returns_to`. Raises OrchestratorRefused with the reason for a value it cannot take."""
+        return parse_client_approved(
+            await self._call(
+                "approve_client",
+                by=by,
+                client=client,
+                returns_to=returns_to,
+                scope=scope,
+                repositories=list(repositories),
+                allowance=allowance,
+            )
         )
 
     async def audit(self, action: str) -> None:

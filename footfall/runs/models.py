@@ -256,6 +256,12 @@ class Person(models.Model):
     session_until = models.DateTimeField(null=True)
     # This person's own ceiling on a day's spend; null is the instance's default for a person.
     day_ceiling_usd = models.DecimalField(max_digits=10, decimal_places=2, null=True)
+    # When an OAuth client last used this person's access, which keeps them in the hourly
+    # check for 30 days. Null when none has, or since a refusal.
+    oauth_used_at = models.DateTimeField(null=True)
+    # A refusal's time. An OAuth token or refresh token made before it is refused for good,
+    # even when the person is let back in. Null when the person has never been refused.
+    oauth_void_before = models.DateTimeField(null=True)
 
 
 class Readable(models.Model):
@@ -329,6 +335,7 @@ class AuditEvent(models.Model):
         RUN_LAPSED = "run_lapsed"
         TOKEN_MADE = "token_made"  # noqa: S105  # an audit action, not a secret
         TOKEN_REVOKED = "token_revoked"  # noqa: S105  # an audit action, not a secret
+        CLIENT_APPROVED = "client_approved"
 
     at = models.DateTimeField(db_index=True)
     action = models.CharField(max_length=32, choices=Action)

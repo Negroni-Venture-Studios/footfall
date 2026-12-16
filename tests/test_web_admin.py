@@ -485,6 +485,7 @@ def test_the_audit_log_keeps_the_orchestrators_order_and_shows_readable_actions(
         ("run_stopped", "Run stopped"),
         ("token_made", "Token made"),
         ("token_revoked", "Token revoked"),
+        ("client_approved", "Client approved"),
     ]
     entries = [entry(60 - n, action) for n, (action, _) in enumerate(names)]
     entries[0] = AuditEntry(99, "2026-12-08T14:03:59+00:00", "setup_code_used", "", "<b>x</b> & y")

@@ -35,6 +35,7 @@ and lets each ask only for its own ops.
     {"op": "install", "installation_id": 12345}
     {"op": "sign_in", "code": "...", "verifier": "...", "redirect_uri": "https://..."}
     {"op": "person", "id": 583231}
+    {"op": "oauth_person", "id": 583231}
     {"op": "audit", "action": "setup_code_used"}
     {"op": "deliver", "event": "...", "delivery": "...", "signature": "sha256=...", "body": "..."}
     {"op": "settings", "by": 583231}
@@ -47,6 +48,8 @@ and lets each ask only for its own ops.
      "repositories": ["owner/name"], "expires": "30", "allowance": "5", "digest": "..."}
     {"op": "revoke_token", "by": 583231, "token": 7}
     {"op": "agent_token", "digest": "..."}
+    {"op": "approve_client", "by": 583231, "client": "Claude", "returns_to": "claude.ai",
+     "scope": "runs", "repositories": [], "allowance": ""}
 
     {"ok": true, "result": ...}
     {"ok": false, "error": "..."}
@@ -72,10 +75,16 @@ The five from `settings` to `audit_log` serve Settings and the audit log. Each n
 `by` who asks, and is refused unless they are an allowed admin, which is checked in the
 transaction of the work.
 
-The last four serve agent tokens (see `footfall.agent_tokens`). `tokens`, `make_token` and
+Four serve agent tokens (see `footfall.agent_tokens`). `tokens`, `make_token` and
 `revoke_token` serve the Tokens page. Each names the person `by` who asks, is refused unless
 they are allowed, and touches only their own tokens. `agent_token` finds whom a token speaks
 for. Each carries a token's SHA-256 digest and never its value, and no digest is logged.
+
+The last two serve the OAuth server in the web process (see `footfall.client_approvals`).
+`approve_client` checks and records what a person approved for a client on the consent page,
+and answers what it accepted. `oauth_person` answers as `person` does, with when the person
+was last refused, and records that a client used their access. Neither carries a token, a
+code, or a verifier.
 """
 
 import asyncio
@@ -110,7 +119,7 @@ from django.db.models import Count
 from django.utils import timezone
 
 # Importing footfall.db configures Django, which the models need before they are imported.
-from footfall import agent_tokens, anthropic_key, audit, db
+from footfall import agent_tokens, anthropic_key, audit, client_approvals, db
 from footfall.access import InstallationGone
 from footfall.accounts import Accounts, AccountsError
 from footfall.agent_tokens import TokenRefused, drop_expired
@@ -402,6 +411,14 @@ def _is_optional_client_name(value: object) -> bool:
     )
 
 
+def _is_client(value: object) -> bool:
+    return isinstance(value, str) and 1 <= len(value) <= 64 and value.isprintable()
+
+
+def _is_returns_to(value: object) -> bool:
+    return isinstance(value, str) and 1 <= len(value) <= 253 and value.isprintable()
+
+
 def _is_within(value: object) -> bool:
     return value is None or _is_repositories(value)
 
@@ -461,6 +478,11 @@ _ALLOWANCE = (
 _THROUGH = (
     _is_optional_client_name,
     "must be 1 to 64 characters naming the client that answered, or null",
+)
+_CLIENT = (_is_client, "must be 1 to 64 printable characters naming the client")
+_RETURNS_TO = (
+    _is_returns_to,
+    "must be 1 to 253 printable characters naming where the client returns",
 )
 _WITHIN = (_is_within, "must be a list of up to 100 repositories, or null")
 _WEB_ACTION = (_is_web_action, f"must be one of {', '.join(sorted(WEB_ACTIONS))}")
@@ -540,6 +562,15 @@ _OPS: Final[Mapping[str, Mapping[str, tuple[Callable[[object], bool], str]]]] = 
     },
     "revoke_token": {"by": _ID, "token": _ID},
     "agent_token": {"digest": _DIGEST},
+    "oauth_person": {"id": _ID},
+    "approve_client": {
+        "by": _ID,
+        "client": _CLIENT,
+        "returns_to": _RETURNS_TO,
+        "scope": _TEXT,
+        "repositories": _REPOSITORIES,
+        "allowance": _TEXT,
+    },
 }
 
 OPERATIONS: Final = frozenset(_OPS)
@@ -572,6 +603,8 @@ WEB_OPERATIONS: Final = frozenset(
         "apps",
         "personas",
         "run_results",
+        "oauth_person",
+        "approve_client",
     }
 )
 
@@ -829,6 +862,10 @@ class Orchestrator:
                 return await sync_to_async(self._revoke_token)(fields["by"], fields["token"])
             case "agent_token":
                 return await sync_to_async(self._agent_token)(fields["digest"])
+            case "oauth_person":
+                return await self._github().oauth_person(fields["id"])
+            case "approve_client":
+                return await sync_to_async(self._approve_client)(fields)
             case _:
                 raise AssertionError(op)
 
@@ -976,6 +1013,25 @@ class Orchestrator:
             except TokenRefused as refused:
                 raise Refused(str(refused)) from None
         return {}
+
+    def _approve_client(self, fields: Mapping[str, Any]) -> dict[str, object]:
+        with transaction.atomic():
+            person = _viewer(fields["by"])
+            found = load(self._base)
+            try:
+                return client_approvals.approve(
+                    person,
+                    client=fields["client"],
+                    returns_to=fields["returns_to"],
+                    scope=fields["scope"],
+                    repositories=fields["repositories"],
+                    allowance=fields["allowance"],
+                    cap=found.allowance_cap_usd,
+                    default=found.default_allowance_usd,
+                    now=self._clock(),
+                )
+            except TokenRefused as refused:
+                raise Refused(str(refused)) from None
 
     def _agent_token(self, digest: str) -> dict[str, object]:
         with transaction.atomic():

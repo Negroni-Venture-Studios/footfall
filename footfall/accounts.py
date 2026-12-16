@@ -33,6 +33,7 @@ from footfall.webhook import Throttle
 __all__ = [
     "APP_KEY",
     "CLIENT_SECRET",
+    "OAUTH_USE_COUNTS",
     "SIGN_IN_DEADLINE",
     "TOKEN_MARGIN",
     "WEBHOOK_SECRET",
@@ -44,6 +45,10 @@ APP_KEY: Final = "github-app.pem"
 CLIENT_SECRET: Final = "github-client-secret"  # noqa: S105  # a file name, not a secret
 WEBHOOK_SECRET: Final = "github-webhook-secret"  # noqa: S105  # a file name, not a secret
 TOKEN_MARGIN: Final = timedelta(minutes=5)
+# How long after an OAuth client last used a person's access the hourly check keeps asking
+# GitHub about them. A refresh token lapses after the same time unused.
+OAUTH_USE_COUNTS: Final = timedelta(days=30)
+_OAUTH_USE_EVERY: Final = timedelta(minutes=1)  # the most often a use is recorded
 SIGN_IN_DEADLINE: Final = 60.0  # seconds; read when used
 _log = logging.getLogger(__name__)
 _UNAVAILABLE: Final = "GitHub did not answer. Try again in a minute."
@@ -541,22 +546,50 @@ class Accounts:
 
     async def person(self, person_id: int) -> dict[str, Any]:
         """What the last check found for `person_id`. Reads the database alone."""
+        return await sync_to_async(_read_person)(person_id)
+
+    async def oauth_person(self, person_id: int) -> dict[str, Any]:
+        """What `person` answers, and `void_before`: when the person was last refused, as ISO
+        8601, or None. An OAuth token or refresh token made before it is refused. It records
+        that an OAuth client used an allowed person's access, at most once a minute, and
+        asks GitHub nothing."""
+        now = self._clock()
 
         def read() -> dict[str, Any]:
-            try:
-                found = Person.objects.get(github_id=person_id)
-            except Person.DoesNotExist:
-                raise AccountsError(f"There is no person {person_id}.") from None
-            return {
-                "id": found.github_id,
-                "login": found.login,
-                "allowed": found.allowed,
-                "admin": found.admin,
-                "checked_at": found.checked_at.isoformat(),
-                "repositories": sorted(found.readable.values_list("repository", flat=True)),
-            }
+            answer = _read_person(person_id)
+            found = Person.objects.get(github_id=person_id)
+            if found.allowed and (
+                found.oauth_used_at is None or now - found.oauth_used_at >= _OAUTH_USE_EVERY
+            ):
+                Person.objects.filter(github_id=person_id).update(oauth_used_at=now)
+            answer["void_before"] = (
+                None if found.oauth_void_before is None else found.oauth_void_before.isoformat()
+            )
+            return answer
 
         return await sync_to_async(read)()
+
+
+def _read_person(person_id: int) -> dict[str, Any]:
+    try:
+        found = Person.objects.get(github_id=person_id)
+    except Person.DoesNotExist:
+        raise AccountsError(f"There is no person {person_id}.") from None
+    return {
+        "id": found.github_id,
+        "login": found.login,
+        "allowed": found.allowed,
+        "admin": found.admin,
+        "checked_at": found.checked_at.isoformat(),
+        "repositories": sorted(found.readable.values_list("repository", flat=True)),
+    }
+
+
+def _void_oauth(person: Person, at: datetime) -> None:
+    """Void every OAuth token the person holds that was made before `at`, which a refusal
+    does, and take the person out of the hourly check's OAuth users. The caller saves."""
+    person.oauth_void_before = at
+    person.oauth_used_at = None
 
 
 @transaction.atomic
@@ -582,6 +615,8 @@ def _save_sign_in(person_id: int, login: str, verdict: Verdict, now: datetime) -
     if verdict.allowed:
         audit.record(AuditEvent.Action.SIGNED_IN, at=now, person_id=person_id, login=login)
     else:
+        _void_oauth(person, now)
+        person.save(update_fields=["oauth_void_before", "oauth_used_at"])
         audit.record(
             AuditEvent.Action.SIGN_IN_REFUSED,
             at=now,
@@ -606,12 +641,15 @@ def _role_change(admin: bool) -> str:
 
 
 def _holders(now: datetime) -> QuerySet[Person]:
-    """Everyone with an open session or an unexpired agent token. The tokens are found with
-    `Exists` and never a join, so that a person with no token cannot match."""
+    """Everyone with an open session, an unexpired agent token, or a use of OAuth in the last
+    30 days. The tokens are found with `Exists` and never a join, so that a person with no
+    token cannot match."""
     unexpired = AgentToken.objects.filter(person=OuterRef("pk")).filter(
         Q(expires_at__isnull=True) | Q(expires_at__gt=now)
     )
-    return Person.objects.filter(Q(session_until__gt=now) | Exists(unexpired))
+    return Person.objects.filter(
+        Q(session_until__gt=now) | Exists(unexpired) | Q(oauth_used_at__gt=now - OAUTH_USE_COUNTS)
+    )
 
 
 def _to_check(now: datetime) -> list[tuple[int, str]]:
@@ -627,14 +665,16 @@ def _rename_owner(pk: int, login: str) -> None:
 @transaction.atomic
 def _save_check(person_id: int, login: str, verdict: Verdict, started: datetime) -> None:
     """Keep one person's login now, their new verdict, their readable repositories, and what
-    it changed. A refusal revokes their agent tokens. It writes nothing for someone who signed
-    in again after the check began, since that sign-in is newer, nor for someone with neither
-    an open session nor an unexpired agent token, since a revocation or another check ended
-    their access after the check read its list."""
+    it changed. A refusal revokes their agent tokens and voids their OAuth tokens. It writes
+    nothing for someone who signed in again after the check began, since that sign-in is
+    newer, nor for someone with no open session, no unexpired agent token, and no use of OAuth
+    in the 30 days before the check began, since a revocation or another check ended their
+    access after the check read its list."""
     person = Person.objects.filter(github_id=person_id).first()
     if person is None or person.checked_at > started:
         return
-    if person.session_until is None and not holds_token(person_id, started):
+    used = person.oauth_used_at is not None and person.oauth_used_at > started - OAUTH_USE_COUNTS
+    if person.session_until is None and not used and not holds_token(person_id, started):
         return
     lost = person.allowed and not verdict.allowed
     changed = person.admin != verdict.admin and verdict.allowed
@@ -643,6 +683,7 @@ def _save_check(person_id: int, login: str, verdict: Verdict, started: datetime)
     person.reason, person.checked_at = verdict.reason, started
     if not verdict.allowed:
         person.session_until = None
+        _void_oauth(person, started)
     person.save()
     Readable.objects.filter(person=person).delete()
     Readable.objects.bulk_create(
@@ -679,6 +720,7 @@ def _revoke(person_id: int, now: datetime) -> str | None:
     reason = f"{person.login} revoked the GitHub App's authorisation."
     person.allowed, person.session_until = False, None
     person.reason, person.checked_at = reason, now
+    _void_oauth(person, now)
     person.save()
     Readable.objects.filter(person=person).delete()
     audit.record(
@@ -694,13 +736,15 @@ def _revoke(person_id: int, now: datetime) -> str | None:
 
 @transaction.atomic
 def _end_access(gone: InstallationGone, now: datetime, installation_id: int | None) -> int:
-    """End the access of everyone with an open session or an unexpired agent token, revoke
-    their tokens, and forget installation `installation_id` when it is deleted, unless it was
-    forgotten or replaced already. Returns how many people lost access."""
+    """End the access of everyone with an open session, an unexpired agent token, or a use of
+    OAuth in the last 30 days, revoke their tokens, void their OAuth tokens, and forget
+    installation `installation_id` when it is deleted, unless it was forgotten or replaced
+    already. Returns how many people lost access."""
     count = 0
     for person in _holders(now):
         person.allowed, person.session_until = False, None
         person.reason, person.checked_at = gone.reason, now
+        _void_oauth(person, now)
         person.save()
         Readable.objects.filter(person=person).delete()
         audit.record(
