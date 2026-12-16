@@ -501,6 +501,17 @@ def test_start_run_tells_the_agent_to_send_a_request_key() -> None:
     )
 
 
+def test_start_run_says_the_repository_needs_a_manifest_at_that_commit() -> None:
+    (start,) = [tool for tool in TOOLS if tool.name == "start_run"]
+    assert "needs a footfall.toml at that commit" in start.description
+
+
+def test_list_apps_tells_the_agent_to_offer_to_add_a_manifest() -> None:
+    (apps,) = [tool for tool in TOOLS if tool.name == "list_apps"]
+    assert "offer to add one" in apps.description
+    assert all("can still be tested" not in tool.description for tool in TOOLS)
+
+
 def test_a_run_started_but_not_read_back_is_still_a_working_task(
     client: Client, orchestrator: FakeOrchestrator, token: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:

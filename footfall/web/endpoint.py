@@ -224,8 +224,9 @@ TOOLS: Final = (
         name="list_apps",
         title="List apps",
         description=(
-            "Lists the repositories you can test, in alphabetical order, and for each whether "
-            "it has a footfall.toml. A repository without one can still be tested."
+            "Lists, in alphabetical order, the repositories you can read where Footfall's GitHub "
+            "App is installed. For each it says whether the default branch has a footfall.toml. "
+            "A run needs one at the commit it tests. Where a repository has none, offer to add one."
         ),
         input_schema=_schema([]),
         handler=_handler(tools.list_apps),
@@ -247,7 +248,8 @@ TOOLS: Final = (
         title="Start a run",
         description=(
             "Starts a run of a repository at a branch, tag, or commit, and answers with the "
-            "run's id, its state, and its page. A queued run gives its place in the queue and its "
+            "run's id, its state, and its page. The repository needs a footfall.toml at that "
+            "commit. A queued run gives its place in the queue and its "
             "page. Quick runs use the scripted checks only. Full runs send AI testers and cost "
             "money. A full run estimated above the token's allowance waits for the person who "
             "started it to approve it on its page. A run awaiting approval gives its page, "
