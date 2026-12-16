@@ -11,6 +11,7 @@ from footfall.orchestrator.client import (
     AppsView,
     AuditPage,
     ClientApproved,
+    ClientDocument,
     OrchestratorError,
     OrchestratorRefused,
     OrchestratorUnreachable,
@@ -26,6 +27,7 @@ from footfall.orchestrator.client import (
     TokensView,
 )
 from footfall.orchestrator.run_page import NO_SUCH_SCREENSHOT
+from footfall.orchestrator.server import UNUSABLE_DOCUMENT
 from footfall.orchestrator.visible import NO_SUCH_RUN
 
 NO_APP = App(
@@ -55,6 +57,7 @@ class FakeOrchestrator:
     creates: App | None = None  # what `create_app` returns, and then what `github` reports
     people: dict[int, PersonAccess] = field(default_factory=dict)
     allowed: tuple[str, ...] = ()  # what `allowed_clients` gives
+    documents: dict[str, ClientDocument] = field(default_factory=dict)  # by address
     sign_ins: dict[str, SignIn] = field(default_factory=dict)
     refusals: dict[str, str] = field(default_factory=dict)
     settings_view: SettingsView | None = None  # what `settings` gives
@@ -122,6 +125,12 @@ class FakeOrchestrator:
     async def allowed_clients(self) -> tuple[str, ...]:
         self._call("allowed_clients")
         return self.allowed
+
+    async def client_document(self, url: str) -> ClientDocument:
+        self._call("client_document", url=url)
+        if url not in self.documents:
+            raise OrchestratorRefused(UNUSABLE_DOCUMENT)
+        return self.documents[url]
 
     async def approve_client(
         self,

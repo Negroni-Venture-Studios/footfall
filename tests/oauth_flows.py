@@ -3,7 +3,7 @@ value is made up: the clients are rows a test makes, and the verifier is not a s
 
 import json
 from collections.abc import Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urlparse
 
@@ -18,8 +18,17 @@ CLAUDE_CALLBACK = "https://claude.ai/api/mcp/auth_callback"
 LOCAL_CALLBACK = "http://localhost:54321/callback"
 VERIFIER = "footfall-test-verifier-" + "k" * 41  # 64 characters
 STATE = "state-for-the-test"
+CLAUDE_DOCUMENT = "https://claude.ai/oauth/footfall-test-client-metadata"
+CLAUDE_CODE_DOCUMENT = "https://claude.ai/oauth/claude-code-client-metadata"
 CLAUDE_ID = "claude-test-client"
 LOCAL_ID = "local-test-client"
+
+
+@dataclass(frozen=True)
+class Unseen:
+    """A client Footfall has not stored yet, which the request names by its `client_id`."""
+
+    client_id: str
 
 
 def challenge(verifier: str) -> str:
@@ -50,7 +59,7 @@ def local_client() -> Application:
     )
 
 
-def asked(app: Application, redirect_uri: str, **extra: str) -> dict[str, str]:
+def asked(app: Application | Unseen, redirect_uri: str, **extra: str) -> dict[str, str]:
     """The query of an authorisation request from `app`, with `extra` replacing or adding to it.
     A value of an empty string leaves the parameter out."""
     query = {
@@ -69,7 +78,7 @@ def asked(app: Application, redirect_uri: str, **extra: str) -> dict[str, str]:
 
 def approve(
     client: Client,
-    app: Application,
+    app: Application | Unseen,
     redirect_uri: str,
     *,
     scope: str = "runs",
@@ -95,7 +104,11 @@ def approve(
 
 
 def exchange(
-    client: Client, app: Application, code: str, redirect_uri: str, verifier: str = VERIFIER
+    client: Client,
+    app: Application | Unseen,
+    code: str,
+    redirect_uri: str,
+    verifier: str = VERIFIER,
 ) -> Any:
     """Swap a code for tokens at the token endpoint, as a public client does."""
     return post_token(
@@ -110,7 +123,7 @@ def exchange(
     )
 
 
-def refresh(client: Client, app: Application, refresh_token: str) -> Any:
+def refresh(client: Client, app: Application | Unseen, refresh_token: str) -> Any:
     """Swap a refresh token for new tokens."""
     return post_token(
         client,
@@ -125,14 +138,19 @@ def post_token(client: Client, fields: dict[str, str]) -> Any:
     )
 
 
-def connect(client: Client, orchestrator: FakeOrchestrator, app: Application) -> dict[str, Any]:
+def connect(
+    client: Client,
+    orchestrator: FakeOrchestrator,
+    app: Application | Unseen,
+    redirect_uri: str | None = None,
+) -> dict[str, Any]:
     """Sign octocat in, approve `app` for start and read, and return the token response.
     Octocat can read two repositories, and the allowance is the fake's default."""
     sign_in(client, orchestrator)
     orchestrator.people[OCTOCAT] = replace(
         orchestrator.people[OCTOCAT], repositories=["acme/api", "acme/shop"]
     )
-    uri = LOCAL_CALLBACK if app.client_id == LOCAL_ID else CLAUDE_CALLBACK
+    uri = redirect_uri or (LOCAL_CALLBACK if app.client_id == LOCAL_ID else CLAUDE_CALLBACK)
     code = approve(client, app, uri)
     answer = exchange(client, app, code, uri)
     assert answer.status_code == 200, answer.content

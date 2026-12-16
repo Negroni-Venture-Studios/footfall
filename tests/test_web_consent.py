@@ -34,6 +34,7 @@ from tests.web_fakes import FakeOrchestrator
 __all__ = ["orchestrator", "the_domain"]  # the autouse fixtures of the web tests
 
 SHOP, API = "acme/shop", "acme/api"
+CLIENT_CALLS = ("allowed_clients", "client_document")
 AUTHORIZE = "/oauth/authorize"
 OCTOCAT_CAN_READ = PersonAccess(
     OCTOCAT, "octocat", True, True, "2026-12-07T10:00:00+00:00", [API, SHOP]
@@ -152,7 +153,7 @@ def test_the_page_shows_the_mockups_content(client: Client, known: FakeOrchestra
     )
     assert "csrfmiddlewaretoken" in body
     assert calls(known, "person") == [{"id": OCTOCAT}]
-    assert [name for name, _ in known.calls] == ["person", "tokens"]
+    assert [name for name, _ in known.calls] == ["allowed_clients", "person", "tokens"]
 
 
 def test_a_loopback_client_is_an_app_on_this_computer(
@@ -386,7 +387,9 @@ def test_a_request_footfall_cannot_return_shows_fixed_copy(
         ) in body
         shown = without_the_toggles_way_back(body)
         assert "evil" not in shown and "no-such-client" not in shown
-        assert [name for name, _ in known.calls] == ["person"]
+        # An address as a client_id is fetched as a metadata document, and refused.
+        others = [name for name, _ in known.calls if name not in CLIENT_CALLS]
+        assert others == ["person"]
 
 
 @pytest.mark.parametrize(

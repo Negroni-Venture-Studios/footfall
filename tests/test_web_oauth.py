@@ -243,6 +243,7 @@ AUTHORISATION_SERVER = {
     "code_challenge_methods_supported": ["S256"],
     "scopes_supported": ["runs", "read"],
     "authorization_response_iss_parameter_supported": True,
+    "client_id_metadata_document_supported": True,
 }
 PROTECTED_RESOURCE = {
     "resource": "https://footfall.example/mcp",

@@ -27,7 +27,7 @@ from oauthlib.oauth2 import WebApplicationServer
 from oauthlib.oauth2.rfc6749.errors import CustomOAuth2Error
 
 from footfall.orchestrator.client import OrchestratorRefused
-from footfall.web import chrome, oauth, orchestrator
+from footfall.web import chrome, clients, oauth, orchestrator
 from footfall.web.models import ClientApproval
 from footfall.web.pages import redirect as redirect_to
 from footfall.web.sessions import PERSON, end_expired_sessions
@@ -57,10 +57,15 @@ class ConsentForm(AllowForm):
     allowance = forms.CharField(required=False, max_length=32)
 
 
-def _refused(request: HttpRequest) -> HttpResponse:
-    """The page for a request Footfall cannot send back to the client. It says nothing the
-    client sent."""
-    response = render(request, "footfall/consent_refused.html", status=400)
+def _refused(request: HttpRequest, *, unlisted: bool = False) -> HttpResponse:
+    """The page for a request Footfall cannot send back to the client, or, when `unlisted`, for
+    a client that Settings does not allow. It says nothing the client sent."""
+    response = render(
+        request,
+        "footfall/consent_refused.html",
+        {"unlisted": unlisted},
+        status=403 if unlisted else 400,
+    )
     response["Cache-Control"] = "no-store"
     return response
 
@@ -71,6 +76,17 @@ class ConsentView(AuthorizationView):
     server_class = WebApplicationServer
     validator_class = oauth.Validator
     skip_authorization_completely = False
+
+    def dispatch(self, request: HttpRequest, *args: Any, **kwargs: Any) -> HttpResponse:
+        """Refuse a client that Settings does not allow before anything else, before the
+        library fetches its document or the person is asked to sign in. An orchestrator that
+        does not answer leaves the page unavailable."""
+        sent = request.POST if request.method == "POST" else request.GET
+        self.allowed = clients.allowed_hosts()
+        if not clients.listed(sent.get("client_id", ""), self.allowed):
+            return _refused(request, unlisted=True)
+        response: HttpResponse = super().dispatch(request, *args, **kwargs)
+        return response
 
     def handle_no_permission(self) -> HttpResponse:
         """Keep where the person was going, and send them to sign in. A session that holds
@@ -132,6 +148,8 @@ class ConsentView(AuthorizationView):
         if (unfit := self._unfit(credentials, asked)) is not None:
             return self.error_response(unfit, None)
         application = Application.objects.get(client_id=credentials["client_id"])
+        if not clients.client_allowed(application, self.allowed):
+            return _refused(request, unlisted=True)
         self.oauth2_data = {
             "redirect_uri": credentials["redirect_uri"],
             "scopes": scopes,
@@ -201,6 +219,8 @@ class ConsentView(AuthorizationView):
             uri, application.redirect_uris.split()
         ):
             return _refused(request)
+        if not clients.client_allowed(application, self.allowed):
+            return _refused(request, unlisted=True)
         try:
             scopes, credentials = self.validate_authorization_request(request)
         except OAuthToolkitError as error:

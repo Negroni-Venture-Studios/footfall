@@ -24,6 +24,7 @@ from footfall.client_metadata import LOOPBACK
 from footfall.orchestrator.client import OrchestratorRefused, PersonAccess
 from footfall.token_value import digest
 from footfall.web import orchestrator
+from footfall.web.clients import client_allowed
 from footfall.web.models import ClientApproval
 from footfall.web.sessions import end_sessions_of
 from footfall.web.tools import Caller
@@ -180,7 +181,7 @@ def caller_for(token: str, wait: float | None = None) -> Caller | None:
     if approval is None:
         return None
     access = allowed_person(found.user_id, wait)
-    if access is None:
+    if access is None or not client_allowed(found.application, access.allowed_clients):
         return None
     if _voided(access, found.created):
         forget_tokens_of(found.user_id, before=datetime.fromisoformat(str(access.void_before)))
@@ -261,7 +262,7 @@ class Validator(OAuth2Validator):
         made = request.refresh_token_instance.created
         if made <= timezone.now() - REFRESH_LAPSES:
             return False
-        return self._person_allows(request.user.pk, made)
+        return self._person_allows(request.user.pk, made, client)
 
     def validate_code(
         self, client_id: str, code: str, client: Any, request: Any, *args: Any, **kwargs: Any
@@ -271,12 +272,15 @@ class Validator(OAuth2Validator):
         if not super().validate_code(client_id, code, client, request, *args, **kwargs):
             return False
         made = Grant.objects.get(code=code, application=client).created
-        return self._person_allows(request.user.pk, made)
+        return self._person_allows(request.user.pk, made, client)
 
     @staticmethod
-    def _person_allows(person_id: int, made: datetime) -> bool:
+    def _person_allows(person_id: int, made: datetime, application: Application) -> bool:
+        """Whether the person is still let in, and `application` is still a client Settings
+        allows. A client it no longer allows is refused and its tokens are kept, so that
+        clearing the list lets it back."""
         access = allowed_person(person_id)
-        if access is None:
+        if access is None or not client_allowed(application, access.allowed_clients):
             return False
         if _voided(access, made):
             forget_tokens_of(person_id, before=datetime.fromisoformat(str(access.void_before)))

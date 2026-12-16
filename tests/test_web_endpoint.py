@@ -14,14 +14,28 @@ from django.test import Client, override_settings
 from django.utils import timezone
 from oauth2_provider.models import AccessToken, Application, Grant, RefreshToken
 
-from footfall.orchestrator.client import Awaiting, OrchestratorError, Started, TokenHolder
+from footfall.orchestrator.client import (
+    Awaiting,
+    ClientDocument,
+    OrchestratorError,
+    Started,
+    TokenHolder,
+)
 from footfall.token_value import digest, new_value
 from footfall.web import endpoint, oauth
 from footfall.web.endpoint import INSTRUCTIONS, TOOLS, _app
 from footfall.web.models import ClientApproval, PersonSession
 from footfall.web.tools import Caller
-from tests.oauth_flows import claude_client, connect
-from tests.test_web import DOMAIN, OCTOCAT, orchestrator, the_domain
+from tests.oauth_flows import (
+    CLAUDE_CALLBACK,
+    CLAUDE_CODE_DOCUMENT,
+    CLAUDE_DOCUMENT,
+    Unseen,
+    asked,
+    claude_client,
+    connect,
+)
+from tests.test_web import DOMAIN, OCTOCAT, orchestrator, sign_in, the_domain
 from tests.test_web_runs import SNUG_PAGE
 from tests.web_fakes import FakeOrchestrator
 
@@ -291,7 +305,14 @@ def test_tools_list_lists_the_eight_tools_with_their_hints(client: Client, token
             "cancel_run",
         ]
         hints = {t["name"]: t["annotations"] for t in listed}
-        for name in ("list_apps", "list_personas", "run_status", "get_results", "get_finding"):
+        for name in (
+            "list_apps",
+            "list_personas",
+            "run_status",
+            "get_results",
+            "get_finding",
+            "get_screenshot",
+        ):
             assert hints[name]["readOnlyHint"] is True
         assert hints["start_run"]["readOnlyHint"] is False
         assert hints["start_run"]["idempotentHint"] is False
@@ -868,3 +889,38 @@ def test_the_401_leads_to_both_documents(client: Client, orchestrator: FakeOrche
         f"{server.removeprefix(f'https://{DOMAIN}')}/.well-known/oauth-authorization-server"
     )
     assert named.json()["issuer"] == server
+
+
+def test_claude_connects_through_its_metadata_document_and_calls_a_tool(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    orchestrator.allowed = ("claude.ai",)
+    orchestrator.documents[CLAUDE_DOCUMENT] = ClientDocument("Claude", (CLAUDE_CALLBACK,), 3600)
+    orchestrator.allowance_default = "3.25"
+    tokens = connect(client, orchestrator, Unseen(CLAUDE_DOCUMENT))
+    assert len(calls(orchestrator, "client_document")) == 1
+    orchestrator.calls.clear()
+    result = list_apps(client, str(tokens["access_token"])).json()["result"]
+    assert result["isError"] is False
+    assert calls(orchestrator, "apps") == [{"by": OCTOCAT, "within": None}]
+    assert ClientApproval.objects.get().application.client_id == CLAUDE_DOCUMENT
+
+
+def test_claude_code_connects_through_its_documented_metadata_document(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    orchestrator.documents[CLAUDE_CODE_DOCUMENT] = ClientDocument(
+        "Claude Code", ("http://localhost/callback", "http://127.0.0.1/callback"), 7200
+    )
+    sign_in(client, orchestrator)
+    shown = client.get(
+        "/oauth/authorize", asked(Unseen(CLAUDE_CODE_DOCUMENT), "http://localhost:54321/callback")
+    )
+    assert "Connect an app on this computer to Footfall" in shown.content.decode()
+    tokens = connect(
+        client,
+        orchestrator,
+        Unseen(CLAUDE_CODE_DOCUMENT),
+        redirect_uri="http://localhost:54321/callback",
+    )
+    assert tokens["access_token"]
