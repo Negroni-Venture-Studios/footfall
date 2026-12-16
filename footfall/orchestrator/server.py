@@ -287,6 +287,13 @@ _CALLBACK_MOST: Final = 2000
 _REF_MOST: Final = 255
 _REQUEST_KEY_PATTERN: Final = re.compile(r"[A-Za-z0-9._-]{1,64}")
 _HELD_BY_ANOTHER: Final = "That request key belongs to another run. Use a new one."
+_KEY_ASKED_OTHERWISE: Final = (
+    "That request key started run {run_id} with other arguments. Use a new key for a new run."
+)
+_KEY_OVERTAKEN: Final = (
+    "{ref} is now at {now}. That request key started run {run_id} at {then}. "
+    "Use a new key to test {now}."
+)
 _TOKEN_OR_CLIENT: Final = "A run is started with a token or through a client, not both."  # noqa: S105
 _BRIEF_PATTERN: Final = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")  # as `footfall.manifest` names it
 _GITHUB_DOWN: Final = "GitHub did not answer. Try again in a minute."
@@ -1284,17 +1291,19 @@ class Orchestrator:
             raise Refused(_TOKEN_OR_CLIENT)
         if within is not None and repository.lower() not in {one.lower() for one in within}:
             raise Refused(CANNOT_READ.format(repository=repository))
-        if key is not None:
-            held = await self._held(by, key, repository)
-            if held is not None:
-                return held
+        earlier = None if key is None else await self._keyed(by, key, repository)
         found = await self._apply_settings()
         person = await sync_to_async(Person.objects.filter(github_id=by, allowed=True).first)()
         if person is None:
             raise Refused(CANNOT_READ.format(repository=repository))
+        if earlier is not None:
+            # The key's run, which may spell the repository in another case.
+            repository = earlier.repository
         resolved, manifest, brief = await self._read_from_github(
             repository, fields["ref"], fields["brief"], person.login
         )
+        if earlier is not None:
+            return self._again(earlier, fields, resolved, brief.name)
         run_id = new_run_id()
         made = _filled(
             {
@@ -1333,10 +1342,10 @@ class Orchestrator:
             )
         except _KeyTaken:
             # Another request with the same key made its run while this one read GitHub.
-            held = await self._held(by, key or "", repository)
-            if held is None:  # pragma: no cover  # the run was swept in that moment
+            earlier = await self._keyed(by, key or "", repository)
+            if earlier is None:  # pragma: no cover  # the run was swept in that moment
                 raise Refused(_HELD_BY_ANOTHER) from None
-            return held
+            return self._again(earlier, fields, resolved, brief.name)
         slots = 1 if quick else len(made["personas"])
         try:
             if holds:
@@ -1366,15 +1375,24 @@ class Orchestrator:
             LOG.info("run %s of %s is queued at place %d", run_id, repository, place)
         return _start_answer(await Run.objects.aget(id=run_id), place, fresh=True)
 
-    async def _held(self, by: int, key: str, repository: str) -> dict[str, Any] | None:
-        """The run the person `by` started with this request key, as a start answers it, or
-        None when they started none. A run of another repository than the one asked for, which
-        includes one outside `within`, is refused, and not named."""
+    async def _keyed(self, by: int, key: str, repository: str) -> Run | None:
+        """The run the person `by` started with this request key, or None when they started
+        none. A run of another repository than the one asked for, which includes one outside
+        `within`, is refused, and not named."""
         run = await Run.objects.filter(started_by=by, request_key=key).afirst()
-        if run is None:
-            return None
-        if run.repository.lower() != repository.lower():
+        if run is not None and run.repository.lower() != repository.lower():
             raise Refused(_HELD_BY_ANOTHER)
+        return run
+
+    def _again(
+        self, run: Run, fields: Mapping[str, Any], resolved: Resolved, brief: str
+    ) -> dict[str, Any]:
+        """`run` as a start answers it, when this start with its request key asks for the
+        same run of the same commit. Otherwise a `Refused` that says what changed, so that a
+        retry never starts a second run and never answers one of code that has moved on."""
+        changed = _changed_since(run, fields, resolved, brief)
+        if changed is not None:
+            raise Refused(changed)
         return _start_answer(run, self.queue.place(run.id) or 0, fresh=False)
 
     async def apps(self, by: int, within: list[str] | None) -> dict[str, object]:
@@ -2210,6 +2228,30 @@ def _allowance_limit(starter: str, asked: str | None, cap: Decimal) -> Decimal |
         return Decimal("0.00")
     amount = allowance_of(asked, Decimal(MOST_DOLLARS))
     return min(cap, amount if amount is not None else Decimal("0.00"))
+
+
+def _changed_since(
+    run: Run, fields: Mapping[str, Any], resolved: Resolved, brief: str
+) -> str | None:
+    """Why a start with `run`'s request key does not ask for `run` again, or None when it
+    does. Personas and a model it leaves to the instance match whatever `run` took; a
+    branch or tag that now names another commit is refused with both commits."""
+    same = (
+        resolved.ref == run.ref
+        and (resolved.ref != "" or resolved.commit == run.commit)
+        and fields["mode"] == run.mode
+        and brief == run.brief
+        and (fields["focus"] or None) == (run.focus or None)
+        and (not fields["personas"] or list(fields["personas"]) == run.persona_ids)
+        and (fields["model"] is None or fields["model"] == run.model)
+    )
+    if not same:
+        return _KEY_ASKED_OTHERWISE.format(run_id=run.id)
+    if resolved.commit != run.commit:
+        return _KEY_OVERTAKEN.format(
+            ref=resolved.ref, now=resolved.commit[:7], run_id=run.id, then=run.commit[:7]
+        )
+    return None
 
 
 def _start_answer(run: Run, place: int, *, fresh: bool) -> dict[str, Any]:
