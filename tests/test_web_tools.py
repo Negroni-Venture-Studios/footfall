@@ -6,9 +6,11 @@ from typing import Any
 
 import pytest
 
+from footfall.orchestrator.approval import NOT_AWAITING
 from footfall.orchestrator.client import (
     AppLine,
     AppsView,
+    Awaiting,
     PersonaChoice,
     PersonasView,
     RunPage,
@@ -22,6 +24,9 @@ from footfall.web.tools import (
     READ_ONLY,
     Caller,
     ToolRefused,
+    answer_approval,
+    approval_question,
+    awaiting_message,
     cancel_run,
     get_finding,
     get_results,
@@ -29,6 +34,7 @@ from footfall.web.tools import (
     list_apps,
     list_personas,
     page_address,
+    question_of,
     run_status,
     start_run,
     status_of,
@@ -134,7 +140,12 @@ async def test_start_run_passes_every_argument_and_the_tokens_name(
         model="claude-opus-5-5",
         request_key="k-1",
     )
-    assert answer == {"run_id": RUN, "place": 3, "page": f"https://{DOMAIN}/runs/{RUN}"}
+    assert answer == {
+        "run_id": RUN,
+        "state": "queued",
+        "place": 3,
+        "page": f"https://{DOMAIN}/runs/{RUN}",
+    }
     assert calls(orchestrator, "start_from_github") == [
         {
             "by": 583231,
@@ -552,3 +563,144 @@ async def test_every_answer_with_tester_text_carries_the_note(
         await get_finding(CALLER, run_id=RUN, finding_id=1),
     ):
         assert answer["note"] == OBSERVATIONS
+
+
+# ---------------------------------------------------------------- runs awaiting approval
+
+WAITING = Awaiting("7.00", "3.25", "2026-12-11T15:02:00+00:00")
+ASKED = replace(CALLER, allowance_usd="3.25", may_approve=True)
+THE_MESSAGE = (
+    "The run's estimate of $7.00 is above the token's allowance of $3.25. It waits until "
+    f"octocat approves it on its page, https://{DOMAIN}/runs/{RUN}. Footfall cancels it at "
+    "15:02 UTC on 11 December if nobody approves it."
+)
+
+
+def waiting_page(**run: Any) -> RunPage:
+    return a_page(
+        state="awaiting_approval",
+        started_by_login="octocat",
+        awaiting=WAITING,
+        may_approve=True,
+        may_stop=False,
+        spent_today_usd="1.85",
+        **run,
+    )
+
+
+def test_a_caller_holds_the_tokens_allowance_and_never_may_approve() -> None:
+    holder = TokenHolder(583231, "octocat", "runs", False, (SHOP,), "3.25", "ci-checks")
+    caller = Caller.holding(holder)
+    assert (caller.allowance_usd, caller.may_approve) == ("3.25", False)
+
+
+async def test_start_run_sends_the_tokens_allowance(orchestrator: FakeOrchestrator) -> None:
+    await start_run(replace(CALLER, allowance_usd="3.25"), repo=SHOP)
+    (sent,) = calls(orchestrator, "start_from_github")
+    assert sent["allowance"] == "3.25"
+
+
+async def test_start_run_answers_a_queued_run_with_its_state(
+    orchestrator: FakeOrchestrator,
+) -> None:
+    orchestrator.started = Started(RUN, 4)
+    answer = await start_run(CALLER, repo=SHOP)
+    assert answer == {
+        "run_id": RUN,
+        "state": "queued",
+        "place": 4,
+        "page": f"https://{DOMAIN}/runs/{RUN}",
+    }
+
+
+async def test_start_run_answers_a_run_awaiting_approval_with_its_page(
+    orchestrator: FakeOrchestrator,
+) -> None:
+    orchestrator.started = Started(RUN, 0, "awaiting_approval", WAITING)
+    answer = await start_run(CALLER, repo=SHOP)
+    assert answer == {
+        "run_id": RUN,
+        "state": "awaiting_approval",
+        "page": f"https://{DOMAIN}/runs/{RUN}",
+        "estimate_usd": "7.00",
+        "allowance_usd": "3.25",
+        "approve_by": "2026-12-11T15:02:00+00:00",
+        "message": THE_MESSAGE,
+    }
+    assert "place" not in answer
+
+
+def test_the_message_names_who_approves_where_and_when() -> None:
+    assert (
+        awaiting_message(login="octocat", page=f"https://{DOMAIN}/runs/{RUN}", awaiting=WAITING)
+        == THE_MESSAGE
+    )
+
+
+async def test_run_status_of_an_awaiting_run_gives_the_same_message(
+    orchestrator: FakeOrchestrator,
+) -> None:
+    orchestrator.pages[RUN] = waiting_page()
+    answer = await run_status(CALLER, run_id=RUN)
+    assert answer["state"] == "awaiting_approval"
+    assert answer["message"] == THE_MESSAGE
+    assert (answer["estimate_usd"], answer["allowance_usd"]) == ("7.00", "3.25")
+    assert answer["approve_by"] == "2026-12-11T15:02:00+00:00"
+
+
+async def test_answer_approval_approves_drops_or_leaves_the_run(
+    orchestrator: FakeOrchestrator,
+) -> None:
+    orchestrator.pages[RUN] = waiting_page()
+    approved = await answer_approval(ASKED, run_id=RUN, approved=True)
+    assert calls(orchestrator, "approve") == [
+        {"by": 583231, "run_id": RUN, "within": None, "through": "ci-checks"}
+    ]
+    assert approved["run_id"] == RUN
+    assert not calls(orchestrator, "drop")
+    await answer_approval(ASKED, run_id=RUN, approved=False)
+    assert calls(orchestrator, "drop") == [
+        {"by": 583231, "run_id": RUN, "within": None, "through": "ci-checks"}
+    ]
+    orchestrator.calls.clear()
+    left = await answer_approval(ASKED, run_id=RUN, approved=None)
+    assert not calls(orchestrator, "approve") and not calls(orchestrator, "drop")
+    assert left["state"] == "awaiting_approval"
+    assert left["message"] == THE_MESSAGE
+
+
+async def test_answer_approval_answers_a_run_no_longer_waiting_with_its_status(
+    orchestrator: FakeOrchestrator,
+) -> None:
+    orchestrator.pages[RUN] = a_page(state="queued", place=1)
+    orchestrator.refusals["approve"] = NOT_AWAITING
+    answer = await answer_approval(ASKED, run_id=RUN, approved=True)
+    assert (answer["run_id"], answer["state"]) == (RUN, "queued")
+
+
+async def test_answer_approval_refuses_a_caller_that_may_not_approve(
+    orchestrator: FakeOrchestrator,
+) -> None:
+    with pytest.raises(ToolRefused) as refused:
+        await answer_approval(CALLER, run_id=RUN, approved=True)
+    assert str(refused.value) == (
+        "Only the run's page can approve a run started with this token: "
+        f"https://{DOMAIN}/runs/{RUN}."
+    )
+    assert not orchestrator.calls
+
+
+def test_the_question_gives_the_app_the_commit_the_personas_the_estimate_and_todays_spend() -> None:
+    page = waiting_page()
+    ids = [one.persona for one in page.testers]
+    named = f"{ids[0]}, {ids[1]}, and {ids[2]}"
+    assert question_of(page) == (
+        f"Start a full run of {page.run.repository} at {page.run.commit[:7]} with 3 personas: "
+        f"{named}? Its estimate of $7.00 is above the allowance of $3.25. "
+        "You have spent $1.85 today."
+    )
+
+
+async def test_the_approval_question_reads_the_page(orchestrator: FakeOrchestrator) -> None:
+    orchestrator.pages[RUN] = waiting_page()
+    assert await approval_question(ASKED, RUN) == question_of(orchestrator.pages[RUN])

@@ -8,12 +8,14 @@ from typing import Any
 import pytest
 from django.test import Client
 
-from footfall.orchestrator.client import OrchestratorError, RunPage
+from footfall.orchestrator.approval import DECLINED, UNAPPROVED
+from footfall.orchestrator.client import Awaiting, OrchestratorError, RunPage
 from footfall.orchestrator.visible import NO_SUCH_RUN
 from footfall.tester.report import OBSERVATIONS
 from footfall.token_value import digest, new_value
-from footfall.web.run_tasks import POLL_MS, RunTasks
-from footfall.web.tools import Caller
+from footfall.web.run_tasks import APPROVE, POLL_MS, RunTasks, approval_asked, approval_in
+from footfall.web.tools import Caller, awaiting_message, page_address, question_of
+from stdmcp import Answer
 from tests.test_web import DOMAIN, orchestrator, the_domain
 from tests.test_web_endpoint import (
     HOLDER,
@@ -239,3 +241,110 @@ def test_a_remembered_run_gives_way_to_the_real_state(orchestrator: FakeOrchestr
     found = store.get(CALLER, RUN)
     assert found is not None
     assert found.status == "completed"
+
+
+# ---------------------------------------------------------------- a run awaiting approval
+
+WAITING = Awaiting("7.00", "3.25", "2026-12-11T15:02:00+00:00")
+ASKER = replace(CALLER, allowance_usd="3.25", may_approve=True)
+
+
+def waiting(**run: Any) -> RunPage:
+    return page(
+        state="awaiting_approval",
+        started_by_login="octocat",
+        awaiting=WAITING,
+        may_approve=True,
+        may_stop=False,
+        spent_today_usd="1.85",
+        **run,
+    )
+
+
+def calls(fake: FakeOrchestrator, operation: str) -> list[dict[str, Any]]:
+    return [fields for name, fields in fake.calls if name == operation]
+
+
+def test_an_awaiting_run_is_working_with_its_page_for_a_token(
+    orchestrator: FakeOrchestrator,
+) -> None:
+    orchestrator.pages[RUN] = waiting()
+    found = RunTasks().get(CALLER, RUN)
+    assert found is not None
+    assert (found.status, found.questions) == ("working", ())
+    assert found.message == awaiting_message(
+        login="octocat", page=page_address(RUN), awaiting=WAITING
+    )
+
+
+def test_an_awaiting_run_asks_a_caller_that_may_approve(orchestrator: FakeOrchestrator) -> None:
+    orchestrator.pages[RUN] = waiting()
+    found = RunTasks().get(ASKER, RUN)
+    assert found is not None
+    assert found.status == "input_required"
+    (question,) = found.questions
+    assert question == approval_asked(question_of(orchestrator.pages[RUN]))
+    assert (question.key, question.message) == (APPROVE, question_of(orchestrator.pages[RUN]))
+    assert question.schema == {
+        "type": "object",
+        "properties": {"approve": {"type": "boolean", "title": "Start the run"}},
+        "required": ["approve"],
+    }
+
+
+def test_an_answer_of_yes_approves_and_no_drops(orchestrator: FakeOrchestrator) -> None:
+    orchestrator.pages[RUN] = waiting()
+    store = RunTasks()
+    assert store.answer(ASKER, RUN, {APPROVE: Answer("accept", {"approve": True})}) is True
+    assert len(calls(orchestrator, "approve")) == 1
+    assert not calls(orchestrator, "drop")
+    assert store.answer(ASKER, RUN, {APPROVE: Answer("accept", {"approve": False})}) is True
+    assert store.answer(ASKER, RUN, {APPROVE: Answer("decline")}) is True
+    assert len(calls(orchestrator, "drop")) == 2
+    assert len(calls(orchestrator, "approve")) == 1
+
+
+def test_a_dismissed_question_leaves_the_task_working_with_the_page(
+    orchestrator: FakeOrchestrator,
+) -> None:
+    orchestrator.pages[RUN] = waiting()
+    store = RunTasks()
+    assert store.answer(ASKER, RUN, {APPROVE: Answer("cancel")}) is True
+    assert not calls(orchestrator, "approve") and not calls(orchestrator, "drop")
+    found = store.get(ASKER, RUN)
+    assert found is not None
+    assert (found.status, found.questions) == ("working", ())
+    assert found.message == awaiting_message(
+        login="octocat", page=page_address(RUN), awaiting=WAITING
+    )
+
+
+def test_a_token_cannot_answer_a_task(orchestrator: FakeOrchestrator) -> None:
+    store = RunTasks()
+    assert store.answer(CALLER, RUN, {APPROVE: Answer("accept", {"approve": True})}) is False
+    assert not orchestrator.calls
+
+
+def test_an_answer_read_from_the_answers() -> None:
+    assert approval_in({APPROVE: Answer("accept", {"approve": True})}) is True
+    assert approval_in({APPROVE: Answer("accept", {"approve": False})}) is False
+    assert approval_in({APPROVE: Answer("decline")}) is False
+    assert approval_in({APPROVE: Answer("cancel")}) is None
+    assert approval_in({}) is None
+
+
+@pytest.mark.parametrize(
+    ("reason", "message"),
+    [
+        (DECLINED, "The run was declined."),
+        (UNAPPROVED, "Nobody approved the run within a day."),
+        ("the run was cancelled", None),
+    ],
+)
+def test_a_declined_or_lapsed_run_is_cancelled_with_its_reason(
+    orchestrator: FakeOrchestrator, reason: str, message: str | None
+) -> None:
+    orchestrator.pages[RUN] = page(state="cancelled", reason=reason)
+    found = RunTasks().get(CALLER, RUN)
+    assert found is not None
+    assert (found.status, found.message) == ("cancelled", message)

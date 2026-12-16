@@ -11,20 +11,57 @@ from datetime import UTC, datetime
 from time import monotonic
 from typing import Any, Final
 
+from footfall.orchestrator.approval import DECLINED, UNAPPROVED
 from footfall.orchestrator.client import OrchestratorError, OrchestratorRefused, RunPage
 from footfall.runs.models import RUN_ID_PATTERN
 from footfall.tester.report import OBSERVATIONS, clean_text
 from footfall.web import orchestrator
-from footfall.web.tools import REASON_MOST, Caller, status_of
-from stdmcp import Answer, Result, TaskState
+from footfall.web.tools import (
+    REASON_MOST,
+    Caller,
+    ToolRefused,
+    answer_approval,
+    awaiting_message,
+    page_address,
+    question_of,
+    status_of,
+)
+from stdmcp import Answer, Question, Result, TaskState
 from stdmcp.tasks import Status
 
-__all__ = ["POLL_MS", "RunTasks"]
+__all__ = ["APPROVE", "POLL_MS", "RunTasks", "approval_asked", "approval_in"]
 
 POLL_MS: Final = 15_000
 REMEMBERED: Final = 60.0  # seconds a run just started is remembered
 _WORKING: Final = ("queued", "preparing", "checking", "running", "merging")
 _DAY_MS: Final = 24 * 60 * 60 * 1000
+APPROVE: Final = "approve"
+# Why a run was cancelled without being stopped, as its task says it.
+_WHY: Final = {
+    DECLINED: "The run was declined.",
+    UNAPPROVED: "Nobody approved the run within a day.",
+}
+
+
+def approval_asked(message: str) -> Question:
+    """The one question a caller that may approve is asked about a run that waits."""
+    schema: dict[str, Any] = {
+        "type": "object",
+        "properties": {APPROVE: {"type": "boolean", "title": "Start the run"}},
+        "required": [APPROVE],
+    }
+    return Question(APPROVE, message, schema)
+
+
+def approval_in(answers: Mapping[str, Answer]) -> bool | None:
+    """What the answers say: true to approve, false to drop, and None for no answer, which
+    includes a question the person dismissed."""
+    given = answers.get(APPROVE)
+    if given is None or given.action == "cancel":
+        return None
+    if given.action == "decline":
+        return False
+    return given.content.get(APPROVE) is True
 
 
 def _later(*times: str | None) -> datetime:
@@ -41,7 +78,7 @@ def _message(page: RunPage) -> str:
     return f"The run is {run.state}."
 
 
-def _state(page: RunPage, days: int) -> TaskState:
+def _state(page: RunPage, days: int, caller: Caller, dismissed: bool = False) -> TaskState:
     run = page.run
 
     def task(
@@ -63,6 +100,21 @@ def _state(page: RunPage, days: int) -> TaskState:
             poll_ms=POLL_MS,
         )
 
+    if run.state == "awaiting_approval" and run.awaiting is not None:
+        if caller.may_approve and not dismissed:
+            return TaskState(
+                run.id,
+                "input_required",
+                _later(run.created_at),
+                _later(run.created_at),
+                questions=(approval_asked(question_of(page)),),
+                ttl_ms=days * _DAY_MS,
+                poll_ms=POLL_MS,
+            )
+        message = awaiting_message(
+            login=run.started_by_login, page=page_address(run.id), awaiting=run.awaiting
+        )
+        return task("working", message=message)
     if run.state in _WORKING:
         return task("working", message=_message(page))
     if run.state == "finished":
@@ -70,7 +122,7 @@ def _state(page: RunPage, days: int) -> TaskState:
     if run.state == "failed":
         reason = clean_text(run.reason, REASON_MOST)
         return task("completed", error=f"{OBSERVATIONS}\n\nThe run failed: {reason}")
-    return task("cancelled")
+    return task("cancelled", message=_WHY.get(run.reason))
 
 
 async def _read(caller: Caller, run_id: str) -> tuple[RunPage, int]:
@@ -81,6 +133,10 @@ async def _read(caller: Caller, run_id: str) -> tuple[RunPage, int]:
 
 async def _stop(caller: Caller, run_id: str) -> None:
     await orchestrator.connect().stop(caller.person, run_id, within=caller.within)
+
+
+async def _answer(caller: Caller, run_id: str, approved: bool) -> None:
+    await answer_approval(caller, run_id=run_id, approved=approved)
 
 
 def _ask(function: Callable[..., Any], /, *args: Any) -> Any:
@@ -101,6 +157,8 @@ class RunTasks:
     def __init__(self, clock: Callable[[], float] = monotonic) -> None:
         self._clock = clock
         self._started: dict[tuple[Hashable, str], tuple[float, int, datetime]] = {}
+        # The runs whose question a caller dismissed. Held in memory, so that a restart asks again.
+        self._dismissed: set[tuple[Hashable, str]] = set()
 
     def remember(self, caller: Hashable, run_id: str, place: int) -> None:
         """Note that the caller has just started the run, which waits at `place`."""
@@ -133,11 +191,26 @@ class RunTasks:
             if (held := self._just_started(caller, task_id)) is not None:
                 return held
             raise
-        return _state(page, days)
+        return _state(page, days, caller, (caller, task_id) in self._dismissed)
 
     def answer(self, caller: Hashable, task_id: str, answers: Mapping[str, Answer]) -> bool:
-        """No task asks a question yet, so there is nothing to answer."""
-        return False
+        """Take the answer to a run's question: yes approves it and no drops it. A question the
+        person dismissed leaves the run waiting, and the task goes back to working. False for a
+        caller that may not approve, and for a run it cannot answer."""
+        if not isinstance(caller, Caller) or not caller.may_approve:
+            return False
+        if not RUN_ID_PATTERN.fullmatch(task_id):
+            return False
+        approved = approval_in(answers)
+        if approved is None:
+            self._dismissed.add((caller, task_id))
+            return True
+        try:
+            _ask(_answer, caller, task_id, approved)
+        except (ToolRefused, OrchestratorRefused):
+            return False
+        self._dismissed.discard((caller, task_id))
+        return True
 
     def cancel(self, caller: Hashable, task_id: str) -> bool:
         """Stop the run, when the token may start runs and reaches it."""
