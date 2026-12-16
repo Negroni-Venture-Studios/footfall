@@ -6,8 +6,10 @@ import datetime
 import ipaddress
 import json
 import logging
+import socket
 import ssl
 import tempfile
+import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -420,3 +422,46 @@ def test_the_default_context_checks_certificates(monkeypatch: pytest.MonkeyPatch
     assert context.check_hostname
     assert context.verify_mode == ssl.CERT_REQUIRED
     assert context.minimum_version >= ssl.TLSVersion.TLSv1_2
+
+
+async def test_a_server_that_stalls_cannot_hold_the_fetch_past_its_limit() -> None:
+    """A server that sends half an answer and then never reads or writes again. Closing the
+    connection politely waits for it to answer the TLS shutdown, which asyncio gives 30 seconds
+    for, so the exchange aborts the connection instead."""
+    cert, key = certificate_for("claude.ai")
+    half = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{"
+    release = threading.Event()
+    with tempfile.TemporaryDirectory() as folder:
+        chain, private = Path(folder) / "chain.pem", Path(folder) / "key.pem"
+        chain.write_bytes(cert)
+        private.write_bytes(key)
+        server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server_context.load_cert_chain(chain, private)
+    client_context = ssl.create_default_context(cadata=cert.decode())
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    port = listener.getsockname()[1]
+
+    def stall() -> None:
+        connection, _ = listener.accept()
+        with server_context.wrap_socket(connection, server_side=True) as secured:
+            secured.recv(4096)
+            secured.send(half)
+            release.wait(60)
+
+    thread = threading.Thread(target=stall, daemon=True)
+    thread.start()
+
+    async def over_tls(address: str, host: str, request: bytes) -> bytes:
+        return await exchange("127.0.0.1", host, request, port=port, context=client_context)
+
+    started = time.monotonic()
+    try:
+        with pytest.raises(DocumentRefused):
+            await fetch(URL, allowed=(), resolver=answers(PUBLIC), exchange=over_tls, within=1.0)
+        assert time.monotonic() - started < 2.5
+    finally:
+        release.set()
+        thread.join(5)
+        listener.close()

@@ -9,7 +9,6 @@ never the rest of its address or any of its contents.
 """
 
 import asyncio
-import contextlib
 import http.client
 import io
 import json
@@ -142,9 +141,10 @@ async def exchange(
             held += len(piece)
         return b"".join(pieces)
     finally:
-        writer.close()
-        with contextlib.suppress(OSError):
-            await writer.wait_closed()
+        # Abort, and never close politely: a server that has stopped answering would make the
+        # TLS shutdown wait for as long as asyncio allows, 30 seconds, past the fetch's limit.
+        # The request says `Connection: close`, so there is nothing left to flush.
+        writer.transport.abort()
 
 
 class _Replay:
