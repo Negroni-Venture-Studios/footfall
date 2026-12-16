@@ -1,0 +1,146 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1290" width="1000" height="1290" role="img" aria-labelledby="t d">
+<style id="preview">svg { --bg: #fdfbf9; --surface: #ffffff; --tint: #f7efe8; --border: #ece3db; --border-strong: #d8cabe; --text: #1A0B00; --text-2: #6a5141; --text-3: #7a6253; --link: #B24400; --action: #FF6200; --on-action: #1A0B00; --ok: #127D47; --warn: #8a5a00; --danger: #a8322b; }
+svg { background: var(--bg); }
+text { font-family: Geist, sans-serif; font-size: 14px; fill: var(--text); }
+.bg { fill: var(--bg); }
+.box { fill: var(--surface); stroke: var(--border-strong); stroke-width: 1.25; }
+.zone { fill: var(--tint); stroke: var(--border); stroke-width: 1; }
+.zone-dashed {
+  fill: none; stroke: var(--border-strong); stroke-width: 1.25; stroke-dasharray: 6 5;
+}
+.box-dashed {
+  fill: var(--surface); stroke: var(--border-strong); stroke-width: 1.25; stroke-dasharray: 6 5;
+}
+.key { fill: var(--surface); stroke: var(--link); stroke-width: 1.75; }
+.solid-action { fill: var(--action); }
+.solid-ok { fill: var(--ok); }
+.solid-warn { fill: var(--warn); }
+.solid-danger { fill: var(--danger); }
+.line { fill: none; stroke: var(--text-3); stroke-width: 1.5; }
+.line-accent { fill: none; stroke: var(--link); stroke-width: 1.75; }
+.line-ok { fill: none; stroke: var(--ok); stroke-width: 1.5; }
+.line-danger { fill: none; stroke: var(--danger); stroke-width: 1.5; }
+.line-dashed { fill: none; stroke: var(--text-3); stroke-width: 1.25; stroke-dasharray: 4 4; }
+.arrow { fill: var(--text-3); }
+.arrow-accent { fill: var(--link); }
+.arrow-ok { fill: var(--ok); }
+.arrow-danger { fill: var(--danger); }
+.title { font-size: 15px; font-weight: 600; }
+.label { font-size: 13px; fill: var(--text-2); }
+.small { font-size: 12px; fill: var(--text-3); }
+.heading { font-size: 12px; font-weight: 600; letter-spacing: 0.06em; fill: var(--text-3); }
+.mono {
+  font-family: "Geist Mono", monospace; font-size: 12.5px; fill: var(--text-2);
+  font-variant-ligatures: none;
+}
+.accent { fill: var(--link); }
+.ok { fill: var(--ok); }
+.warn { fill: var(--warn); }
+.danger { fill: var(--danger); }
+.on-action { fill: var(--on-action); font-weight: 600; }
+</style>
+<title id="t">An agent connects to Footfall with OAuth. The person approves it on a consent page. The endpoint then takes its access token.</title>
+<desc id="d">First, an agent calls the MCP endpoint with no token and gets a 401 that names the protected resource document. It reads that document and the authorisation server document. Second, it sends the person's browser to the consent page with a PKCE challenge. The web process sends the person to sign in through GitHub if they are not signed in, then shows the client's name, where it returns to, and what it asks for. The person chooses what it can do, its repositories, and its allowance. Third, the web process asks the orchestrator to approve the client. The orchestrator checks the choices, records the approval in the audit log, and answers what it accepted. The web process keeps the approval. Fourth, the browser returns to the client with a code that lasts 60 seconds. The client swaps the code and its verifier at the token endpoint for an access token that lasts an hour and a refresh token. The web process asks the orchestrator about the person before it issues either. Fifth, the client calls the MCP endpoint with the access token. The web process looks up the token's checksum and asks the orchestrator about the person on each call.</desc>
+<defs>
+  <marker id="tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="arrow"/></marker>
+  <marker id="tip-accent" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="arrow-accent"/></marker>
+</defs>
+<rect class="bg" width="1000" height="1290"/>
+
+<!-- Who takes part -->
+<rect class="box" x="20" y="76" width="120" height="80" rx="8"/>
+<text class="title" x="36" y="104">Client</text>
+<text class="label" x="36" y="126">an agent, and</text>
+<text class="label" x="36" y="144">its person's browser</text>
+
+<rect class="zone" x="170" y="36" width="480" height="136" rx="10"/>
+<text class="heading" x="186" y="60">YOUR SERVER</text>
+
+<rect class="key" x="185" y="76" width="170" height="80" rx="8"/>
+<text class="title" x="201" y="104">Web process</text>
+<text class="label" x="201" y="126">the OAuth server</text>
+<text class="label" x="201" y="144">keeps token checksums</text>
+
+<rect class="key" x="425" y="76" width="210" height="80" rx="8"/>
+<text class="title" x="441" y="104">Orchestrator</text>
+<text class="label" x="441" y="126">checks the person</text>
+<text class="label" x="441" y="144">and keeps the audit log</text>
+
+<rect class="box" x="760" y="76" width="190" height="80" rx="8"/>
+<text class="title" x="776" y="104">GitHub</text>
+<text class="label" x="776" y="126">sign-in page</text>
+
+<!-- Lifelines -->
+<path class="line-dashed" d="M80,156 V1240"/>
+<path class="line-dashed" d="M270,156 V1240"/>
+<path class="line-dashed" d="M530,156 V1240"/>
+<path class="line-dashed" d="M855,156 V1240"/>
+
+<!-- 1. The 401 and the two documents -->
+<text class="heading" x="20" y="196">1  THE 401</text>
+<text class="label" x="92" y="226">A call with no token</text>
+<path class="line" d="M80,234 H268" marker-end="url(#tip)"/>
+<text class="label" x="92" y="266">401, with the address of</text>
+<text class="label" x="92" y="284">the resource document</text>
+<path class="line" d="M270,292 H82" marker-end="url(#tip)"/>
+<text class="label" x="92" y="324">The two documents</text>
+<text class="mono" x="92" y="342">/.well-known/oauth-...</text>
+<path class="line" d="M80,350 H268" marker-end="url(#tip)"/>
+
+<!-- 2. The consent page -->
+<text class="heading" x="20" y="392">2  THE CONSENT PAGE</text>
+<text class="label" x="92" y="422">The browser, with a PKCE</text>
+<text class="label" x="92" y="440">challenge and the resource</text>
+<path class="line" d="M80,448 H268" marker-end="url(#tip)"/>
+<text class="label" x="282" y="480">Not signed in: the person signs in</text>
+<text class="label" x="282" y="498">through GitHub and comes back</text>
+<path class="line" d="M270,506 H853" marker-end="url(#tip)"/>
+<text class="label" x="92" y="538">The consent page: the client's name,</text>
+<text class="label" x="92" y="556">where it returns to, what it asks for</text>
+<path class="line" d="M270,564 H82" marker-end="url(#tip)"/>
+
+<!-- 3. The approval -->
+<text class="heading" x="20" y="606">3  THE APPROVAL</text>
+<text class="label" x="92" y="636">The person chooses and approves</text>
+<path class="line" d="M80,644 H268" marker-end="url(#tip)"/>
+<text class="label" x="282" y="676">approve_client</text>
+<path class="line-accent" d="M270,684 H528" marker-end="url(#tip-accent)"/>
+<rect class="zone" x="425" y="696" width="210" height="26" rx="6"/>
+<text class="small" x="530" y="713" text-anchor="middle">checks it, and logs it</text>
+<text class="label" x="282" y="754">What it accepted</text>
+<path class="line-accent" d="M530,762 H272" marker-end="url(#tip-accent)"/>
+
+<!-- 4. The code and the tokens -->
+<text class="heading" x="20" y="798">4  THE TOKENS</text>
+<text class="label" x="92" y="828">A code, good for 60 seconds</text>
+<path class="line" d="M270,836 H82" marker-end="url(#tip)"/>
+<text class="label" x="92" y="868">The code and the verifier</text>
+<path class="line" d="M80,876 H268" marker-end="url(#tip)"/>
+<text class="label" x="282" y="908">oauth_person</text>
+<path class="line-accent" d="M270,916 H528" marker-end="url(#tip-accent)"/>
+<text class="label" x="282" y="948">Whether they may, and when</text>
+<text class="label" x="282" y="966">they were last refused</text>
+<path class="line-accent" d="M530,974 H272" marker-end="url(#tip-accent)"/>
+<text class="label" x="92" y="1006">An access token for an hour,</text>
+<text class="label" x="92" y="1024">and a refresh token</text>
+<path class="line" d="M270,1032 H82" marker-end="url(#tip)"/>
+
+<!-- 5. The call -->
+<text class="heading" x="20" y="1074">5  THE CALL</text>
+<text class="label" x="92" y="1104">A call, with the access token</text>
+<path class="line" d="M80,1112 H268" marker-end="url(#tip)"/>
+<rect class="zone" x="185" y="1124" width="170" height="26" rx="6"/>
+<text class="small" x="270" y="1141" text-anchor="middle">finds the token's checksum</text>
+<text class="label" x="282" y="1182">oauth_person</text>
+<path class="line-accent" d="M270,1190 H528" marker-end="url(#tip-accent)"/>
+<text class="label" x="282" y="1222">The person's access</text>
+<path class="line-accent" d="M530,1230 H272" marker-end="url(#tip-accent)"/>
+<text class="label" x="92" y="1262">The tool's answer</text>
+<path class="line" d="M270,1270 H82" marker-end="url(#tip)"/>
+
+<!-- Key -->
+<rect class="key" x="380" y="1262" width="22" height="14" rx="3"/>
+<text class="small" x="412" y="1274">holds a secret</text>
+<path class="line-accent" d="M560,1269 H590"/>
+<text class="small" x="600" y="1274">over the orchestrator's socket</text>
+</svg>
