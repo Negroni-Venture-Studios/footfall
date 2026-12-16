@@ -5,6 +5,10 @@ the runs now going, may not pass the limit. Only the head is ever started, so a 
 never starved by small ones that would fit beside what is running. A full run takes a slot for
 each persona and a quick run takes one.
 
+A run awaiting approval is held aside. It never starts, but it counts with the waiting runs
+towards the queue's limit. Approving, dropping, stopping, and the lapse each take it with one
+synchronous call, so that of several at once exactly one has it.
+
 The queue holds no state the database does not. A restart loses it, and `recover` rebuilds it
 from the rows, failing the runs that were under way, which nothing is left to carry on. It
 deletes every workspace but those of the runs it queues again and those a command line holds
@@ -69,6 +73,7 @@ class Queue:
         self._start = start
         self._refuse = refuse or _mark_failed
         self._waiting: deque[tuple[str, int]] = deque()
+        self._awaiting: dict[str, int] = {}  # held for approval, with their slots
         self._used = 0  # slots the running runs hold
         self._changed = asyncio.Event()
         self._holds = 0
@@ -84,10 +89,10 @@ class Queue:
         self._limits = limits
         self._changed.set()
 
-    def submit(self, run_id: str, slots: int) -> int:
-        """Add a run that needs `slots` and return its place, from 1. Raises `QueueFull` when
-        the queue is full, and `ValueError` when `slots` is below 1, above the personas a run
-        may have, or above the personas that may run at once, which would never start."""
+    def _admit(self, slots: int) -> None:
+        """Refuse a run that cannot be queued: `ValueError` when `slots` is below 1, above the
+        personas a run may have, or above the personas that may run at once, which would never
+        start; `QueueFull` when the waiting runs and those awaiting approval fill the queue."""
         if slots < 1:
             raise ValueError(f"a run needs at least 1 slot, not {slots}")
         if slots > self.limits.personas_per_run:
@@ -99,8 +104,37 @@ class Queue:
                 f"at most {self.limits.personas_at_once} personas may run at once, "
                 f"so a run of {slots} could never start"
             )
-        if len(self._waiting) >= self.limits.queued_runs:
+        if len(self._waiting) + len(self._awaiting) >= self.limits.queued_runs:
             raise QueueFull(f"the queue already holds {self.limits.queued_runs} runs")
+
+    def submit(self, run_id: str, slots: int) -> int:
+        """Add a run that needs `slots` and return its place, from 1. Raises `QueueFull` when
+        the queue is full, and `ValueError` when `slots` is below 1, above the personas a run
+        may have, or above the personas that may run at once, which would never start."""
+        self._admit(slots)
+        self._waiting.append((run_id, slots))
+        self._changed.set()
+        return len(self._waiting)
+
+    def await_approval(self, run_id: str, slots: int) -> None:
+        """Hold a run aside until `take_awaiting` takes it. It is refused as `submit` refuses
+        it, and counts towards the queue's limit, but never starts."""
+        self._admit(slots)
+        self._awaiting[run_id] = slots
+
+    def take_awaiting(self, run_id: str) -> int | None:
+        """Take a run held for approval and return its slots, once. Of several calls at the
+        same moment, one has the run and the rest get None."""
+        return self._awaiting.pop(run_id, None)
+
+    def hold_again(self, run_id: str, slots: int) -> None:
+        """Hold a run taken by `take_awaiting` aside again, without checks, because its row
+        could not be updated and it must stay answerable."""
+        self._awaiting[run_id] = slots
+
+    def requeue(self, run_id: str, slots: int) -> int:
+        """Put a run taken from approval at the back of the queue, without checking the limit
+        again, because it was counted while it waited, and return its place."""
         self._waiting.append((run_id, slots))
         self._changed.set()
         return len(self._waiting)
@@ -130,8 +164,10 @@ class Queue:
         return None
 
     def cancel(self, run_id: str) -> bool:
-        """Take a run out of the queue; true if it was still waiting. A run that has started,
-        or that is unknown, is left alone and gives false."""
+        """Take a run out of the queue, or from awaiting approval; true if it was still there.
+        A run that has started, or that is unknown, is left alone and gives false."""
+        if self._awaiting.pop(run_id, None) is not None:
+            return True
         for entry in self._waiting:
             if entry[0] == run_id:
                 self._waiting.remove(entry)
@@ -210,14 +246,17 @@ def _fail_in_progress() -> list[str]:
     return found
 
 
-def _queued() -> list[tuple[str, int]]:
-    """The queued runs, in the order they were made, each with its slots. A row whose id is
-    not one `new_run_id` makes is failed here and never returned: the id names a folder."""
-    rows = Run.objects.filter(state=Run.State.QUEUED).order_by("created_at", "id")
-    queued: list[tuple[str, int]] = []
+def _queued() -> list[tuple[str, int, bool]]:
+    """The queued runs and those awaiting approval, in the order they were made, each with its
+    slots and whether it awaits approval. A row whose id is not one `new_run_id` makes is
+    failed here and never returned: the id names a folder."""
+    rows = Run.objects.filter(state__in=(Run.State.QUEUED, Run.State.AWAITING_APPROVAL)).order_by(
+        "created_at", "id"
+    )
+    queued: list[tuple[str, int, bool]] = []
     for run in rows:
         if RUN_ID_PATTERN.fullmatch(run.id):
-            queued.append((run.id, _slots(run)))
+            queued.append((run.id, _slots(run), run.state == Run.State.AWAITING_APPROVAL))
         else:
             LOG.error("a queued row has an id that is not a run id; it was failed")
             fail_queued(run.id, BAD_ID)
@@ -235,9 +274,9 @@ async def _mark_failed(run_id: str, why: str) -> None:
 
 def fail_queued(run_id: str, why: str) -> None:
     with transaction.atomic():
-        Run.objects.filter(id=run_id, state=Run.State.QUEUED).update(
-            state=Run.State.FAILED, reason=why, finished_at=timezone.now()
-        )
+        Run.objects.filter(
+            id=run_id, state__in=(Run.State.QUEUED, Run.State.AWAITING_APPROVAL)
+        ).update(state=Run.State.FAILED, reason=why, finished_at=timezone.now())
         end_persona_rows(run_id, FAILED_FIRST)
 
 
@@ -295,12 +334,13 @@ def _remove_unless_held(workspaces: Path, run_id: str) -> None:
 
 async def recover(queue: Queue, runner: Runner, workspaces: Path) -> None:
     """Called once at start. Fail every run left in progress, with each of its personas that
-    had not ended, ask the runner to stop each, and submit the queued runs again in the order
-    they were made. A queued run the limits no longer take is failed, with the refusal as its
-    reason. A run the runner cannot stop is logged by the error's class, and the others are
-    still dealt with. Then delete every workspace in `workspaces` but those of the runs
-    submitted again and those a command line holds while it copies. That takes the copies of
-    the runs failed here, and a copy whose command was killed before it started its run.
+    had not ended, ask the runner to stop each, and submit the queued runs again, and hold those
+    awaiting approval again, in the order they were made. A queued run the limits no longer take
+    is failed, with the refusal as its reason. A run the runner cannot stop is logged by the
+    error's class, and the others are still dealt with. Then delete every workspace in
+    `workspaces` but those of the runs submitted or held again and those a command line holds
+    while it copies. That takes the copies of the runs failed here, and a copy whose command
+    was killed before it started its run.
 
     A run failed here keeps no record of its hosts. The code under test chose every name, so a
     name may hold the run's throwaway password. The password lived only in the orchestrator
@@ -313,12 +353,15 @@ async def recover(queue: Queue, runner: Runner, workspaces: Path) -> None:
                 "could not stop a run left over from before the restart: %s", type(error).__name__
             )
     kept: set[str] = set()
-    for run_id, slots in await sync_to_async(_queued)():
+    for run_id, slots, awaiting in await sync_to_async(_queued)():
         if slots > queue.limits.personas_at_once:
             await sync_to_async(fail_queued)(run_id, too_many(queue.limits.personas_at_once, slots))
             continue
         try:
-            queue.submit(run_id, slots)
+            if awaiting:
+                queue.await_approval(run_id, slots)
+            else:
+                queue.submit(run_id, slots)
         except (QueueFull, ValueError) as refusal:
             await sync_to_async(fail_queued)(run_id, str(refusal))
         else:

@@ -8,12 +8,13 @@ from dataclasses import replace
 from typing import Any
 
 import pytest
-from django.test import Client
+from django.test import Client, override_settings
 
-from footfall.orchestrator.client import OrchestratorError, Started, TokenHolder
+from footfall.orchestrator.client import Awaiting, OrchestratorError, Started, TokenHolder
 from footfall.token_value import digest, new_value
 from footfall.web import endpoint
 from footfall.web.endpoint import INSTRUCTIONS, TOOLS, _app
+from footfall.web.tools import Caller
 from tests.test_web import DOMAIN, orchestrator, the_domain
 from tests.test_web_runs import SNUG_PAGE
 from tests.web_fakes import FakeOrchestrator
@@ -345,6 +346,7 @@ def test_start_run_answers_plainly_otherwise(
         result = post(client, request, bearer=token).json()["result"]
         assert result["structuredContent"] == {
             "run_id": RUN,
+            "state": "queued",
             "place": 2,
             "page": f"https://{DOMAIN}/runs/{RUN}",
         }
@@ -519,3 +521,162 @@ def test_importing_the_endpoint_does_not_load_the_orchestrators_server() -> None
         env={"FOOTFALL_DATABASE": "/nonexistent/never-opened.sqlite3"},
     )
     assert done.returncode == 0, done.stderr
+
+
+# ---------------------------------------------------------------- asking before a costly run
+
+WAITING = Awaiting("7.00", "3.25", "2026-12-11T15:02:00+00:00")
+ASKING: dict[str, Any] = {"elicitation": {"form": {}}}
+
+
+def asking(
+    arguments: dict[str, Any],
+    *,
+    tasks: bool = False,
+    state: str | None = None,
+    responses: dict[str, Any] | None = None,
+) -> tuple[dict[str, str], dict[str, Any]]:
+    """A 2026-07-28 call of start_run by a client that can answer a form, and the answers
+    and state of a round after the first."""
+    params: dict[str, Any] = {"name": "start_run", "arguments": arguments}
+    if state is not None:
+        params["requestState"] = state
+        params["inputResponses"] = responses or {}
+    headers, message = modern("tools/call", params, tasks=tasks)
+    declared = message["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"]
+    declared.update(ASKING)
+    return headers, message
+
+
+@pytest.fixture
+def approver(orchestrator: FakeOrchestrator, monkeypatch: pytest.MonkeyPatch) -> str:
+    """A token whose caller may approve, and a run that waits for approval."""
+    value = new_value()
+    caller = replace(Caller.holding(HOLDER), allowance_usd="3.25", may_approve=True)
+    monkeypatch.setattr(endpoint, "authorise", lambda given: caller)
+    orchestrator.started = Started(RUN, 0, "awaiting_approval", WAITING)
+    orchestrator.pages[RUN] = replace(
+        SNUG_PAGE,
+        run=replace(
+            SNUG_PAGE.run,
+            id=RUN,
+            state="awaiting_approval",
+            started_by_login="octocat",
+            awaiting=WAITING,
+            may_approve=True,
+            may_stop=False,
+            spent_today_usd="1.85",
+        ),
+    )
+    return value
+
+
+ARGUMENTS = {"repo": "acme/shop", "ref": "main"}
+
+
+def test_the_app_seals_questions_with_a_key_from_the_secret_key() -> None:
+    with override_settings(SECRET_KEY="one-fake-secret-for-the-test-only-1234567890"):
+        one = endpoint.seal_key()
+        again = endpoint.seal_key()
+    with override_settings(SECRET_KEY="another-fake-secret-for-the-test-only-12345678"):
+        other = endpoint.seal_key()
+    assert len(one) == 32 and len(other) == 32
+    assert one == again
+    assert one != other
+
+
+def test_start_run_asks_a_caller_that_may_approve_when_the_run_waits(
+    client: Client, orchestrator: FakeOrchestrator, approver: str
+) -> None:
+    result = post(client, asking(ARGUMENTS), bearer=approver).json()["result"]
+    assert result["resultType"] == "input_required"
+    (request,) = result["inputRequests"].values()
+    params = request["params"]
+    assert params["message"].startswith("Start a full run of ")
+    assert params["requestedSchema"]["required"] == ["approve"]
+    assert result["requestState"]
+    assert len(calls(orchestrator, "start_from_github")) == 1
+    assert sent_allowance(orchestrator) == "3.25"
+
+
+def sent_allowance(orchestrator: FakeOrchestrator) -> object:
+    return calls(orchestrator, "start_from_github")[0]["allowance"]
+
+
+def answered(
+    client: Client, approver: str, orchestrator: FakeOrchestrator, answer: dict[str, Any]
+) -> Any:
+    first = post(client, asking(ARGUMENTS), bearer=approver).json()["result"]
+    (key,) = first["inputRequests"]
+    request = asking(ARGUMENTS, state=first["requestState"], responses={key: answer})
+    return post(client, request, bearer=approver).json()["result"]
+
+
+def test_yes_to_the_question_queues_the_run(
+    client: Client, orchestrator: FakeOrchestrator, approver: str
+) -> None:
+    result = answered(
+        client, approver, orchestrator, {"action": "accept", "content": {"approve": True}}
+    )
+    assert result["isError"] is False
+    assert calls(orchestrator, "approve") == [
+        {"by": 583231, "run_id": RUN, "within": None, "through": "ci-checks"}
+    ]
+    assert not calls(orchestrator, "drop")
+    assert len(calls(orchestrator, "start_from_github")) == 1
+
+
+def test_no_to_the_question_drops_it(
+    client: Client, orchestrator: FakeOrchestrator, approver: str
+) -> None:
+    for answer in (
+        {"action": "accept", "content": {"approve": False}},
+        {"action": "decline"},
+    ):
+        answered(client, approver, orchestrator, answer)
+    assert len(calls(orchestrator, "drop")) == 2
+    assert not calls(orchestrator, "approve")
+
+
+def test_a_dismissed_question_answers_with_the_page(
+    client: Client, orchestrator: FakeOrchestrator, approver: str
+) -> None:
+    result = answered(client, approver, orchestrator, {"action": "cancel"})
+    assert result["isError"] is False
+    assert not calls(orchestrator, "approve") and not calls(orchestrator, "drop")
+    assert result["structuredContent"]["state"] == "awaiting_approval"
+    assert f"/runs/{RUN}" in result["structuredContent"]["message"]
+
+
+def test_an_agent_token_is_never_asked(
+    client: Client, orchestrator: FakeOrchestrator, token: str
+) -> None:
+    orchestrator.started = Started(RUN, 0, "awaiting_approval", WAITING)
+    result = post(client, asking(ARGUMENTS), bearer=token).json()["result"]
+    assert result["isError"] is False
+    assert "inputRequests" not in result
+    answer = result["structuredContent"]
+    assert answer["state"] == "awaiting_approval"
+    assert answer["message"].startswith("The run's estimate of $7.00 is above the token's")
+
+
+def test_a_task_asks_through_the_task(
+    client: Client, orchestrator: FakeOrchestrator, approver: str
+) -> None:
+    result = post(client, asking(ARGUMENTS, tasks=True), bearer=approver).json()["result"]
+    assert (result["resultType"], result["taskId"]) == ("task", RUN)
+    assert result["status"] == "input_required"
+    got = post(client, modern("tasks/get", {"taskId": RUN}, tasks=True), bearer=approver)
+    assert got.json()["result"]["status"] == "input_required"
+
+
+def test_the_instructions_tell_an_agent_to_stop_polling_a_run_that_waits() -> None:
+    text = " ".join(INSTRUCTIONS.split())
+    assert "A run awaiting approval waits for its person" in text
+    assert "give them the run's page and stop polling" in text
+    assert len(INSTRUCTIONS) < 4096
+
+
+def test_cancel_run_covers_a_run_awaiting_approval() -> None:
+    (cancel,) = [tool for tool in TOOLS if tool.name == "cancel_run"]
+    assert "queued, awaiting approval, or running" in cancel.description

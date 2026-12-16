@@ -278,8 +278,8 @@ def test_the_key_and_a_persons_ceiling_return_to_their_sections(
 
 def test_each_section_is_a_row_with_its_own_form(client: Client, admin: FakeOrchestrator) -> None:
     body = client.get("/settings").content.decode()
-    assert body.count('<section class="settings-section"') == 6
-    for section in ("runs", "spending", "records"):
+    assert body.count('<section class="settings-section"') == 7
+    for section in ("runs", "spending", "agents", "records"):
         part = section_of(body, section)
         assert part.count('<form class="form" method="post" action="/settings">') == 1
         assert f'<input type="hidden" name="section" value="{section}">' in part
@@ -291,7 +291,7 @@ def test_each_section_is_a_row_with_its_own_form(client: Client, admin: FakeOrch
     assert 'action="/settings/people/42"' in section_of(body, "people")
     admin.app = replace(admin.app, settings_url=None)
     body = client.get("/settings").content.decode()
-    assert body.count('<section class="settings-section"') == 5
+    assert body.count('<section class="settings-section"') == 6
 
 
 def test_a_refused_section_keeps_what_was_typed_and_the_rest_as_held(
@@ -627,3 +627,76 @@ def test_the_page_takes_the_persons_default_ceiling_from_settings(
     monkeypatch.setattr("footfall.web.admin.PERSON_DAY_CEILING_USD", Decimal("31"))
     body = client.get("/settings").content.decode()
     assert "A blank ceiling means the default of $31.00." in body
+
+
+AGENTS_SOURCE = (
+    "Runs estimated above a token&#x27;s or a client&#x27;s allowance wait for approval."
+)
+
+
+def test_settings_has_the_agents_section(client: Client, admin: FakeOrchestrator) -> None:
+    admin.settings_view = replace(
+        view(),
+        values={
+            **view().values,
+            "default_allowance_usd": value("5.00"),
+            "allowance_cap_usd": value("9.40"),
+        },
+    )
+    body = client.get("/settings").content.decode()
+    part = section_of(body, "agents")
+    assert body.index('id="spending"') < body.index('id="agents"') < body.index('id="people"')
+    assert '<h2 id="agents-h">Agents</h2>' in part
+    assert "Limits for the runs that coding agents start." in part
+    assert 'for="default_allowance_usd">Default allowance, in dollars<' in part
+    assert 'for="allowance_cap_usd">Highest allowance, in dollars<' in part
+    assert '<input type="hidden" name="section" value="agents">' in part
+    assert 'placeholder="5.00"' in part
+    assert 'placeholder="9.40"' in part
+    assert f'id="default_allowance_usd-source">{AGENTS_SOURCE} The default.</p>' in part
+    assert 'id="allowance_cap_usd-source">The default is the ceiling for a run.</p>' in part
+    assert "allowed_clients" not in body
+
+
+def test_an_allowance_set_here_says_so(client: Client, admin: FakeOrchestrator) -> None:
+    admin.settings_view = replace(
+        view(),
+        values={
+            **view().values,
+            "default_allowance_usd": value("3.25", "3.25", "settings"),
+            "allowance_cap_usd": value("7.50", "7.50", "settings"),
+        },
+    )
+    part = section_of(client.get("/settings").content.decode(), "agents")
+    assert f'id="default_allowance_usd-source">{AGENTS_SOURCE} Set here.</p>' in part
+    assert 'id="allowance_cap_usd-source">Set here.</p>' in part
+    assert 'value="3.25"' in part
+    assert 'value="7.50"' in part
+
+
+def test_saving_the_agents_section_sends_only_its_values(
+    client: Client, admin: FakeOrchestrator
+) -> None:
+    form = {
+        "section": "agents",
+        "default_allowance_usd": "3.25",
+        "allowance_cap_usd": "7.50",
+        "run_ceiling_usd": "1",
+    }
+    response = client.post("/settings", form)
+    assert response["Location"] == "/settings?saved=agents#agents"
+    assert changed(admin) == [{"default_allowance_usd": "3.25", "allowance_cap_usd": "7.50"}]
+
+
+def test_the_audit_log_names_approvals_declines_and_lapses(
+    client: Client, admin: FakeOrchestrator
+) -> None:
+    entries = [
+        AuditEntry(1, "2026-12-11T15:02:00+00:00", "run_approved", "octocat", "x"),
+        AuditEntry(2, "2026-12-11T15:03:00+00:00", "run_declined", "octocat", "y"),
+        AuditEntry(3, "2026-12-12T15:02:00+00:00", "run_lapsed", "", "z"),
+    ]
+    admin.audit_pages[None] = AuditPage(entries=entries, more=False)
+    body = client.get("/audit").content.decode()
+    for words in ("Run approved", "Run declined", "Run lapsed"):
+        assert words in body

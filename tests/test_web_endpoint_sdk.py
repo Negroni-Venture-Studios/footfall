@@ -99,6 +99,7 @@ async def test_the_sdk_starts_a_run_and_reads_its_status(
         status = await sdk.call_tool("run_status", {"run_id": RUN})
     assert started.structured_content == {
         "run_id": RUN,
+        "state": "queued",
         "place": 1,
         "page": f"https://{DOMAIN}/runs/{RUN}",
     }

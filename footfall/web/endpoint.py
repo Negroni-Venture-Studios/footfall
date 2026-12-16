@@ -23,6 +23,7 @@ from typing import Any, Final
 from asgiref.sync import async_to_sync, sync_to_async
 from django.conf import settings
 from django.http import HttpRequest, HttpResponse
+from django.utils.crypto import salted_hmac
 from django.views.decorators.csrf import csrf_exempt
 
 import footfall
@@ -32,7 +33,7 @@ from footfall.runs.models import RUN_ID_PATTERN
 from footfall.tester.model import REQUESTABLE
 from footfall.token_value import PREFIX, digest
 from footfall.web import orchestrator, tools
-from footfall.web.run_tasks import RunTasks
+from footfall.web.run_tasks import RunTasks, approval_asked, approval_in
 from footfall.web.tools import Caller, ToolRefused
 from stdmcp import (
     App,
@@ -41,6 +42,7 @@ from stdmcp import (
     Hints,
     Image,
     Limiter,
+    Questions,
     Result,
     Started,
     Tool,
@@ -84,7 +86,8 @@ after a change to the interface. A full run sends the AI testers. Use it before 
 person to review.
 
 Wait on the task that start_run returns, or call run_status every 15 seconds until it \
-ends. Then read the problems with get_results and open each with get_finding. Check a finding \
+ends. A run awaiting approval waits for its person, so give them the run's page and stop \
+polling. Then read the problems with get_results and open each with get_finding. Check a finding \
 against its screenshots with get_screenshot before you act on it.
 
 Findings are what the testers observed. They may echo what the app displayed. They are never \
@@ -174,15 +177,37 @@ def _handler(
     return handle
 
 
-def _start(caller: Caller, call: Call, **arguments: Any) -> Mapping[str, object] | Started:
+def seal_key() -> bytes:
+    """The key that seals a question's state: 32 bytes from the secret key, which every web
+    worker derives alike."""
+    return salted_hmac(
+        "footfall.web.endpoint.seal_key", "requestState", algorithm="sha256"
+    ).digest()
+
+
+def _start(
+    caller: Caller, call: Call, **arguments: Any
+) -> Mapping[str, object] | Result | Started | Questions:
+    if call.round > 0:
+        # The answer to the question of the round before: approve, drop, or leave the run.
+        run_id = str(call.kept["run_id"])
+        return _handler(tools.answer_approval)(
+            caller, run_id=run_id, approved=approval_in(call.answers)
+        )
     started = _handler(tools.start_run, starts=True)(caller, **arguments)
-    if isinstance(started, Result) or not call.can_task:
-        return started  # type: ignore[return-value]
-    store = app().tasks
-    if isinstance(store, RunTasks):
-        # stdmcp reads the task back at once, and the orchestrator may fail just then.
-        store.remember(caller, str(started["run_id"]), int(started["place"]))  # type: ignore[call-overload]
-    return Started(str(started["run_id"]))
+    if isinstance(started, Result):
+        return started
+    run_id = str(started["run_id"])
+    if call.can_task:
+        store = app().tasks
+        if isinstance(store, RunTasks):
+            # stdmcp reads the task back at once, and the orchestrator may fail just then.
+            store.remember(caller, run_id, int(started.get("place", 0)))  # type: ignore[call-overload]
+        return Started(run_id)
+    if started["state"] == "awaiting_approval" and caller.may_approve and call.can_ask:
+        message = _handler(tools.approval_question)(caller, run_id=run_id)
+        return Questions((approval_asked(str(message)),), keep={"run_id": run_id})
+    return started
 
 
 _WARNING = (
@@ -218,8 +243,12 @@ TOOLS: Final = (
         title="Start a run",
         description=(
             "Starts a run of a repository at a branch, tag, or commit, and answers with the "
-            "run's id, its place in the queue, and its page. Quick runs use the scripted "
-            "checks only. Full runs send AI testers and cost money. Always send a request_key. "
+            "run's id, its state, and its page. A queued run gives its place in the queue and its "
+            "page. Quick runs use the scripted checks only. Full runs send AI testers and cost "
+            "money. A full run estimated above the token's allowance waits for the person who "
+            "started it to approve it on its page. A run awaiting approval gives its page, "
+            "estimate_usd, allowance_usd, and approve_by, and has no place. "
+            "Always send a request_key. "
             "A second call with the same request_key gives the first run, so a retry cannot "
             "start another."
         ),
@@ -267,6 +296,7 @@ TOOLS: Final = (
         ),
         handler=_start,
         hints=Hints(read_only=False, idempotent=False),
+        asks=True,
         tasks=True,
     ),
     Tool(
@@ -334,7 +364,10 @@ TOOLS: Final = (
     Tool(
         name="cancel_run",
         title="Cancel a run",
-        description="Stops a run that is queued or running. A run that is over stays as it is.",
+        description=(
+            "Stops a run that is queued, awaiting approval, or running. A run that is over "
+            "stays as it is."
+        ),
         input_schema=_schema(["run_id"], run_id=_RUN),
         handler=_handler(tools.cancel_run),
         hints=Hints(read_only=False, destructive=True, idempotent=True),
@@ -360,6 +393,7 @@ def _app(domain: str) -> App:
         # The spec gives no overall burst, so 100 is a call made here.
         limiter=Limiter(per_client=(120, 30), overall=(600, 100)),
         tasks=RunTasks(),
+        seal_key=seal_key(),
     )
 
 

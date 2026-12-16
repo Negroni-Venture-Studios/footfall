@@ -152,6 +152,7 @@ class FakeOrchestrator:
         model: str | None = None,
         request_key: str | None = None,
         token: str | None = None,
+        allowance: str | None = None,
         within: Sequence[str] | None = None,
     ) -> Started:
         self._call(
@@ -168,6 +169,7 @@ class FakeOrchestrator:
             model=model,
             request_key=request_key,
             token=token,
+            allowance=allowance,
             within=None if within is None else list(within),
         )
         return self.started
@@ -188,6 +190,18 @@ class FakeOrchestrator:
 
     async def stop(self, by: int, run_id: str, *, within: Sequence[str] | None) -> str:
         self._call("stop", by=by, run_id=run_id, within=_listed(within))
+        return "cancelled"
+
+    async def approve(
+        self, by: int, run_id: str, *, within: Sequence[str] | None, through: str | None = None
+    ) -> str:
+        self._call("approve", by=by, run_id=run_id, within=_listed(within), through=through)
+        return "queued"
+
+    async def drop(
+        self, by: int, run_id: str, *, within: Sequence[str] | None, through: str | None = None
+    ) -> str:
+        self._call("drop", by=by, run_id=run_id, within=_listed(within), through=through)
         return "cancelled"
 
     async def screenshot(

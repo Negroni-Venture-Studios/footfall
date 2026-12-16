@@ -37,11 +37,19 @@ from footfall.keyfiles import write_key
 from footfall.manifest import MAX_NAME_LENGTH
 from footfall.orchestrator import client as orchestrator_client
 from footfall.orchestrator import server
+from footfall.orchestrator.approval import (
+    DECLINED,
+    NOT_AWAITING,
+    NOT_YOURS_TO_APPROVE,
+    UNAPPROVED,
+    WAITS,
+)
 from footfall.orchestrator.checks import Deliveries
 from footfall.orchestrator.client import (
     AppLine,
     AppsView,
     AuditEntry,
+    Awaiting,
     FindingView,
     GroupView,
     HostsView,
@@ -60,6 +68,7 @@ from footfall.orchestrator.client import (
     SettingsView,
     SettingValue,
     SignIn,
+    Started,
     TokenHolder,
     TokenRow,
     TokensView,
@@ -361,10 +370,10 @@ async def test_the_sweep_keeps_runs_for_the_days_in_settings(
         state="finished",
         finished_at=now - timedelta(days=2),
     )
-    await server._sweep_once(LIMITS, results)
+    await server._sweep_once(LIMITS, results, lapse=no_lapse)
     assert await Run.objects.filter(id=run.id).aexists()  # 14 days by default
     await InstanceSettings.objects.acreate(retention_days=1)
-    await server._sweep_once(LIMITS, results)
+    await server._sweep_once(LIMITS, results, lapse=no_lapse)
     assert not await Run.objects.filter(id=run.id).aexists()
 
 
@@ -994,6 +1003,8 @@ def test_the_default_callers_are_the_orchestrators_own_user_and_the_web_process(
         "apps",
         "personas",
         "run_results",
+        "approve",
+        "drop",
     } == OPERATIONS
     assert {
         "start_from_github",
@@ -1021,9 +1032,11 @@ def test_the_default_callers_are_the_orchestrators_own_user_and_the_web_process(
         "apps",
         "personas",
         "run_results",
+        "approve",
+        "drop",
     } == WEB_OPERATIONS
-    assert len(OPERATIONS) == 31
-    assert len(WEB_OPERATIONS) == 25
+    assert len(OPERATIONS) == 33
+    assert len(WEB_OPERATIONS) == 27
 
 
 # ---------------------------------------------------------------- the GitHub operations
@@ -2624,7 +2637,7 @@ async def test_the_sweep_prunes_the_audit_log(
         return 0
 
     monkeypatch.setattr(server, "sweep", sweep)
-    await server._sweep_once(load_limits({}), tmp_path / "results")
+    await server._sweep_once(load_limits({}), tmp_path / "results", lapse=no_lapse)
     logins = [login async for login in AuditEvent.objects.values_list("login", flat=True)]
     assert logins == ["new"]
 
@@ -2644,7 +2657,7 @@ async def test_a_failing_sweep_still_prunes_the_audit_log(
 
     monkeypatch.setattr(server, "sweep", sweep)
     with caplog.at_level(logging.WARNING):
-        await server._sweep_once(load_limits({}), tmp_path / "results")
+        await server._sweep_once(load_limits({}), tmp_path / "results", lapse=no_lapse)
     assert await AuditEvent.objects.acount() == 0
     assert "the sweep failed (OperationalError)" in caplog.text
 
@@ -2664,7 +2677,7 @@ async def test_a_failing_prune_still_logs_what_the_sweep_deleted(
     monkeypatch.setattr(server, "sweep", sweep)
     monkeypatch.setattr(server, "prune", prune)
     with caplog.at_level(logging.INFO):
-        await server._sweep_once(load_limits({}), tmp_path / "results")
+        await server._sweep_once(load_limits({}), tmp_path / "results", lapse=no_lapse)
     assert "the sweep deleted 4 old runs" in caplog.text
     assert "the audit prune failed (OperationalError)" in caplog.text
     assert "secret-path-marker" not in caplog.text
@@ -2697,7 +2710,7 @@ async def test_the_sweep_drops_expired_tokens(
 
     monkeypatch.setattr(server, "sweep", sweep)
     with caplog.at_level(logging.INFO):
-        await server._sweep_once(load_limits({}), tmp_path / "results")
+        await server._sweep_once(load_limits({}), tmp_path / "results", lapse=no_lapse)
     names = [
         name async for name in AgentToken.objects.order_by("name").values_list("name", flat=True)
     ]
@@ -2721,7 +2734,7 @@ async def test_a_failing_token_sweep_still_sweeps_and_prunes(
     monkeypatch.setattr(server, "sweep", sweep)
     monkeypatch.setattr(server, "drop_expired", drop_expired)
     with caplog.at_level(logging.INFO):
-        await server._sweep_once(load_limits({}), tmp_path / "results")
+        await server._sweep_once(load_limits({}), tmp_path / "results", lapse=no_lapse)
     assert "the sweep deleted 4 old runs" in caplog.text
     assert "the token sweep failed (OperationalError)" in caplog.text
     assert "secret-path-marker" not in caplog.text
@@ -3293,6 +3306,7 @@ def from_github(**changes: Any) -> dict[str, Any]:
         "model": None,
         "request_key": None,
         "token": None,
+        "allowance": None,
         "within": None,
     }
     fields.update(changes)
@@ -3471,6 +3485,649 @@ async def test_a_long_source_is_cut_before_the_token_is(workspaces: Path, tmp_pa
             entry = await AuditEvent.objects.aget(action="run_started")
             assert len(entry.detail) == audit_module.DETAIL_MOST
             assert entry.detail.endswith(f"x..., run {started.run_id}, with the token ci-checks")
+
+
+# ---------------------------------------------------------------- runs that wait for approval
+
+ALL_PERSONAS = list(load_personas(load_devices()))
+
+
+async def start_with(live: Live, personas: int, allowance: str | None, **more: Any) -> Any:
+    """A start by `octocat` with the token ci-checks, of the first `personas` personas."""
+    return await live.client.start_from_github(
+        by=WALKER,
+        repository=SHOP,
+        ref="",
+        mode=more.pop("mode", "full"),
+        brief="default",
+        focus=None,
+        personas=ALL_PERSONAS[:personas],
+        token=more.pop("token", "ci-checks"),
+        allowance=allowance,
+        **more,
+    )
+
+
+async def test_a_start_over_its_allowance_waits_for_approval(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    with github_fake() as fake:
+        async with github_live(workspaces, tmp_path, fake) as live:
+            started = await start_with(live, 5, "4.00")
+            assert started == Started(
+                started.run_id,
+                0,
+                "awaiting_approval",
+                Awaiting("5.00", "4.00", (NOW + timedelta(days=1)).isoformat()),
+            )
+            run = await Run.objects.aget(id=started.run_id)
+            assert (run.state, run.allowance_usd) == ("awaiting_approval", Decimal("4.00"))
+            assert run.created_at == NOW
+            assert live.orchestrator.queue.place(started.run_id) is None
+            assert live.orchestrator.queue.take_awaiting(started.run_id) == 5
+            entry = await AuditEvent.objects.aget(action="run_started")
+            assert entry.detail.endswith(
+                f", run {started.run_id}, with the token ci-checks, awaiting approval"
+            )
+
+
+async def test_a_start_at_its_allowance_is_queued(workspaces: Path, tmp_path: Path) -> None:
+    with github_fake() as fake:
+        async with github_live(workspaces, tmp_path, fake) as live:
+            started = await start_with(live, 4, "4.00")
+            assert (started.state, started.place, started.awaiting) == ("queued", 1, None)
+            run = await Run.objects.aget(id=started.run_id)
+            assert (run.state, run.allowance_usd) == ("queued", Decimal("4.00"))
+            entry = await AuditEvent.objects.aget(action="run_started")
+            assert entry.detail.endswith(", with the token ci-checks")
+
+
+async def test_a_quick_start_never_waits(workspaces: Path, tmp_path: Path) -> None:
+    with github_fake() as fake:
+        async with github_live(workspaces, tmp_path, fake) as live:
+            started = await start_with(live, 12, "0", mode="quick")
+            assert (started.state, started.place) == ("queued", 1)
+
+
+async def test_a_start_with_no_token_never_waits(workspaces: Path, tmp_path: Path) -> None:
+    with github_fake() as fake:
+        async with github_live(workspaces, tmp_path, fake) as live:
+            started = await start_with(live, 12, None, token=None)
+            assert (started.state, started.place) == ("queued", 1)
+            assert (await Run.objects.aget(id=started.run_id)).allowance_usd is None
+
+
+async def test_a_token_start_with_no_allowance_is_judged_against_nothing(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    with github_fake() as fake:
+        async with github_live(workspaces, tmp_path, fake) as live:
+            started = await start_with(live, 1, None)
+            assert started.state == "awaiting_approval"
+            assert started.awaiting is not None
+            assert started.awaiting.allowance_usd == "0.00"
+
+
+async def test_an_allowance_above_the_cap_is_judged_at_the_cap(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    with github_fake() as fake:
+        async with github_live(workspaces, tmp_path, fake) as live:
+            await InstanceSettings.objects.acreate(id=1, allowance_cap_usd=Decimal("4.00"))
+            started = await start_with(live, 5, "9.00")
+            assert started.awaiting is not None
+            assert started.awaiting.allowance_usd == "4.00"
+            assert (await Run.objects.aget(id=started.run_id)).allowance_usd == Decimal("4.00")
+
+
+@pytest.mark.parametrize("bad", ["-1", "1.234", "1000.01", "1e3", 5])
+async def test_a_start_refuses_an_allowance_that_is_not_dollars(
+    workspaces: Path, tmp_path: Path, bad: object
+) -> None:
+    with github_fake() as fake:
+        async with github_live(workspaces, tmp_path, fake) as live:
+            reply = await request(
+                live.socket, "start_from_github", **from_github(token="ci-checks", allowance=bad)
+            )
+            assert reply == {
+                "ok": False,
+                "error": "allowance must be dollars from 0 to 1000 with at most two decimal "
+                "places, or null",
+            }
+            assert not await Run.objects.aexists()
+
+
+async def test_a_held_request_key_answers_a_run_awaiting_approval_as_its_start_did(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    with github_fake() as fake:
+        async with github_live(workspaces, tmp_path, fake) as live:
+            first = await start_with(live, 5, "4.00", request_key="k-wait")
+            second = await start_with(live, 5, "4.00", request_key="k-wait")
+            assert second == first
+            assert second.state == "awaiting_approval"
+            assert await Run.objects.acount() == 1
+
+
+async def test_a_start_that_would_wait_is_refused_when_the_queue_is_full(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    with github_fake() as fake:
+        async with github_live(
+            workspaces, tmp_path, fake, limits=Limits(12, 12, 1, 50.0, 14)
+        ) as live:
+            await start_with(live, 5, "4.00")
+            with pytest.raises(OrchestratorRefused, match="the queue already holds 1 runs"):
+                await start_with(live, 6, "4.00")
+            assert await Run.objects.acount() == 1
+
+
+def test_the_audit_actions_include_approval_decline_and_lapse() -> None:
+    assert {"run_approved", "run_declined", "run_lapsed"} <= set(AuditEvent.Action.values)
+
+
+async def no_lapse(now: datetime) -> int:
+    return 0
+
+
+class Ticking:
+    """A clock the test moves."""
+
+    def __init__(self, now: datetime = NOW) -> None:
+        self.now = now
+
+    def __call__(self) -> datetime:
+        return self.now
+
+
+@contextlib.asynccontextmanager
+async def waiting_live(
+    workspaces: Path, tmp_path: Path, fake: FakeGitHub, clock: Ticking | None = None, **options: Any
+) -> AsyncIterator[Live]:
+    """The GitHub live, with octocat (7) who starts runs, boss (8) an admin, and reader (9),
+    each but boss able to read `SHOP`."""
+    clock = clock or Ticking()
+    accounts = await on_github(fake, tmp_path, clock)
+    await Person.objects.acreate(
+        github_id=8, login="boss", allowed=True, admin=True, checked_at=NOW
+    )
+    await Person.objects.acreate(github_id=9, login="reader", allowed=True, checked_at=NOW)
+    for reader in (WALKER, 9):
+        await Readable.objects.acreate(person_id=reader, repository=SHOP)
+    async with serving(
+        workspaces, FakeExecute(), serve_queue=False, accounts=accounts, clock=clock, **options
+    ) as live:
+        yield live
+
+
+async def answer(live: Live, op: str, run_id: str, by: int = WALKER, **more: Any) -> dict[str, Any]:
+    fields = {"by": by, "run_id": run_id, "within": None, "through": None, **more}
+    return await request(live.socket, op, **fields)
+
+
+async def entries(action: str) -> list[AuditEvent]:
+    return [one async for one in AuditEvent.objects.filter(action=action).order_by("id")]
+
+
+async def test_the_person_who_started_a_run_approves_it(workspaces: Path, tmp_path: Path) -> None:
+    with github_fake() as fake:
+        async with waiting_live(workspaces, tmp_path, fake) as live:
+            started = await start_with(live, 5, "4.00")
+            reply = await answer(live, "approve", started.run_id)
+            assert reply == {
+                "ok": True,
+                "result": {"run_id": started.run_id, "state": "queued", "place": 1},
+            }
+            assert (await Run.objects.aget(id=started.run_id)).state == "queued"
+            assert live.orchestrator.queue.place(started.run_id) == 1
+            [entry] = await entries("run_approved")
+            assert (entry.person_id, entry.login) == (WALKER, "octocat")
+            assert entry.detail.endswith(
+                f", run {started.run_id}, with the token ci-checks, on its page"
+            )
+            assert not await entries("run_declined")
+
+
+async def test_an_approved_run_joins_the_back_of_the_queue(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    with github_fake() as fake:
+        async with waiting_live(workspaces, tmp_path, fake) as live:
+            waiting = await start_with(live, 5, "4.00")
+            first = await start_with(live, 1, "4.00")
+            second = await start_with(live, 1, "4.00")
+            assert (first.place, second.place) == (1, 2)
+            reply = await answer(live, "approve", waiting.run_id)
+            assert reply["result"]["place"] == 3
+
+
+async def test_dropping_a_run_cancels_it_as_declined(workspaces: Path, tmp_path: Path) -> None:
+    with github_fake() as fake:
+        async with waiting_live(workspaces, tmp_path, fake) as live:
+            started = await start_with(live, 5, "4.00")
+            reply = await answer(live, "drop", started.run_id)
+            assert reply == {
+                "ok": True,
+                "result": {"run_id": started.run_id, "state": "cancelled"},
+            }
+            run = await Run.objects.aget(id=started.run_id)
+            assert (run.state, run.reason) == ("cancelled", DECLINED)
+            assert run.finished_at is not None
+            [entry] = await entries("run_declined")
+            assert (entry.person_id, entry.login) == (WALKER, "octocat")
+            assert entry.detail.endswith(
+                f", run {started.run_id}, with the token ci-checks, on its page"
+            )
+            assert not await entries("run_approved")
+            assert live.orchestrator.queue.take_awaiting(started.run_id) is None
+            # The count it held is free: with the limit at 20 nothing shows it, so check the queue.
+            assert live.orchestrator.queue.cancel(started.run_id) is False
+
+
+async def test_an_answer_through_a_client_names_it(workspaces: Path, tmp_path: Path) -> None:
+    with github_fake() as fake:
+        async with waiting_live(workspaces, tmp_path, fake) as live:
+            one = await start_with(live, 5, "4.00")
+            two = await start_with(live, 6, "4.00")
+            await answer(live, "approve", one.run_id, through="desk")
+            await answer(live, "drop", two.run_id, through="desk")
+            [approved] = await entries("run_approved")
+            [declined] = await entries("run_declined")
+            assert approved.detail.endswith(", with the token ci-checks, through desk")
+            assert declined.detail.endswith(", with the token ci-checks, through desk")
+
+
+async def test_only_the_person_who_started_a_run_may_answer_it(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    with github_fake() as fake:
+        async with waiting_live(workspaces, tmp_path, fake) as live:
+            started = await start_with(live, 5, "4.00")
+            for op in ("approve", "drop"):
+                for by in (8, 9):
+                    reply = await answer(live, op, started.run_id, by=by)
+                    assert reply == {"ok": False, "error": NOT_YOURS_TO_APPROVE}
+            assert (await Run.objects.aget(id=started.run_id)).state == "awaiting_approval"
+            assert live.orchestrator.queue.take_awaiting(started.run_id) == 5
+            for action in ("run_approved", "run_declined"):
+                assert not await entries(action)
+
+
+async def test_an_answer_outside_within_is_refused_as_unknown(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    with github_fake() as fake:
+        async with waiting_live(workspaces, tmp_path, fake) as live:
+            started = await start_with(live, 5, "4.00")
+            for op in ("approve", "drop"):
+                reply = await answer(live, op, started.run_id, within=["octo/other"])
+                assert reply == {"ok": False, "error": NO_SUCH_RUN.format(run_id=started.run_id)}
+            assert (await Run.objects.aget(id=started.run_id)).state == "awaiting_approval"
+
+
+async def test_a_run_not_awaiting_approval_cannot_be_answered(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    with github_fake() as fake:
+        async with waiting_live(workspaces, tmp_path, fake) as live:
+            started = await start_with(live, 2, "4.00")
+            assert started.state == "queued"
+            for op in ("approve", "drop"):
+                reply = await answer(live, op, started.run_id)
+                assert reply == {"ok": False, "error": NOT_AWAITING}
+            assert not await AuditEvent.objects.filter(
+                action__in=["run_approved", "run_declined"]
+            ).aexists()
+
+
+async def test_an_approval_after_the_persons_ceiling_fails_the_run(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    with github_fake() as fake:
+        async with waiting_live(workspaces, tmp_path, fake) as live:
+            started = await start_with(live, 5, "4.00")
+            await Person.objects.filter(github_id=WALKER).aupdate(day_ceiling_usd=Decimal("3.25"))
+            # The start made the person's spend; a charge since is added to it as it is made.
+            (await live.orchestrator._people.of_person(WALKER)).add(3.25)
+            reply = await answer(live, "approve", started.run_id)
+            assert reply["result"]["state"] == "failed"
+            run = await Run.objects.aget(id=started.run_id)
+            assert (run.state, run.reason) == (
+                "failed",
+                "this person's daily ceiling of $3.25 had been reached before the run started",
+            )
+            assert run.finished_at is not None
+            assert len(await entries("run_approved")) == 1
+            assert live.orchestrator.queue.place(started.run_id) is None
+            assert live.orchestrator.queue.take_awaiting(started.run_id) is None
+
+
+async def test_an_approval_after_the_days_ceiling_fails_the_run(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    with github_fake() as fake:
+        async with waiting_live(workspaces, tmp_path, fake) as live:
+            started = await start_with(live, 5, "4.00")
+            live.orchestrator._day = DaySpend(50.0, 61.5, clock=lambda: NOW)
+            reply = await answer(live, "approve", started.run_id)
+            assert reply["result"]["state"] == "failed"
+            run = await Run.objects.aget(id=started.run_id)
+            assert (run.state, run.reason) == (
+                "failed",
+                "the day's spend ceiling of $50.00 had been reached before the run started",
+            )
+            assert len(await entries("run_approved")) == 1
+            assert live.orchestrator.queue.place(started.run_id) is None
+
+
+async def test_approve_and_drop_at_once_give_one_answer(workspaces: Path, tmp_path: Path) -> None:
+    with github_fake() as fake:
+        async with waiting_live(workspaces, tmp_path, fake) as live:
+            started = await start_with(live, 5, "4.00")
+            replies = await asyncio.gather(
+                answer(live, "approve", started.run_id),
+                answer(live, "drop", started.run_id),
+            )
+            assert sorted(one["ok"] for one in replies) == [False, True]
+            [failed] = [one for one in replies if not one["ok"]]
+            assert failed["error"] == NOT_AWAITING
+            approved, declined = await entries("run_approved"), await entries("run_declined")
+            assert len(approved) + len(declined) == 1
+            run = await Run.objects.aget(id=started.run_id)
+            assert run.state == ("queued" if approved else "cancelled")
+
+
+async def test_an_approval_and_the_lapse_at_once_give_one_answer(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    with github_fake() as fake:
+        async with waiting_live(workspaces, tmp_path, fake) as live:
+            started = await start_with(live, 5, "4.00")
+            lapsed, replied = await asyncio.gather(
+                live.orchestrator.lapse(NOW + WAITS),
+                answer(live, "approve", started.run_id),
+            )
+            run = await Run.objects.aget(id=started.run_id)
+            approved, ran_out = await entries("run_approved"), await entries("run_lapsed")
+            if replied["ok"]:
+                assert (lapsed, run.state, len(approved), len(ran_out)) == (0, "queued", 1, 0)
+            else:
+                assert replied["error"] == NOT_AWAITING
+                assert (lapsed, run.state, run.reason) == (1, "cancelled", UNAPPROVED)
+                assert (len(approved), len(ran_out)) == (0, 1)
+
+
+async def test_a_run_nobody_approves_lapses_a_day_after_it_was_made(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    with github_fake() as fake:
+        async with waiting_live(workspaces, tmp_path, fake) as live:
+            started = await start_with(live, 5, "4.00")
+            assert await live.orchestrator.lapse(NOW + WAITS - timedelta(seconds=1)) == 0
+            assert (await Run.objects.aget(id=started.run_id)).state == "awaiting_approval"
+            assert await live.orchestrator.lapse(NOW + WAITS) == 1
+            run = await Run.objects.aget(id=started.run_id)
+            assert (run.state, run.reason) == ("cancelled", UNAPPROVED)
+            assert run.finished_at is not None
+            [entry] = await entries("run_lapsed")
+            assert (entry.person_id, entry.login) == (None, "")
+            assert entry.detail.startswith(f"{SHOP} at {SHOP_HEAD[:7]}")
+            assert entry.detail.endswith(f", run {started.run_id}, with the token ci-checks")
+            assert live.orchestrator.queue.take_awaiting(started.run_id) is None
+            assert await live.orchestrator.lapse(NOW + WAITS) == 0
+            assert len(await entries("run_lapsed")) == 1
+
+
+async def test_a_run_held_again_after_a_restart_still_lapses(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    with github_fake() as fake:
+        async with waiting_live(workspaces, tmp_path, fake) as live:
+            started = await start_with(live, 5, "4.00")
+            live.orchestrator.queue.take_awaiting(started.run_id)  # the restart empties it
+            await recover(live.orchestrator.queue, RecordingRunner(), workspaces)
+            assert live.orchestrator.queue.place(started.run_id) is None
+            assert await live.orchestrator.lapse(NOW + WAITS) == 1
+            run = await Run.objects.aget(id=started.run_id)
+            assert (run.state, run.reason) == ("cancelled", UNAPPROVED)
+
+
+async def test_an_approval_after_the_run_lapsed_is_refused(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    with github_fake() as fake:
+        async with waiting_live(workspaces, tmp_path, fake) as live:
+            started = await start_with(live, 5, "4.00")
+            live.orchestrator._clock = Ticking(NOW + WAITS)
+            reply = await answer(live, "approve", started.run_id)
+            assert reply == {"ok": False, "error": NOT_AWAITING}
+            run = await Run.objects.aget(id=started.run_id)
+            assert (run.state, run.reason) == ("cancelled", UNAPPROVED)
+            assert not await entries("run_approved")
+            assert len(await entries("run_lapsed")) == 1
+
+
+async def test_a_page_read_after_the_lapse_shows_the_run_cancelled(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    with github_fake() as fake:
+        clock = Ticking()
+        async with waiting_live(workspaces, tmp_path, fake, clock) as live:
+            started = await start_with(live, 5, "4.00")
+            clock.now = NOW + WAITS
+            page = await live.client.run_page(WALKER, started.run_id, within=None)
+            assert page.run.state == "cancelled"
+            assert page.run.reason == UNAPPROVED
+            assert page.run.awaiting is None
+
+
+async def test_the_runs_list_after_the_lapse_shows_the_run_cancelled(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    with github_fake() as fake:
+        clock = Ticking()
+        async with waiting_live(workspaces, tmp_path, fake, clock) as live:
+            started = await start_with(live, 5, "4.00")
+            [before] = await live.client.runs_for(WALKER)
+            assert before.state == "awaiting_approval"
+            clock.now = NOW + WAITS
+            [after] = await live.client.runs_for(WALKER)
+            assert (after.id, after.state) == (started.run_id, "cancelled")
+
+
+async def test_stopping_a_run_awaiting_approval_cancels_it(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    with github_fake() as fake:
+        async with waiting_live(workspaces, tmp_path, fake) as live:
+            started = await start_with(live, 5, "4.00")
+            reply = await request(live.socket, "stop", by=8, run_id=started.run_id, within=None)
+            assert reply == {"ok": True, "result": {"run_id": started.run_id, "state": "cancelled"}}
+            run = await Run.objects.aget(id=started.run_id)
+            assert (run.state, run.reason) == ("cancelled", CANCELLED)
+            assert len(await entries("run_stopped")) == 1
+            assert not await entries("run_declined")
+            assert live.orchestrator.queue.take_awaiting(started.run_id) is None
+            later = await answer(live, "approve", started.run_id)
+            assert later == {"ok": False, "error": NOT_AWAITING}
+            assert not await entries("run_approved")
+
+
+async def test_a_stopped_run_awaiting_approval_frees_its_count_in_the_queue(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    with github_fake() as fake:
+        async with waiting_live(
+            workspaces, tmp_path, fake, limits=Limits(12, 12, 1, 50.0, 14)
+        ) as live:
+            started = await start_with(live, 5, "4.00")
+            with pytest.raises(OrchestratorRefused, match="the queue already holds 1 runs"):
+                await start_with(live, 1, "4.00")
+            await request(live.socket, "stop", by=8, run_id=started.run_id, within=None)
+            assert (await Run.objects.aget(id=started.run_id)).state == "cancelled"
+            again = await start_with(live, 1, "4.00")
+            assert again.state == "queued"
+
+
+async def test_a_run_awaiting_approval_shows_its_estimate_allowance_and_lapse(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    with github_fake() as fake:
+        async with waiting_live(workspaces, tmp_path, fake) as live:
+            started = await start_with(live, 5, "4.00")
+            spent = await charged("1.85", NOW - timedelta(hours=1), by=WALKER)
+            await Run.objects.filter(id=spent.id).aupdate(state="finished")
+            starter = await live.client.run_page(WALKER, started.run_id, within=None)
+            assert starter.run.awaiting == Awaiting(
+                "5.00", "4.00", (NOW + timedelta(days=1)).isoformat()
+            )
+            assert (starter.run.may_approve, starter.run.may_stop) == (True, False)
+            assert starter.run.spent_today_usd == "1.85"
+            assert starter.run.place is None
+            boss = await live.client.run_page(8, started.run_id, within=None)
+            assert boss.run.awaiting == starter.run.awaiting
+            assert (boss.run.may_approve, boss.run.may_stop) == (False, True)
+            assert boss.run.spent_today_usd is None
+            reader = await live.client.run_page(9, started.run_id, within=None)
+            assert (reader.run.may_approve, reader.run.may_stop) == (False, False)
+            assert reader.run.spent_today_usd is None
+
+
+async def test_the_sweep_lapses_runs(
+    tmp_path: Path, async_database: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    seen: list[datetime] = []
+
+    async def lapse(now: datetime) -> int:
+        seen.append(now)
+        return 0
+
+    await server._sweep_once(LIMITS, tmp_path / "results", lapse=lapse)
+    assert len(seen) == 1
+    assert abs((datetime.now(UTC) - seen[0]).total_seconds()) < 60
+
+    async def broken(now: datetime) -> int:
+        raise OperationalError("database is locked: /var/secret-marker")
+
+    old = await Run.objects.acreate(
+        mode="full",
+        app_name="x",
+        source="/x",
+        brief="default",
+        model=FINISHES,
+        persona_ids=["skims"],
+        cost_ceiling_usd=Decimal("1"),
+        state="finished",
+        finished_at=datetime.now(UTC) - timedelta(days=40),
+    )
+    with caplog.at_level(logging.WARNING):
+        await server._sweep_once(LIMITS, tmp_path / "results", lapse=broken)
+    assert "the lapse failed (OperationalError)" in caplog.text
+    assert "secret-marker" not in caplog.text
+    assert not await Run.objects.filter(id=old.id).aexists()  # the other steps still ran
+
+
+def fails_once(monkeypatch: pytest.MonkeyPatch, name: str) -> list[str]:
+    """Make the named row update of the server raise a database error on its first call only,
+    as SQLite does when the database is locked. Returns the ids it failed for."""
+    real = getattr(server, name)
+    failed: list[str] = []
+
+    def update(run_id: str, *args: Any) -> Any:
+        if not failed:
+            failed.append(run_id)
+            raise OperationalError("database is locked: /var/secret-marker")
+        return real(run_id, *args)
+
+    monkeypatch.setattr(server, name, update)
+    return failed
+
+
+async def test_a_lapse_whose_update_fails_holds_the_run_and_carries_on(
+    workspaces: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with github_fake() as fake:
+        async with waiting_live(workspaces, tmp_path, fake) as live:
+            one = await start_with(live, 5, "4.00")
+            two = await start_with(live, 6, "4.00")
+            failed = fails_once(monkeypatch, "_cancel_queued")
+            with caplog.at_level(logging.ERROR):
+                assert await live.orchestrator.lapse(NOW + WAITS) == 1
+            assert "OperationalError" in caplog.text
+            assert "secret-marker" not in caplog.text
+            (broken,) = failed
+            other = two.run_id if broken == one.run_id else one.run_id
+            states = {r.id: r.state async for r in Run.objects.all()}
+            assert states == {broken: "awaiting_approval", other: "cancelled"}
+            # Still held, so the next lapse takes it.
+            assert await live.orchestrator.lapse(NOW + WAITS) == 1
+            assert (await Run.objects.aget(id=broken)).state == "cancelled"
+
+
+async def test_a_drop_whose_update_fails_leaves_the_run_answerable(
+    workspaces: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with github_fake() as fake:
+        async with waiting_live(workspaces, tmp_path, fake) as live:
+            started = await start_with(live, 5, "4.00")
+            fails_once(monkeypatch, "_cancel_queued")
+            with pytest.raises(OperationalError):
+                await live.orchestrator.drop(
+                    {"by": WALKER, "run_id": started.run_id, "within": None, "through": None}
+                )
+            assert not await entries("run_declined")
+            reply = await answer(live, "drop", started.run_id)
+            assert reply["ok"] is True
+            assert (await Run.objects.aget(id=started.run_id)).state == "cancelled"
+
+
+async def test_an_approval_whose_update_fails_leaves_the_run_answerable(
+    workspaces: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with github_fake() as fake:
+        async with waiting_live(workspaces, tmp_path, fake) as live:
+            started = await start_with(live, 5, "4.00")
+            fails_once(monkeypatch, "_set_state")
+            with pytest.raises(OperationalError):
+                await live.orchestrator.approve(
+                    {"by": WALKER, "run_id": started.run_id, "within": None, "through": None}
+                )
+            assert live.orchestrator.queue.place(started.run_id) is None
+            assert not await entries("run_approved")
+            reply = await answer(live, "approve", started.run_id)
+            assert reply["result"]["state"] == "queued"
+
+
+async def test_a_retried_start_after_a_drop_reports_the_real_state(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    with github_fake() as fake:
+        async with waiting_live(workspaces, tmp_path, fake) as live:
+            started = await start_with(live, 5, "4.00", request_key="k-drop")
+            await answer(live, "drop", started.run_id)
+            again = await start_with(live, 5, "4.00", request_key="k-drop")
+            assert (again.run_id, again.state, again.awaiting) == (
+                started.run_id,
+                "cancelled",
+                None,
+            )
+            assert again.reason == DECLINED
+
+
+async def test_a_retried_start_after_a_lapse_reports_the_real_state(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    with github_fake() as fake:
+        clock = Ticking()
+        async with waiting_live(workspaces, tmp_path, fake, clock) as live:
+            started = await start_with(live, 5, "4.00", request_key="k-lapse")
+            await live.orchestrator.lapse(NOW + WAITS)
+            again = await start_with(live, 5, "4.00", request_key="k-lapse")
+            assert (again.state, again.reason) == ("cancelled", UNAPPROVED)
+            assert again.run_id == started.run_id
 
 
 async def test_a_second_start_with_the_same_request_key_gives_the_first_run(
@@ -5489,6 +6146,64 @@ async def test_a_token_round_trips_through_the_client(workspaces: Path) -> None:
         ("token_made", 2, "octocat", "ci-checks, start and read runs"),
         ("token_revoked", 2, "octocat", "ci-checks"),
     ]
+
+
+async def test_tokens_offers_the_default_and_the_cap_from_settings(workspaces: Path) -> None:
+    await an_admin_and_others()
+    await InstanceSettings.objects.acreate(
+        id=1, default_allowance_usd=Decimal("3.25"), allowance_cap_usd=Decimal("7.50")
+    )
+    callers = {os.getuid(): WEB_OPERATIONS}
+    async with serving(
+        workspaces, FakeExecute(), serve_queue=False, callers=callers, clock=lambda: NOW
+    ) as live:
+        assert await live.client.tokens(2) == TokensView((), "7.50", "3.25")
+        await InstanceSettings.objects.filter(pk=1).aupdate(allowance_cap_usd=Decimal("2.10"))
+        assert await live.client.tokens(2) == TokensView((), "2.10", "2.10")
+
+
+async def test_make_token_refuses_an_allowance_above_the_cap_from_settings(
+    workspaces: Path,
+) -> None:
+    await an_admin_and_others()
+    await InstanceSettings.objects.acreate(id=1, allowance_cap_usd=Decimal("7.50"))
+    callers = {os.getuid(): WEB_OPERATIONS}
+    async with serving(
+        workspaces, FakeExecute(), serve_queue=False, callers=callers, clock=lambda: NOW
+    ) as live:
+        refusal = (
+            r"^The allowance must be dollars from 0 to 7\.50, with at most two decimal "
+            r"places, not '7\.51'\.$"
+        )
+        with pytest.raises(OrchestratorRefused, match=refusal):
+            await live.client.make_token(
+                2,
+                name="over",
+                scope="runs",
+                repositories=[],
+                expires="30",
+                allowance="7.51",
+                digest=A_DIGEST,
+            )
+        await live.client.make_token(
+            2,
+            name="at-the-cap",
+            scope="runs",
+            repositories=[],
+            expires="30",
+            allowance="7.50",
+            digest="e" * 64,
+        )
+        [row] = (await live.client.tokens(2)).tokens
+        assert row.allowance_usd == "7.50"
+
+
+async def test_settings_lists_the_two_allowances(admin_live: Live) -> None:
+    await InstanceSettings.objects.acreate(id=1, default_allowance_usd=Decimal("3.25"))
+    reply = await request(admin_live.socket, "settings", by=1)
+    values = reply["result"]["values"]
+    assert values["default_allowance_usd"] == {"value": "3.25", "set": "3.25", "source": "settings"}
+    assert values["allowance_cap_usd"] == {"value": "12.00", "set": "", "source": "default"}
 
 
 async def test_no_value_or_digest_reaches_the_orchestrators_log(

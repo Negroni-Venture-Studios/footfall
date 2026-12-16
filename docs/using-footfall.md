@@ -64,6 +64,8 @@ Once the run ends, **Hosts** lists the hosts its containers reached and the name
 
 **Stop the run** ends a run that has not finished. Only the person who started the run and the admins see the button.
 
+A run that is estimated above its token's allowance waits for you. Its page shows a notice that it is waiting for your approval, with the estimate, the allowance, what you have spent today, and the time Footfall cancels the run if nobody approves it. **Approve the run** puts it in the queue. **Drop the run** cancels it as declined. The run shows no findings until it starts, and the page does not refresh. Only the person who started the run sees the two buttons. Everyone else who can see the run reads who must approve it. An admin sees **Stop the run** too. Footfall cancels a run that nobody approves within a day. Its page says so.
+
 ## Tokens
 
 An agent token lets a coding agent start and read runs as you. A script or a continuous integration job can use one too. Everyone who can sign in has the Tokens tab.
@@ -74,7 +76,7 @@ To make a token, fill in **Make a token**:
 2. Choose what it can do. **Start and read runs** lets an agent start runs and read what they found. **Read runs** lets it read runs only.
 3. Tick the repositories it may reach. None ticked means every repository you can read. A token reaches only repositories you can still read on GitHub.
 4. Choose when it expires: in 30 days, in 90 days, in a year, or never.
-5. Give its allowance in dollars. Runs estimated above it wait until you approve them. It can be from $0 to the cost ceiling for a run. Leave it empty for $5, or for the ceiling when that is lower. A token that only reads runs takes no allowance.
+5. Give its allowance in dollars. Runs estimated above it wait until you approve them. It can be from $0 to the highest allowance in Settings. Leave it empty for the default allowance, or for the highest when that is lower. A token that only reads runs takes no allowance.
 6. Click **Make the token**.
 
 The page then shows the token once. Footfall keeps only its digest. Copy the token before you leave the page.
@@ -95,11 +97,12 @@ Only admins see Settings.
 - **Anthropic key** holds the key that full runs use. Paste the key and click **Add the key**, or **Replace the key** once there is one. The page shows only the key's last four characters.
 - **Runs** holds the model, how many personas a run may have, how many run at once, how long the queue may be, how many actions each persona may take, and the personas a run uses by default.
 - **Spending** holds the ceilings for a run and for the whole instance each day.
+- **Agents** holds the default allowance for a new token and the highest allowance a token may have.
 - **People** lists what each person has spent, with each person's own daily ceiling.
 - **Access and records** holds the team that may sign in and how many days Footfall keeps each run.
 - **GitHub App** links to the App's settings on GitHub.
 
-Runs, Spending, and Access and records each have a **Save** button. So does each person under People. Under each field the page says whether an admin set the value here, a `FOOTFALL_` setting gave it, or it is Footfall's default. [Configuring Footfall](configuration.md#settings) explains the `FOOTFALL_` settings.
+Runs, Spending, Agents, and Access and records each have a **Save** button. So does each person under People. Under each field the page says whether an admin set the value here, a `FOOTFALL_` setting gave it, or it is Footfall's default. [Configuring Footfall](configuration.md#settings) explains the `FOOTFALL_` settings.
 
 ## The audit log
 

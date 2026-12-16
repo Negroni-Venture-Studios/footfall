@@ -52,6 +52,19 @@
 </div>
 </section>
 
+<section class="settings-section" id="agents" aria-labelledby="agents-h">
+<div class="section-about"><h2 id="agents-h">Agents</h2><p class="lede">Limits for the runs that coding agents start.</p></div>
+<div class="section-body">
+<form class="form" method="post" action="/settings">
+{% csrf_token %}
+<input type="hidden" name="section" value="agents">
+<div class="field-row">
+{% for field in agents %}{% include "footfall/settings_field.html" %}{% endfor %}</div>
+<div class="form-foot">{% if saved == "agents" %}{% include "footfall/settings_saved.html" %}{% endif %}<button class="btn btn-primary" type="submit">Save</button></div>
+</form>
+</div>
+</section>
+
 <section class="settings-section" id="people" aria-labelledby="people-h">
 <div class="section-about"><h2 id="people-h">People</h2><p class="lede">What each person has spent, and their own daily ceiling. A blank ceiling means the default of {{ person_default }}.</p></div>
 <div class="section-body">

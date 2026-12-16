@@ -1,5 +1,6 @@
 """What Settings holds, how each value resolves, and how a change is checked and recorded."""
 
+from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
 
@@ -30,6 +31,8 @@ GOOD_AND_BAD: dict[str, tuple[str, object, str]] = {
     "queued_runs": ("31", 31, "1.5"),
     "run_ceiling_usd": ("7.5", Decimal("7.50"), "1000.01"),
     "day_ceiling_usd": ("80", Decimal("80.00"), "-4"),
+    "default_allowance_usd": ("3.25", Decimal("3.25"), "1000.01"),
+    "allowance_cap_usd": ("7.5", Decimal("7.50"), "-1"),
     "team": ("qa-team", "qa-team", "not a slug"),
     "retention_days": ("30", 30, "four"),
     "default_personas": (
@@ -351,3 +354,55 @@ def test_a_model_the_admin_cannot_choose_is_refused_without_naming_scripts() -> 
 def test_a_bad_run_ceiling_always_states_its_range(text: str) -> None:
     with pytest.raises(SettingsRefused, match=r"from 0\.01 to 1000"):
         parse("run_ceiling_usd", text, persona_ids=PERSONA_IDS, organisation=True)
+
+
+def test_the_allowances_resolve_from_settings_then_their_defaults() -> None:
+    base = replace(load_limits({}), run_ceiling_usd=Decimal("9.40"))
+    found = resolve(None, "", base)
+    assert (found.default_allowance_usd, found.allowance_cap_usd) == (
+        Decimal("5.00"),
+        Decimal("9.40"),
+    )
+    assert found.sources["default_allowance_usd"] == "default"
+    assert found.sources["allowance_cap_usd"] == "default"
+
+    row = InstanceSettings(default_allowance_usd=Decimal("3.25"), allowance_cap_usd=Decimal("7.50"))
+    found = resolve(row, "", base)
+    assert (found.default_allowance_usd, found.allowance_cap_usd) == (
+        Decimal("3.25"),
+        Decimal("7.50"),
+    )
+    assert found.sources["default_allowance_usd"] == "settings"
+    assert found.sources["allowance_cap_usd"] == "settings"
+
+
+def test_the_cap_follows_a_run_ceiling_set_in_settings() -> None:
+    found = resolve(InstanceSettings(run_ceiling_usd=Decimal("8.60")), "", load_limits({}))
+    assert found.allowance_cap_usd == Decimal("8.60")
+    assert found.sources["allowance_cap_usd"] == "default"
+
+
+@pytest.mark.parametrize("name", ["default_allowance_usd", "allowance_cap_usd"])
+def test_an_allowance_setting_is_dollars_from_0_to_1000(name: str) -> None:
+    for text, value in (
+        ("0", Decimal("0.00")),
+        ("0.5", Decimal("0.50")),
+        ("1000", Decimal("1000.00")),
+    ):
+        assert parse(name, text, persona_ids=PERSONA_IDS, organisation=True) == value
+    label = "Default allowance" if name == "default_allowance_usd" else "Highest allowance"
+    for bad in ("-1", "1.234", "1000.01", "1e3"):
+        with pytest.raises(SettingsRefused) as refused:
+            parse(name, bad, persona_ids=PERSONA_IDS, organisation=True)
+        assert str(refused.value) == (
+            f"{label} must be dollars from 0 to 1000, with at most two decimal places, not {bad!r}."
+        )
+
+
+@pytest.mark.usefixtures("database")
+def test_a_changed_allowance_is_recorded_in_the_audit_log() -> None:
+    change(583231, "octocat", {"default_allowance_usd": "3.25"}, load_limits({}), now=NOW)
+    [entry] = AuditEvent.objects.all()
+    assert entry.action == AuditEvent.Action.SETTING_CHANGED
+    assert entry.detail.startswith("Default allowance: ")
+    assert "$3.25" in entry.detail
