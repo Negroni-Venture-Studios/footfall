@@ -44,3 +44,8 @@ def test_no_paths_run_isolation() -> None:
 def test_a_quoted_path_runs_isolation() -> None:
     """git quotes a path with unusual characters. The script does not unquote it."""
     assert _answer('"docs/caf\\303\\251.md"') == "isolation=true\n"
+
+
+def test_a_file_moved_into_docs_runs_isolation() -> None:
+    """With renames off, git lists a moved file's old path as well as its new one."""
+    assert _answer("docs/policy.py", "footfall/proxy/policy.py") == "isolation=true\n"

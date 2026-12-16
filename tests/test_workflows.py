@@ -176,4 +176,6 @@ def test_isolation_skips_only_what_the_changes_job_rules_out() -> None:
     assert runs in masks
     assert "fetch-depth: 2" in changes
     assert 'if [ "$EVENT" != pull_request ]; then' in changes
-    assert "git diff --name-only HEAD^1 HEAD | python3 -I scripts/isolation_needed.py" in changes
+    # Without --no-renames, a file moved into docs/ would list only its new path.
+    command = "git diff --no-renames --name-only HEAD^1 HEAD | python3 -I scripts/isolation_needed.py"
+    assert command in changes
