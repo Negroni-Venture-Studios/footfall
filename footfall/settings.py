@@ -1,11 +1,11 @@
 """Django settings, for the orchestrator's models and migrations and for the web process's.
 
 One module serves both. Each process points the default connection at a file of its own and
-migrates only its own app there: the orchestrator the run database and `runs`, the web process
-its own database and `web`. The orchestrator and the other commands sign and hash nothing and
-have no `SECRET_KEY`. Only the web process reads `FOOTFALL_SECRET_KEY`, and it is kept out of
-`footfall.__main__.Settings`, whose `repr` would print it. The web settings below are ignored
-by the orchestrator.
+migrates only its own apps there: the orchestrator the run database and `runs`, the web process
+its own database and five apps: `contenttypes`, `auth`, `people`, `oauth2_provider`, and `web`.
+The orchestrator and the other commands sign and hash nothing and have no `SECRET_KEY`. Only the
+web process reads `FOOTFALL_SECRET_KEY`, and it is kept out of `footfall.__main__.Settings`,
+whose `repr` would print it. The web settings below are ignored by the orchestrator.
 """
 
 import os
@@ -15,7 +15,17 @@ from django.utils.csp import CSP
 
 from footfall.peers import ORCHESTRATOR_SOCKET_DEFAULT
 
-INSTALLED_APPS: Final = ["footfall.runs", "footfall.web"]
+# One list serves every process. `footfall.db` says which of these each one migrates.
+INSTALLED_APPS: Final = [
+    "django.contrib.contenttypes",
+    "django.contrib.auth",
+    "footfall.runs",
+    "footfall.web.people",
+    "oauth2_provider",
+    "footfall.web",
+]
+# The OAuth server's users are the people who sign in, keyed by their GitHub id.
+AUTH_USER_MODEL: Final = "people.Person"
 USE_TZ: Final = True
 TIME_ZONE: Final = "UTC"
 DEFAULT_AUTO_FIELD: Final = "django.db.models.BigAutoField"
@@ -64,6 +74,7 @@ MIDDLEWARE: Final = [
     "django.middleware.csp.ContentSecurityPolicyMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
+    "footfall.web.middleware.PersonUser",
     "django.middleware.csrf.CsrfViewMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
     "footfall.web.middleware.OrchestratorDown",
