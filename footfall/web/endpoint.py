@@ -22,6 +22,7 @@ from typing import Any, Final
 
 from asgiref.sync import async_to_sync, sync_to_async
 from django.conf import settings
+from django.db import connections
 from django.http import HttpRequest, HttpResponse
 from django.utils.crypto import salted_hmac
 from django.views.decorators.csrf import csrf_exempt
@@ -423,6 +424,23 @@ def _error(code: int, message: str) -> dict[str, object]:
     return {"jsonrpc": "2.0", "id": None, "error": {"code": code, "message": message}}
 
 
+def _closing[**P, R](function: Callable[P, R]) -> Callable[P, R]:
+    """`function`, for a thread of asgiref's pool, closing that thread's database connections
+    when it returns. Looking up an OAuth token opens one there, and Django closes only the
+    request's own thread's connections at its end."""
+
+    def closing(*args: P.args, **kwargs: P.kwargs) -> R:
+        try:
+            return function(*args, **kwargs)
+        finally:
+            connections.close_all()
+
+    return closing
+
+
+_answer_and_close = _closing(answer)
+
+
 @csrf_exempt
 async def mcp(request: HttpRequest) -> HttpResponse:
     if request.method != "POST":
@@ -441,7 +459,7 @@ async def mcp(request: HttpRequest) -> HttpResponse:
     except (ValueError, RecursionError):
         return _json(400, _error(-32700, "Parse error"))
     try:
-        reply = await sync_to_async(answer, thread_sensitive=False)(
+        reply = await sync_to_async(_answer_and_close, thread_sensitive=False)(
             app(),
             request.headers,
             message,

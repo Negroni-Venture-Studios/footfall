@@ -706,6 +706,34 @@ def list_apps(client: Client, bearer: str) -> Any:
     return post(client, modern("tools/call", {"name": "list_apps", "arguments": {}}), bearer=bearer)
 
 
+def test_the_endpoint_closes_the_connections_its_threads_open(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    """The request is answered in a thread of asgiref's pool, where looking up an OAuth token
+    opens a connection to the web database. Django closes only the request's own thread's
+    connections, so the endpoint closes that one. Left open, it lingers until Python 3.13 or
+    later collects it with a ResourceWarning."""
+    import threading
+
+    from django.db.backends.base.base import BaseDatabaseWrapper
+    from django.db.backends.signals import connection_created
+
+    opened: list[BaseDatabaseWrapper] = []
+
+    def note(sender: object, connection: BaseDatabaseWrapper, **kwargs: object) -> None:
+        if threading.current_thread() is not threading.main_thread():
+            opened.append(connection)
+
+    bearer = a_client_bearer(client, orchestrator)
+    connection_created.connect(note)
+    try:
+        assert list_apps(client, bearer).json()["result"]["isError"] is False
+    finally:
+        connection_created.disconnect(note)
+    assert opened, "the lookup opened no connection in another thread"
+    assert all(each.connection is None for each in opened)
+
+
 def test_an_oauth_token_calls_a_tool(client: Client, orchestrator: FakeOrchestrator) -> None:
     bearer = a_client_bearer(client, orchestrator)
     result = list_apps(client, bearer).json()["result"]
