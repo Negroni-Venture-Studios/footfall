@@ -6,7 +6,6 @@ the resource are, and which scopes exist. Nothing here logs a token, a code, or 
 """
 
 import asyncio
-import hashlib
 import unicodedata
 from collections.abc import Iterable
 from datetime import datetime, timedelta
@@ -22,6 +21,7 @@ from oauth2_provider.models import clear_expired as clear_library_expired
 from oauth2_provider.oauth2_validators import OAuth2Validator
 
 from footfall.orchestrator.client import OrchestratorRefused, PersonAccess
+from footfall.token_value import digest
 from footfall.web import orchestrator
 from footfall.web.models import ClientApproval
 from footfall.web.sessions import end_sessions_of
@@ -167,7 +167,9 @@ def caller_for(token: str, wait: float | None = None) -> Caller | None:
     person's others of that age. An orchestrator that does not answer raises."""
     found = (
         AccessToken.objects.select_related("application")
-        .filter(token_checksum=hashlib.sha256(token.encode()).hexdigest())
+        # The library keeps the SHA-256 of each token's UTF-8 bytes, as Footfall does for agent
+        # tokens. A slow hash would add nothing to a random value of this length.
+        .filter(token_checksum=digest(token))
         .first()
     )
     if found is None or found.is_expired() or resource() not in found.resource:
