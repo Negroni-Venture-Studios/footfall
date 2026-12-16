@@ -43,6 +43,7 @@ urlpatterns = [
     path("runs/<run:run_id>/screenshots/<path:path>", runs.screenshot_view, name="screenshot"),
     path("tokens", tokens.tokens_page),
     path("tokens/<int:token>/revoke", tokens.revoke),
+    path("tokens/clients/<int:approval>/revoke", tokens.revoke_client),
     path("static/<path:name>", views.asset),
     path("favicon.svg", views.favicon),
     path("theme", chrome.theme),

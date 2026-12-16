@@ -156,6 +156,9 @@ class FakeOrchestrator:
         kept = (allowance or self.allowance_default) if scope == "runs" else None
         return ClientApproved(scope, tuple(name.lower() for name in repositories), kept)
 
+    async def revoke_client(self, by: int, *, client: str, returns_to: str) -> None:
+        self._call("revoke_client", by=by, client=client, returns_to=returns_to)
+
     async def audit(self, action: str) -> None:
         self._call("audit", action=action)
 

@@ -924,3 +924,23 @@ def test_claude_code_connects_through_its_documented_metadata_document(
         redirect_uri="http://localhost:54321/callback",
     )
     assert tokens["access_token"]
+
+
+def test_a_call_marks_the_approval_used_at_most_once_a_minute(
+    client: Client, orchestrator: FakeOrchestrator, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bearer = a_client_bearer(client, orchestrator)
+    assert ClientApproval.objects.get().last_used_at is None
+    base = timezone.now()
+    offset = [0]
+    monkeypatch.setattr(timezone, "now", lambda: base + timedelta(seconds=offset[0]))
+
+    assert list_apps(client, bearer).json()["result"]["isError"] is False
+    first = ClientApproval.objects.get().last_used_at
+    assert first == base
+    offset[0] = 30
+    list_apps(client, bearer)
+    assert ClientApproval.objects.get().last_used_at == first
+    offset[0] = 61
+    list_apps(client, bearer)
+    assert ClientApproval.objects.get().last_used_at == base + timedelta(seconds=61)

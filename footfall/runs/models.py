@@ -339,6 +339,7 @@ class AuditEvent(models.Model):
         TOKEN_MADE = "token_made"  # noqa: S105  # an audit action, not a secret
         TOKEN_REVOKED = "token_revoked"  # noqa: S105  # an audit action, not a secret
         CLIENT_APPROVED = "client_approved"
+        CLIENT_REVOKED = "client_revoked"
 
     at = models.DateTimeField(db_index=True)
     action = models.CharField(max_length=32, choices=Action)

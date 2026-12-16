@@ -1017,6 +1017,7 @@ def test_the_default_callers_are_the_orchestrators_own_user_and_the_web_process(
         "approve_client",
         "allowed_clients",
         "client_document",
+        "revoke_client",
     } == OPERATIONS
     assert {
         "start_from_github",
@@ -1050,9 +1051,10 @@ def test_the_default_callers_are_the_orchestrators_own_user_and_the_web_process(
         "approve_client",
         "allowed_clients",
         "client_document",
+        "revoke_client",
     } == WEB_OPERATIONS
-    assert len(OPERATIONS) == 37
-    assert len(WEB_OPERATIONS) == 31
+    assert len(OPERATIONS) == 38
+    assert len(WEB_OPERATIONS) == 32
 
 
 # ---------------------------------------------------------------- the GitHub operations
@@ -7039,3 +7041,54 @@ async def test_a_second_fetch_for_a_stuck_host_is_refused_at_once_for_capacity(
         assert again["name"] == "Claude"
     finally:
         lookups.release.set()
+
+
+# ---------------------------------------------------------------- revoking a client
+
+
+async def test_revoke_client_records_the_revocation(workspaces: Path) -> None:
+    await an_admin_and_others()
+    callers = {os.getuid(): WEB_OPERATIONS}
+    async with serving(
+        workspaces, FakeExecute(), serve_queue=False, callers=callers, clock=lambda: NOW
+    ) as live:
+        await live.client.revoke_client(2, client="Claude", returns_to="claude.ai")
+        await live.client.revoke_client(2, client="Claude Code", returns_to="this computer")
+    assert await audit_rows() == [
+        ("client_revoked", 2, "octocat", "Claude, returning to claude.ai"),
+        ("client_revoked", 2, "octocat", "Claude Code, returning to this computer"),
+    ]
+
+
+@pytest.mark.parametrize("by", [3, 4], ids=["no longer allowed", "unknown"])
+async def test_revoke_client_refuses_a_refused_person(admin_live: Live, by: int) -> None:
+    reply = await request(
+        admin_live.socket, "revoke_client", by=by, client="Claude", returns_to="claude.ai"
+    )
+    assert reply == {"ok": False, "error": NO_ACCESS}
+    assert not await AuditEvent.objects.aexists()
+
+
+@pytest.mark.parametrize(
+    ("fields", "rule"),
+    [
+        ({"client": ""}, "client must be 1 to 64 printable characters naming the client"),
+        ({"client": "C" * 65}, "client must be 1 to 64 printable characters naming the client"),
+        ({"client": "Cl\x00ude"}, "client must be 1 to 64 printable characters naming the client"),
+        (
+            {"returns_to": ""},
+            "returns_to must be 1 to 253 printable characters naming where the client returns",
+        ),
+        (
+            {"returns_to": "h" * 254},
+            "returns_to must be 1 to 253 printable characters naming where the client returns",
+        ),
+    ],
+)
+async def test_revoke_client_checks_its_fields(
+    admin_live: Live, fields: dict[str, Any], rule: str
+) -> None:
+    whole = {"by": 2, "client": "Claude", "returns_to": "claude.ai"}
+    reply = await request(admin_live.socket, "revoke_client", **{**whole, **fields})
+    assert reply == {"ok": False, "error": rule}
+    assert not await AuditEvent.objects.aexists()

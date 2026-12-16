@@ -36,6 +36,7 @@ and lets each ask only for its own ops.
     {"op": "sign_in", "code": "...", "verifier": "...", "redirect_uri": "https://..."}
     {"op": "person", "id": 583231}
     {"op": "oauth_person", "id": 583231}
+    {"op": "revoke_client", "by": 583231, "client": "Claude", "returns_to": "claude.ai"}
     {"op": "allowed_clients"}
     {"op": "client_document", "url": "https://claude.ai/oauth/client-metadata"}
     {"op": "audit", "action": "setup_code_used"}
@@ -88,6 +89,9 @@ and answers what it accepted. `oauth_person` answers as `person` does, with when
 was last refused, and the hosts Settings lists as allowed clients, and records that a client
 used their access. `allowed_clients` answers those hosts alone, for the consent page and the
 permission check before a first fetch. Neither carries a token, a code, or a verifier.
+
+`revoke_client` records that a person revoked an OAuth client, before the web process deletes
+its tokens, codes, and approval.
 
 `client_document` fetches the metadata document of an OAuth client from its address (see
 `footfall.orchestrator.client_documents`) and answers the client's name, its redirect
@@ -603,6 +607,7 @@ _OPS: Final[Mapping[str, Mapping[str, tuple[Callable[[object], bool], str]]]] = 
     "agent_token": {"digest": _DIGEST},
     "oauth_person": {"id": _ID},
     "allowed_clients": {},
+    "revoke_client": {"by": _ID, "client": _CLIENT, "returns_to": _RETURNS_TO},
     "client_document": {"url": _DOCUMENT_URL},
     "approve_client": {
         "by": _ID,
@@ -648,6 +653,7 @@ WEB_OPERATIONS: Final = frozenset(
         "approve_client",
         "allowed_clients",
         "client_document",
+        "revoke_client",
     }
 )
 
@@ -924,6 +930,8 @@ class Orchestrator:
                 person = await self._github().oauth_person(fields["id"])
                 hosts = await sync_to_async(allowed_clients)()
                 return {**person, "allowed_clients": list(hosts)}
+            case "revoke_client":
+                return await sync_to_async(self._revoke_client)(fields)
             case "allowed_clients":
                 return {"hosts": list(await sync_to_async(allowed_clients)())}
             case "client_document":
@@ -1135,6 +1143,16 @@ class Orchestrator:
                 )
             except TokenRefused as refused:
                 raise Refused(str(refused)) from None
+
+    def _revoke_client(self, fields: Mapping[str, Any]) -> dict[str, object]:
+        with transaction.atomic():
+            client_approvals.revoke(
+                _viewer(fields["by"]),
+                client=fields["client"],
+                returns_to=fields["returns_to"],
+                now=self._clock(),
+            )
+            return {}
 
     def _agent_token(self, digest: str) -> dict[str, object]:
         with transaction.atomic():

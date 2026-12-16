@@ -14,7 +14,20 @@ from footfall import audit, db  # noqa: F401  # db configures Django before the 
 from footfall.agent_tokens import SCOPES, WHAT, TokenRefused, allowance_from, readable_by
 from footfall.runs.models import AuditEvent, Person
 
-__all__ = ["approve"]
+__all__ = ["approve", "revoke"]
+
+
+def revoke(person: Person, *, client: str, returns_to: str, now: datetime) -> None:
+    """Record that `person` revoked an OAuth client. The web process deletes its tokens, codes,
+    and approval after this returns, so an entry may stand for a revocation the web database
+    then failed to make."""
+    audit.record(
+        AuditEvent.Action.CLIENT_REVOKED,
+        at=now,
+        person_id=person.github_id,
+        login=person.login,
+        detail=f"{client}, returning to {returns_to}",
+    )
 
 
 def approve(

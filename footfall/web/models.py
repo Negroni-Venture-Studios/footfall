@@ -49,6 +49,10 @@ class ClientApproval(models.Model):
     repositories = models.JSONField(default=list)
     allowance_usd = models.DecimalField(max_digits=10, decimal_places=2, null=True)
     approved_at = models.DateTimeField()
+    # The host the client returns to when it was approved, empty for an app on this computer.
+    returns_to = models.CharField(max_length=253, blank=True, default="")
+    # When a call last used the approval, at most once a minute.
+    last_used_at = models.DateTimeField(null=True)
 
     class Meta:
         constraints: ClassVar = [

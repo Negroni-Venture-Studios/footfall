@@ -1194,6 +1194,10 @@ class OrchestratorClient:
             )
         )
 
+    async def revoke_client(self, by: int, *, client: str, returns_to: str) -> None:
+        """Record that the person `by` revoked an OAuth client, which returned to `returns_to`."""
+        await self._call("revoke_client", by=by, client=client, returns_to=returns_to)
+
     async def audit(self, action: str) -> None:
         """Add an event of the web process's own to the audit log. It carries no detail."""
         await self._call("audit", action=action)

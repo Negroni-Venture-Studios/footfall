@@ -261,6 +261,7 @@ class ConsentView(AuthorizationView):
                         None if approved.allowance_usd is None else Decimal(approved.allowance_usd)
                     ),
                     "approved_at": timezone.now(),
+                    "returns_to": oauth.returns_to(uri) or "",
                 },
             )
         asked = {

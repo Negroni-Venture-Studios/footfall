@@ -32,7 +32,26 @@
 </table></div>
 {% else %}<p>No tokens yet.</p>
 {% endif %}</section>
-{% if listed %}<section class="section narrow" aria-labelledby="make-h">
+{% if listed %}<section class="section" aria-labelledby="clients-h">
+<div class="section-head"><h2 id="clients-h">Approved clients</h2><p>Agents you approved when they asked to sign in, such as Claude.</p></div>
+{% if clients %}<div class="table-wrap"><table class="data stack">
+<thead><tr><th scope="col">Client</th><th scope="col">Returns to</th><th scope="col">Can</th><th scope="col">Repositories</th><th scope="col" class="r">Allowance</th><th scope="col">Approved</th><th scope="col">Last used (UTC)</th><th scope="col"><span class="visually-hidden">Revoke</span></th></tr></thead>
+<tbody>
+{% for item in clients %}<tr>
+<th scope="row" class="full">{{ item.name }}</th>
+<td data-label="Returns to">{% if item.returns_to == this_computer %}{{ item.returns_to }}{% else %}<span class="mono">{{ item.returns_to }}</span>{% endif %}</td>
+<td data-label="Can">{{ item.can }}</td>
+<td class="full" data-label="Repositories">{% for name in item.repositories %}<span class="mono">{{ name }}</span>{% if not forloop.last %}, {% endif %}{% empty %}Every repository you can read{% endfor %}</td>
+<td class="r" data-label="Allowance">{{ item.allowance }}</td>
+<td data-label="Approved">{{ item.approved }}</td>
+<td class="when" data-label="Last used">{{ item.last_used }}</td>
+<td><form class="inline-form" method="post" action="/tokens/clients/{{ item.id }}/revoke">{% csrf_token %}<button class="btn" type="submit" aria-label="Revoke {{ item.name }}">Revoke</button></form></td>
+</tr>
+{% endfor %}</tbody>
+</table></div>
+{% else %}<p>No clients yet.</p>
+{% endif %}</section>
+<section class="section narrow" aria-labelledby="make-h">
 <div class="section-head"><h2 id="make-h">Make a token</h2></div>
 {% if message %}<p class="error" role="alert">{{ message }}</p>{% endif %}
 <form class="form" method="post" action="/tokens">

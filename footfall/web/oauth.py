@@ -15,6 +15,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from asgiref.sync import async_to_sync
 from django.conf import settings
+from django.db.models import Q
 from django.utils import timezone
 from oauth2_provider.models import AccessToken, Application, Grant, RefreshToken
 from oauth2_provider.models import clear_expired as clear_library_expired
@@ -32,6 +33,7 @@ from footfall.web.tools import Caller
 __all__ = [
     "REFRESH_LAPSES",
     "SCOPES",
+    "USE_EVERY",
     "Validator",
     "allowed_person",
     "caller_for",
@@ -50,6 +52,8 @@ SCOPES: Final = ("runs", "read")
 REFRESH_LAPSES: Final = timedelta(days=30)
 _DEFAULT_PORT: Final = {"http": 80, "https": 443}
 _NAME_MOST: Final = 64
+# How often a call marks its approval used.
+USE_EVERY: Final = timedelta(minutes=1)
 
 
 def issuer() -> str:
@@ -193,6 +197,10 @@ def caller_for(token: str, wait: float | None = None) -> Caller | None:
         if listed
         else list(readable.values())
     )
+    now = timezone.now()
+    ClientApproval.objects.filter(pk=approval.pk).filter(
+        Q(last_used_at__isnull=True) | Q(last_used_at__lt=now - USE_EVERY)
+    ).update(last_used_at=now)
     runs = "runs" in found.scope.split() and approval.scope == "runs"
     allowance: Decimal | None = approval.allowance_usd if runs else None
     uris = found.application.redirect_uris.split()

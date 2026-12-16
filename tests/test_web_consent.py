@@ -16,6 +16,7 @@ from tests.oauth_flows import (
     CLAUDE_CALLBACK,
     LOCAL_CALLBACK,
     STATE,
+    approve,
     asked,
     claude_client,
     local_client,
@@ -470,3 +471,14 @@ def test_an_approval_the_orchestrator_refuses_for_the_person_is_not_kept(
     response = client.post(AUTHORIZE, approval_form(app, CLAUDE_CALLBACK))
     assert response.status_code == 400
     assert not ClientApproval.objects.exists()
+
+
+def test_an_approval_keeps_where_the_client_returns(
+    client: Client, known: FakeOrchestrator
+) -> None:
+    signed_in(client, known)
+    claude, code = claude_client(), local_client()
+    approve(client, claude, CLAUDE_CALLBACK)
+    approve(client, code, LOCAL_CALLBACK)
+    kept = {a.application.name: a.returns_to for a in ClientApproval.objects.all()}
+    assert kept == {"Claude": "claude.ai", "Claude Code": ""}
