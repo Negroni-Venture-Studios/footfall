@@ -96,6 +96,21 @@ def test_the_browser_install_fetches_from_archive_ubuntu_com() -> None:
     assert "exit 1" in step
 
 
+def test_the_browser_install_drops_microsofts_package_repository() -> None:
+    """GitHub's runners list Microsoft's package repository, which has answered apt with 403 and
+    failed the browsers' install. Footfall needs nothing from it. The step before the install
+    removes it and fails if it is still listed.
+    """
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+    job = ci.split("\n  test:\n", 1)[1].split("\n  security:\n", 1)[0]
+    before = job.split("- name: Install Chromium and WebKit", 1)[0]
+    step = before.rsplit("\n      - name: ", 1)[1]
+    listed = "grep -l 'packages\\.microsoft\\.com' /etc/apt/sources.list.d/*"
+    assert f"{{ {listed} 2>/dev/null || true; }} | xargs -r sudo rm -f" in step
+    still = "grep -rqs 'packages\\.microsoft\\.com' /etc/apt/sources.list /etc/apt/sources.list.d"
+    assert still in step
+
+
 def _step(job: str, name: str) -> str:
     """The text of the step called NAME in JOB, up to the next step or the end of the job."""
     return job.split(f"- name: {name}\n", 1)[1].split("\n      - ", 1)[0]

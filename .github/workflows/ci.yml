@@ -160,6 +160,14 @@ jobs:
             echo "$sources still names a mirror file" >&2
             exit 1
           fi
+          # The runners also list Microsoft's package repository, which has answered apt with 403.
+          # Footfall needs nothing from it.
+          # grep finds nothing on a runner that lists none, which is no failure.
+          { grep -l 'packages\.microsoft\.com' /etc/apt/sources.list.d/* 2>/dev/null || true; } | xargs -r sudo rm -f
+          if grep -rqs 'packages\.microsoft\.com' /etc/apt/sources.list /etc/apt/sources.list.d; then
+            echo "Microsoft's package repository is still listed" >&2
+            exit 1
+          fi
       # Ubuntu's mirrors are sometimes slow. A stalled install fails here after 10 minutes.
       # An install that finishes in time leaves the tests at least 20 of the job's 30 minutes.
       - name: Install Chromium and WebKit for Playwright, the version pinned by uv.lock
