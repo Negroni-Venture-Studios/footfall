@@ -59,6 +59,7 @@ _INCOMPLETE: Final = "Fill in every field of the form, then make the token."
 _NO_SUCH_TOKEN: Final = "There is no such token."  # noqa: S105  # a message, not a secret
 _NO_SUCH_CLIENT: Final = "There is no such client."
 _THIS_COMPUTER: Final = "this computer"
+_RETURNS_TO_MOST: Final = 253  # what the orchestrator takes for where a client returns
 _ID_MOST: Final = 2**63 - 1  # the largest id the orchestrator takes
 _SIGN_IN_AGAIN: Final = {NO_ACCESS: RefusalPage("footfall/signin.html", NO_ACCESS, 403)}
 
@@ -256,9 +257,12 @@ def revoke(request: HttpRequest, token: int) -> HttpResponse:
 def revoke_client(request: HttpRequest, approval: int) -> HttpResponse:
     """Revoke a client the person approved with one click and come back to the page.
 
-    The orchestrator records the revocation first. Then, in one transaction, the person's access
-    tokens, refresh tokens, and codes for that client go, and the approval. Other people's stay,
-    and the client's own row stays. An orchestrator that does not answer deletes nothing."""
+    The orchestrator records the revocation first, and an entry it refuses for its fields no
+    longer stops the revocation. Only a refusal of the person does, or an orchestrator that
+    does not answer, which shows the page that says to try again. Then, in one transaction,
+    the person's access tokens, refresh tokens, and codes for that client go, and the approval.
+    Other people's stay, and the client's own row stays.
+    """
     person = current_person(request)
     if person is None:
         return redirect("/signin")
@@ -276,10 +280,13 @@ def revoke_client(request: HttpRequest, approval: int) -> HttpResponse:
         async_to_sync(orchestrator.connect().revoke_client)(
             person.id,
             client=oauth.client_name(found.application, uris[0] if uris else ""),
-            returns_to=found.returns_to or _THIS_COMPUTER,
+            returns_to=(found.returns_to or _THIS_COMPUTER)[:_RETURNS_TO_MOST],
         )
     except OrchestratorRefused as refusal:
-        return turned_away(request, refusal, _SIGN_IN_AGAIN)
+        # Only a refusal of the person stops the revocation. One of the entry's fields, which
+        # the cuts above should prevent, must never leave a client's tokens working.
+        if str(refusal) == NO_ACCESS:
+            return turned_away(request, refusal, _SIGN_IN_AGAIN)
     with transaction.atomic():
         for model in (AccessToken, RefreshToken, Grant):
             model.objects.filter(user_id=person.id, application=found.application).delete()

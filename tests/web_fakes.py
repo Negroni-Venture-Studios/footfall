@@ -27,6 +27,8 @@ from footfall.orchestrator.client import (
     TokensView,
 )
 from footfall.orchestrator.run_page import NO_SUCH_SCREENSHOT
+from footfall.orchestrator.server import _CLIENT as SERVER_CLIENT
+from footfall.orchestrator.server import _RETURNS_TO as SERVER_RETURNS_TO
 from footfall.orchestrator.server import UNUSABLE_DOCUMENT
 from footfall.orchestrator.visible import NO_SUCH_RUN
 
@@ -158,6 +160,13 @@ class FakeOrchestrator:
 
     async def revoke_client(self, by: int, *, client: str, returns_to: str) -> None:
         self._call("revoke_client", by=by, client=client, returns_to=returns_to)
+        # What the orchestrator's operation checks of its fields.
+        for name, value, (fits, rule) in (
+            ("client", client, SERVER_CLIENT),
+            ("returns_to", returns_to, SERVER_RETURNS_TO),
+        ):
+            if not fits(value):
+                raise OrchestratorRefused(f"{name} {rule}")
 
     async def audit(self, action: str) -> None:
         self._call("audit", action=action)

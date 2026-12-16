@@ -543,3 +543,55 @@ def test_a_refused_person_who_revokes_is_sent_to_sign_in(
     answer = client.post(f"/tokens/clients/{mine.id}/revoke")
     assert answer.status_code == 403
     assert holdings(OCTOCAT)[0] == 1
+
+
+def test_a_client_with_a_300_character_hostname_is_revoked(
+    client: Client, signed_in: FakeOrchestrator
+) -> None:
+    long = "a" * 300
+    app = claude_client()
+    Application.objects.filter(pk=app.pk).update(
+        name="", redirect_uris=f"https://{long}.example/cb"
+    )
+    app.refresh_from_db()
+    tokens = connect(client, signed_in, app, redirect_uri=f"https://{long}.example/cb")
+    mine = ClientApproval.objects.get()
+    ClientApproval.objects.filter(pk=mine.pk).update(returns_to=f"{long}.example")
+    signed_in.calls.clear()
+
+    answer = client.post(f"/tokens/clients/{mine.id}/revoke")
+
+    assert (answer.status_code, answer["Location"]) == (303, "/tokens")
+    (sent,) = calls(signed_in, "revoke_client")
+    assert 1 <= len(str(sent["client"])) <= 64
+    assert 1 <= len(str(sent["returns_to"])) <= 253
+    assert holdings(OCTOCAT) == (0, 0, 0, 0)
+    assert oauth.caller_for(tokens["access_token"]) is None
+
+
+def test_a_refusal_for_a_field_still_revokes(client: Client, signed_in: FakeOrchestrator) -> None:
+    app = claude_client()
+    tokens = connect(client, signed_in, app)
+    mine = ClientApproval.objects.get()
+    signed_in.refusals["revoke_client"] = "client must be 1 to 64 printable characters"
+    answer = client.post(f"/tokens/clients/{mine.id}/revoke")
+    assert (answer.status_code, answer["Location"]) == (303, "/tokens")
+    assert holdings(OCTOCAT) == (0, 0, 0, 0)
+    assert oauth.caller_for(tokens["access_token"]) is None
+
+
+def test_an_orchestrator_that_does_not_answer_deletes_nothing_and_says_to_try_again(
+    client: Client, signed_in: FakeOrchestrator
+) -> None:
+    tokens = connect(client, signed_in, claude_client())
+    mine = ClientApproval.objects.get()
+
+    async def unreachable(*args: Any, **kwargs: Any) -> None:
+        raise OrchestratorUnreachable("nothing answers")
+
+    signed_in.revoke_client = unreachable  # type: ignore[method-assign]
+    answer = client.post(f"/tokens/clients/{mine.id}/revoke")
+    assert answer.status_code == 503
+    assert "Try again in a minute." in answer.content.decode()
+    assert holdings(OCTOCAT)[0] == 1
+    assert oauth.caller_for(tokens["access_token"]) is not None

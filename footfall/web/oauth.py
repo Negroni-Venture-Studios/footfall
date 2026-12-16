@@ -221,7 +221,7 @@ def caller_for(token: str, wait: float | None = None) -> Caller | None:
 def client_name(application: Application, uri: str) -> str:
     """The client's name on one line: a control character is a space, a format character such as
     one that reverses the text is dropped, runs of space are one, and the name is cut to 64
-    characters. A client with no name is called by the host of its callback."""
+    characters. A client with no name is called by the host of its callback, cut to the same."""
     kept = []
     for character in application.name:
         category = unicodedata.category(character)
@@ -232,7 +232,7 @@ def client_name(application: Application, uri: str) -> str:
     if name:
         return name
     try:
-        return urlsplit(uri).hostname or "An app"
+        return (urlsplit(uri).hostname or "An app")[:_NAME_MOST]
     except ValueError:
         return "An app"
 
