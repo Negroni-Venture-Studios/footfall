@@ -62,13 +62,20 @@ _RUNS: Final = (
     ("max_actions", "numeric"),
 )
 _SPENDING: Final = (("run_ceiling_usd", "decimal"), ("day_ceiling_usd", "decimal"))
+_AGENTS: Final = (("default_allowance_usd", "decimal"), ("allowance_cap_usd", "decimal"))
 _ACCESS: Final = (("team", "text"), ("retention_days", "numeric"))
-_DOLLARS: Final = ("run_ceiling_usd", "day_ceiling_usd")
+_DOLLARS: Final = (
+    "run_ceiling_usd",
+    "day_ceiling_usd",
+    "default_allowance_usd",
+    "allowance_cap_usd",
+)
 # The sections the form at /settings saves, each with the names it sends. A section sends
 # only its own, so that a value typed in another section and not saved is never sent.
 _SECTIONS: Final[dict[str, tuple[str, ...]]] = {
     "runs": (*(name for name, _ in _RUNS), "default_personas"),
     "spending": tuple(name for name, _ in _SPENDING),
+    "agents": tuple(name for name, _ in _AGENTS),
     "records": tuple(name for name, _ in _ACCESS),
 }
 # Every section a save returns to. The key and the people have forms of their own.
@@ -85,6 +92,7 @@ class _Field:
     placeholder: str
     source: str
     note: str
+    lead: str = ""
 
 
 def _source(name: str, source: str) -> str:
@@ -92,6 +100,8 @@ def _source(name: str, source: str) -> str:
         return "Set here."
     if source == "environment" and name in ENVIRONMENT:
         return f"From {ENVIRONMENT[name]}."
+    if name == "allowance_cap_usd":
+        return "The default is the ceiling for a run."
     return "The default."
 
 
@@ -129,6 +139,11 @@ def _fields(
         one = view.values[name]
         label = f"{LABELS[name]}, in dollars" if name in _DOLLARS else LABELS[name]
         note = "Leave it empty to let every member sign in." if name == "team" else ""
+        lead = (
+            "Runs estimated above a token's or a client's allowance wait for approval."
+            if name == "default_allowance_usd"
+            else ""
+        )
         fields.append(
             _Field(
                 name=name,
@@ -138,6 +153,7 @@ def _fields(
                 placeholder=one.value,
                 source=_source(name, one.source),
                 note=note,
+                lead=lead,
             )
         )
     return fields
@@ -171,6 +187,7 @@ def _render(
         "model": model,
         "runs": runs,
         "spending": _fields(view, _SPENDING, typed),
+        "agents": _fields(view, _AGENTS, typed),
         "records": _fields(view, _ACCESS, typed),
         "personas": [(one, one in ticked) for one in view.personas],
         "personas_source": _source("default_personas", chosen.source),

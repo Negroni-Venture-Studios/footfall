@@ -5491,6 +5491,64 @@ async def test_a_token_round_trips_through_the_client(workspaces: Path) -> None:
     ]
 
 
+async def test_tokens_offers_the_default_and_the_cap_from_settings(workspaces: Path) -> None:
+    await an_admin_and_others()
+    await InstanceSettings.objects.acreate(
+        id=1, default_allowance_usd=Decimal("3.25"), allowance_cap_usd=Decimal("7.50")
+    )
+    callers = {os.getuid(): WEB_OPERATIONS}
+    async with serving(
+        workspaces, FakeExecute(), serve_queue=False, callers=callers, clock=lambda: NOW
+    ) as live:
+        assert await live.client.tokens(2) == TokensView((), "7.50", "3.25")
+        await InstanceSettings.objects.filter(pk=1).aupdate(allowance_cap_usd=Decimal("2.10"))
+        assert await live.client.tokens(2) == TokensView((), "2.10", "2.10")
+
+
+async def test_make_token_refuses_an_allowance_above_the_cap_from_settings(
+    workspaces: Path,
+) -> None:
+    await an_admin_and_others()
+    await InstanceSettings.objects.acreate(id=1, allowance_cap_usd=Decimal("7.50"))
+    callers = {os.getuid(): WEB_OPERATIONS}
+    async with serving(
+        workspaces, FakeExecute(), serve_queue=False, callers=callers, clock=lambda: NOW
+    ) as live:
+        refusal = (
+            r"^The allowance must be dollars from 0 to 7\.50, with at most two decimal "
+            r"places, not '7\.51'\.$"
+        )
+        with pytest.raises(OrchestratorRefused, match=refusal):
+            await live.client.make_token(
+                2,
+                name="over",
+                scope="runs",
+                repositories=[],
+                expires="30",
+                allowance="7.51",
+                digest=A_DIGEST,
+            )
+        await live.client.make_token(
+            2,
+            name="at-the-cap",
+            scope="runs",
+            repositories=[],
+            expires="30",
+            allowance="7.50",
+            digest="e" * 64,
+        )
+        [row] = (await live.client.tokens(2)).tokens
+        assert row.allowance_usd == "7.50"
+
+
+async def test_settings_lists_the_two_allowances(admin_live: Live) -> None:
+    await InstanceSettings.objects.acreate(id=1, default_allowance_usd=Decimal("3.25"))
+    reply = await request(admin_live.socket, "settings", by=1)
+    values = reply["result"]["values"]
+    assert values["default_allowance_usd"] == {"value": "3.25", "set": "3.25", "source": "settings"}
+    assert values["allowance_cap_usd"] == {"value": "12.00", "set": "", "source": "default"}
+
+
 async def test_no_value_or_digest_reaches_the_orchestrators_log(
     workspaces: Path, caplog: pytest.LogCaptureFixture
 ) -> None:

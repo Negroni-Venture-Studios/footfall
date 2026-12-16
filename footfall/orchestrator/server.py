@@ -906,16 +906,18 @@ class Orchestrator:
     def _tokens(self, by: int) -> dict[str, Any]:
         with transaction.atomic():
             person = _viewer(by)
-            cap = load(self._base).run_ceiling_usd
+            found = load(self._base)
+            cap = found.allowance_cap_usd
             return {
-                "tokens": agent_tokens.listing(person, self._clock()),
+                "tokens": agent_tokens.listing(person, self._clock(), cap),
                 "allowance_most": _text_of(cap),
-                "allowance_default": _text_of(min(agent_tokens.DEFAULT_ALLOWANCE, cap)),
+                "allowance_default": _text_of(min(found.default_allowance_usd, cap)),
             }
 
     def _make_token(self, fields: Mapping[str, Any]) -> dict[str, int]:
         with transaction.atomic():
             person = _viewer(fields["by"])
+            found = load(self._base)
             try:
                 made = agent_tokens.make(
                     person,
@@ -925,7 +927,8 @@ class Orchestrator:
                     expires=fields["expires"],
                     allowance=fields["allowance"],
                     digest=fields["digest"],
-                    cap=load(self._base).run_ceiling_usd,
+                    cap=found.allowance_cap_usd,
+                    default=found.default_allowance_usd,
                     now=self._clock(),
                 )
             except TokenRefused as refused:

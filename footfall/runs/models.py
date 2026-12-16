@@ -230,6 +230,8 @@ class InstanceSettings(models.Model):
     max_actions = models.PositiveIntegerField(null=True)
     run_ceiling_usd = models.DecimalField(max_digits=10, decimal_places=2, null=True)
     day_ceiling_usd = models.DecimalField(max_digits=10, decimal_places=2, null=True)
+    default_allowance_usd = models.DecimalField(max_digits=10, decimal_places=2, null=True)
+    allowance_cap_usd = models.DecimalField(max_digits=10, decimal_places=2, null=True)
     default_personas = models.JSONField(null=True)  # a list of persona ids
 
     class Meta:
