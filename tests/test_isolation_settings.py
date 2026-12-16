@@ -98,8 +98,9 @@ def test_a_job_fails_the_run_when_the_isolation_log_shows_a_secret_or_a_forged_c
     it must not find, and fails if it does."""
     workflow = (ROOT / ".github" / "workflows" / "isolation.yml").read_text()
     job = workflow.split("\n  masks:\n", 1)[1]
-    assert "needs: isolation" in job
-    assert "if: ${{ !cancelled() }}" in job
+    # It runs whether the isolation tests pass or fail, and is skipped only with them.
+    assert "needs: [changes, isolation]" in job
+    assert "if: ${{ !cancelled() && needs.changes.outputs.isolation != 'false' }}" in job
     assert re.search(r"permissions:\n\s+actions: read\n", job)
     # No mask command is written any more, so the log holds none, masked or in clear.
     assert "FOOTFALL-MASK-CHECK" not in workflow
