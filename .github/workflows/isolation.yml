@@ -22,8 +22,38 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # A pull request that changes only documents, the Markdown files at the top of the
+  # repository, or the web pages' static files cannot change the sandbox, so its isolation and
+  # masks jobs are skipped. GitHub counts a skipped job as passed for the required checks.
+  # Every other pull request runs them, and so does every push to main. If this job fails or
+  # says nothing, they run.
+  changes:
+    name: changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      isolation: ${{ steps.paths.outputs.isolation }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Whether the change can touch the sandbox
+        id: paths
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT" != pull_request ]; then
+            echo "isolation=true" >> "$GITHUB_OUTPUT"
+          else
+            # A pull request's checkout is the branch merged into main, so its first parent is main.
+            git diff --name-only HEAD^1 HEAD | python3 -I scripts/isolation_needed.py >> "$GITHUB_OUTPUT"
+          fi
+
   isolation:
     name: isolation
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.isolation != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -211,8 +241,8 @@ jobs:
   # rather than waiting for someone to read the log. It counts lines and prints none of them.
   masks:
     name: masks
-    needs: isolation
-    if: ${{ !cancelled() }}
+    needs: [changes, isolation]
+    if: ${{ !cancelled() && needs.changes.outputs.isolation != 'false' }}
     runs-on: ubuntu-24.04
     # Up to 10 minutes for the log and 5 for the annotations.
     timeout-minutes: 20

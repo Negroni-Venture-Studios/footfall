@@ -159,3 +159,21 @@ def test_an_action_has_one_commit_in_every_workflow() -> None:
             commits.setdefault(action, set()).add(commit)
     assert commits
     assert {action: found for action, found in commits.items() if len(found) > 1} == {}
+
+
+def test_isolation_skips_only_what_the_changes_job_rules_out() -> None:
+    """A pull request made only of documents and static files skips isolation and masks.
+    A push to main runs them, and so does a changes job that failed or said nothing.
+    """
+    workflow = (ROOT / ".github" / "workflows" / "isolation.yml").read_text()
+    runs = "if: ${{ !cancelled() && needs.changes.outputs.isolation != 'false' }}"
+    changes = workflow.split("\n  changes:\n", 1)[1].split("\n  isolation:\n", 1)[0]
+    isolation = workflow.split("\n  isolation:\n", 1)[1].split("\n  masks:\n", 1)[0]
+    masks = workflow.split("\n  masks:\n", 1)[1]
+    assert "    needs: changes\n" in isolation
+    assert runs in isolation
+    assert "    needs: [changes, isolation]\n" in masks
+    assert runs in masks
+    assert "fetch-depth: 2" in changes
+    assert 'if [ "$EVENT" != pull_request ]; then' in changes
+    assert "git diff --name-only HEAD^1 HEAD | python3 -I scripts/isolation_needed.py" in changes
