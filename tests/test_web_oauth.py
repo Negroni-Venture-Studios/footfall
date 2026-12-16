@@ -179,7 +179,9 @@ def test_the_database_keeps_no_token_value(client: Client, orchestrator: FakeOrc
     assert AccessToken.objects.filter(token_checksum=checksum(second["access_token"])).exists()
 
 
-@pytest.mark.parametrize("grant", ["password", "client_credentials"])
+@pytest.mark.parametrize(
+    "grant", ["password", "client_credentials", "urn:ietf:params:oauth:grant-type:jwt-bearer"]
+)
 def test_only_the_code_and_refresh_grants_are_served(
     client: Client, orchestrator: FakeOrchestrator, grant: str
 ) -> None:

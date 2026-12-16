@@ -3,8 +3,10 @@
 A client has from 1 to 10 redirect addresses, which `redirect_fit` holds to a plain host
 name, so that no address carries a character that could reach a request line or a Content
 Security Policy. A client is public and asks for the authorisation code grant, and may add
-the refresh token grant. It holds no secret. Each refusal says fixed words and never repeats
-what it was given, because a client wrote it.
+the refresh token grant. A client serves the same document to every server. Its document may
+therefore list grants that Footfall does not serve. Footfall ignores those grants. A client holds
+no secret. Each refusal says fixed words and never repeats what it was given, because a client
+wrote it.
 """
 
 import re
@@ -127,7 +129,9 @@ def judge(metadata: object, *, client_id: str | None = None) -> ClientMetadata |
     the refusal, so it takes it as a value rather than an exception.
 
     With `client_id`, the metadata's own `client_id` must equal it, as a fetched document's
-    must. `scope` and every field Footfall does not know are ignored.
+    must, and grants Footfall does not serve are ignored. A registration is made to Footfall
+    alone, so it may list only the grants Footfall serves. `scope` and every field Footfall does
+    not know are ignored.
     """
     if not isinstance(metadata, dict):
         return Refusal("invalid_client_metadata", _NOT_OBJECT)
@@ -143,7 +147,7 @@ def judge(metadata: object, *, client_id: str | None = None) -> ClientMetadata |
         not isinstance(grants, list)
         or not all(isinstance(grant, str) for grant in grants)
         or "authorization_code" not in grants
-        or not set(grants) <= _GRANTS
+        or (client_id is None and not set(grants) <= _GRANTS)
         or metadata.get("response_types", ["code"]) != ["code"]
     ):
         return Refusal("invalid_client_metadata", _GRANT_OR_RESPONSE)

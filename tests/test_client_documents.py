@@ -266,14 +266,30 @@ async def test_an_answer_that_is_not_a_json_object_is_refused(raw: bytes) -> Non
     [
         {"client_id": "https://claude.ai/oauth/claude-code-client-metadata"},
         {"grant_types": ["client_credentials"]},
+        {"grant_types": ["refresh_token", "urn:ietf:params:oauth:grant-type:jwt-bearer"]},
         {"client_secret": "zed-marker-31"},
         {"redirect_uris": ["https://zed.example;script-src/cb"]},
     ],
-    ids=["another address", "client credentials", "a secret", "an unfit address"],
+    ids=["another address", "client credentials", "no code grant", "a secret", "an unfit address"],
 )
 async def test_a_document_is_held_to_the_rules(fields: dict[str, object]) -> None:
     with pytest.raises(DocumentRefused):
         await fetched(served(document(**fields)))
+
+
+async def test_claudes_own_document_is_kept() -> None:
+    """The document Claude's web, desktop, and mobile apps served on 16 December 2026, byte for
+    byte. It lists the jwt-bearer grant, which Footfall does not serve and ignores."""
+    url = "https://claude.ai/oauth/mcp-oauth-client-metadata"
+    body = (
+        b'{"client_id":"https://claude.ai/oauth/mcp-oauth-client-metadata","client_name":"Claude",'
+        b'"client_uri":"https://claude.ai","redirect_uris":["https://claude.ai/api/mcp/auth_callback"],'
+        b'"grant_types":["authorization_code","refresh_token",'
+        b'"urn:ietf:params:oauth:grant-type:jwt-bearer"],"response_types":["code"],'
+        b'"token_endpoint_auth_method":"none"}'
+    )
+    assert len(body) == 342
+    assert await fetched(served(body), url=url) == Document("Claude", (CALLBACK,), 86400)
 
 
 @pytest.mark.parametrize(
