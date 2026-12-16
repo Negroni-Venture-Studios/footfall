@@ -22,6 +22,8 @@ and lets each ask only for its own ops.
     {"op": "runs_for", "by": 583231}
     {"op": "run_page", "by": 583231, "run_id": "r_...", "within": null}
     {"op": "stop", "by": 583231, "run_id": "r_...", "within": ["owner/name"]}
+    {"op": "approve", "by": 583231, "run_id": "r_...", "within": null, "through": null}
+    {"op": "drop", "by": 583231, "run_id": "r_...", "within": null, "through": "desk"}
     {"op": "screenshot", "by": 583231, "run_id": "r_...", "path": "walker/screenshots/03.jpg",
      "within": null}
     {"op": "apps", "by": 583231, "within": null}
@@ -394,6 +396,12 @@ def _is_optional_allowance(value: object) -> bool:
     )
 
 
+def _is_optional_client_name(value: object) -> bool:
+    return value is None or (
+        isinstance(value, str) and 1 <= len(value) <= 64 and value.isprintable()
+    )
+
+
 def _is_within(value: object) -> bool:
     return value is None or _is_repositories(value)
 
@@ -450,6 +458,10 @@ _ALLOWANCE = (
     _is_optional_allowance,
     f"must be dollars from 0 to {MOST_DOLLARS} with at most two decimal places, or null",
 )
+_THROUGH = (
+    _is_optional_client_name,
+    "must be 1 to 64 characters naming the client that answered, or null",
+)
 _WITHIN = (_is_within, "must be a list of up to 100 repositories, or null")
 _WEB_ACTION = (_is_web_action, f"must be one of {', '.join(sorted(WEB_ACTIONS))}")
 _SCREENSHOT = (
@@ -497,6 +509,8 @@ _OPS: Final[Mapping[str, Mapping[str, tuple[Callable[[object], bool], str]]]] = 
     "kept_days": {"by": _ID},
     "run_page": {"by": _ID, "run_id": _RUN, "within": _WITHIN},
     "stop": {"by": _ID, "run_id": _RUN, "within": _WITHIN},
+    "approve": {"by": _ID, "run_id": _RUN, "within": _WITHIN, "through": _THROUGH},
+    "drop": {"by": _ID, "run_id": _RUN, "within": _WITHIN, "through": _THROUGH},
     "screenshot": {"by": _ID, "run_id": _RUN, "path": _SCREENSHOT, "within": _WITHIN},
     "apps": {"by": _ID, "within": _WITHIN},
     "personas": {"by": _ID},
@@ -536,6 +550,8 @@ WEB_OPERATIONS: Final = frozenset(
         "kept_days",
         "run_page",
         "stop",
+        "approve",
+        "drop",
         "screenshot",
         "github",
         "create_app",
@@ -752,6 +768,7 @@ class Orchestrator:
             case "runs":
                 return await sync_to_async(_newest)()
             case "runs_for":
+                await self.lapse(self._clock())
                 return await sync_to_async(_runs_for)(fields["by"])
             case "kept_days":
                 return await self.kept_days(fields["by"])
@@ -759,6 +776,10 @@ class Orchestrator:
                 return await self.run_page(fields["by"], fields["run_id"], fields["within"])
             case "stop":
                 return await self.stop(fields["by"], fields["run_id"], fields["within"])
+            case "approve":
+                return await self.approve(fields)
+            case "drop":
+                return await self.drop(fields)
             case "screenshot":
                 return await self.screenshot(
                     fields["by"], fields["run_id"], fields["path"], fields["within"]
@@ -1220,13 +1241,21 @@ class Orchestrator:
         except Run.DoesNotExist:  # swept since it was read
             raise Refused(NO_SUCH_RUN.format(run_id=run_id)) from None
 
-    async def _refuse_a_reached_ceiling(self, person_id: int) -> None:
-        """Refuse a full run when the day's ceiling or the person's has been reached."""
+    async def _reached(self, person_id: int) -> str | None:
+        """Why a full run cannot start: the day's ceiling or the person's has been reached,
+        or None."""
         if self._day is not None and self._day.reached():
-            raise Refused(self._day.reason_before_start)
+            return self._day.reason_before_start
         person = await self._people.of_person(person_id)
         if person.reached():
-            raise Refused(person.reason_before_start)
+            return person.reason_before_start
+        return None
+
+    async def _refuse_a_reached_ceiling(self, person_id: int) -> None:
+        """Refuse a full run when the day's ceiling or the person's has been reached."""
+        reason = await self._reached(person_id)
+        if reason is not None:
+            raise Refused(reason)
 
     async def _read_from_github(
         self, repository: str, ref: str, brief: str, login: str
@@ -1452,9 +1481,10 @@ class Orchestrator:
         """What the run's page shows the person `by`, when they may see the run. Its place in
         the queue, and whether it is stopping, are read first, and count only if the run's row
         then says it is queued, or not over."""
+        await self.lapse(self._clock())
         place = self.queue.place(run_id)
         stopping = self._stopping(run_id)
-        return await sync_to_async(_run_page)(by, run_id, place, stopping, within)
+        return await sync_to_async(_run_page)(by, run_id, place, stopping, within, self._clock())
 
     async def stop(self, by: int, run_id: str, within: list[str] | None) -> dict[str, Any]:
         """Stop a run for the person `by`, as `cancel` does, when they may see it and started
@@ -1468,7 +1498,7 @@ class Orchestrator:
         except Run.DoesNotExist:  # swept since it was read
             raise Refused(NO_SUCH_RUN.format(run_id=run_id)) from None
         if asked:
-            source = f"{run.repository} at {run.commit[:7]}" if run.repository else run.app_name
+            source = _source_of(run)
             await sync_to_async(audit.record)(
                 AuditEvent.Action.RUN_STOPPED,
                 at=self._clock(),
@@ -1477,6 +1507,85 @@ class Orchestrator:
                 detail=_run_detail(source, run_id),
             )
         return stopped
+
+    async def lapse(self, now: datetime) -> int:
+        """Cancel every run awaiting approval that was made a day or more before `now`, with
+        the reason that nobody approved it, and return how many. Each is taken from the queue
+        first, with one synchronous call, so that an approval or a drop at the same moment and
+        this decide it between them: the one that takes the run records its entry, and the
+        other finds it gone. A lapse has no person against it."""
+        cutoff = now - approval.WAITS
+        overdue = await sync_to_async(_overdue)(cutoff)
+        lapsed = 0
+        for run_id in overdue:
+            if self.queue.take_awaiting(run_id) is None:
+                continue
+            await sync_to_async(_cancel_queued)(run_id, approval.UNAPPROVED)
+            run = await Run.objects.aget(id=run_id)
+            await sync_to_async(audit.record)(
+                AuditEvent.Action.RUN_LAPSED,
+                at=now,
+                person_id=None,
+                login="",
+                detail=_run_detail(_source_of(run), run_id, run.token_name),
+            )
+            LOG.info("run %s lapsed: nobody approved it", run_id)
+            lapsed += 1
+        return lapsed
+
+    async def _answerable(self, fields: Mapping[str, Any]) -> tuple[Person, Run]:
+        """The person and the run an approval or a drop is for, after the overdue runs lapse,
+        or Refused: no such run, not theirs to answer, or not awaiting approval."""
+        await self.lapse(self._clock())
+        return await sync_to_async(_answerer)(fields["by"], fields["run_id"], fields["within"])
+
+    async def approve(self, fields: Mapping[str, Any]) -> dict[str, Any]:
+        """Approve a run awaiting approval, for the person who started it. The approval is
+        recorded either way. A run whose person's or instance's daily ceiling has been reached
+        since fails at once with that ceiling's reason, and never enters the queue. Otherwise it
+        joins the back of the queue."""
+        person, run = await self._answerable(fields)
+        run_id = run.id
+        reason = await self._reached(person.github_id)
+        slots = self.queue.take_awaiting(run_id)
+        if slots is None:
+            raise Refused(approval.NOT_AWAITING)
+        # Only the row's update is awaited between the take and the requeue. A stop in that
+        # moment finds the run off the queue and asks it to stop, and it ends as stopped.
+        if reason is None:
+            await sync_to_async(_set_state)(run_id, Run.State.QUEUED, "")
+            place = self.queue.requeue(run_id, slots)
+            state = Run.State.QUEUED
+        else:
+            await sync_to_async(fail_queued)(run_id, reason)
+            place = 0
+            state = Run.State.FAILED
+        await self._record_answer(AuditEvent.Action.RUN_APPROVED, person, run, fields["through"])
+        LOG.info("run %s was approved", run_id)
+        return {"run_id": run_id, "state": state.value, "place": place}
+
+    async def drop(self, fields: Mapping[str, Any]) -> dict[str, Any]:
+        """Decline a run awaiting approval, for the person who started it: it is cancelled
+        with the reason that it was declined."""
+        person, run = await self._answerable(fields)
+        if self.queue.take_awaiting(run.id) is None:
+            raise Refused(approval.NOT_AWAITING)
+        await sync_to_async(_cancel_queued)(run.id, approval.DECLINED)
+        await self._record_answer(AuditEvent.Action.RUN_DECLINED, person, run, fields["through"])
+        LOG.info("run %s was declined", run.id)
+        return {"run_id": run.id, "state": Run.State.CANCELLED.value}
+
+    async def _record_answer(
+        self, action: AuditEvent.Action, person: Person, run: Run, through: str | None
+    ) -> None:
+        how = ", on its page" if through is None else f", through {through}"
+        await sync_to_async(audit.record)(
+            action,
+            at=self._clock(),
+            person_id=person.github_id,
+            login=person.login,
+            detail=_run_detail(_source_of(run), run.id, run.token_name, how),
+        )
 
     async def screenshot(
         self, by: int, run_id: str, path: str, within: list[str] | None
@@ -1598,6 +1707,39 @@ def _probe(github: GitHub, token: str, names: list[str]) -> dict[str, bool | Non
     }
 
 
+def _source_of(run: Run) -> str:
+    """Where a run's files came from, as an audit entry says it."""
+    return f"{run.repository} at {run.commit[:7]}" if run.repository else run.app_name
+
+
+def _overdue(cutoff: datetime) -> list[str]:
+    """The runs awaiting approval that were made at or before `cutoff`, oldest first."""
+    return list(
+        Run.objects.filter(state=Run.State.AWAITING_APPROVAL, created_at__lte=cutoff)
+        .order_by("created_at", "id")
+        .values_list("id", flat=True)
+    )
+
+
+def _set_state(run_id: str, state: Run.State, reason: str) -> None:
+    """Move a run that still awaits approval to `state`."""
+    Run.objects.filter(id=run_id, state=Run.State.AWAITING_APPROVAL).update(
+        state=state, reason=reason
+    )
+
+
+def _answerer(by: int, run_id: str, within: list[str] | None) -> tuple[Person, Run]:
+    """The person `by` and the run, when they may answer it, or Refused: there is no such
+    run for them, it is not theirs to answer, or it is not awaiting approval."""
+    with transaction.atomic():
+        person, run = _visible(by, run_id, within)
+        if run.started_by != person.github_id:
+            raise Refused(approval.NOT_YOURS_TO_APPROVE)
+        if run.state != Run.State.AWAITING_APPROVAL:
+            raise Refused(approval.NOT_AWAITING)
+    return person, run
+
+
 def _stoppable(by: int, run_id: str, within: list[str] | None) -> tuple[Person, Run]:
     """The person `by` and the run, when they may see it and may stop it, or Refused."""
     with transaction.atomic():
@@ -1630,19 +1772,29 @@ def _encoded_screenshot(folder: Path, run_id: str, path: str) -> dict[str, str]:
 
 
 def _run_page(
-    by: int, run_id: str, place: int | None, stopping: bool, within: list[str] | None
+    by: int,
+    run_id: str,
+    place: int | None,
+    stopping: bool,
+    within: list[str] | None,
+    now: datetime,
 ) -> dict[str, object]:
     """The run's page for the person `by`, read as one snapshot, or Refused. The personas'
     files are read before the snapshot is opened."""
     personas = load_personas(load_devices())
     with transaction.atomic():
         person, run = _visible(by, run_id, within)
+        # Only the person who started a run awaiting approval answers it, and only they are
+        # told what they have spent today.
+        approves = run.state == Run.State.AWAITING_APPROVAL and run.started_by == person.github_id
         return page_of(
             run,
             place=place,
             may_stop=may_stop(person, run),
             stopping=stopping,
             personas=personas,
+            may_approve=approves,
+            spent_today=spent_by(person.github_id, _start_of_day(now)) if approves else None,
         )
 
 
@@ -1869,12 +2021,14 @@ def _newest() -> list[dict[str, Any]]:
     ]
 
 
-def _cancel_queued(run_id: str) -> None:
+def _cancel_queued(run_id: str, why: str = CANCELLED) -> None:
+    """Cancel a run that was queued or awaiting approval, with `why`, once its slot in the
+    queue is taken."""
     with transaction.atomic():
-        Run.objects.filter(id=run_id, state=Run.State.QUEUED).update(
-            state=Run.State.CANCELLED, reason=CANCELLED, finished_at=timezone.now()
-        )
-        end_persona_rows(run_id, CANCELLED)
+        Run.objects.filter(
+            id=run_id, state__in=(Run.State.QUEUED, Run.State.AWAITING_APPROVAL)
+        ).update(state=Run.State.CANCELLED, reason=why, finished_at=timezone.now())
+        end_persona_rows(run_id, why)
 
 
 def _fail_row(run_id: str, why: str) -> None:
@@ -2170,11 +2324,21 @@ class PersonSpends:
         return spend
 
 
-async def _sweep_once(limits: Limits, results: Path) -> None:
-    """Sweep the old runs, keeping them for the days Settings says, else `limits` says, then
+async def _sweep_once(
+    limits: Limits, results: Path, *, lapse: Callable[[datetime], Awaitable[int]]
+) -> None:
+    """Lapse the runs nobody approved, then
+    sweep the old runs, keeping them for the days Settings says, else `limits` says, then
     prune the audit entries past their year, then delete the agent tokens past their expiry.
     Each step that fails is logged by its error's class and never stops the others; the next
     sweep tries again."""
+    try:
+        lapsed = await lapse(timezone.now())
+    except DatabaseError as error:
+        LOG.warning("the lapse failed (%s); the next one tries again", type(error).__name__)
+    else:
+        if lapsed:
+            LOG.info("the lapse cancelled %d runs nobody approved", lapsed)
     try:
         found = await sync_to_async(load)(limits)
         deleted = await sweep(found.retention_days, results, timezone.now())
@@ -2199,20 +2363,24 @@ async def _sweep_once(limits: Limits, results: Path) -> None:
             LOG.info("the token sweep deleted %d expired agent tokens", dropped)
 
 
-async def _sweep_hourly(limits: Limits, results: Path) -> None:
+async def _sweep_hourly(
+    limits: Limits, results: Path, lapse: Callable[[datetime], Awaitable[int]]
+) -> None:
     """Sweep once an hour, for as long as the service runs. A sweep that fails for any reason
     is logged by its class and frames, never its message, and tried again next hour: it must
     not stop the service and the runs under way."""
     while True:
         await asyncio.sleep(SWEEP_EVERY)
-        await _sweep_guarded(limits, results)
+        await _sweep_guarded(limits, results, lapse)
 
 
-async def _sweep_guarded(limits: Limits, results: Path) -> None:
+async def _sweep_guarded(
+    limits: Limits, results: Path, lapse: Callable[[datetime], Awaitable[int]]
+) -> None:
     """One sweep that never raises: a failure for any reason is logged by its class and
     frames, never its message."""
     try:
-        await _sweep_once(limits, results)
+        await _sweep_once(limits, results, lapse=lapse)
     except Exception as error:  # noqa: BLE001  # any kind, logged by class and frames
         LOG.warning(
             "the sweep failed (%s); the next one tries again\n%s",
@@ -2308,12 +2476,12 @@ async def run_service(
     # As Settings has them now, not only the environment's.
     orchestrator.queue.limits = effective_limits
     await recover(orchestrator.queue, runner, workspaces)
-    await _sweep_guarded(base, results)
+    await _sweep_guarded(base, results, orchestrator.lapse)
     async with listening(orchestrator, socket_path, callers=callers, group=socket_group) as server:
         LOG.info("the orchestrator is serving %s", socket_path)
         background = [
             asyncio.create_task(orchestrator.queue.serve()),
-            asyncio.create_task(_sweep_hourly(base, results)),
+            asyncio.create_task(_sweep_hourly(base, results, orchestrator.lapse)),
             asyncio.create_task(checks.run()),
         ]
         try:

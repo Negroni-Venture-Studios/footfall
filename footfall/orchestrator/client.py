@@ -391,6 +391,12 @@ class RunSummary:
     max_actions: int
     # The name of the agent token that started the run; blank when no token did.
     token_name: str = ""
+    # For a run awaiting approval: its estimate, the allowance it was judged against, and when
+    # it lapses. `may_approve` is true only for the person who started it, who is then also
+    # told `spent_today_usd`, and who does not stop it.
+    awaiting: Awaiting | None = None
+    may_approve: bool = False
+    spent_today_usd: str | None = None
 
 
 @dataclass(frozen=True)
@@ -691,6 +697,9 @@ def parse_run_page(value: object) -> RunPage:
             stopping=_bool(run, "stopping"),
             max_actions=_whole(run, "max_actions"),
             token_name=_text(run, "token_name"),
+            awaiting=_awaiting(run.get("awaiting")),
+            may_approve=bool(_optional_bool(run, "may_approve")),
+            spent_today_usd=_optional_text(run, "spent_today_usd"),
         ),
         testers=[_persona_line(one) for one in _list(data.get("testers"))],
         done=_whole(data, "done"),
@@ -732,6 +741,15 @@ def _token_row(value: object) -> TokenRow:
         allowance_usd=_optional_text(data, "allowance_usd"),
         expires_at=_optional_text(data, "expires_at"),
         last_used_at=_optional_text(data, "last_used_at"),
+    )
+
+
+def _awaiting(value: object) -> Awaiting | None:
+    if value is None:
+        return None
+    data = _object(value)
+    return Awaiting(
+        _text(data, "estimate_usd"), _text(data, "allowance_usd"), _text(data, "lapses_at")
     )
 
 
@@ -936,6 +954,27 @@ class OrchestratorClient:
     async def stop(self, by: int, run_id: str, *, within: Sequence[str] | None) -> str:
         """Stop the run for the person `by`, and return its state as it stands."""
         reply = await self._call("stop", by=by, run_id=run_id, within=_listed(within))
+        return _text(_object(reply), "state")
+
+    async def approve(
+        self, by: int, run_id: str, *, within: Sequence[str] | None, through: str | None = None
+    ) -> str:
+        """Approve the run awaiting approval for the person `by`, who started it, and return
+        its state: queued, or failed when a daily ceiling has been reached since. `through` is
+        the name of the client that answered, or None for the run's page."""
+        reply = await self._call(
+            "approve", by=by, run_id=run_id, within=_listed(within), through=through
+        )
+        return _text(_object(reply), "state")
+
+    async def drop(
+        self, by: int, run_id: str, *, within: Sequence[str] | None, through: str | None = None
+    ) -> str:
+        """Decline the run awaiting approval for the person `by`, who started it, and return
+        its state, which is cancelled."""
+        reply = await self._call(
+            "drop", by=by, run_id=run_id, within=_listed(within), through=through
+        )
         return _text(_object(reply), "state")
 
     async def screenshot(

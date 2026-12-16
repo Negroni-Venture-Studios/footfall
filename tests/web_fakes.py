@@ -192,6 +192,18 @@ class FakeOrchestrator:
         self._call("stop", by=by, run_id=run_id, within=_listed(within))
         return "cancelled"
 
+    async def approve(
+        self, by: int, run_id: str, *, within: Sequence[str] | None, through: str | None = None
+    ) -> str:
+        self._call("approve", by=by, run_id=run_id, within=_listed(within), through=through)
+        return "queued"
+
+    async def drop(
+        self, by: int, run_id: str, *, within: Sequence[str] | None, through: str | None = None
+    ) -> str:
+        self._call("drop", by=by, run_id=run_id, within=_listed(within), through=through)
+        return "cancelled"
+
     async def screenshot(
         self, by: int, run_id: str, path: str, *, within: Sequence[str] | None
     ) -> bytes:

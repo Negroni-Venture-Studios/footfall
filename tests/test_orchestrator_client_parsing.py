@@ -1,6 +1,7 @@
 """The client reads the orchestrator's replies with functions that need no socket, so that a
 saved reply reads exactly as a live one does."""
 
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -348,3 +349,30 @@ def test_an_answer_for_a_run_awaiting_approval_parses_with_its_estimate() -> Non
 def test_an_answer_for_a_queued_run_parses_as_before() -> None:
     assert parse_started({"run_id": RUN, "place": 3}) == Started(RUN, 3, "queued", None)
     assert parse_started({"run_id": RUN, "state": "queued", "place": 3}) == Started(RUN, 3)
+
+
+def test_a_page_for_a_run_awaiting_approval_parses_with_its_notice() -> None:
+    run = {
+        **RUN_PAGE_REPLY["run"],
+        "state": "awaiting_approval",
+        "awaiting": {
+            "estimate_usd": "7.00",
+            "allowance_usd": "3.25",
+            "lapses_at": "2026-12-11T15:02:00+00:00",
+        },
+        "may_approve": True,
+        "spent_today_usd": "1.85",
+    }
+    parsed = parse_run_page({**RUN_PAGE_REPLY, "run": run})
+    assert parsed.run.awaiting == Awaiting("7.00", "3.25", "2026-12-11T15:02:00+00:00")
+    assert (parsed.run.may_approve, parsed.run.spent_today_usd) == (True, "1.85")
+
+
+def test_a_page_without_the_notice_parses_with_the_defaults() -> None:
+    parsed = parse_run_page(RUN_PAGE_REPLY)
+    assert (parsed.run.awaiting, parsed.run.may_approve, parsed.run.spent_today_usd) == (
+        None,
+        False,
+        None,
+    )
+    assert replace(parsed.run) == RUN_PAGE.run
