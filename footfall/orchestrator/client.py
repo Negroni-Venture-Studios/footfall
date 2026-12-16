@@ -28,6 +28,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Final, TextIO, cast
 
+from footfall.client_metadata import NAME_MOST, REDIRECTS_MOST, redirect_fit
 from footfall.manifest import load_brief, load_manifest, require_listed
 from footfall.orchestrator.doctor import Check
 from footfall.orchestrator.export import (
@@ -60,6 +61,7 @@ __all__ = [
     "App",
     "Awaiting",
     "ClientApproved",
+    "ClientDocument",
     "FindingView",
     "GroupView",
     "HostsView",
@@ -178,6 +180,16 @@ class PersonAccess:
     # The hosts Settings lists as allowed clients, none for any client. Only `oauth_person`
     # answers it, and it must.
     allowed_clients: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ClientDocument:
+    """What the orchestrator kept of a client's metadata document: the client's name, which may
+    be empty, its redirect addresses, and how many seconds to keep them."""
+
+    name: str
+    redirect_uris: tuple[str, ...]
+    max_age: int
 
 
 @dataclass(frozen=True)
@@ -834,6 +846,23 @@ def parse_oauth_person(value: object) -> PersonAccess:
     return replace(parse_person_access(data), allowed_clients=tuple(hosts))
 
 
+def parse_client_document(value: object) -> ClientDocument:
+    """A reply to `client_document`. The name and addresses must meet the rules for a client's
+    metadata again, and the lifetime must be one the orchestrator gives."""
+    data = _object(value)
+    name = _text(data, "name")
+    uris = _texts(data.get("redirect_uris"))
+    max_age = _whole(data, "max_age")
+    if (
+        len(name) > NAME_MOST
+        or not 1 <= len(uris) <= REDIRECTS_MOST
+        or not all(redirect_fit(uri) for uri in uris)
+        or not 300 <= max_age <= 86400
+    ):
+        raise OrchestratorError(_GARBLED)
+    return ClientDocument(name, tuple(uris), max_age)
+
+
 def parse_client_approved(value: object) -> ClientApproved:
     """A reply to `approve_client`: what the orchestrator accepted."""
     data = _object(value)
@@ -1135,6 +1164,11 @@ class OrchestratorClient:
         if not isinstance(hosts, list) or not all(isinstance(host, str) for host in hosts):
             raise OrchestratorError(_GARBLED)
         return tuple(hosts)
+
+    async def client_document(self, url: str) -> ClientDocument:
+        """The metadata document at `url`, which the orchestrator fetches. It refuses with one
+        message whatever the reason."""
+        return parse_client_document(await self._call("client_document", url=url))
 
     async def approve_client(
         self,

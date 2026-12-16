@@ -12,6 +12,7 @@ from footfall.orchestrator.client import (
     AppsView,
     AuditPage,
     ClientApproved,
+    ClientDocument,
     OrchestratorClient,
     PersonAccess,
     PersonasView,
@@ -33,6 +34,7 @@ class Orchestrator(Protocol):
     async def person(self, person_id: int) -> PersonAccess: ...
     async def oauth_person(self, person_id: int) -> PersonAccess: ...
     async def allowed_clients(self) -> tuple[str, ...]: ...
+    async def client_document(self, url: str) -> ClientDocument: ...
     async def approve_client(
         self,
         by: int,

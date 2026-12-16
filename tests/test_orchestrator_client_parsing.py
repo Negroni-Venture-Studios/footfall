@@ -11,6 +11,7 @@ from footfall.orchestrator.client import (
     AuditPage,
     Awaiting,
     ClientApproved,
+    ClientDocument,
     FindingView,
     GroupView,
     HostsView,
@@ -30,6 +31,7 @@ from footfall.orchestrator.client import (
     TokensView,
     parse_audit_page,
     parse_client_approved,
+    parse_client_document,
     parse_oauth_person,
     parse_person_access,
     parse_run_page,
@@ -463,3 +465,35 @@ def test_the_clients_name_parses_on_a_listing_and_a_page_and_defaults_to_empty()
     )
     assert page.run.client_name == "Claude"
     assert parse_run_page(RUN_PAGE_REPLY).run.client_name == ""
+
+
+DOCUMENT_REPLY: dict[str, Any] = {
+    "name": "Claude",
+    "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"],
+    "max_age": 3600,
+}
+
+
+def test_a_client_document_reply_parses_without_a_socket() -> None:
+    assert parse_client_document(DOCUMENT_REPLY) == ClientDocument(
+        "Claude", ("https://claude.ai/api/mcp/auth_callback",), 3600
+    )
+    assert parse_client_document({**DOCUMENT_REPLY, "name": ""}).name == ""
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"name": "n" * 256},
+        {"redirect_uris": []},
+        {"redirect_uris": [f"https://h{n}.example/cb" for n in range(11)]},
+        {"redirect_uris": ["https://zed.example;script-src/cb"]},
+        {"max_age": 299},
+        {"max_age": 86401},
+        {"max_age": "3600"},
+        {"name": 7},
+    ],
+)
+def test_a_client_document_out_of_bounds_is_garbled(fields: dict[str, Any]) -> None:
+    with pytest.raises(OrchestratorError, match="does not understand"):
+        parse_client_document({**DOCUMENT_REPLY, **fields})

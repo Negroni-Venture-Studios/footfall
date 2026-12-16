@@ -37,6 +37,7 @@ and lets each ask only for its own ops.
     {"op": "person", "id": 583231}
     {"op": "oauth_person", "id": 583231}
     {"op": "allowed_clients"}
+    {"op": "client_document", "url": "https://claude.ai/oauth/client-metadata"}
     {"op": "audit", "action": "setup_code_used"}
     {"op": "deliver", "event": "...", "delivery": "...", "signature": "sha256=...", "body": "..."}
     {"op": "settings", "by": 583231}
@@ -87,6 +88,11 @@ and answers what it accepted. `oauth_person` answers as `person` does, with when
 was last refused, and the hosts Settings lists as allowed clients, and records that a client
 used their access. `allowed_clients` answers those hosts alone, for the consent page and the
 permission check before a first fetch. Neither carries a token, a code, or a verifier.
+
+`client_document` fetches the metadata document of an OAuth client from its address (see
+`footfall.orchestrator.client_documents`) and answers the client's name, its redirect
+addresses, and how many seconds the web process may keep them. It refuses, with one message
+whatever the reason, a document it will not use.
 """
 
 import asyncio
@@ -127,9 +133,10 @@ from footfall.accounts import Accounts, AccountsError
 from footfall.agent_tokens import TokenRefused, drop_expired
 from footfall.audit import prune
 from footfall.github import REPOSITORY_PATTERN, GitHub, GitHubError
+from footfall.hosts import Resolver, system_resolver
 from footfall.keyfiles import KeyFileError
 from footfall.manifest import Brief, Manifest, ManifestError, load_brief, load_manifest
-from footfall.orchestrator import approval
+from footfall.orchestrator import approval, client_documents
 from footfall.orchestrator.checks import CheckLoop, Deliveries
 from footfall.orchestrator.doctor import Check, sandbox_checks
 from footfall.orchestrator.from_github import (
@@ -218,6 +225,7 @@ from footfall.webhook import BODY_MOST, DELIVERY, ENCODED_MOST, EVENT, SIGNATURE
 __all__ = [
     "MAX_REQUEST",
     "OPERATIONS",
+    "UNUSABLE_DOCUMENT",
     "WEB_OPERATIONS",
     "Orchestrator",
     "PersonSpends",
@@ -251,6 +259,8 @@ _READ_TIMEOUT: Final = 30.0
 # executor for up to some minutes, and that executor has few threads (eight on a 4 vCPU
 # host), which every other `to_thread` call shares.
 MOST_DOWNLOADS: Final = 2
+# What the orchestrator says of a client document it will not use, whatever the reason.
+UNUSABLE_DOCUMENT: Final = "Footfall could not use that client's metadata document."
 # Free bytes the workspaces' disk keeps beyond the room that the downloads under way may take.
 DISK_RESERVE: Final = 2 * 1024**3
 _DISCARD_LIMIT: Final = 1024 * 1024
@@ -419,6 +429,10 @@ def _is_client(value: object) -> bool:
     return isinstance(value, str) and 1 <= len(value) <= 64 and value.isprintable()
 
 
+def _is_document_url(value: object) -> bool:
+    return isinstance(value, str) and 1 <= len(value) <= 255
+
+
 def _is_returns_to(value: object) -> bool:
     return isinstance(value, str) and 1 <= len(value) <= 253 and value.isprintable()
 
@@ -491,6 +505,10 @@ _RETURNS_TO = (
 _CLIENT_OR_NULL = (
     _is_optional_client_name,
     "must be 1 to 64 characters naming the client that started the run, or null",
+)
+_DOCUMENT_URL = (
+    _is_document_url,
+    "must be 1 to 255 characters naming a client's metadata document",
 )
 _WITHIN = (_is_within, "must be a list of up to 100 repositories, or null")
 _WEB_ACTION = (_is_web_action, f"must be one of {', '.join(sorted(WEB_ACTIONS))}")
@@ -573,6 +591,7 @@ _OPS: Final[Mapping[str, Mapping[str, tuple[Callable[[object], bool], str]]]] = 
     "agent_token": {"digest": _DIGEST},
     "oauth_person": {"id": _ID},
     "allowed_clients": {},
+    "client_document": {"url": _DOCUMENT_URL},
     "approve_client": {
         "by": _ID,
         "client": _CLIENT,
@@ -616,6 +635,7 @@ WEB_OPERATIONS: Final = frozenset(
         "oauth_person",
         "approve_client",
         "allowed_clients",
+        "client_document",
     }
 )
 
@@ -759,8 +779,12 @@ class Orchestrator:
         disk_free: Callable[[Path], int] = _free_bytes,
         results: Path = RESULTS,
         monotonic: Callable[[], float] = monotonic,
+        resolver: Resolver = system_resolver,
+        exchange: client_documents.Exchange = client_documents.exchange,
     ) -> None:
         self._base = limits
+        self._resolver = resolver
+        self._exchange = exchange
         self._monotonic = monotonic
         # Whether each repository has a manifest, as GitHub last said, and when. Keyed by the
         # lower-cased name. An answer GitHub did not give is not kept.
@@ -879,10 +903,26 @@ class Orchestrator:
                 return {**person, "allowed_clients": list(hosts)}
             case "allowed_clients":
                 return {"hosts": list(await sync_to_async(allowed_clients)())}
+            case "client_document":
+                return await self._client_document(fields["url"])
             case "approve_client":
                 return await sync_to_async(self._approve_client)(fields)
             case _:
                 raise AssertionError(op)
+
+    async def _client_document(self, url: str) -> dict[str, Any]:
+        hosts = await sync_to_async(allowed_clients)()
+        try:
+            document = await client_documents.fetch(
+                url, allowed=hosts, resolver=self._resolver, exchange=self._exchange
+            )
+        except client_documents.DocumentRefused:
+            raise Refused(UNUSABLE_DOCUMENT) from None
+        return {
+            "name": document.name,
+            "redirect_uris": list(document.redirect_uris),
+            "max_age": document.max_age,
+        }
 
     async def _deliver(self, fields: Mapping[str, Any]) -> dict[str, bool]:
         if self._deliveries is None:

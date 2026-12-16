@@ -31,9 +31,10 @@ from django.db import connections
 from django.utils import timezone
 
 from footfall.accounts import Accounts
-from footfall.hosts import Hosts
+from footfall.hosts import Hosts, Resolver
 from footfall.orchestrator.checks import Deliveries
 from footfall.orchestrator.client import OrchestratorClient
+from footfall.orchestrator.client_documents import Exchange
 from footfall.orchestrator.doctor import Check
 from footfall.orchestrator.run import CANCELLED
 from footfall.orchestrator.server import Orchestrator, serve
@@ -149,6 +150,10 @@ async def wait_for_socket(path: Path, task: asyncio.Task[Any]) -> None:
         task.result()
 
 
+async def _resolves_nothing(host: str, port: int) -> list[str]:
+    raise OSError("tests resolve no names")
+
+
 @contextlib.asynccontextmanager
 async def serving(
     workspaces: Path,
@@ -170,6 +175,8 @@ async def serving(
     disk_free: Callable[[Path], int] | None = None,
     results: Path | None = None,
     monotonic: Callable[[], float] | None = None,
+    resolver: Resolver | None = None,
+    exchange: Exchange | None = None,
 ) -> AsyncIterator[Live]:
     """An orchestrator on a socket of its own, at `socket` or in a temporary folder, its queue
     served unless `serve_queue` is false, so that every run it takes stays queued. `callers` is
@@ -192,6 +199,10 @@ async def serving(
         options["results"] = results
     if monotonic is not None:
         options["monotonic"] = monotonic
+    # No name resolves unless a test gives a resolver, so that no test reaches the internet.
+    options["resolver"] = _resolves_nothing if resolver is None else resolver
+    if exchange is not None:
+        options["exchange"] = exchange
     orchestrator = Orchestrator(
         limits, workspaces=workspaces, execute=execute, has_key=has_key, **options
     )

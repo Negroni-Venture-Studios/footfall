@@ -36,7 +36,7 @@ from footfall.github import GitHub
 from footfall.keyfiles import write_key
 from footfall.manifest import MAX_NAME_LENGTH
 from footfall.orchestrator import client as orchestrator_client
-from footfall.orchestrator import server
+from footfall.orchestrator import client_documents, server
 from footfall.orchestrator.approval import (
     DECLINED,
     NOT_AWAITING,
@@ -52,6 +52,7 @@ from footfall.orchestrator.client import (
     AuditEntry,
     Awaiting,
     ClientApproved,
+    ClientDocument,
     FindingView,
     GroupView,
     HostsView,
@@ -99,6 +100,7 @@ from footfall.orchestrator.server import (
     MAX_REQUEST,
     NO_KEY,
     OPERATIONS,
+    UNUSABLE_DOCUMENT,
     WEB_OPERATIONS,
     PersonSpends,
     day_spend,
@@ -145,6 +147,7 @@ from tests.orchestrator_fakes import (
     wait_for_socket,
     workspace_for,
 )
+from tests.test_client_documents import CALLBACK, PUBLIC, URL, Canned, answers, document, served
 
 pytestmark = pytest.mark.usefixtures("async_database")
 
@@ -1011,6 +1014,7 @@ def test_the_default_callers_are_the_orchestrators_own_user_and_the_web_process(
         "oauth_person",
         "approve_client",
         "allowed_clients",
+        "client_document",
     } == OPERATIONS
     assert {
         "start_from_github",
@@ -1043,9 +1047,10 @@ def test_the_default_callers_are_the_orchestrators_own_user_and_the_web_process(
         "oauth_person",
         "approve_client",
         "allowed_clients",
+        "client_document",
     } == WEB_OPERATIONS
-    assert len(OPERATIONS) == 36
-    assert len(WEB_OPERATIONS) == 30
+    assert len(OPERATIONS) == 37
+    assert len(WEB_OPERATIONS) == 31
 
 
 # ---------------------------------------------------------------- the GitHub operations
@@ -6798,3 +6803,108 @@ async def test_apps_gives_null_for_every_repository_when_the_app_is_gone(
             fake.fail[f"/repos/{SHOP}"] = (401, {})
             view = await live.client.apps(WALKER, None)
     assert [one.manifest for one in view.apps] == [None, None, None]
+
+
+# ---------------------------------------------------------------- client documents
+
+
+async def document_live(
+    workspaces: Path, tmp_path: Path, raw: bytes | None = None, *addresses: str
+) -> tuple[Any, Canned, list[str]]:
+    """The arguments of `serving` for a document: its resolver, its exchange, and the names
+    the resolver was asked for."""
+    asked: list[str] = []
+    resolves = answers(*(addresses or (PUBLIC,)))
+
+    async def resolver(host: str, port: int) -> list[str]:
+        asked.append(host)
+        return await resolves(host, port)
+
+    canned = Canned(
+        served(document(), headers={"Cache-Control": "max-age=3600"}) if raw is None else raw
+    )
+    return resolver, canned, asked
+
+
+async def test_client_document_answers_the_document(workspaces: Path, tmp_path: Path) -> None:
+    resolver, canned, _ = await document_live(workspaces, tmp_path)
+    callers = {os.getuid(): WEB_OPERATIONS}
+    async with serving(
+        workspaces,
+        FakeExecute(),
+        serve_queue=False,
+        callers=callers,
+        resolver=resolver,
+        exchange=canned,
+    ) as live:
+        found = await live.client.client_document(URL)
+    assert found == ClientDocument("Claude", (CALLBACK,), 3600)
+    assert [call[:2] for call in canned.calls] == [(PUBLIC, "claude.ai")]
+
+
+@pytest.mark.parametrize(
+    ("url", "addresses", "raw"),
+    [
+        ("http://claude.ai/x", (PUBLIC,), None),
+        (URL, ("10.0.0.5",), None),
+        (URL, (PUBLIC,), served(document(), status="404 Not Found")),
+    ],
+    ids=["an address Footfall cannot fetch", "a private address", "a 404"],
+)
+async def test_client_document_refuses_with_one_message(
+    workspaces: Path, tmp_path: Path, url: str, addresses: tuple[str, ...], raw: bytes | None
+) -> None:
+    resolver, canned, _ = await document_live(workspaces, tmp_path, raw, *addresses)
+    async with serving(
+        workspaces, FakeExecute(), serve_queue=False, resolver=resolver, exchange=canned
+    ) as live:
+        with pytest.raises(OrchestratorRefused) as refused:
+            await live.client.client_document(url)
+    assert (
+        str(refused.value)
+        == UNUSABLE_DOCUMENT
+        == ("Footfall could not use that client's metadata document.")
+    )
+
+
+async def test_client_document_holds_to_the_allowed_clients(
+    workspaces: Path, tmp_path: Path
+) -> None:
+    await InstanceSettings.objects.acreate(id=1, allowed_clients=["zed.example"])
+    resolver, canned, asked = await document_live(workspaces, tmp_path)
+    async with serving(
+        workspaces, FakeExecute(), serve_queue=False, resolver=resolver, exchange=canned
+    ) as live:
+        with pytest.raises(OrchestratorRefused, match="could not use"):
+            await live.client.client_document(URL)
+    assert asked == []
+    assert canned.calls == []
+
+
+async def test_client_document_fetches_within_the_librarys_five_seconds(
+    workspaces: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[dict[str, Any]] = []
+    real = client_documents.fetch
+
+    async def spy(url: str, **options: Any) -> Any:
+        seen.append(options)
+        return await real(url, **options)
+
+    monkeypatch.setattr(client_documents, "fetch", spy)
+    resolver, canned, _ = await document_live(workspaces, tmp_path)
+    async with serving(
+        workspaces, FakeExecute(), serve_queue=False, resolver=resolver, exchange=canned
+    ) as live:
+        await live.client.client_document(URL)
+    assert len(seen) == 1
+    assert "within" not in seen[0]
+
+
+@pytest.mark.parametrize("url", ["", "u" * 256, 7])
+async def test_client_document_checks_its_field(admin_live: Live, url: object) -> None:
+    reply = await request(admin_live.socket, "client_document", url=url)
+    assert reply == {
+        "ok": False,
+        "error": "url must be 1 to 255 characters naming a client's metadata document",
+    }
