@@ -18,23 +18,25 @@ import threading
 import time
 from collections import OrderedDict, deque
 from collections.abc import Callable, Collection
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any, Final
 from urllib.parse import urlsplit
 
 from asgiref.sync import async_to_sync
 from django.core.cache import cache
+from django.db.models import Exists, OuterRef, Q
 from django.http import HttpRequest, HttpResponse, JsonResponse
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 from oauth2_provider.cimd import BACKOFF_CACHE_PREFIX, CIMDError
-from oauth2_provider.models import Application
+from oauth2_provider.models import AccessToken, Application, Grant, RefreshToken, clear_expired
 
 from footfall.client_metadata import MetadataRefused, check
 from footfall.orchestrator.client import OrchestratorError, OrchestratorRefused
 from footfall.orchestrator.client_documents import BUSY_DOCUMENT
 from footfall.web import orchestrator
+from footfall.web.models import ClientApproval
 
 __all__ = [
     "FETCH_WAIT",
@@ -42,6 +44,7 @@ __all__ = [
     "REGISTRATION_MOST",
     "UNAPPROVED_MOST",
     "UNAPPROVED_WITHIN",
+    "UNUSED_FOR",
     "ListedHosts",
     "OrchestratorFetcher",
     "Window",
@@ -50,6 +53,7 @@ __all__ = [
     "listed",
     "register",
     "registrations",
+    "sweep",
 ]
 
 # How long the web process waits for the orchestrator to fetch a document. The orchestrator
@@ -163,6 +167,8 @@ REGISTRATIONS_AN_HOUR: Final = 10
 # sweep deletes a registration nobody has approved after 24 hours.
 UNAPPROVED_MOST: Final = 1000
 UNAPPROVED_WITHIN: Final = timedelta(hours=24)
+# A registered or fetched client with no activity for this long is deleted.
+UNUSED_FOR: Final = timedelta(days=30)
 _TOO_MANY_UNUSED: Final = (
     "Footfall holds as many unused registrations as it will keep. Try again later."
 )
@@ -330,3 +336,47 @@ def register(request: HttpRequest) -> HttpResponse:
     )
     response["Cache-Control"] = "no-store"
     return response
+
+
+def sweep(now: datetime | None = None) -> int:
+    """Delete the clients nobody uses, then the library's expired tokens and codes, and answer
+    how many clients it deleted. Called when the web process starts and once an hour.
+
+    A registered or fetched client made more than 30 days ago goes when no code, access token,
+    or refresh token has been made, and no approval given or used, in the last 30 days. A
+    registered client that nobody has approved goes after 24 hours. A client's tokens, codes, and
+    approvals go with it. A client made by hand is never swept. No audit entry is written, as
+    the hourly sweep of expired agent tokens writes none.
+    """
+    now = timezone.now() if now is None else now
+    since = now - UNUSED_FOR
+    swept = (
+        Application.objects.filter(
+            registration_source__in=(
+                Application.RegistrationSource.DCR,
+                Application.RegistrationSource.CIMD,
+            ),
+            created__lt=since,
+        )
+        .exclude(Exists(AccessToken.objects.filter(application=OuterRef("pk"), created__gte=since)))
+        .exclude(
+            Exists(RefreshToken.objects.filter(application=OuterRef("pk"), created__gte=since))
+        )
+        .exclude(Exists(Grant.objects.filter(application=OuterRef("pk"), created__gte=since)))
+        .exclude(
+            Exists(
+                ClientApproval.objects.filter(application=OuterRef("pk")).filter(
+                    Q(approved_at__gte=since) | Q(last_used_at__gte=since)
+                )
+            )
+        )
+    )
+    unapproved = Application.objects.filter(
+        registration_source=Application.RegistrationSource.DCR,
+        created__lt=now - UNAPPROVED_WITHIN,
+        clientapproval__isnull=True,
+    )
+    gone = {*swept.values_list("pk", flat=True), *unapproved.values_list("pk", flat=True)}
+    Application.objects.filter(pk__in=gone).delete()
+    clear_expired()
+    return len(gone)

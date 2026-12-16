@@ -14,11 +14,12 @@ from django.core.cache import cache
 from django.test import Client
 from django.utils import timezone
 from oauth2_provider.cimd import CIMDError
-from oauth2_provider.models import AccessToken, Application
+from oauth2_provider.models import AccessToken, Application, Grant, RefreshToken
 from oauth2_provider.settings import oauth2_settings
 
 from footfall.orchestrator.client import ClientDocument, OrchestratorError, OrchestratorRefused
 from footfall.orchestrator.client_documents import BUSY_DOCUMENT
+from footfall.token_value import new_value
 from footfall.web import clients
 from footfall.web.clients import ListedHosts, OrchestratorFetcher
 from footfall.web.models import ClientApproval
@@ -492,3 +493,173 @@ def test_no_registration_reaches_the_log(client: Client, caplog: pytest.LogCaptu
         register(client, registration(client_name="zed-marker-31"))
         register(client, registration(client_name="zed-marker-31", redirect_uris=["x"]))
     assert "zed-marker-31" not in caplog.text
+
+
+# ---------------------------------------------------------------- the sweep
+
+DAY = timedelta(days=1)
+
+
+def made_at(app: Application, when: Any) -> Application:
+    """`app`, as if it had been made at `when`."""
+    Application.objects.filter(pk=app.pk).update(created=when)
+    app.refresh_from_db()
+    return app
+
+
+def a_registered_client(
+    now: Any, *, age: timedelta, source: str = "dcr", name: str = "Zed"
+) -> Application:
+    return made_at(
+        Application.objects.create(
+            client_id=f"{name}-{source}-{age.total_seconds():.0f}",
+            name=name,
+            client_type=Application.CLIENT_PUBLIC,
+            authorization_grant_type=Application.GRANT_AUTHORIZATION_CODE,
+            redirect_uris=ZED,
+            registration_source=source,
+        ),
+        now - age,
+    )
+
+
+def approved_by_octocat(app: Application, *, approved: Any, used: Any = None) -> ClientApproval:
+    holder, _ = Person.objects.get_or_create(github_id=OCTOCAT, defaults={"login": "octocat"})
+    return ClientApproval.objects.create(
+        person=holder,
+        application=app,
+        scope="runs",
+        approved_at=approved,
+        last_used_at=used,
+    )
+
+
+def a_refresh_token(app: Application, when: Any) -> RefreshToken:
+    holder, _ = Person.objects.get_or_create(github_id=OCTOCAT, defaults={"login": "octocat"})
+    access = AccessToken.objects.create(
+        user=holder,
+        token=new_value(),
+        application=app,
+        expires=timezone.now() + timedelta(hours=1),
+        scope="runs",
+        resource=["https://footfall.example/mcp"],
+    )
+    refresh_token = RefreshToken.objects.create(
+        user=holder, token=new_value(), application=app, access_token=access
+    )
+    RefreshToken.objects.filter(pk=refresh_token.pk).update(created=when)
+    AccessToken.objects.filter(pk=access.pk).update(created=when)
+    return refresh_token
+
+
+@pytest.fixture
+def now(web_database: Path) -> Any:
+    return timezone.now()
+
+
+def test_a_client_unused_for_30_days_goes_with_what_it_holds(now: Any) -> None:
+    old = a_registered_client(now, age=31 * DAY)
+    approved_by_octocat(old, approved=now - 31 * DAY, used=now - 31 * DAY)
+    a_refresh_token(old, now - 31 * DAY)
+    assert clients.sweep(now) == 1
+    assert not Application.objects.exists()
+    assert not ClientApproval.objects.exists()
+    assert not RefreshToken.objects.exists()
+    assert not AccessToken.objects.exists()
+
+
+@pytest.mark.parametrize(
+    "activity",
+    ["access token", "refresh token", "code", "approval given", "approval used"],
+)
+def test_a_client_used_within_30_days_stays(now: Any, activity: str) -> None:
+    old = a_registered_client(now, age=31 * DAY)
+    recent = now - 29 * DAY
+    long_ago = now - 31 * DAY
+    approved_by_octocat(
+        old,
+        approved=recent if activity == "approval given" else long_ago,
+        used=recent if activity == "approval used" else long_ago,
+    )
+    if activity in ("access token", "refresh token"):
+        token = a_refresh_token(old, long_ago)
+        if activity == "access token":
+            AccessToken.objects.update(created=recent)
+        else:
+            RefreshToken.objects.filter(pk=token.pk).update(created=recent)
+    if activity == "code":
+        holder = Person.objects.get(github_id=OCTOCAT)
+        code = Grant.objects.create(
+            user=holder,
+            code=new_value(),
+            application=old,
+            expires=now + timedelta(minutes=1),
+            redirect_uri=ZED,
+            scope="runs",
+        )
+        Grant.objects.filter(pk=code.pk).update(created=recent)
+    assert clients.sweep(now) == 0
+    assert Application.objects.filter(pk=old.pk).exists()
+
+
+def test_an_approved_registration_stays_for_30_days(now: Any) -> None:
+    new = a_registered_client(now, age=29 * DAY)
+    approved_by_octocat(new, approved=now - 29 * DAY)
+    old = a_registered_client(now, age=31 * DAY, name="Zed Two")
+    approved_by_octocat(old, approved=now - 31 * DAY)
+    assert clients.sweep(now) == 1
+    assert list(Application.objects.all()) == [new]
+
+
+def test_a_registration_nobody_approved_goes_after_24_hours(now: Any) -> None:
+    fresh = a_registered_client(now, age=23 * DAY // 24)
+    stale = a_registered_client(now, age=25 * DAY // 24, name="Zed Two")
+    kept = a_registered_client(now, age=25 * DAY // 24, name="Zed Three")
+    approved_by_octocat(kept, approved=now - DAY // 2)
+    assert clients.sweep(now) == 1
+    assert set(Application.objects.all()) == {fresh, kept}
+    assert not Application.objects.filter(pk=stale.pk).exists()
+
+
+def test_a_fetched_client_unused_for_30_days_goes_and_is_fetched_again(
+    client: Client, claude: FakeOrchestrator, now: Any
+) -> None:
+    sign_in(client, claude)
+    query = asked(Unseen(CLAUDE_DOCUMENT), CLAUDE_CALLBACK)
+    client.get(AUTHORIZE, query)
+    made_at(Application.objects.get(), now - 31 * DAY)
+    assert clients.sweep(now) == 1
+    assert not Application.objects.exists()
+    client.get(AUTHORIZE, query)
+    assert len(fetched(claude)) == 2
+
+
+def test_a_fetched_client_unapproved_for_a_day_stays_until_30_days(now: Any) -> None:
+    fetched_client = a_registered_client(now, age=5 * DAY, source="cimd")
+    assert clients.sweep(now) == 0
+    assert Application.objects.filter(pk=fetched_client.pk).exists()
+
+
+def test_a_client_made_by_hand_is_never_swept(now: Any) -> None:
+    by_hand = made_at(claude_client(), now - 400 * DAY)
+    assert clients.sweep(now) == 0
+    assert Application.objects.filter(pk=by_hand.pk).exists()
+
+
+def test_the_sweep_deletes_expired_codes(now: Any) -> None:
+    holder, _ = Person.objects.get_or_create(github_id=OCTOCAT, defaults={"login": "octocat"})
+    app = claude_client()
+    for expires, name in (
+        (now - timedelta(minutes=5), "gone"),
+        (now + timedelta(minutes=5), "live"),
+    ):
+        Grant.objects.create(
+            user=holder,
+            code=name,
+            application=app,
+            expires=expires,
+            redirect_uri=CLAUDE_CALLBACK,
+            scope="runs",
+        )
+    clients.sweep(now)
+    assert list(Grant.objects.values_list("code", flat=True)) == ["live"]

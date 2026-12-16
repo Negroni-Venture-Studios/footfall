@@ -2222,6 +2222,71 @@ def test_the_web_process_serves_its_config_when_both_are_set(
     assert [(config.host, config.port) for config in served] == [("0.0.0.0", 8000)]  # noqa: S104
 
 
+def test_the_web_process_sweeps_when_it_starts_and_every_hour(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from footfall.web.server import serve, web_config
+
+    count = [0]
+
+    def swept() -> None:
+        count[0] += 1
+
+    after: list[int] = []
+
+    async def serving(self: Any, *args: Any, **options: Any) -> None:
+        for _ in range(400):
+            if count[0] >= 3:
+                break
+            await asyncio.sleep(0.005)
+        after.append(count[0])
+
+    monkeypatch.setattr("uvicorn.Server.serve", serving)
+
+    async def run() -> int:
+        await serve(web_config(), every=0.01, sweep=swept)
+        stopped = count[0]
+        await asyncio.sleep(0.05)
+        return count[0] - stopped
+
+    assert asyncio.run(run()) == 0
+    assert after[0] >= 3
+
+
+def test_a_failed_sweep_is_logged_by_its_class_and_the_next_still_runs(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from footfall.web.server import serve, web_config
+
+    runs = [0]
+
+    def swept() -> None:
+        runs[0] += 1
+        if runs[0] == 1:
+            raise DatabaseError("/srv/zed-marker-31")
+
+    async def serving(self: Any, *args: Any, **options: Any) -> None:
+        for _ in range(400):
+            if runs[0] >= 2:
+                break
+            await asyncio.sleep(0.005)
+
+    monkeypatch.setattr("uvicorn.Server.serve", serving)
+    with caplog.at_level(logging.DEBUG):
+        asyncio.run(serve(web_config(), every=0.01, sweep=swept))
+    assert runs[0] >= 2
+    assert "DatabaseError" in caplog.text
+    assert "zed-marker-31" not in caplog.text
+
+
+def test_the_sweep_runs_once_an_hour() -> None:
+    import inspect
+
+    from footfall.web.server import serve
+
+    assert inspect.signature(serve).parameters["every"].default == 3600
+
+
 @pytest.fixture
 def access_log() -> Iterator[logging.Logger]:
     """Uvicorn's access logger, with the filters it had put back afterwards."""
