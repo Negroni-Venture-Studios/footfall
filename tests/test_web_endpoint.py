@@ -692,7 +692,7 @@ def test_cancel_run_covers_a_run_awaiting_approval() -> None:
 # ---------------------------------------------------------------- an OAuth access token
 
 
-def an_oauth_token(
+def a_client_bearer(
     client: Client, orchestrator: FakeOrchestrator, app: Application | None = None
 ) -> str:
     """A token that octocat's approval of Claude, for start and read, made."""
@@ -706,8 +706,36 @@ def list_apps(client: Client, bearer: str) -> Any:
     return post(client, modern("tools/call", {"name": "list_apps", "arguments": {}}), bearer=bearer)
 
 
+def test_the_endpoint_closes_the_connections_its_threads_open(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    """The request is answered in a thread of asgiref's pool, where looking up an OAuth token
+    opens a connection to the web database. Django closes only the request's own thread's
+    connections, so the endpoint closes that one. Left open, it lingers until Python 3.13 or
+    later collects it with a ResourceWarning."""
+    import threading
+
+    from django.db.backends.base.base import BaseDatabaseWrapper
+    from django.db.backends.signals import connection_created
+
+    opened: list[BaseDatabaseWrapper] = []
+
+    def note(sender: object, connection: BaseDatabaseWrapper, **kwargs: object) -> None:
+        if threading.current_thread() is not threading.main_thread():
+            opened.append(connection)
+
+    bearer = a_client_bearer(client, orchestrator)
+    connection_created.connect(note)
+    try:
+        assert list_apps(client, bearer).json()["result"]["isError"] is False
+    finally:
+        connection_created.disconnect(note)
+    assert opened, "the lookup opened no connection in another thread"
+    assert all(each.connection is None for each in opened)
+
+
 def test_an_oauth_token_calls_a_tool(client: Client, orchestrator: FakeOrchestrator) -> None:
-    bearer = an_oauth_token(client, orchestrator)
+    bearer = a_client_bearer(client, orchestrator)
     result = list_apps(client, bearer).json()["result"]
     assert result["isError"] is False
     assert calls(orchestrator, "apps") == [{"by": OCTOCAT, "within": None}]
@@ -719,7 +747,7 @@ def test_an_oauth_token_calls_a_tool(client: Client, orchestrator: FakeOrchestra
 def test_an_oauth_caller_is_the_approved_client(
     client: Client, orchestrator: FakeOrchestrator
 ) -> None:
-    bearer = an_oauth_token(client, orchestrator)
+    bearer = a_client_bearer(client, orchestrator)
     ClientApproval.objects.update(repositories=["acme/shop", "acme/gone"])
     caller = oauth.caller_for(bearer)
     assert caller is not None
@@ -742,7 +770,7 @@ def test_an_oauth_caller_is_the_approved_client(
 def test_a_read_approval_makes_a_read_caller(
     client: Client, orchestrator: FakeOrchestrator
 ) -> None:
-    bearer = an_oauth_token(client, orchestrator)
+    bearer = a_client_bearer(client, orchestrator)
     ClientApproval.objects.update(scope="read", allowance_usd=None)
     caller = oauth.caller_for(bearer)
     assert caller is not None
@@ -756,7 +784,7 @@ def test_a_read_approval_makes_a_read_caller(
 
 
 def test_an_expired_oauth_token_is_refused(client: Client, orchestrator: FakeOrchestrator) -> None:
-    bearer = an_oauth_token(client, orchestrator)
+    bearer = a_client_bearer(client, orchestrator)
     AccessToken.objects.update(expires=timezone.now() - timedelta(seconds=1))
     response = list_apps(client, bearer)
     assert response.status_code == 401
@@ -766,7 +794,7 @@ def test_an_expired_oauth_token_is_refused(client: Client, orchestrator: FakeOrc
 def test_a_token_without_an_approval_is_refused(
     client: Client, orchestrator: FakeOrchestrator
 ) -> None:
-    bearer = an_oauth_token(client, orchestrator)
+    bearer = a_client_bearer(client, orchestrator)
     ClientApproval.objects.all().delete()
     assert list_apps(client, bearer).status_code == 401
 
@@ -774,7 +802,7 @@ def test_a_token_without_an_approval_is_refused(
 def test_a_token_for_another_resource_is_refused_at_the_endpoint(
     client: Client, orchestrator: FakeOrchestrator
 ) -> None:
-    bearer = an_oauth_token(client, orchestrator)
+    bearer = a_client_bearer(client, orchestrator)
     AccessToken.objects.update(resource=["https://elsewhere.example/mcp"])
     assert list_apps(client, bearer).status_code == 401
     AccessToken.objects.update(resource=[])
@@ -784,7 +812,7 @@ def test_a_token_for_another_resource_is_refused_at_the_endpoint(
 def test_a_refused_person_gets_401_and_loses_their_tokens(
     client: Client, orchestrator: FakeOrchestrator
 ) -> None:
-    bearer = an_oauth_token(client, orchestrator)
+    bearer = a_client_bearer(client, orchestrator)
     assert PersonSession.objects.filter(person=OCTOCAT).exists()
     orchestrator.people[OCTOCAT] = replace(orchestrator.people[OCTOCAT], allowed=False)
     assert list_apps(client, bearer).status_code == 401
@@ -798,7 +826,7 @@ def test_a_refused_person_gets_401_and_loses_their_tokens(
 def test_a_token_made_before_a_refusal_stays_void(
     client: Client, orchestrator: FakeOrchestrator
 ) -> None:
-    bearer = an_oauth_token(client, orchestrator)
+    bearer = a_client_bearer(client, orchestrator)
     after = (timezone.now() + timedelta(minutes=1)).isoformat()
     orchestrator.people[OCTOCAT] = replace(orchestrator.people[OCTOCAT], void_before=after)
     assert list_apps(client, bearer).status_code == 401
@@ -807,14 +835,14 @@ def test_a_token_made_before_a_refusal_stays_void(
     # A connection made after the refusal works, though the person was let back in.
     before = (timezone.now() - timedelta(hours=1)).isoformat()
     orchestrator.people[OCTOCAT] = replace(orchestrator.people[OCTOCAT], void_before=before)
-    fresh = an_oauth_token(client, orchestrator, Application.objects.get())
+    fresh = a_client_bearer(client, orchestrator, Application.objects.get())
     assert list_apps(client, fresh).status_code == 200
 
 
 def test_an_orchestrator_that_does_not_answer_gives_503(
     client: Client, orchestrator: FakeOrchestrator, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    bearer = an_oauth_token(client, orchestrator)
+    bearer = a_client_bearer(client, orchestrator)
     orchestrator.down = True
     response = list_apps(client, bearer)
     assert response.status_code == 503
