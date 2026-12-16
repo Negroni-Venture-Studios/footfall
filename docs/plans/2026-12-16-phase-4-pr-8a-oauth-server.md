@@ -54,23 +54,23 @@ Task 1 fills the third column from 3.4.2's `DEFAULTS`. Task 4 and Task 5 set the
 
 | What the spec asks | Value | Setting in 3.4.2 | Footfall's fallback |
 |---|---|---|---|
-| Access token's life | 3,600 seconds | | none needed |
-| Code's life | 60 seconds | | none needed |
-| Refresh rotates on each use | on | | none needed |
-| Reuse revokes the family | on | | stop and report |
-| No grace period | 0 seconds | | none needed |
-| Refresh lapses after 30 days unused | 2,592,000 seconds | | `Validator.validate_refresh_token` refuses one made more than 30 days ago |
-| PKCE required, S256 only | on | | `ConsentView` refuses any other method with `invalid_request` |
-| Tokens stored only as checksums | on | | stop and report |
-| Exact redirect matching | on | | `Validator.validate_redirect_uri` with `redirect_allowed` |
-| Issuer in responses | on | | `ConsentView.redirect` adds `iss` |
-| Refuse `http` redirects | off | | none needed |
-| Client ID Metadata Documents | off | | none needed |
-| OpenID Connect | off | | none needed |
-| Server class | `oauthlib.oauth2.WebApplicationServer` | | none needed |
-| Validator class | `footfall.web.oauth.Validator` | | none needed |
-| Scopes | `runs`, `read`; default `runs` | | none needed |
-| Redirect schemes | `http`, `https` | | none needed |
+| Access token's life | 3,600 seconds | | `ACCESS_TOKEN_EXPIRE_SECONDS` | none needed |
+| Code's life | 60 seconds | | `AUTHORIZATION_CODE_EXPIRE_SECONDS` | none needed |
+| Refresh rotates on each use | on | | `ROTATE_REFRESH_TOKEN` | none needed |
+| Reuse revokes the family | on | | `REFRESH_TOKEN_REUSE_PROTECTION` | stop and report |
+| No grace period | 0 seconds | | `REFRESH_TOKEN_GRACE_PERIOD_SECONDS` | none needed |
+| Refresh lapses after 30 days unused | 2,592,000 seconds | | `REFRESH_TOKEN_EXPIRE_SECONDS`, which only decides what `clear_expired` deletes and is not checked when a token is used | `Validator.validate_refresh_token` refuses one made more than 30 days ago |
+| PKCE required, S256 only | on | | `PKCE_REQUIRED` and `COMPLIANT_BCP_RFC9700_PKCE_METHOD` | `ConsentView` refuses any other method with `invalid_request` |
+| Tokens stored only as checksums | on | | `COMPLIANT_BCP_RFC9700_TOKEN_STORAGE` | stop and report |
+| Exact redirect matching | on | | none, only the warning gate `COMPLIANT_BCP_RFC9700_REDIRECT_URI_MATCHING` | `Validator.validate_redirect_uri` with `redirect_allowed` |
+| Issuer in responses | on | | `COMPLIANT_BCP_RFC9700_AUTHZ_RESPONSE_ISS`, which derives the issuer from a route Footfall does not serve | `ConsentView.redirect` adds `iss` |
+| Refuse `http` redirects | off | | `ALLOWED_REDIRECT_URI_SCHEMES` | none needed |
+| Client ID Metadata Documents | off | | `CIMD_ENABLED` | none needed |
+| OpenID Connect | off | | `OIDC_ENABLED` | none needed |
+| Server class | `oauthlib.oauth2.WebApplicationServer` | | `OAUTH2_SERVER_CLASS` | none needed |
+| Validator class | `footfall.web.oauth.Validator` | | `OAUTH2_VALIDATOR_CLASS` | none needed |
+| Scopes | `runs`, `read`; default `runs` | | `SCOPES` and `DEFAULT_SCOPES` | none needed |
+| Redirect schemes | `http`, `https` | | `ALLOWED_REDIRECT_URI_SCHEMES` | none needed |
 
 ## Review focus
 
@@ -519,3 +519,10 @@ Expected: pass.
 - [ ] **Step 5: Commit**
 
 `git commit -m "Describe the OAuth server in the documents"`
+
+3.4.2's own answers, read from the installed package on 16 December 2026:
+
+- Two settings the table counts as fallbacks are in the library. `REFRESH_TOKEN_REUSE_PROTECTION` revokes the family, so there is nothing to stop and report. The refresh lapse has a setting, but it only reclaims rows, so `Validator.validate_refresh_token` still refuses a token made more than 30 days ago.
+- The issuer fallback applies. The library derives `iss` from a route Footfall does not serve, so `ConsentView.redirect` adds it and `COMPLIANT_BCP_RFC9700_AUTHZ_RESPONSE_ISS` stays off.
+- An access token is found by `sha256` of its value in `token_checksum`, through `AccessToken.objects.filter(token_checksum=...)`. With `COMPLIANT_BCP_RFC9700_TOKEN_STORAGE` on, the `token` column is stored blank and only the checksum remains.
+- A token records its resource: `AccessToken.resource`, `RefreshToken.resource`, and `Grant.resource` are JSON lists. The endpoint compares the access token's list with `oauth.resource()`.

@@ -6,7 +6,7 @@ The full licence texts ship with every package in its `*.dist-info/licenses` fol
 
 ## Python packages Footfall runs on
 
-These packages use the Apache-2.0, BSD-3-Clause, MIT, MIT-0, and PSF-2.0 licences. All five are permissive and compatible with distributing Footfall under MIT. For each pull request CI runs `scripts/check_licences.py` over every installed package including the development tools. It fails on any licence it does not know to be compatible.
+These packages use the Apache-2.0, BSD-3-Clause, LGPL-3.0-or-later, MIT, MIT-0, MPL-2.0, and PSF-2.0 licences. Five are permissive. MPL-2.0 applies only to its own files, and the LGPL lets an MIT project install jwcrypto unchanged, so all seven are compatible with distributing Footfall under MIT. For each pull request CI runs `scripts/check_licences.py` over every installed package including the development tools. It fails on any licence it does not know to be compatible.
 
 | Package | Licence | Used for |
 |---|---|---|
@@ -36,6 +36,13 @@ These packages use the Apache-2.0, BSD-3-Clause, MIT, MIT-0, and PSF-2.0 licence
 | cryptography | Apache-2.0 or BSD-3-Clause | Signing the GitHub App's tokens |
 | cffi | MIT-0 | cryptography's link to its compiled code |
 | pycparser | BSD-3-Clause | cffi's reading of C declarations |
+| django-oauth-toolkit | BSD-3-Clause | The OAuth server for the MCP endpoint |
+| oauthlib | BSD-3-Clause | The OAuth protocol under django-oauth-toolkit |
+| jwcrypto | LGPL-3.0-or-later | django-oauth-toolkit's signed tokens, which Footfall does not use |
+| requests | Apache-2.0 | django-oauth-toolkit's fetches, which Footfall does not use |
+| urllib3 | MIT | The connections under requests |
+| certifi | MPL-2.0 | The certificate list for requests |
+| charset-normalizer | MIT | requests' reading of response text |
 
 ## Fonts and icons
 

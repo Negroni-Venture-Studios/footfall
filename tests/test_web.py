@@ -3,6 +3,7 @@ answers on."""
 
 import asyncio
 import importlib
+import importlib.util
 import json
 import logging
 import os
@@ -1782,3 +1783,14 @@ async def test_a_chunked_body_over_40_kib_is_413(web_serving: int) -> None:
     raw = await reader.read()
     writer.close()
     assert raw.startswith(b"HTTP/1.1 413")
+
+
+def test_django_oauth_toolkit_signs_no_cookie() -> None:
+    """3.4.2 signs no cookie, so no old salt can matter. A later version that does fails here."""
+    spec = importlib.util.find_spec("oauth2_provider")
+    assert spec is not None and spec.origin is not None
+    root = Path(spec.origin).parent
+    for source in root.rglob("*.py"):
+        text = source.read_text()
+        assert "set_signed_cookie" not in text, source
+        assert "get_signed_cookie" not in text, source

@@ -48,6 +48,15 @@ def test_django_is_6_0_because_django_oauth_toolkit_supports_no_later() -> None:
     assert "django-stubs-ext>=6.0.9,<6.1" in dev
 
 
+def test_django_oauth_toolkit_is_3_4_2() -> None:
+    """3.5 moves the library's modules (django-oauth-toolkit#1765), so Footfall pins 3.4.2."""
+    lock = tomllib.loads((ROOT / "uv.lock").read_text())
+    versions = {p["name"]: p["version"] for p in lock["package"]}
+    assert versions["django-oauth-toolkit"] == "3.4.2"
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    assert "django-oauth-toolkit==3.4.2" in project["project"]["dependencies"]
+
+
 def test_dependabot_leaves_django_at_6_0() -> None:
     """The weekly group would otherwise move Django and its stubs to 6.1 (issue #114)."""
     text = (ROOT / ".github" / "dependabot.yml").read_text()
