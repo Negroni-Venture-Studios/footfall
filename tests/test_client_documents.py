@@ -250,10 +250,11 @@ async def test_an_answer_past_32_kib_is_refused() -> None:
         served(b"[]"),
         served(b"not json"),
         served(b"\xff\xfe"),
+        served(b"[" * 5000 + b"]" * 5000),
         b"",
         b"garbage with no status line",
     ],
-    ids=["html", "gzip", "array", "not json", "not utf-8", "empty", "no status"],
+    ids=["html", "gzip", "array", "not json", "not utf-8", "nested", "empty", "no status"],
 )
 async def test_an_answer_that_is_not_a_json_object_is_refused(raw: bytes) -> None:
     with pytest.raises(DocumentRefused):

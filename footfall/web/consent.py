@@ -59,12 +59,13 @@ class ConsentForm(AllowForm):
 
 
 def _refused(request: HttpRequest, *, unlisted: bool = False, wait: float = 0) -> HttpResponse:
-    """The page for a request Footfall cannot send back to the client, or, when `unlisted`, for
-    a client that Settings does not allow. It says nothing the client sent."""
+    """The page for a request Footfall cannot send back to the client, when `unlisted` for a
+    client that Settings does not allow, and when `wait` for a person who has met too many new
+    clients this hour. It says nothing the client sent."""
     response = render(
         request,
         "footfall/consent_refused.html",
-        {"unlisted": unlisted},
+        {"unlisted": unlisted, "waiting": bool(wait), "most": clients.FIRST_SIGHTS_AN_HOUR},
         status=403 if unlisted else 429 if wait else 400,
     )
     response["Cache-Control"] = "no-store"

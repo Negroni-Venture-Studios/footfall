@@ -361,7 +361,7 @@ def test_a_registration_outside_the_rules_is_refused(
 def test_a_body_that_is_not_a_json_object_is_refused(client: Client) -> None:
     form = client.post("/oauth/register", {"redirect_uris": ZED}, REMOTE_ADDR=FIRST)
     assert form.status_code == 400
-    for body in ("[]", "not json at all"):
+    for body in ("[]", "not json at all", "[" * 5000 + "]" * 5000):
         answer = register(client, body)
         assert answer.status_code == 400
         assert json.loads(answer.content)["error"] == "invalid_client_metadata"
@@ -723,6 +723,9 @@ def test_the_11th_first_sight_by_one_person_in_an_hour_is_refused(
     refused = client.get(AUTHORIZE, asked(Unseen(url), CLAUDE_CALLBACK), REMOTE_ADDR=SECOND)
     assert refused.status_code == 429
     assert 3590 <= int(refused["Retry-After"]) <= 3600
+    page = refused.content.decode()
+    assert "You have connected 10 new apps in the last hour. Try again later." in page
+    assert "cannot check where" not in page
     assert Application.objects.count() == 10
     assert len(fetched(claude)) == 10
     again = a_document_at(claude, 3)
