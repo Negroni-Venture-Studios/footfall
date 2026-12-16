@@ -21,6 +21,8 @@ from footfall.orchestrator.client import ClientDocument, OrchestratorError, Orch
 from footfall.orchestrator.client_documents import BUSY_DOCUMENT
 from footfall.web import clients
 from footfall.web.clients import ListedHosts, OrchestratorFetcher
+from footfall.web.models import ClientApproval
+from footfall.web.people.models import Person
 from tests.oauth_flows import (
     CLAUDE_CALLBACK,
     CLAUDE_DOCUMENT,
@@ -30,7 +32,7 @@ from tests.oauth_flows import (
     connect,
     refresh,
 )
-from tests.test_web import DOMAIN, orchestrator, sign_in, the_domain
+from tests.test_web import DOMAIN, OCTOCAT, orchestrator, sign_in, the_domain
 from tests.test_web_endpoint import list_apps
 from tests.web_fakes import FakeOrchestrator
 
@@ -389,13 +391,68 @@ def test_the_window_admits_an_address_again_after_an_hour() -> None:
     assert window.admit(FIRST) == 0
 
 
-def test_the_window_forgets_the_oldest_address() -> None:
-    window = clients.Window(1, 3600, addresses_most=2, clock=lambda: 0.0)
+def test_an_ipv6_address_counts_by_its_64_and_an_ipv4_address_by_itself() -> None:
+    window = clients.Window(10, 3600, clock=lambda: 0.0)
+    rotating = [f"2001:db8:0:1::{n:x}" for n in range(1, 12)]
+    assert [window.admit(address) for address in rotating[:10]] == [0] * 10
+    assert window.admit(rotating[10]) == 3600
+    assert window.admit("2001:db8:0:1:ffff:ffff:ffff:ffff") == 3600
+    assert window.admit("2001:db8:0:2::1") == 0  # another /64
+    assert [window.admit("203.0.113.9") for _ in range(10)] == [0] * 10
+    assert window.admit("203.0.113.9") == 3600
+    assert window.admit("203.0.113.10") == 0  # an IPv4 address is not a /24
+    assert window.admit("::ffff:203.0.113.9") == 3600  # an IPv4 address written in IPv6
+
+
+def test_the_overall_limit_holds_across_many_addresses() -> None:
+    now = [0.0]
+    window = clients.Window(10, 3600, overall_most=100, clock=lambda: now[0])
+    assert [window.admit(f"203.0.113.{n}") for n in range(100)] == [0] * 100
+    assert window.admit("198.51.100.1") == 3600
+    now[0] = 3600
+    assert window.admit("198.51.100.1") == 0
+
+
+def test_a_full_table_refuses_new_addresses_and_never_resets_a_live_count() -> None:
+    now = [0.0]
+    window = clients.Window(1, 3600, overall_most=100, addresses_most=2, clock=lambda: now[0])
     assert window.admit("203.0.113.1") == 0
-    assert window.admit("203.0.113.1") > 0
+    now[0] = 10
     assert window.admit("203.0.113.2") == 0
-    assert window.admit("203.0.113.3") == 0
-    assert window.admit("203.0.113.1") == 0
+    # The table holds two live entries, so a third address waits for the first to expire.
+    assert window.admit("203.0.113.3") == 3590
+    assert window.admit("203.0.113.1") == 3590  # its count was not reset by the attempt
+    now[0] = 3600
+    assert window.admit("203.0.113.3") == 0  # the first entry has expired and made room
+    assert window.admit("203.0.113.2") > 0  # the second is still inside its hour
+
+
+def test_the_overall_limit_of_the_process_is_100_an_hour(client: Client) -> None:
+    assert clients.OVERALL_AN_HOUR == 100
+    for n in range(100):
+        assert register(client, registration(), f"203.0.113.{n}").status_code == 201
+    assert register(client, registration(), "198.51.100.99").status_code == 429
+
+
+def test_registered_clients_nobody_has_approved_are_capped(
+    client: Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert clients.UNAPPROVED_MOST == 1000
+    monkeypatch.setattr(clients, "UNAPPROVED_MOST", 3)
+    for n in range(3):
+        assert register(client, registration(), f"203.0.113.{n}").status_code == 201
+    answer = register(client, registration(), "203.0.113.50")
+    assert answer.status_code == 429
+    assert answer["Retry-After"] == "3600"
+    assert Application.objects.count() == 3
+    # An approved client no longer counts against the cap.
+    first = Application.objects.order_by("created").first()
+    assert first is not None
+    holder, _ = Person.objects.get_or_create(github_id=OCTOCAT, defaults={"login": "octocat"})
+    ClientApproval.objects.create(
+        person=holder, application=first, scope="runs", approved_at=timezone.now()
+    )
+    assert register(client, registration(), "203.0.113.51").status_code == 201
 
 
 def test_registration_is_closed_while_settings_lists_clients(

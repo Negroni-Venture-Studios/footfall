@@ -11,6 +11,7 @@ module never imports `footfall.web.oauth`, which imports it. Nothing here logs a
 import asyncio
 import functools
 import hashlib
+import ipaddress
 import json
 import math
 import threading
@@ -35,8 +36,10 @@ from footfall.web import orchestrator
 
 __all__ = [
     "FETCH_WAIT",
+    "OVERALL_AN_HOUR",
     "REGISTRATIONS_AN_HOUR",
     "REGISTRATION_MOST",
+    "UNAPPROVED_MOST",
     "ListedHosts",
     "OrchestratorFetcher",
     "Window",
@@ -153,6 +156,15 @@ class ListedHosts:
 
 
 REGISTRATIONS_AN_HOUR: Final = 10
+# Registrations an hour across every address. It stands in for the hundreds of addresses of one
+# holder, and no one instance has more than a few clients connecting in an hour.
+OVERALL_AN_HOUR: Final = 100
+# Registered clients nobody has approved, kept until they are swept. Past it, registration is
+# refused.
+UNAPPROVED_MOST: Final = 1000
+_TOO_MANY_UNUSED: Final = (
+    "Footfall holds as many unused registrations as it will keep. Try again later."
+)
 REGISTRATION_MOST: Final = 16 * 1024
 _HOUR: Final = 3600.0
 _CLOSED: Final = (
@@ -164,45 +176,90 @@ _NOT_JSON: Final = "Send the registration as a JSON object, with the media type 
 _TOO_LONG: Final = "The registration is longer than 16 KiB."
 
 
+def _counted(address: str) -> str:
+    """What an address is counted as: an IPv6 address by its /64, which one holder of a network
+    can rotate through at will, and an IPv4 address, or one written in IPv6, by itself. Text
+    that is not an address is counted as it stands."""
+    try:
+        found = ipaddress.ip_address(address)
+    except ValueError:
+        return address
+    if isinstance(found, ipaddress.IPv6Address):
+        if found.ipv4_mapped is not None:
+            return str(found.ipv4_mapped)
+        return str(ipaddress.ip_network(f"{found}/64", strict=False))
+    return str(found)
+
+
 class Window:
-    """How many times each address has done something in the last `seconds`. It holds at most
-    `addresses_most` addresses and forgets the one used longest ago."""
+    """How many times each address has done something in the last `seconds`, and how many
+    times all of them have, when `overall_most` is given.
+
+    An address is counted as `_counted` gives. The table holds at most `addresses_most`
+    addresses. When it is full of addresses still inside their hour, a new address is refused
+    until the oldest of them expires, so that cycling through addresses cannot make the table
+    forget a count that is still live. The counts live in this process's memory, so a restart
+    forgets them.
+    """
 
     def __init__(
         self,
         most: int,
         seconds: float,
         *,
+        overall_most: int | None = None,
         addresses_most: int = 10_000,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._most = most
         self._seconds = seconds
+        self._overall_most = overall_most
         self._addresses_most = addresses_most
         self._clock = clock
         self._lock = threading.Lock()
+        # Ordered by when each address was last counted, so the oldest is first.
         self._times: OrderedDict[str, deque[float]] = OrderedDict()
+        self._all: deque[float] = deque()
 
     def admit(self, address: str) -> float:
         """Count `address` and answer 0, or answer the seconds until it may and count nothing."""
+        key = _counted(address)
         with self._lock:
             now = self._clock()
-            times = self._times.pop(address, None) or deque()
-            while times and times[0] + self._seconds <= now:
-                times.popleft()
-            wait = 0.0 if len(times) < self._most else times[0] + self._seconds - now
-            if wait == 0.0:
-                times.append(now)
-            self._times[address] = times
-            while len(self._times) > self._addresses_most:
+            while self._all and self._all[0] + self._seconds <= now:
+                self._all.popleft()
+            while self._times:
+                oldest = next(iter(self._times.values()))
+                if oldest[-1] + self._seconds > now:
+                    break
                 self._times.popitem(last=False)
-            return wait
+            times = self._times.get(key)
+            if times is not None:
+                while times and times[0] + self._seconds <= now:
+                    times.popleft()
+            waits = [0.0]
+            if times is not None and len(times) >= self._most:
+                waits.append(times[0] + self._seconds - now)
+            if self._overall_most is not None and len(self._all) >= self._overall_most:
+                waits.append(self._all[0] + self._seconds - now)
+            if times is None and len(self._times) >= self._addresses_most:
+                oldest = next(iter(self._times.values()))
+                waits.append(oldest[-1] + self._seconds - now)
+            wait = max(waits)
+            if wait:
+                return wait
+            if times is None:
+                times = self._times[key] = deque()
+            times.append(now)
+            self._times.move_to_end(key)
+            self._all.append(now)
+            return 0.0
 
 
 @functools.cache
 def registrations() -> Window:
     """The window of registrations, made once for the process."""
-    return Window(REGISTRATIONS_AN_HOUR, _HOUR)
+    return Window(REGISTRATIONS_AN_HOUR, _HOUR, overall_most=OVERALL_AN_HOUR)
 
 
 def _refusal(status: int, error: str, description: str) -> JsonResponse:
@@ -227,6 +284,13 @@ def register(request: HttpRequest) -> HttpResponse:
     if wait:
         response = _refusal(429, "invalid_request", _TOO_MANY)
         response["Retry-After"] = str(math.ceil(wait))
+        return response
+    unapproved = Application.objects.filter(
+        registration_source=Application.RegistrationSource.DCR, clientapproval__isnull=True
+    ).count()
+    if unapproved >= UNAPPROVED_MOST:
+        response = _refusal(429, "invalid_request", _TOO_MANY_UNUSED)
+        response["Retry-After"] = "3600"
         return response
     length = request.META.get("CONTENT_LENGTH", "")
     if length.isdigit() and int(length) > REGISTRATION_MOST:
