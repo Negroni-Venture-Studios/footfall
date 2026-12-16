@@ -656,7 +656,36 @@ def test_settings_has_the_agents_section(client: Client, admin: FakeOrchestrator
     assert 'placeholder="9.40"' in part
     assert f'id="default_allowance_usd-source">{AGENTS_SOURCE} The default.</p>' in part
     assert 'id="allowance_cap_usd-source">The default is the ceiling for a run.</p>' in part
-    assert "allowed_clients" not in body
+
+
+ALLOWED_HINT = (
+    "One host on each line. When it lists hosts, Footfall accepts only clients from them and "
+    "refuses clients that register themselves. Leave it empty to allow any client. "
+    '<span class="mono">claude.ai</span> covers Claude Code and Claude\'s web, desktop, '
+    "and mobile apps."
+)
+TEXTAREA = (
+    '<textarea class="mono-input" id="allowed_clients" name="allowed_clients" rows="3" '
+    'aria-describedby="allowed_clients-source">'
+)
+
+
+def test_the_agents_section_holds_the_allowed_clients_as_the_mockup_does(
+    client: Client, admin: FakeOrchestrator
+) -> None:
+    admin.settings_view = replace(
+        view(),
+        values={
+            **view().values,
+            "allowed_clients": value(
+                "claude.ai\nzed.example", "claude.ai\nzed.example", "settings"
+            ),
+        },
+    )
+    part = section_of(client.get("/settings").content.decode(), "agents")
+    assert f"{TEXTAREA}claude.ai\nzed.example</textarea>" in part
+    assert f'<p class="source" id="allowed_clients-source">{ALLOWED_HINT}</p>' in part
+    assert '<label for="allowed_clients">Allowed clients</label>' in part
 
 
 def test_an_allowance_set_here_says_so(client: Client, admin: FakeOrchestrator) -> None:
@@ -682,11 +711,38 @@ def test_saving_the_agents_section_sends_only_its_values(
         "section": "agents",
         "default_allowance_usd": "3.25",
         "allowance_cap_usd": "7.50",
+        "allowed_clients": "claude.ai\nzed.example",
         "run_ceiling_usd": "1",
     }
     response = client.post("/settings", form)
     assert response["Location"] == "/settings?saved=agents#agents"
-    assert changed(admin) == [{"default_allowance_usd": "3.25", "allowance_cap_usd": "7.50"}]
+    assert changed(admin) == [
+        {
+            "default_allowance_usd": "3.25",
+            "allowance_cap_usd": "7.50",
+            "allowed_clients": "claude.ai\nzed.example",
+        }
+    ]
+
+
+def test_saving_another_section_does_not_send_the_allowed_clients(
+    client: Client, admin: FakeOrchestrator
+) -> None:
+    client.post("/settings", {"section": "spending", "run_ceiling_usd": "1"})
+    assert all("allowed_clients" not in values for values in changed(admin))  # type: ignore[operator]
+
+
+def test_a_refused_list_keeps_what_was_typed(client: Client, admin: FakeOrchestrator) -> None:
+    async def refused(by: int, values: object) -> list[str]:
+        raise OrchestratorRefused("Allowed clients lists 'claude.ai' twice.")
+
+    admin.change_settings = refused  # type: ignore[method-assign]
+    response = client.post(
+        "/settings", {"section": "agents", "allowed_clients": "claude.ai\nclaude.ai"}
+    )
+    body = response.content.decode()
+    assert response.status_code == 400
+    assert f"{TEXTAREA}claude.ai\nclaude.ai</textarea>" in body
 
 
 def test_the_audit_log_names_approvals_declines_and_lapses(

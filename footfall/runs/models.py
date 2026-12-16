@@ -239,6 +239,7 @@ class InstanceSettings(models.Model):
     default_allowance_usd = models.DecimalField(max_digits=10, decimal_places=2, null=True)
     allowance_cap_usd = models.DecimalField(max_digits=10, decimal_places=2, null=True)
     default_personas = models.JSONField(null=True)  # a list of persona ids
+    allowed_clients = models.JSONField(null=True)  # a list of host names
 
     class Meta:
         constraints: ClassVar = [

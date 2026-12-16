@@ -3,7 +3,7 @@ the web process makes from state a test sets, and records each call."""
 
 import asyncio
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from footfall.orchestrator.client import (
@@ -54,6 +54,7 @@ class FakeOrchestrator:
     app: App = NO_APP
     creates: App | None = None  # what `create_app` returns, and then what `github` reports
     people: dict[int, PersonAccess] = field(default_factory=dict)
+    allowed: tuple[str, ...] = ()  # what `allowed_clients` gives
     sign_ins: dict[str, SignIn] = field(default_factory=dict)
     refusals: dict[str, str] = field(default_factory=dict)
     settings_view: SettingsView | None = None  # what `settings` gives
@@ -116,7 +117,11 @@ class FakeOrchestrator:
 
     async def oauth_person(self, person_id: int) -> PersonAccess:
         self._call("oauth_person", id=person_id)
-        return self.people[person_id]
+        return replace(self.people[person_id], allowed_clients=self.allowed)
+
+    async def allowed_clients(self) -> tuple[str, ...]:
+        self._call("allowed_clients")
+        return self.allowed
 
     async def approve_client(
         self,

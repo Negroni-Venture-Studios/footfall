@@ -60,6 +60,11 @@
 <input type="hidden" name="section" value="agents">
 <div class="field-row">
 {% for field in agents %}{% include "footfall/settings_field.html" %}{% endfor %}</div>
+<div class="field">
+<label for="allowed_clients">{{ allowed.label }}</label>
+<textarea class="mono-input" id="allowed_clients" name="allowed_clients" rows="3" aria-describedby="allowed_clients-source">{{ allowed.typed }}</textarea>
+<p class="source" id="allowed_clients-source">One host on each line. When it lists hosts, Footfall accepts only clients from them and refuses clients that register themselves. Leave it empty to allow any client. <span class="mono">claude.ai</span> covers Claude Code and Claude's web, desktop, and mobile apps.</p>
+</div>
 <div class="form-foot">{% if saved == "agents" %}{% include "footfall/settings_saved.html" %}{% endif %}<button class="btn btn-primary" type="submit">Save</button></div>
 </form>
 </div>

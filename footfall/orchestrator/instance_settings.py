@@ -16,6 +16,7 @@ from typing import Final, Literal
 from django.db import transaction
 
 from footfall import audit, db, spend  # noqa: F401  # configures Django before the models import
+from footfall.hosts import HostError, validate_host_name
 from footfall.orchestrator.settings import MOST_RETENTION_DAYS, Limits, dollars, whole_number
 from footfall.personas import load_devices, load_personas
 from footfall.runner.spec import MAX_PERSONAS
@@ -36,6 +37,7 @@ NAMES: Final = (
     "retention_days",
     "default_personas",
     "max_actions",
+    "allowed_clients",
 )
 # The `FOOTFALL_` setting of each value that has one.
 ENVIRONMENT: Final[Mapping[str, str]] = {
@@ -52,6 +54,7 @@ DEFAULT_ALLOWANCE_USD: Final = Decimal("5.00")
 NOT_AN_ADMIN: Final = "Only an admin can do that."
 DEFAULT_ACTIONS: Final = 30
 MOST_ACTIONS: Final = 200
+ALLOWED_CLIENTS_MOST: Final = 20
 
 type Source = Literal["settings", "environment", "default"]
 
@@ -69,6 +72,7 @@ LABELS: Final[Mapping[str, str]] = {
     "allowance_cap_usd": "Highest allowance",
     "team": "Team that may sign in",
     "retention_days": "Days runs are kept",
+    "allowed_clients": "Allowed clients",
 }
 _AMOUNTS: Final = (
     "run_ceiling_usd",
@@ -103,6 +107,7 @@ class Effective:
     retention_days: int
     default_personas: tuple[str, ...]
     max_actions: int
+    allowed_clients: tuple[str, ...]
     sources: Mapping[str, Source]
 
     def limits(self) -> Limits:
@@ -140,13 +145,16 @@ def resolve(row: InstanceSettings | None, team: str, base: Limits) -> Effective:
         "retention_days": base.retention_days,
         "default_personas": _every_persona(),
         "max_actions": DEFAULT_ACTIONS,
+        "allowed_clients": (),
     }
     values: dict[str, object] = {}
     sources: dict[str, Source] = {}
     for name in NAMES:
         stored = team or None if name == "team" else getattr(row, name, None)
         if stored is not None:
-            values[name] = tuple(stored) if name == "default_personas" else stored
+            values[name] = (
+                tuple(stored) if name in ("default_personas", "allowed_clients") else stored
+            )
             sources[name] = "settings"
         else:
             values[name] = (
@@ -262,6 +270,8 @@ def parse(
                     "hyphens, at most 100 characters.",
                 )
             return text
+        case "allowed_clients":
+            return _hosts(name, text) or None
         case "default_personas":
             ids = [one.strip() for one in text.split(",")]
             for one in ids:
@@ -272,6 +282,23 @@ def parse(
                     raise _refuse(name, f"lists {one!r} twice.")
             return ids
     raise KeyError(name)
+
+
+def _hosts(name: str, text: str) -> list[str]:
+    """The host names in `text`, one on each line or separated by commas, each in the form
+    `validate_host_name` gives, or `SettingsRefused`."""
+    hosts: list[str] = []
+    for piece in text.replace(",", " ").split():
+        try:
+            host = validate_host_name(piece)
+        except HostError as error:
+            raise _refuse(name, f"holds {piece!r}, which is not a host name.") from error
+        if host in hosts:
+            raise _refuse(name, f"lists {host!r} twice.")
+        hosts.append(host)
+    if len(hosts) > ALLOWED_CLIENTS_MOST:
+        raise _refuse(name, f"must list at most {ALLOWED_CLIENTS_MOST} hosts.")
+    return hosts
 
 
 def _check_together(found: Effective) -> None:
@@ -303,6 +330,13 @@ def load(base: Limits) -> Effective:
     """The effective values, from the database. `base` is `load_limits(environ)`."""
     row, team, _ = _row()
     return resolve(row, team, base)
+
+
+def allowed_clients() -> tuple[str, ...]:
+    """The hosts Settings lists as allowed to connect clients now, or none, which allows any.
+    Synchronous, for `sync_to_async`."""
+    stored = InstanceSettings.objects.filter(pk=1).values_list("allowed_clients", flat=True).first()
+    return tuple(stored or ())
 
 
 def _show(name: str, value: object) -> str:
@@ -389,6 +423,10 @@ def _describe(name: str, before: Effective, after: Effective) -> str:
     match after.sources[name]:
         case "settings" if name == "default_personas":
             return _list_change(before.default_personas, after.default_personas)
+        case "settings" if name == "allowed_clients":
+            return _list_change(before.allowed_clients, after.allowed_clients)
+        case "default" if name == "allowed_clients":
+            return "back to any client"
         case "settings":
             return f"{_show(name, getattr(before, name))} to {_show(name, new)}"
         case "environment":

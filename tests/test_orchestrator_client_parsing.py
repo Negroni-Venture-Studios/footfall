@@ -30,6 +30,7 @@ from footfall.orchestrator.client import (
     TokensView,
     parse_audit_page,
     parse_client_approved,
+    parse_oauth_person,
     parse_person_access,
     parse_run_page,
     parse_runs,
@@ -390,11 +391,12 @@ OAUTH_PERSON_REPLY: dict[str, Any] = {
     "checked_at": "2026-12-16T09:00:00+00:00",
     "repositories": ["acme/shop"],
     "void_before": "2026-12-15T09:00:00+00:00",
+    "allowed_clients": ["claude.ai", "zed.example"],
 }
 
 
 def test_an_oauth_person_reply_parses_without_a_socket() -> None:
-    assert parse_person_access(OAUTH_PERSON_REPLY) == PersonAccess(
+    assert parse_oauth_person(OAUTH_PERSON_REPLY) == PersonAccess(
         583231,
         "octocat",
         True,
@@ -402,10 +404,22 @@ def test_an_oauth_person_reply_parses_without_a_socket() -> None:
         "2026-12-16T09:00:00+00:00",
         ["acme/shop"],
         void_before="2026-12-15T09:00:00+00:00",
+        allowed_clients=("claude.ai", "zed.example"),
     )
     plain = {k: v for k, v in OAUTH_PERSON_REPLY.items() if k != "void_before"}
     assert parse_person_access(plain).void_before is None
     assert parse_person_access({**plain, "void_before": None}).void_before is None
+
+
+@pytest.mark.parametrize("allowed", [None, [7], "claude.ai"])
+def test_an_oauth_person_without_the_allowed_clients_is_garbled(allowed: object) -> None:
+    reply = {k: v for k, v in OAUTH_PERSON_REPLY.items() if k != "allowed_clients"}
+    if allowed is not None:
+        reply["allowed_clients"] = allowed
+    with pytest.raises(OrchestratorError, match="does not understand"):
+        parse_oauth_person(reply)
+    # A reply to `person` needs none.
+    assert parse_person_access(reply).allowed_clients == ()
 
 
 def test_a_client_approval_reply_parses_without_a_socket() -> None:

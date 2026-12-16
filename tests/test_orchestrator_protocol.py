@@ -1010,6 +1010,7 @@ def test_the_default_callers_are_the_orchestrators_own_user_and_the_web_process(
         "drop",
         "oauth_person",
         "approve_client",
+        "allowed_clients",
     } == OPERATIONS
     assert {
         "start_from_github",
@@ -1041,9 +1042,10 @@ def test_the_default_callers_are_the_orchestrators_own_user_and_the_web_process(
         "drop",
         "oauth_person",
         "approve_client",
+        "allowed_clients",
     } == WEB_OPERATIONS
-    assert len(OPERATIONS) == 35
-    assert len(WEB_OPERATIONS) == 29
+    assert len(OPERATIONS) == 36
+    assert len(WEB_OPERATIONS) == 30
 
 
 # ---------------------------------------------------------------- the GitHub operations
@@ -6412,6 +6414,50 @@ async def test_oauth_person_reaches_the_client_as_a_person_access(
         void_before=(NOW - timedelta(hours=1)).isoformat(),
     )
     assert (await Person.objects.aget(github_id=2)).oauth_used_at == NOW
+
+
+async def test_oauth_person_answers_the_allowed_clients(workspaces: Path, tmp_path: Path) -> None:
+    await Person.objects.acreate(github_id=2, login="octocat", allowed=True, checked_at=NOW)
+    await InstanceSettings.objects.acreate(id=1, allowed_clients=["claude.ai", "zed.example"])
+    callers = {os.getuid(): WEB_OPERATIONS}
+    with github_fake() as fake:
+        accounts = Accounts(client_for(fake), tmp_path / "keys", clock=lambda: NOW)
+        async with serving(
+            workspaces,
+            FakeExecute(),
+            serve_queue=False,
+            callers=callers,
+            accounts=accounts,
+            clock=lambda: NOW,
+        ) as live:
+            access = await live.client.oauth_person(2)
+    assert access.allowed_clients == ("claude.ai", "zed.example")
+
+
+async def test_allowed_clients_answers_what_settings_lists(admin_live: Live) -> None:
+    assert await admin_live.client.allowed_clients() == ()
+    await InstanceSettings.objects.acreate(id=1, allowed_clients=["claude.ai", "zed.example"])
+    assert await admin_live.client.allowed_clients() == ("claude.ai", "zed.example")
+    assert await request(admin_live.socket, "allowed_clients") == {
+        "ok": True,
+        "result": {"hosts": ["claude.ai", "zed.example"]},
+    }
+
+
+async def test_settings_shows_the_allowed_clients_one_on_each_line(admin_live: Live) -> None:
+    reply = await request(admin_live.socket, "settings", by=1)
+    assert reply["result"]["values"]["allowed_clients"] == {
+        "value": "",
+        "set": "",
+        "source": "default",
+    }
+    await InstanceSettings.objects.acreate(id=1, allowed_clients=["claude.ai", "zed.example"])
+    reply = await request(admin_live.socket, "settings", by=1)
+    assert reply["result"]["values"]["allowed_clients"] == {
+        "value": "claude.ai\nzed.example",
+        "set": "claude.ai\nzed.example",
+        "source": "settings",
+    }
 
 
 async def test_settings_lists_the_two_allowances(admin_live: Live) -> None:

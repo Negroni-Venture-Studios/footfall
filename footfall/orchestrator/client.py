@@ -24,7 +24,7 @@ import os
 import shutil
 import sys
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Final, TextIO, cast
 
@@ -175,6 +175,9 @@ class PersonAccess:
     repositories: list[str]
     # When the person was last refused, as ISO 8601, or None. Only `oauth_person` answers it.
     void_before: str | None = None
+    # The hosts Settings lists as allowed clients, none for any client. Only `oauth_person`
+    # answers it, and it must.
+    allowed_clients: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -821,6 +824,16 @@ def parse_person_access(value: object) -> PersonAccess:
     )
 
 
+def parse_oauth_person(value: object) -> PersonAccess:
+    """A reply to `oauth_person`: as `person`'s, and the hosts Settings lists as allowed
+    clients, which it must carry, so that a fault never reads as an open list."""
+    data = _object(value)
+    hosts = data.get("allowed_clients")
+    if not isinstance(hosts, list) or not all(isinstance(host, str) for host in hosts):
+        raise OrchestratorError(_GARBLED)
+    return replace(parse_person_access(data), allowed_clients=tuple(hosts))
+
+
 def parse_client_approved(value: object) -> ClientApproved:
     """A reply to `approve_client`: what the orchestrator accepted."""
     data = _object(value)
@@ -1113,7 +1126,15 @@ class OrchestratorClient:
     async def oauth_person(self, person_id: int) -> PersonAccess:
         """What `person` finds, with when the person was last refused. It records that an OAuth
         client used the person's access."""
-        return parse_person_access(await self._call("oauth_person", id=person_id))
+        return parse_oauth_person(await self._call("oauth_person", id=person_id))
+
+    async def allowed_clients(self) -> tuple[str, ...]:
+        """The hosts Settings lists as allowed clients, or none, which allows any."""
+        data = _object(await self._call("allowed_clients"))
+        hosts = data.get("hosts")
+        if not isinstance(hosts, list) or not all(isinstance(host, str) for host in hosts):
+            raise OrchestratorError(_GARBLED)
+        return tuple(hosts)
 
     async def approve_client(
         self,

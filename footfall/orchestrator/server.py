@@ -36,6 +36,7 @@ and lets each ask only for its own ops.
     {"op": "sign_in", "code": "...", "verifier": "...", "redirect_uri": "https://..."}
     {"op": "person", "id": 583231}
     {"op": "oauth_person", "id": 583231}
+    {"op": "allowed_clients"}
     {"op": "audit", "action": "setup_code_used"}
     {"op": "deliver", "event": "...", "delivery": "...", "signature": "sha256=...", "body": "..."}
     {"op": "settings", "by": 583231}
@@ -83,8 +84,9 @@ for. Each carries a token's SHA-256 digest and never its value, and no digest is
 The last two serve the OAuth server in the web process (see `footfall.client_approvals`).
 `approve_client` checks and records what a person approved for a client on the consent page,
 and answers what it accepted. `oauth_person` answers as `person` does, with when the person
-was last refused, and records that a client used their access. Neither carries a token, a
-code, or a verifier.
+was last refused, and the hosts Settings lists as allowed clients, and records that a client
+used their access. `allowed_clients` answers those hosts alone, for the consent page and the
+permission check before a first fetch. Neither carries a token, a code, or a verifier.
 """
 
 import asyncio
@@ -146,6 +148,7 @@ from footfall.orchestrator.instance_settings import (
     PERSON_DAY_CEILING_USD,
     Effective,
     SettingsRefused,
+    allowed_clients,
     change,
     load,
     person_ceiling,
@@ -569,6 +572,7 @@ _OPS: Final[Mapping[str, Mapping[str, tuple[Callable[[object], bool], str]]]] = 
     "revoke_token": {"by": _ID, "token": _ID},
     "agent_token": {"digest": _DIGEST},
     "oauth_person": {"id": _ID},
+    "allowed_clients": {},
     "approve_client": {
         "by": _ID,
         "client": _CLIENT,
@@ -611,6 +615,7 @@ WEB_OPERATIONS: Final = frozenset(
         "run_results",
         "oauth_person",
         "approve_client",
+        "allowed_clients",
     }
 )
 
@@ -869,7 +874,11 @@ class Orchestrator:
             case "agent_token":
                 return await sync_to_async(self._agent_token)(fields["digest"])
             case "oauth_person":
-                return await self._github().oauth_person(fields["id"])
+                person = await self._github().oauth_person(fields["id"])
+                hosts = await sync_to_async(allowed_clients)()
+                return {**person, "allowed_clients": list(hosts)}
+            case "allowed_clients":
+                return {"hosts": list(await sync_to_async(allowed_clients)())}
             case "approve_client":
                 return await sync_to_async(self._approve_client)(fields)
             case _:
@@ -894,8 +903,8 @@ class Orchestrator:
             today = _start_of_day(now)
             values = {
                 name: {
-                    "value": _text_of(getattr(found, name)),
-                    "set": _text_of(getattr(found, name))
+                    "value": _text_of(getattr(found, name), name),
+                    "set": _text_of(getattr(found, name), name)
                     if found.sources[name] == "settings"
                     else "",
                     "source": found.sources[name],
@@ -1946,11 +1955,14 @@ def _runs_for(by: int) -> list[dict[str, Any]]:
     ]
 
 
-def _text_of(value: object) -> str:
-    """A value as Settings shows it: an amount with two decimals, a list with commas."""
+def _text_of(value: object, name: str = "") -> str:
+    """A value as Settings shows it: an amount with two decimals, a list with commas, and the
+    allowed clients one host on each line."""
     match value:
         case Decimal():
             return f"{value:.2f}"
+        case tuple() | list() if name == "allowed_clients":
+            return "\n".join(value)
         case tuple() | list():
             return ", ".join(value)
     return str(value)

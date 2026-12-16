@@ -79,7 +79,7 @@ _DOLLARS: Final = (
 _SECTIONS: Final[dict[str, tuple[str, ...]]] = {
     "runs": (*(name for name, _ in _RUNS), "default_personas"),
     "spending": tuple(name for name, _ in _SPENDING),
-    "agents": tuple(name for name, _ in _AGENTS),
+    "agents": (*(name for name, _ in _AGENTS), "allowed_clients"),
     "records": tuple(name for name, _ in _ACCESS),
 }
 # Every section a save returns to. The key and the people have forms of their own.
@@ -192,6 +192,7 @@ def _render(
         "runs": runs,
         "spending": _fields(view, _SPENDING, typed),
         "agents": _fields(view, _AGENTS, typed),
+        "allowed": _fields(view, (("allowed_clients", "text"),), typed)[0],
         "records": _fields(view, _ACCESS, typed),
         "personas": [(one, one in ticked) for one in view.personas],
         "personas_source": _source("default_personas", chosen.source),
