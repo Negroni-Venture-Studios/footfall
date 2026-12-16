@@ -3,16 +3,18 @@ checks that follow it."""
 
 import asyncio
 import json
+import logging
 from collections.abc import Iterator
 from datetime import timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 from django.core.cache import cache
 from django.test import Client
 from django.utils import timezone
 from oauth2_provider.cimd import CIMDError
-from oauth2_provider.models import Application
+from oauth2_provider.models import AccessToken, Application
 from oauth2_provider.settings import oauth2_settings
 
 from footfall.orchestrator.client import ClientDocument, OrchestratorError, OrchestratorRefused
@@ -59,6 +61,14 @@ def claude(orchestrator: FakeOrchestrator) -> FakeOrchestrator:
     orchestrator.allowance_default = "3.25"
     orchestrator.documents[CLAUDE_DOCUMENT] = ClientDocument("Claude", (CLAUDE_CALLBACK,), 3600)
     return orchestrator
+
+
+@pytest.fixture(autouse=True)
+def fresh_registrations() -> Iterator[None]:
+    """Each test gets a window of its own."""
+    clients.registrations.cache_clear()
+    yield
+    clients.registrations.cache_clear()
 
 
 def fetched(orchestrator: FakeOrchestrator) -> list[dict[str, object]]:
@@ -252,3 +262,167 @@ def test_the_fetcher_gives_the_library_only_what_was_checked(claude: FakeOrchest
         "token_endpoint_auth_method": "none",
     }
     assert lifetime == 3600
+
+
+# ---------------------------------------------------------------- registration
+
+ZED = "https://zed.example/cb"
+FIRST, SECOND = "198.51.100.7", "198.51.100.8"
+
+
+def registration(**fields: object) -> dict[str, object]:
+    return {
+        "client_name": "Zed",
+        "redirect_uris": [ZED],
+        "grant_types": ["authorization_code", "refresh_token"],
+        "response_types": ["code"],
+        "token_endpoint_auth_method": "none",
+        "scope": "runs admin",
+        **fields,
+    }
+
+
+def register(client: Client, body: object, address: str = FIRST) -> Any:
+    data = body if isinstance(body, bytes | str) else json.dumps(body)
+    return client.post(
+        "/oauth/register", data=data, content_type="application/json", REMOTE_ADDR=address
+    )
+
+
+def test_a_client_registers_itself(client: Client, orchestrator: FakeOrchestrator) -> None:
+    answer = register(client, registration())
+    body = json.loads(answer.content)
+    assert answer.status_code == 201
+    assert answer["Cache-Control"] == "no-store"
+    issued = body.pop("client_id_issued_at")
+    assert isinstance(issued, int)
+    stored = Application.objects.get()
+    assert body == {
+        "client_id": stored.client_id,
+        "client_name": "Zed",
+        "redirect_uris": [ZED],
+        "grant_types": ["authorization_code", "refresh_token"],
+        "response_types": ["code"],
+        "token_endpoint_auth_method": "none",
+    }
+    assert stored.client_type == Application.CLIENT_PUBLIC
+    assert stored.registration_source == Application.RegistrationSource.DCR
+    assert stored.user is None
+    assert (stored.name, stored.redirect_uris) == ("Zed", ZED)
+    assert not AccessToken.objects.exists()
+
+
+def test_a_registered_client_connects(client: Client, orchestrator: FakeOrchestrator) -> None:
+    registered = json.loads(register(client, registration()).content)["client_id"]
+    tokens = connect(client, orchestrator, Unseen(registered), redirect_uri=ZED)
+    assert tokens["access_token"]
+
+
+def test_a_registration_with_no_method_is_public(client: Client) -> None:
+    fields = registration()
+    del fields["token_endpoint_auth_method"]
+    answer = register(client, fields)
+    assert answer.status_code == 201
+    assert json.loads(answer.content)["token_endpoint_auth_method"] == "none"
+
+
+@pytest.mark.parametrize("method", ["client_secret_basic", "client_secret_post", "private_key_jwt"])
+def test_a_registration_that_wants_a_secret_is_refused(client: Client, method: str) -> None:
+    answer = register(client, registration(token_endpoint_auth_method=method))
+    assert answer.status_code == 400
+    assert json.loads(answer.content)["error"] == "invalid_client_metadata"
+    assert not Application.objects.exists()
+
+
+@pytest.mark.parametrize(
+    ("fields", "error"),
+    [
+        ({"redirect_uris": ["https://zed.example;script-src/cb"]}, "invalid_redirect_uri"),
+        ({"grant_types": ["client_credentials"]}, "invalid_client_metadata"),
+        ({"grant_types": ["implicit"]}, "invalid_client_metadata"),
+        ({"response_types": ["token"]}, "invalid_client_metadata"),
+    ],
+)
+def test_a_registration_outside_the_rules_is_refused(
+    client: Client, fields: dict[str, object], error: str
+) -> None:
+    answer = register(client, registration(**fields))
+    assert answer.status_code == 400
+    assert json.loads(answer.content)["error"] == error
+    assert "script-src" not in answer.content.decode()
+    assert not Application.objects.exists()
+
+
+def test_a_body_that_is_not_a_json_object_is_refused(client: Client) -> None:
+    form = client.post("/oauth/register", {"redirect_uris": ZED}, REMOTE_ADDR=FIRST)
+    assert form.status_code == 400
+    for body in ("[]", "not json at all"):
+        answer = register(client, body)
+        assert answer.status_code == 400
+        assert json.loads(answer.content)["error"] == "invalid_client_metadata"
+    big = register(client, json.dumps(registration(client_name="n" * 16400)))
+    assert big.status_code == 413
+    assert not Application.objects.exists()
+
+
+def test_the_eleventh_registration_in_an_hour_gets_429(client: Client) -> None:
+    for _ in range(10):
+        assert register(client, registration()).status_code == 201
+    answer = register(client, registration())
+    assert answer.status_code == 429
+    assert 3590 <= int(answer["Retry-After"]) <= 3600
+    assert json.loads(answer.content)["error_description"] == (
+        "This address has registered 10 clients in the last hour. Try again later."
+    )
+    assert Application.objects.count() == 10
+    assert register(client, registration(), SECOND).status_code == 201
+
+
+def test_the_window_admits_an_address_again_after_an_hour() -> None:
+    now = [0.0]
+    window = clients.Window(10, 3600, clock=lambda: now[0])
+    assert [window.admit(FIRST) for _ in range(10)] == [0] * 10
+    assert window.admit(FIRST) == 3600
+    now[0] = 3599
+    assert window.admit(FIRST) == 1
+    now[0] = 3600
+    assert window.admit(FIRST) == 0
+
+
+def test_the_window_forgets_the_oldest_address() -> None:
+    window = clients.Window(1, 3600, addresses_most=2, clock=lambda: 0.0)
+    assert window.admit("203.0.113.1") == 0
+    assert window.admit("203.0.113.1") > 0
+    assert window.admit("203.0.113.2") == 0
+    assert window.admit("203.0.113.3") == 0
+    assert window.admit("203.0.113.1") == 0
+
+
+def test_registration_is_closed_while_settings_lists_clients(
+    client: Client, orchestrator: FakeOrchestrator
+) -> None:
+    orchestrator.allowed = ("claude.ai",)
+    answer = register(client, registration())
+    assert answer.status_code == 403
+    assert json.loads(answer.content) == {
+        "error": "access_denied",
+        "error_description": (
+            "An admin has listed the clients that may connect to this Footfall, "
+            "so clients cannot register themselves."
+        ),
+    }
+    assert not Application.objects.exists()
+    orchestrator.allowed = ()
+    for _ in range(10):
+        assert register(client, registration()).status_code == 201
+
+
+def test_registration_takes_only_post(client: Client) -> None:
+    assert client.get("/oauth/register").status_code == 405
+
+
+def test_no_registration_reaches_the_log(client: Client, caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.DEBUG):
+        register(client, registration(client_name="zed-marker-31"))
+        register(client, registration(client_name="zed-marker-31", redirect_uris=["x"]))
+    assert "zed-marker-31" not in caplog.text

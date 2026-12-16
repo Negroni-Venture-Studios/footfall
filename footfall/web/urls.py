@@ -5,6 +5,7 @@ from django.urls import path, register_converter
 from footfall.web import (
     admin,
     chrome,
+    clients,
     consent,
     endpoint,
     oauth_views,
@@ -50,6 +51,7 @@ urlpatterns = [
     path("oauth/authorize", consent.ConsentView.as_view()),
     path("oauth/token", oauth_views.TokenView.as_view()),
     path("oauth/revoke", oauth_views.RevokeView.as_view()),
+    path("oauth/register", clients.register),
     path(".well-known/oauth-authorization-server", oauth_views.authorization_server),
     path(".well-known/oauth-protected-resource/mcp", oauth_views.protected_resource),
     path("health", views.health),

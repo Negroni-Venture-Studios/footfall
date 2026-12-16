@@ -244,6 +244,7 @@ AUTHORISATION_SERVER = {
     "scopes_supported": ["runs", "read"],
     "authorization_response_iss_parameter_supported": True,
     "client_id_metadata_document_supported": True,
+    "registration_endpoint": "https://footfall.example/oauth/register",
 }
 PROTECTED_RESOURCE = {
     "resource": "https://footfall.example/mcp",
@@ -297,7 +298,6 @@ def test_every_route_is_footfalls_own(client: Client) -> None:
         "/oauth/introspect",
         "/oauth/applications/",
         "/oauth/authorized-tokens/",
-        "/oauth/register",
         "/oauth/userinfo",
         "/oauth/logout",
         "/.well-known/openid-configuration",
@@ -305,6 +305,10 @@ def test_every_route_is_footfalls_own(client: Client) -> None:
     ):
         assert client.get(path).status_code == 404, path
         assert client.post(path).status_code in (403, 404), path
+
+
+def test_registration_is_footfalls_own_route(client: Client) -> None:
+    assert client.get("/oauth/register").status_code == 405
 
 
 def test_no_secret_reaches_the_log(

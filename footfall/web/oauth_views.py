@@ -65,6 +65,7 @@ def authorization_server(request: HttpRequest) -> HttpResponse:
             "scopes_supported": list(oauth.SCOPES),
             "authorization_response_iss_parameter_supported": True,
             "client_id_metadata_document_supported": True,
+            "registration_endpoint": f"{base}/oauth/register",
         }
     )
 

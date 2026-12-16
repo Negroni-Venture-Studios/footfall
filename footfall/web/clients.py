@@ -9,27 +9,42 @@ module never imports `footfall.web.oauth`, which imports it. Nothing here logs a
 """
 
 import asyncio
+import functools
 import hashlib
-from collections.abc import Collection
+import json
+import math
+import threading
+import time
+from collections import OrderedDict, deque
+from collections.abc import Callable, Collection
 from typing import Any, Final
 from urllib.parse import urlsplit
 
 from asgiref.sync import async_to_sync
 from django.core.cache import cache
+from django.http import HttpRequest, HttpResponse, JsonResponse
+from django.views.decorators.csrf import csrf_exempt
+from django.views.decorators.http import require_http_methods
 from oauth2_provider.cimd import BACKOFF_CACHE_PREFIX, CIMDError
 from oauth2_provider.models import Application
 
+from footfall.client_metadata import MetadataRefused, check
 from footfall.orchestrator.client import OrchestratorError, OrchestratorRefused
 from footfall.orchestrator.client_documents import BUSY_DOCUMENT
 from footfall.web import orchestrator
 
 __all__ = [
     "FETCH_WAIT",
+    "REGISTRATIONS_AN_HOUR",
+    "REGISTRATION_MOST",
     "ListedHosts",
     "OrchestratorFetcher",
+    "Window",
     "allowed_hosts",
     "client_allowed",
     "listed",
+    "register",
+    "registrations",
 ]
 
 # How long the web process waits for the orchestrator to fetch a document. The orchestrator
@@ -135,3 +150,125 @@ class ListedHosts:
             return listed(client_id, allowed_hosts(FETCH_WAIT))
         except (OrchestratorError, TimeoutError):
             return False
+
+
+REGISTRATIONS_AN_HOUR: Final = 10
+REGISTRATION_MOST: Final = 16 * 1024
+_HOUR: Final = 3600.0
+_CLOSED: Final = (
+    "An admin has listed the clients that may connect to this Footfall, so clients cannot "
+    "register themselves."
+)
+_TOO_MANY: Final = "This address has registered 10 clients in the last hour. Try again later."
+_NOT_JSON: Final = "Send the registration as a JSON object, with the media type application/json."
+_TOO_LONG: Final = "The registration is longer than 16 KiB."
+
+
+class Window:
+    """How many times each address has done something in the last `seconds`. It holds at most
+    `addresses_most` addresses and forgets the one used longest ago."""
+
+    def __init__(
+        self,
+        most: int,
+        seconds: float,
+        *,
+        addresses_most: int = 10_000,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._most = most
+        self._seconds = seconds
+        self._addresses_most = addresses_most
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._times: OrderedDict[str, deque[float]] = OrderedDict()
+
+    def admit(self, address: str) -> float:
+        """Count `address` and answer 0, or answer the seconds until it may and count nothing."""
+        with self._lock:
+            now = self._clock()
+            times = self._times.pop(address, None) or deque()
+            while times and times[0] + self._seconds <= now:
+                times.popleft()
+            wait = 0.0 if len(times) < self._most else times[0] + self._seconds - now
+            if wait == 0.0:
+                times.append(now)
+            self._times[address] = times
+            while len(self._times) > self._addresses_most:
+                self._times.popitem(last=False)
+            return wait
+
+
+@functools.cache
+def registrations() -> Window:
+    """The window of registrations, made once for the process."""
+    return Window(REGISTRATIONS_AN_HOUR, _HOUR)
+
+
+def _refusal(status: int, error: str, description: str) -> JsonResponse:
+    response = JsonResponse({"error": error, "error_description": description}, status=status)
+    response["Cache-Control"] = "no-store"
+    return response
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def register(request: HttpRequest) -> HttpResponse:
+    """RFC 7591 registration of a public client, for a client that has no metadata document.
+
+    Registration is closed while Settings lists clients. Each address may register 10 clients an
+    hour, counting every request that passes the list. The metadata is held to the same rules
+    as a document's. No secret and no registration access token is issued, and Footfall serves
+    none of RFC 7592's management. Nothing here logs a registration.
+    """
+    if allowed_hosts(FETCH_WAIT):
+        return _refusal(403, "access_denied", _CLOSED)
+    wait = registrations().admit(request.META.get("REMOTE_ADDR", ""))
+    if wait:
+        response = _refusal(429, "invalid_request", _TOO_MANY)
+        response["Retry-After"] = str(math.ceil(wait))
+        return response
+    length = request.META.get("CONTENT_LENGTH", "")
+    if length.isdigit() and int(length) > REGISTRATION_MOST:
+        return _refusal(413, "invalid_client_metadata", _TOO_LONG)
+    raw = request.read(REGISTRATION_MOST + 1)
+    if len(raw) > REGISTRATION_MOST:
+        return _refusal(413, "invalid_client_metadata", _TOO_LONG)
+    media = request.content_type or ""
+    try:
+        if media != "application/json":
+            raise ValueError
+        body = json.loads(raw.decode("utf-8"))
+    except ValueError:
+        return _refusal(400, "invalid_client_metadata", _NOT_JSON)
+    try:
+        kept = check(body)
+    except MetadataRefused as refusal:
+        return _refusal(400, refusal.error, str(refusal))
+    grants = ["authorization_code"]
+    if "refresh_token" in body.get("grant_types", []):
+        grants.append("refresh_token")
+    application = Application(
+        name=kept.name,
+        redirect_uris=" ".join(kept.redirect_uris),
+        client_type=Application.CLIENT_PUBLIC,
+        authorization_grant_type=Application.GRANT_AUTHORIZATION_CODE,
+        registration_source=Application.RegistrationSource.DCR,
+        user=None,
+    )
+    application.full_clean(exclude=["client_secret"])
+    application.save()
+    response = JsonResponse(
+        {
+            "client_id": application.client_id,
+            "client_id_issued_at": int(time.time()),
+            "client_name": kept.name,
+            "redirect_uris": list(kept.redirect_uris),
+            "grant_types": grants,
+            "response_types": ["code"],
+            "token_endpoint_auth_method": "none",
+        },
+        status=201,
+    )
+    response["Cache-Control"] = "no-store"
+    return response
