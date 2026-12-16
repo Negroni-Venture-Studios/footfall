@@ -70,8 +70,10 @@ def claude(orchestrator: FakeOrchestrator) -> FakeOrchestrator:
 def fresh_registrations() -> Iterator[None]:
     """Each test gets a window of its own."""
     clients.registrations.cache_clear()
+    clients.first_sights.cache_clear()
     yield
     clients.registrations.cache_clear()
+    clients.first_sights.cache_clear()
 
 
 def fetched(orchestrator: FakeOrchestrator) -> list[dict[str, object]]:
@@ -698,7 +700,17 @@ def test_the_token_endpoint_never_fetches_a_client(
     assert fetched(claude) == []
 
 
-def test_the_11th_first_sight_from_one_address_in_an_hour_is_refused(
+def test_an_unauthenticated_request_for_a_new_client_fetches_nothing(
+    client: Client, claude: FakeOrchestrator
+) -> None:
+    url = a_document_at(claude, 0)
+    answer = client.get(AUTHORIZE, asked(Unseen(url), CLAUDE_CALLBACK))
+    assert (answer.status_code, answer["Location"]) == (302, "/signin")
+    assert fetched(claude) == []
+    assert not Application.objects.exists()
+
+
+def test_the_11th_first_sight_by_one_person_in_an_hour_is_refused(
     client: Client, claude: FakeOrchestrator
 ) -> None:
     sign_in(client, claude)
@@ -707,7 +719,8 @@ def test_the_11th_first_sight_from_one_address_in_an_hour_is_refused(
         shown = client.get(AUTHORIZE, asked(Unseen(url), CLAUDE_CALLBACK), REMOTE_ADDR=FIRST)
         assert shown.status_code == 200
     url = a_document_at(claude, 10)
-    refused = client.get(AUTHORIZE, asked(Unseen(url), CLAUDE_CALLBACK), REMOTE_ADDR=FIRST)
+    # Another address does not help the person.
+    refused = client.get(AUTHORIZE, asked(Unseen(url), CLAUDE_CALLBACK), REMOTE_ADDR=SECOND)
     assert refused.status_code == 429
     assert 3590 <= int(refused["Retry-After"]) <= 3600
     assert Application.objects.count() == 10
@@ -715,30 +728,23 @@ def test_the_11th_first_sight_from_one_address_in_an_hour_is_refused(
     again = a_document_at(claude, 3)
     seen = client.get(AUTHORIZE, asked(Unseen(again), CLAUDE_CALLBACK), REMOTE_ADDR=FIRST)
     assert seen.status_code == 200  # a client already stored is not a first sight
-    other = client.get(
-        AUTHORIZE, asked(Unseen(a_document_at(claude, 11)), CLAUDE_CALLBACK), REMOTE_ADDR=SECOND
-    )
-    assert other.status_code == 200
 
 
-def test_the_cap_on_unapproved_clients_counts_registrations_and_fetched_clients_together(
+def test_registrations_and_first_sights_share_nothing(
     client: Client, claude: FakeOrchestrator, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(clients, "UNAPPROVED_MOST", 3)
+    monkeypatch.setattr(clients, "UNAPPROVED_MOST", 2)
     sign_in(client, claude)
     assert register(client, registration(), "203.0.113.1").status_code == 201
     assert register(client, registration(), "203.0.113.2").status_code == 201
-    first = client.get(
-        AUTHORIZE,
-        asked(Unseen(a_document_at(claude, 0)), CLAUDE_CALLBACK),
-        REMOTE_ADDR="203.0.113.3",
-    )
-    assert first.status_code == 200
-    second = client.get(
-        AUTHORIZE,
-        asked(Unseen(a_document_at(claude, 1)), CLAUDE_CALLBACK),
-        REMOTE_ADDR="203.0.113.4",
-    )
-    assert second.status_code == 429
-    assert register(client, registration(), "203.0.113.5").status_code == 429
-    assert Application.objects.count() == 3
+    assert register(client, registration(), "203.0.113.3").status_code == 429
+    # A full cap of registrations does not stop a signed-in person's first sight.
+    for n in range(3):
+        url = a_document_at(claude, n)
+        shown = client.get(
+            AUTHORIZE, asked(Unseen(url), CLAUDE_CALLBACK), REMOTE_ADDR="203.0.113.4"
+        )
+        assert shown.status_code == 200
+    # Nor do fetched clients count against the cap of registrations, or its address's window.
+    Application.objects.filter(registration_source="dcr").delete()
+    assert register(client, registration(), "203.0.113.4").status_code == 201

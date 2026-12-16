@@ -144,13 +144,16 @@ class ConsentView(AuthorizationView):
     def get(self, request: HttpRequest, *args: Any, **kwargs: Any) -> HttpResponse:
         """Show the page. It never reads `approval_prompt` or `prompt`, and never skips.
 
-        The first sight of a client whose document Footfall would fetch counts against the
-        address, in the window that registrations use, and against the cap on clients nobody
-        has approved. Past either, nothing is fetched, and the page of fixed words answers 429.
+        A document is fetched only here, so only for a person who has signed in, and the first
+        sight of a client counts against that person, 10 an hour. It shares nothing with
+        registrations. Past the limit nothing is fetched, and the page of fixed words answers
+        429.
         """
-        sent = request.GET.get("client_id", "")
-        if clients.is_first_sight(sent) and (
-            wait := clients.admit_first_sight(request.META.get("REMOTE_ADDR", ""))
+        viewer = chrome.viewer(request)
+        if viewer is None:  # the person is found when the user is read, so this is not reached
+            return self.handle_no_permission()
+        if clients.is_first_sight(request.GET.get("client_id", "")) and (
+            wait := clients.admit_first_sight(viewer.id)
         ):
             return _refused(request, wait=wait)
         try:

@@ -40,6 +40,7 @@ from footfall.web.models import ClientApproval
 
 __all__ = [
     "FETCH_WAIT",
+    "FIRST_SIGHTS_AN_HOUR",
     "REGISTRATIONS_AN_HOUR",
     "REGISTRATION_MOST",
     "UNAPPROVED_MOST",
@@ -51,6 +52,7 @@ __all__ = [
     "admit_first_sight",
     "allowed_hosts",
     "client_allowed",
+    "first_sights",
     "is_first_sight",
     "listed",
     "register",
@@ -164,6 +166,7 @@ class ListedHosts:
 
 
 REGISTRATIONS_AN_HOUR: Final = 10
+FIRST_SIGHTS_AN_HOUR: Final = 10
 # Registered clients nobody has approved and that were made in the last 24 hours. Past it,
 # registration is refused until some are older, so that it clears itself without a sweep. The
 # sweep deletes a registration nobody has approved after 24 hours.
@@ -264,13 +267,10 @@ def registrations() -> Window:
 
 
 def _unapproved() -> int:
-    """How many registered or fetched clients nobody has approved were made in the last 24
-    hours."""
+    """How many registered clients nobody has approved were made in the last 24 hours. Fetched
+    clients do not count, so that registrations from strangers cannot shut the main path."""
     count: int = Application.objects.filter(
-        registration_source__in=(
-            Application.RegistrationSource.DCR,
-            Application.RegistrationSource.CIMD,
-        ),
+        registration_source=Application.RegistrationSource.DCR,
         clientapproval__isnull=True,
         created__gte=timezone.now() - UNAPPROVED_WITHIN,
     ).count()
@@ -285,14 +285,17 @@ def is_first_sight(client_id: str) -> bool:
     )
 
 
-def admit_first_sight(address: str) -> float:
-    """Count the first sight of a client against the address, in the window that registrations
-    use, and against the cap on clients nobody has approved. Answers 0, or the seconds to wait,
-    and counts nothing then."""
-    wait = registrations().admit(address)
-    if wait:
-        return wait
-    return _UNAPPROVED_WAIT if _unapproved() >= UNAPPROVED_MOST else 0.0
+@functools.cache
+def first_sights() -> Window:
+    """The window of first sights, made once for the process. It counts people, not addresses,
+    and shares nothing with registrations."""
+    return Window(FIRST_SIGHTS_AN_HOUR, _HOUR)
+
+
+def admit_first_sight(person: int) -> float:
+    """Count the first sight of a client by a signed-in person, 10 an hour for each person.
+    Answers 0, or the seconds to wait, and counts nothing then."""
+    return first_sights().admit(f"person:{person}")
 
 
 def _refusal(status: int, error: str, description: str) -> JsonResponse:
