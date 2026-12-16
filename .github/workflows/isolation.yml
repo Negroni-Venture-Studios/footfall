@@ -107,7 +107,9 @@ jobs:
           sudo gpg --dearmor -o /usr/share/keyrings/gvisor-archive-keyring.gpg < "$RUNNER_TEMP/gvisor.key"
           echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/gvisor-archive-keyring.gpg] https://storage.googleapis.com/gvisor/releases 20261026 main" \
             | sudo tee /etc/apt/sources.list.d/gvisor.list
-          sudo apt-get update -qq
+          # A mirror part-way through a sync fails apt, and another server usually answers.
+          update() { sudo apt-get update -qq; }
+          update || { sleep 30; update; } || { sleep 30; update; }
           sudo apt-get install --yes -qq runsc
           sudo runsc install
           sudo systemctl restart docker

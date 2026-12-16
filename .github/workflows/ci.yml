@@ -55,7 +55,9 @@ jobs:
         run: uv run python scripts/check_licences.py
       - name: Install Ubuntu's cloud-init and shellcheck
         run: |
-          sudo apt-get update
+          # A mirror part-way through a sync fails apt, and another server usually answers.
+          update() { sudo apt-get update; }
+          update || { sleep 30; update; } || { sleep 30; update; }
           sudo apt-get install -y cloud-init shellcheck
       - name: The droplet's cloud-init file matches cloud-init's schema
         run: cloud-init schema --config-file deploy/cloud-init.yaml
@@ -170,9 +172,14 @@ jobs:
           fi
       # Ubuntu's mirrors are sometimes slow. A stalled install fails here after 10 minutes.
       # An install that finishes in time leaves the tests at least 20 of the job's 30 minutes.
+      # A server behind archive.ubuntu.com part-way through a sync serves package lists that do
+      # not match its index, and apt fails. Another server usually answers, so the install tries
+      # three times, half a minute apart.
       - name: Install Chromium and WebKit for Playwright, the version pinned by uv.lock
         timeout-minutes: 10
-        run: uv run playwright install --with-deps chromium webkit
+        run: |
+          install() { uv run playwright install --with-deps chromium webkit; }
+          install || { sleep 30; install; } || { sleep 30; install; }
       - name: Tests, with the coverage floor in pyproject.toml
         run: uv run pytest --cov --cov-report=term
 
