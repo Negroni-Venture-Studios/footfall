@@ -20,6 +20,7 @@ from oauth2_provider.models import AccessToken, Application, Grant, RefreshToken
 from oauth2_provider.models import clear_expired as clear_library_expired
 from oauth2_provider.oauth2_validators import OAuth2Validator
 
+from footfall.client_metadata import LOOPBACK
 from footfall.orchestrator.client import OrchestratorRefused, PersonAccess
 from footfall.token_value import digest
 from footfall.web import orchestrator
@@ -46,7 +47,6 @@ __all__ = [
 SCOPES: Final = ("runs", "read")
 # A refresh token unused for this long is refused, whatever the library's own lapse says.
 REFRESH_LAPSES: Final = timedelta(days=30)
-_LOOPBACK: Final = frozenset({"127.0.0.1", "::1", "localhost"})
 _DEFAULT_PORT: Final = {"http": 80, "https": 443}
 _NAME_MOST: Final = 64
 
@@ -86,7 +86,7 @@ def redirect_allowed(uri: str, registered: Iterable[str]) -> bool:
     if given is None:
         return False
     scheme, host, port, path, query = given
-    loopback = scheme == "http" and host in _LOOPBACK
+    loopback = scheme == "http" and host in LOOPBACK
     if scheme == "http" and not loopback:
         return False
     for entry in registered:
@@ -106,7 +106,7 @@ def returns_to(uri: str) -> str | None:
         host = urlsplit(uri).hostname or ""
     except ValueError:
         return ""
-    return None if host in _LOOPBACK else host
+    return None if host in LOOPBACK else host
 
 
 def with_issuer(uri: str) -> str:

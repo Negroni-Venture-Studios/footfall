@@ -45,6 +45,7 @@ These are rulings made while planning. Each says what it costs if it is wrong.
 13. **The read-only hints exist.** Pull request 6 gave every tool its hints in commit `1c3c738`. 8a's plan listed them for 8b from an older note. 8b adds `get_screenshot` to the test that checks them. Wrong, nothing is lost.
 14. **The authorisation server's document is fixed.** It always lists `registration_endpoint` and `client_id_metadata_document_supported`, whatever Settings holds. Claude uses a metadata document when the server supports one. Wrong, a registering client tries while registration is closed and gets 403 with the reason.
 15. **The tests make up a document for Claude's apps.** Anthropic documents Claude Code's metadata document at `https://claude.ai/oauth/claude-code-client-metadata`. It does not say where the document of Claude's web, desktop, and mobile apps is. The tests use `https://claude.ai/oauth/footfall-test-client-metadata` for those. The second trial finds the real one. Wrong, the trial finds it on another host, and the hint in Settings changes as the spec says.
+16. **Alasdair's answers of 16 December.** All three questions went as recommended. The Settings hint about `claude.ai` ships in 8b. A client connected before the allow list was set, and not on it, is refused at its next call, code swap, or refresh, and its tokens are not deleted. Both new lines of copy stand as written. Wrong, the same as for rulings 7, 14, and 11.
 
 ## Review focus
 
@@ -477,11 +478,3 @@ Expected: pass.
 - [ ] **Step 5: Commit**
 
 `git commit -m "Describe how clients connect in the documents"`
-
-## Questions for Alasdair
-
-Each has a recommendation, and the plan is built on it.
-
-1. **The hint about `claude.ai` ships before the second trial confirms it.** The Settings hint says `claude.ai` covers Claude Code and Claude's web, desktop, and mobile apps. Anthropic does not say where the apps' document is, so only the trial shows it. I recommend shipping the mockup's words in 8b. Phase 4 cuts no release, and the spec already says the hint changes if Claude Desktop cannot connect.
-2. **Listing allowed clients cuts off clients already connected.** The spec says the list limits which documents Footfall accepts and closes registration. It does not say what happens to a client connected before the list was set. I recommend refusing such a client at its next call, code swap, or refresh, without deleting its tokens, so clearing the list lets it back (ruling 7). An admin who sets a list expects it to hold now.
-3. **Two new lines of copy.** The consent page for a client off the list says "An admin has listed the apps that may connect to this Footfall. This app is not on the list." The Tokens page with no approved clients says "No clients yet.", after "No tokens yet.". Neither is in the mockups. I recommend both as written.
