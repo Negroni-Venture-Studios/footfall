@@ -1,0 +1,10 @@
+{
+  "name": "footfall",
+  "description": "Skills that tell a coding agent when to test a web app with Footfall, how to add Footfall to a repository, and how to work through what the testers found.",
+  "author": {
+    "name": "Negroni Venture Studios"
+  },
+  "homepage": "https://github.com/Negroni-Venture-Studios/footfall",
+  "repository": "https://github.com/Negroni-Venture-Studios/footfall",
+  "license": "MIT"
+}
