@@ -228,13 +228,13 @@ Pull requests 1, 2, and 4 can be built at the same time. Pull request 3 follows 
 
 ### Trying it
 
-Phase 4 cuts no release. The trials run `main` on Footfall's droplet through `footfall update --build`. During phase 4 the droplet's GitHub App is on my personal account because Floodwatch is there.
+The trials run `main` on Footfall's droplet through `footfall update --build`. During phase 4 the droplet's GitHub App is on my personal account because Floodwatch is there.
 
 1. After pull request 6 Floodwatch's own Claude Code session gets a briefing in Markdown and an agent token. The briefing says how to connect to Footfall, how to write a manifest, and how to start a run and read its findings. The session writes Floodwatch's `footfall.toml` in a pull request to Floodwatch, starts a run, and reads the findings with nobody guiding it. What it gets wrong goes into the skills and `docs/connecting-agents.md`.
 2. After pull request 8 I add Footfall as a custom connector in claude.ai, with `claude.ai` as the only allowed client. Code tab sessions in Claude Desktop on my laptop and on my Mac mini use it. A Claude Code cloud session uses it with Tasks. I check whether the desktop app's sessions get Tasks too. If Claude Desktop cannot connect, the hint about `claude.ai` in Settings changes.
 3. After pull request 10 Floodwatch's own session in Claude Desktop and a Claude Code cloud session each test a change to Floodwatch through the connector and fix something Footfall found. Each fix is a pull request in Floodwatch's repository.
 
-Phase 4 is done when the third trial succeeds.
+Phase 4 is done when the third trial succeeds. I then set up a fresh droplet with 0.3.0 from the deployment guide and update it to `main` in one step. When it keeps its people, runs, and settings and `footfall doctor` passes, I cut release 0.4.0.
 
 ## Changes to docs/design.md
 
@@ -287,4 +287,4 @@ Each pull request that makes a line of `AGENTS.md` wrong corrects it. Phase 4 ch
 - The Person model has a Django app of its own. The web process sweeps unused and unapproved clients.
 - Runs awaiting approval count towards the queue's limit. The allowance's cap is the run ceiling until an admin sets one.
 - Mockups of all of phase 4's pages come in one pull request.
-- Phase 4 cuts no release.
+- Phase 4 cuts release 0.4.0 once the third trial succeeds and a fresh droplet updates from 0.3.0 to `main`.
