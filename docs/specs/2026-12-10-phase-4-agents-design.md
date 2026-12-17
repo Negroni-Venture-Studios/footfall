@@ -140,7 +140,9 @@ django-oauth-toolkit 3.4.2 runs the authorisation server inside the web process.
 Clients connect in two ways:
 
 - **Client ID Metadata Documents,** which Claude uses. The orchestrator fetches a client's document because the web container stays on its internal network. The library's fetcher asks it over its socket through a new operation. The orchestrator checks the host with the same public-address check the egress proxy uses (`footfall.hosts`). The fetch follows no redirects, waits at most 5 seconds, and accepts at most the library's limit of 16 KiB.
-- **Dynamic Client Registration** stays for clients that still use it. Each address may register 10 clients an hour. The web process deletes registrations unused for 30 days once an hour.
+- **Dynamic Client Registration** stays for clients that still use it. Each address may register 10 clients an hour.
+
+Once an hour the web process deletes the registered and fetched clients that nobody has used for 30 days. It also deletes the registered and fetched clients that nobody approved within 24 hours.
 
 When an admin lists the allowed clients in Settings, Footfall accepts documents only from their hosts and refuses registration. The hint beside the allowed clients in Settings says that `claude.ai` covers Claude Code and Claude's web, desktop, and mobile apps. [Anthropic's documentation for connectors](https://claude.com/docs/connectors/building/authentication) says that Claude Code's metadata document is at `https://claude.ai/oauth/claude-code-client-metadata`. Claude's web, desktop, and mobile apps share one client that returns to `https://claude.ai/api/mcp/auth_callback`. The documentation does not say where that client's document is. The second trial checks that Claude Desktop connects when `claude.ai` is the only allowed client.
 
@@ -279,9 +281,10 @@ Each pull request that makes a line of `AGENTS.md` wrong corrects it. Phase 4 ch
 - The orchestrator fetches clients' metadata documents. The web container stays off the internet.
 - Footfall turns on every RFC 9700 setting but the one on `http` redirect addresses. It allows `http` only on loopback. A replayed refresh token revokes its family with no grace period. Access tokens last an hour. Refresh tokens lapse after 30 days unused. Codes last 60 seconds.
 - A client's metadata document may be at most 16 KiB, the library's limit, in place of the 64 KiB of the design for the 2026-07-28 features.
-- Each address may register 10 clients an hour. Registrations unused for 30 days are deleted. Registration is refused when Settings lists the allowed clients.
+- Each address may register 10 clients an hour. Registration is refused when Settings lists the allowed clients.
+- The web process deletes a registered or fetched client that nobody approved within 24 hours. It also deletes one that nobody has used for 30 days.
 - The Tokens page lists approved clients as well as agent tokens.
-- The Person model has a Django app of its own. The web process sweeps unused registrations.
+- The Person model has a Django app of its own. The web process sweeps unused and unapproved clients.
 - Runs awaiting approval count towards the queue's limit. The allowance's cap is the run ceiling until an admin sets one.
 - Mockups of all of phase 4's pages come in one pull request.
 - Phase 4 cuts release 0.4.0 once the third trial succeeds and a fresh droplet updates from 0.3.0 to `main`.
