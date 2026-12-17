@@ -52,6 +52,7 @@ def test_every_footfall_label_the_guide_quotes_is_on_a_page() -> None:
         "Sign in with GitHub",
         "Add the key",
         "Start the run",
+        "Approve",
     ):
         assert f"**{label}**" in GUIDE, label
         # The label is a whole element's text, after a tag or a template tag such as an icon.
@@ -109,6 +110,8 @@ def test_the_last_step_connects_an_agent() -> None:
     assert "](docs/connecting-agents.md)" in section
     assert "arrives in phase 4" not in section
     assert "eight steps" in section
+    step8 = next(line for line in section.splitlines() if line.startswith("8. "))
+    assert "Team or Enterprise" in step8 and "connected" in step8
 
 
 def test_the_designs_setup_list_ends_with_connecting_an_agent() -> None:
@@ -116,6 +119,7 @@ def test_the_designs_setup_list_ends_with_connecting_an_agent() -> None:
     steps = design.split("### Setup guided by an agent")[1].split("\n### ")[0]
     numbered = re.findall(r"^(\d+)\. (.+)$", steps, re.MULTILINE)
     assert [n for n, _ in numbered] == [str(n) for n in range(1, 9)]
+    assert "Anthropic key" in numbered[4][1] and "footfall doctor" in numbered[5][1]
     assert "manifest" in numbered[6][1]
     assert "connector" in numbered[7][1]
 

@@ -8,7 +8,7 @@ Each connection reaches only the repositories you approve. A run estimated to co
 
 Most agents reach Footfall through a custom connector in Claude. You add it once. Every chat and session on your Claude account can then call Footfall: Claude Desktop on any of your computers, Claude's mobile apps, the sessions in Claude Desktop's Code tab, and cloud sessions at claude.ai/code. Claude Code in a terminal has it too when you sign in to Claude Code with your Claude account.
 
-On a Pro or Max plan, as [Claude's guide to custom connectors](https://support.claude.com/en/articles/11175166-about-custom-connectors-remote-mcp) describes:
+On a Free, Pro, Max, or Ultra plan, as [Claude's guide to custom connectors](https://support.claude.com/en/articles/11175166-about-custom-connectors-remote-mcp) describes:
 
 1. Open [your connectors](https://claude.ai/customize/connectors) in Claude.
 2. Click **+ Add**, then **Add custom connector**.
@@ -21,11 +21,11 @@ On a Team or Enterprise plan an owner adds the connector for everyone. In **Orga
 
 A chat or session that started before you connected does not have Footfall. To check the connection, start a new session and ask it to list your apps with Footfall. It calls `list_apps` and names each repository Footfall can test.
 
-An admin can choose which apps may connect. In Footfall's Settings, under **Agents**, type `claude.ai` in **Allowed clients**. Footfall then accepts Claude's connector and Claude Code. Both identify themselves with a document on claude.ai. Footfall refuses apps that register themselves.
+An admin can choose which apps may connect. In Footfall's Settings, under **Agents**, type `claude.ai` in **Allowed clients** and click **Save**. Footfall then accepts Claude's connector and Claude Code. Both identify themselves with a document on claude.ai. Footfall refuses apps that register themselves.
 
 ## Claude Code in a terminal
 
-If you added the connector and sign in to Claude Code with your Claude account, Claude Code already has Footfall. Add Footfall yourself when Claude Code uses an API key, or to keep Footfall to one project.
+If you added the connector and sign in to Claude Code with your Claude account, Claude Code already has Footfall. Add Footfall yourself when Claude Code uses an API key, or to connect with an agent token.
 
 To add it with your own sign-in to Footfall, run:
 
@@ -33,7 +33,9 @@ To add it with your own sign-in to Footfall, run:
 claude mcp add --transport http footfall https://footfall.yourcompany.com/mcp
 ```
 
-Then type `/mcp` in a Claude Code session and follow the steps in your browser to sign in. Footfall's consent page calls Claude Code an app on this computer. The command adds Footfall to this project on this computer. Add `--scope user` to add it to every project. [Claude Code's guide to MCP](https://code.claude.com/docs/en/mcp) has the other options.
+Then type `/mcp` in a Claude Code session and follow the steps in your browser to sign in. Footfall's consent page calls Claude Code an app on this computer.
+
+The command adds Footfall to this project on this computer. Add `--scope user` to add it to every project. A server you add takes the connector's place. Claude Code uses your server there. `/mcp` lists the connector as hidden. [Claude Code's guide to MCP](https://code.claude.com/docs/en/mcp) has the other options.
 
 To use an agent token instead, fill in the form on Footfall's **Tokens** page and click **Make the token**, as [Using Footfall](using-footfall.md#tokens) describes. Then put this `.mcp.json` at the top of the repository:
 
@@ -51,13 +53,13 @@ To use an agent token instead, fill in the form on Footfall's **Tokens** page an
 }
 ```
 
-Set `FOOTFALL_TOKEN` to the token in the shell from which you start Claude Code. The file holds only the variable's name. You can commit it. Claude Code asks you to approve the project's server the first time it starts there.
+Set `FOOTFALL_TOKEN` to the token in the shell from which you start Claude Code. The file holds only the variable's name. Claude Code asks you to approve the project's server the first time it starts there.
 
-Use one of these ways in each session. A session that has the connector and a server you added lists every Footfall tool twice.
+Once approved, the project's server takes the connector's place for everyone who opens the repository. Commit the file only when everyone who works there uses an agent token. Anyone else declines the server when Claude Code asks.
 
 ## Scripts and continuous integration
 
-A script or a continuous integration job connects with an agent token. Make one that can **Start and read runs** and tick only the repositories the job tests. Keep the token in your CI system's secrets as `FOOTFALL_TOKEN` and commit the `.mcp.json` above. `claude -p` uses the project's servers without asking.
+A script or a continuous integration job connects with an agent token. Make one that can **Start and read runs** and tick only the repositories the job tests. Keep the token in your CI system's secrets as `FOOTFALL_TOKEN`. Have the job write the `.mcp.json` above before Claude Code starts. A committed file takes the connector's place for everyone who opens the repository. `claude -p` uses the project's servers without asking.
 
 A run estimated above the token's allowance waits until you approve it on the run's page. A token cannot approve its own runs.
 
@@ -72,7 +74,7 @@ claude plugin install footfall@footfall
 
 Footfall's three skills say when an agent should test, how to add Footfall to a repository, and what to do with the findings. With `testing` an agent starts a run with `start_run` and waits on `run_status`. With `manifest` it writes the repository's `footfall.toml` and a brief. With `triage` it reads the findings with `get_results` and checks each against its screenshots with `get_screenshot`. [The plugin's README](../plugins/footfall/README.md) lists them.
 
-Footfall's server sends the skills to the Claude clients that [load skills from MCP servers](https://code.claude.com/docs/en/mcp#use-skills-from-mcp-servers). Claude Code 2.1.331 or later loads them in a terminal. So do cloud sessions started at claude.ai/code or in Claude's apps. Claude is turning them on for the local sessions in Claude Desktop's Code tab a few accounts at a time.
+Footfall's server sends the skills to the Claude clients that [load skills from MCP servers](https://code.claude.com/docs/en/mcp#use-skills-from-mcp-servers). Claude Code 2.1.331 or later loads them in a terminal. So do cloud sessions started at claude.ai/code or in Claude's apps. Claude is turning them on for the local sessions in Claude Desktop's Code tab a few accounts at a time. On a Team or Enterprise plan Claude Code loads them once an owner turns on **Skills over MCP** in **Organization settings**, under **Connectors**.
 
 They do not load under `claude -p`, in GitHub Actions, or in the Agent SDK. Install the plugin there. The section above gives the commands. [Claude's guide to plugins](https://code.claude.com/docs/en/plugins/install) says how the Agent SDK loads one. Leave the plugin out where the server's skills load. A session with both lists each skill twice.
 
@@ -86,6 +88,6 @@ A session learns what Footfall offers when it connects. After you update Footfal
 |---|---|
 | Footfall refuses the app when it connects | An admin listed hosts in **Allowed clients**, and the app is not from one of them. Add its host under **Agents** in Settings, or empty the list. |
 | A session has no Footfall tools | Start a new session. In Claude, check that the Footfall connector is connected. |
-| Each Footfall tool appears twice | The session has the connector and a server you added. Remove yours with `claude mcp remove footfall`. |
-| Claude Code cannot connect with your agent token | The token expired or was revoked. Make a new one on **Tokens**. **Revoke** ends a token you no longer use. |
+| `/mcp` lists Footfall as failed | Footfall refused the token Claude Code sent. Check that `FOOTFALL_TOKEN` is set where you start Claude Code. If the token expired or was revoked, make a new one on **Tokens**. **Revoke** ends a token you no longer use. |
+| `/mcp` lists the Footfall connector as hidden | A server you added takes its place. To use the connector, remove yours with `claude mcp remove footfall`. For a project's server, run `claude mcp reset-project-choices` and decline it when Claude Code asks. |
 | `run_status` says a run is awaiting approval | Its estimate is above the allowance. Approve it on the run's page. An app you approved on Footfall's consent page can also approve the runs it starts. |

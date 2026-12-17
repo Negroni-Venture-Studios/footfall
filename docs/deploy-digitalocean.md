@@ -153,7 +153,7 @@ Footfall shows the run's page. Once a quick run passes, start a **Full** run. Th
 
 ## 8. Connect your agents
 
-Your coding agents can now test their own changes with Footfall. [Connecting your agents](connecting-agents.md#add-footfall-to-claude) gives these steps in full.
+Your coding agents can now test their own changes with Footfall. [Connecting your agents](connecting-agents.md#add-footfall-to-claude) gives these steps in full. On a Team or Enterprise plan an owner of your Claude organisation adds the connector first.
 
 1. In Claude, open [your connectors](https://claude.ai/customize/connectors). Click **+ Add**, then **Add custom connector**.
 2. Type your Footfall's address with `/mcp` at the end, such as `https://footfall.yourcompany.com/mcp`. Click **Continue**, then **Add**, then **Connect**.
