@@ -19,6 +19,7 @@ All notable changes to Footfall are recorded here. The format follows [Keep a Ch
 - Settings can list the clients allowed to connect. Footfall then accepts metadata documents only from those hosts and refuses registration.
 - The Tokens page lists the clients each person approved. Revoking one ends its access at once. Footfall deletes a client that nobody approved within 24 hours. It deletes an approved client once it has gone unused for 30 days.
 - Footfall's MCP endpoint serves three skills that tell a coding agent when to test, how to add a manifest, and how to work through the findings. The repository publishes them as a Claude Code plugin.
+- docs/connecting-agents.md says how to connect Claude, Claude Code, and continuous integration to your Footfall, starting with Claude's connector. The setup guide ends with that step.
 
 ### Changed
 

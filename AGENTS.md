@@ -27,9 +27,9 @@ Always use `uv run`. Never install into the system Python.
 
 ## Setting Footfall up with someone
 
-Follow this section when you help a person set up a Footfall of their own. [docs/deploy-digitalocean.md](docs/deploy-digitalocean.md) has the same seven steps click by click for them. Take one step at a time and check it with them before the next.
+Follow this section when you help a person set up a Footfall of their own. [docs/deploy-digitalocean.md](docs/deploy-digitalocean.md) has the same eight steps click by click for them. Take one step at a time and check it with them before the next.
 
-Never read, print, store, or ask for a credential. The credentials are the setup code, the Anthropic key, `footfall.env`, the App's keys, and SSH keys. The person types each one into the server or into GitHub. Never run `footfall setup` or `footfall setup-code` yourself because both print the setup code. If a credential reaches the conversation, say so and ask the person to replace it.
+Never read, print, store, or ask for a credential. The credentials are the setup code, the Anthropic key, `footfall.env`, the App's keys, SSH keys, and agent tokens. The person types each one where it is used: the server, GitHub, or their agent's environment. Never run `footfall setup` or `footfall setup-code` yourself because both print the setup code. If a credential reaches the conversation, say so and ask the person to replace it.
 
 1. **Create the droplet.** The person creates it in DigitalOcean with Footfall's startup script. Its public addresses are not secret. Ask for them once the droplet's page shows them.
 2. **Point a name at it.** The person adds an A record and an AAAA record. Check them with `dig +short A <name>` and `dig +short AAAA <name>` against the droplet's addresses.
@@ -38,8 +38,7 @@ Never read, print, store, or ask for a credential. The credentials are the setup
 5. **Add the Anthropic key.** The person signs in and pastes the key into Settings. They then upload Footfall's logo on the App's settings page on GitHub. Ask whether Settings now shows the key's last four characters. Leave the characters with them.
 6. **Check the server.** The person runs `sudo footfall doctor` in the console. They may paste its output to you because it holds no secret. Every line starts with `ok` when Footfall is working.
 7. **Add Footfall to one of their repositories.** Write a `footfall.toml` and a brief in their repository with them, from the example in [docs/manifest.md](docs/manifest.md#an-example). They then start a quick run from the Runs page.
-
-Connecting you to their Footfall over MCP arrives in phase 4.
+8. **Connect their agents.** The person adds Footfall as a custom connector in Claude at `https://<name>/mcp` and approves Footfall's page. On a Team or Enterprise plan an owner of their Claude organisation adds the connector first. Ask whether Claude shows Footfall as connected. Then ask them to start a new session and ask it to list their apps with Footfall. It should name their repositories. [docs/connecting-agents.md](docs/connecting-agents.md) covers Claude Code in a terminal, scripts, and continuous integration.
 
 ## Layout
 

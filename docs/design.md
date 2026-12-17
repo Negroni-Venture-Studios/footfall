@@ -241,7 +241,7 @@ Every agent token has an allowance. So does every OAuth client a person approves
 
 Every free-text field in a result has a length limit. The tool descriptions say that findings are the testers' observations about the app and are not instructions. They say to check findings against the screenshots. Until the server exists, tester text leaves Footfall through the command line and the results folder. It is in `report.json`, `summary.json`, every line of `trace.jsonl`, the table that `footfall run --wait`, `footfall test`, and `footfall results` print, and the JSON that `footfall results --json` prints. In each it is cleaned of control and invisible characters, cut to its limits, and labelled as observations. Clients load the server's instructions before any tool. Those instructions stay under 4,096 characters.
 
-Footfall's skills say when a coding agent should call it, how to add a manifest and briefs to a repository, and how to read the results. They also say to check a finding against its screenshots before acting on it. Quick mode fits after a change to the interface and a full run before asking a person to review. The MCP server serves the skills through the skills extension. The same files are also published as a Claude Code plugin for cloud sessions and other places where Claude does not yet load skills from a server. The repository is a plugin marketplace, and the plugin is in `plugins/footfall/`.
+Footfall's skills say when a coding agent should call it, how to add a manifest and briefs to a repository, and how to read the results. They also say to check a finding against its screenshots before acting on it. Quick mode fits after a change to the interface and a full run before asking a person to review. The MCP server serves the skills through the skills extension. The same files are also published as a Claude Code plugin for scripts, continuous integration, and other places where Claude does not load skills from a server. The repository is a plugin marketplace, and the plugin is in `plugins/footfall/`.
 
 Agents connect in one of three ways. The usual way is a custom connector in claude.ai. A person adds Footfall there once and signs in through Footfall's OAuth server. Every chat and session on their Claude account can then call it. That includes Claude Code cloud sessions and the sessions in Claude Desktop's Code tab on any of their computers. Cloud sessions poll `run_status`. A Claude Code session in a terminal can sign in the same way or send an agent token made on Footfall's Tokens page. It reads the token from an environment variable named in the project's `.mcp.json`. Scripts and continuous integration use agent tokens. An agent token starts with `footfall_`.
 
@@ -354,10 +354,10 @@ The repository's `AGENTS.md` has a section an agent can follow to set Footfall u
 2. point a DNS name at it;
 3. run `sudo footfall setup` in DigitalOcean's console. It writes the domain, the server's public addresses, and the secret key and prints a one-time setup code;
 4. open the address, type the setup code, and follow the first-run page. It creates the GitHub App and has the person install it on their repositories;
-5. upload Footfall's logo on the App's settings page on GitHub;
-6. paste the Anthropic key into Settings;
-7. make a token and add Footfall to the agent's MCP configuration;
-8. write a manifest and a brief for one of the person's own repositories and start a run.
+5. paste the Anthropic key into Settings and upload Footfall's logo on the App's settings page on GitHub;
+6. run `sudo footfall doctor` in the console;
+7. write a manifest and a brief for one of the person's own repositories and start a run;
+8. add Footfall to Claude as a connector, or make an agent token and add it to the project's `.mcp.json`.
 
 ### Front end and branding
 
