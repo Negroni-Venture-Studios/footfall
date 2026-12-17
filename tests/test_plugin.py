@@ -42,6 +42,10 @@ def test_each_skill_is_within_claudes_limits() -> None:
 
 
 TOOL_WORD = re.compile(r"\b(?:list|start|run|get|cancel)_[a-z_]+\b")
+CODE_WORD = re.compile(r"`([a-z][a-z_]*)`")
+# The fields of the tools' answers that the skills name. tests/test_web_tools.py checks that
+# the answers carry them.
+ANSWER_FIELDS = frozenset({"next", "estimate_usd", "approve_by", "kind", "tester"})
 
 
 def test_every_tool_a_skill_names_exists() -> None:
@@ -51,6 +55,24 @@ def test_every_tool_a_skill_names_exists() -> None:
     named = {word for path in skill_files() for word in TOOL_WORD.findall(path.read_text())}
     assert named - known == set()
     assert {"start_run", "run_status", "get_results", "get_finding", "get_screenshot"} <= named
+
+
+def test_every_argument_and_field_a_skill_names_exists() -> None:
+    properties = [schema for tool in TOOLS for schema in tool.input_schema["properties"].values()]
+    known = (
+        {tool.name for tool in TOOLS}
+        | {name for tool in TOOLS for name in tool.input_schema["properties"]}
+        | {value for schema in properties for value in schema.get("enum", ())}
+        | {path.name for path in SKILLS.iterdir() if path.is_dir()}
+        | ANSWER_FIELDS
+    )
+    named = {
+        word
+        for name in ("testing", "triage")
+        for word in CODE_WORD.findall((SKILLS / name / "SKILL.md").read_text())
+    }
+    assert named - known == set()
+    assert {"request_key", "cursor", "focus", "next", "estimate_usd", "approve_by"} <= named
 
 
 def test_the_testing_skill_says_how_to_wait_and_when_to_send_a_new_key() -> None:
