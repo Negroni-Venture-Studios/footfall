@@ -277,6 +277,14 @@ jobs:
             esac
             docker build -t "footfall-${name}:dev" -f "images/${dir}/Dockerfile" .
           done
+      # The endpoint reads the plugin's skills from beside Footfall's code, so only
+      # a built image shows that they are where it looks.
+      - name: The footfall image has the skills where the endpoint reads them
+        run: |
+          docker run --rm --entrypoint python footfall-footfall:dev -I -c \
+            "from footfall.web.endpoint import SKILLS_DIRECTORY; from stdmcp import Skills; print(*[s.name for s in Skills.load(SKILLS_DIRECTORY).skills])" \
+            > "$RUNNER_TEMP/skills.txt"
+          test "$(cat "$RUNNER_TEMP/skills.txt")" = "manifest testing triage"
       # The production compose file with made-up settings. `config` reads the
       # file and needs no Docker daemon to run anything.
       - name: Check the production compose file

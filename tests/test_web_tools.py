@@ -39,6 +39,7 @@ from footfall.web.tools import (
     start_run,
     status_of,
 )
+from tests.test_plugin import ANSWER_FIELDS
 from tests.test_web import DOMAIN, orchestrator, the_domain
 from tests.test_web_runs import SNUG_PAGE
 from tests.web_fakes import FakeOrchestrator
@@ -757,3 +758,14 @@ def test_start_runs_description_says_what_each_answer_holds() -> None:
     assert (
         "run awaiting approval gives its page, estimate_usd, allowance_usd, and approve_by" in text
     )
+
+
+async def test_the_answers_carry_the_fields_the_skills_name(orchestrator: FakeOrchestrator) -> None:
+    orchestrator.started = Started(RUN, 0, "awaiting_approval", WAITING)
+    awaiting = await start_run(CALLER, repo=SHOP)
+    one = finding(1, group=1, severity="major", source="scripted")
+    orchestrator.results[RUN] = results([group(1, "One", "major", [1])], [one])
+    listed: Any = await get_results(CALLER, run_id=RUN)
+    problem = listed["problems"][0]
+    fields = set(awaiting) | set(listed) | set(problem) | set(problem["findings"][0])
+    assert ANSWER_FIELDS - fields == set()

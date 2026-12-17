@@ -2,6 +2,7 @@
 Django's view."""
 
 import asyncio
+import hashlib
 import json
 from collections.abc import Iterator
 from dataclasses import replace
@@ -44,6 +45,8 @@ __all__ = ["orchestrator", "the_domain"]  # the autouse fixtures of the web test
 MODERN = "2026-07-28"
 LEGACY = "2025-11-25"
 TASKS = "io.modelcontextprotocol/tasks"
+SKILLS_EXTENSION = "io.modelcontextprotocol/skills"
+ROOT = Path(__file__).resolve().parent.parent
 HOLDER = TokenHolder(
     person=583231,
     login="octocat",
@@ -91,7 +94,7 @@ def modern(
         "io.modelcontextprotocol/clientCapabilities": declared,
     }
     headers = {"MCP-Protocol-Version": MODERN, "Mcp-Method": method}
-    named = params.get("name", params.get("taskId"))
+    named = params.get("name", params.get("taskId", params.get("uri")))
     if named is not None:
         headers["Mcp-Name"] = str(named)
     return headers, {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
@@ -965,3 +968,81 @@ def test_a_call_marks_the_approval_used_at_most_once_a_minute(
     offset[0] = 61
     list_apps(client, bearer)
     assert ClientApproval.objects.get().last_used_at == base + timedelta(seconds=61)
+
+
+# ---------------------------------------------------------------- the skills
+
+
+def test_the_endpoint_reads_the_plugins_skills() -> None:
+    assert endpoint.SKILLS_DIRECTORY == ROOT / "plugins" / "footfall" / "skills"
+
+
+def test_discover_lists_the_skills_extension(client: Client, token: str) -> None:
+    result = post(client, modern("server/discover"), bearer=token).json()["result"]
+    assert SKILLS_EXTENSION in result["capabilities"]["extensions"]
+    assert "resources" in result["capabilities"]
+
+
+def test_skills_list_lists_the_three_skills(client: Client, token: str) -> None:
+    result = post(client, modern("skills/list"), bearer=token).json()["result"]
+    assert [skill["uri"] for skill in result["skills"]] == [
+        "skill://manifest/SKILL.md",
+        "skill://testing/SKILL.md",
+        "skill://triage/SKILL.md",
+    ]
+
+
+def test_every_skill_file_is_served_as_the_plugin_has_it(client: Client, token: str) -> None:
+    listed = post(client, modern("skills/list"), bearer=token).json()["result"]["skills"]
+    for skill in listed:
+        name = skill["uri"].removeprefix("skill://").split("/", 1)[0]
+        root = endpoint.SKILLS_DIRECTORY / name
+        on_disk = {
+            path.relative_to(root).as_posix(): path.read_bytes()
+            for path in root.rglob("*")
+            if path.is_file()
+            and not any(part.startswith(".") for part in path.relative_to(root).parts)
+        }
+        served = {}
+        for resource in skill["resources"]:
+            read = post(client, modern("resources/read", {"uri": resource["uri"]}), bearer=token)
+            data = read.json()["result"]["contents"][0]["text"].encode()
+            assert resource["size"] == len(data)
+            assert resource["digest"] == "sha256:" + hashlib.sha256(data).hexdigest()
+            served[resource["uri"].split("/", 3)[3]] = data
+        assert served == on_disk
+
+
+def test_importing_the_endpoint_does_not_read_the_skills() -> None:
+    """Django imports the endpoint with its URLs. A skill read then would take down every page."""
+    import subprocess
+    import sys
+
+    code = (
+        "import stdmcp\n"
+        "def refuse(cls, directory): raise ValueError('refused')\n"
+        "stdmcp.Skills.load = classmethod(refuse)\n"
+        "import footfall.web.endpoint\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-I", "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={"FOOTFALL_DATABASE": "/nonexistent/never-opened.sqlite3"},
+    )
+    assert done.returncode == 0, done.stderr
+
+
+def test_a_skill_that_will_not_load_fails_only_the_mcp_endpoint(
+    client: Client, token: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    skills = tmp_path / "skills"
+    (skills / "testing").mkdir(parents=True)
+    (skills / "testing" / "SKILL.md").write_text(
+        "---\nname: testing\ndescription: Footfall: a colon and a space\n---\n"
+    )
+    monkeypatch.setattr(endpoint, "SKILLS_DIRECTORY", skills)
+    with pytest.raises(ValueError, match=r"testing/SKILL\.md"):
+        post(client, modern("server/discover"), bearer=token)
+    assert client.get("/health").status_code == 200

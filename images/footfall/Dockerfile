@@ -23,6 +23,7 @@ COPY stdmcp/pyproject.toml stdmcp/README.md stdmcp/LICENSE ./stdmcp/
 RUN uv sync --locked --no-dev --no-install-workspace
 COPY stdmcp/src ./stdmcp/src
 COPY footfall ./footfall
+COPY plugins/footfall/skills ./plugins/footfall/skills
 # uv compiles the dependencies; Footfall and stdmcp are installed from /app/footfall
 # and /app/stdmcp/src, so they are compiled here. The root file system is
 # read-only, so without this every start would compile their code again.

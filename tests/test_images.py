@@ -342,6 +342,12 @@ def copy_sources() -> list[tuple[str, str]]:
     ]
 
 
+def test_the_image_has_the_skills_where_the_endpoint_reads_them() -> None:
+    build = (ROOT / "images" / "footfall" / "Dockerfile").read_text().split("AS runtime", 1)[0]
+    assert "COPY plugins/footfall/skills ./plugins/footfall/skills" in build
+    assert ("footfall", "plugins/footfall/skills") in copy_sources()
+
+
 def test_add_counts_and_unread_forms_are_refused() -> None:
     assert sources_in("ADD site.tar /srv/\nCOPY --from=build /app /app\nCOPY a b ./") == [
         "site.tar",

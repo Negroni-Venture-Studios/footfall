@@ -18,6 +18,7 @@ import asyncio
 import json
 from collections.abc import Awaitable, Callable, Mapping
 from functools import cache
+from pathlib import Path
 from typing import Any, Final
 
 from asgiref.sync import async_to_sync, sync_to_async
@@ -45,6 +46,7 @@ from stdmcp import (
     Limiter,
     Questions,
     Result,
+    Skills,
     Started,
     Tool,
     ToolError,
@@ -54,6 +56,7 @@ from stdmcp import (
 __all__ = [
     "INSTRUCTIONS",
     "ORCHESTRATOR_WAIT",
+    "SKILLS_DIRECTORY",
     "TOOLS",
     "app",
     "ask",
@@ -384,6 +387,13 @@ TOOLS: Final = (
 )
 
 
+# The plugin's skills are the only copy. The image copies them to /app/plugins/footfall/skills,
+# beside /app/footfall, from which Footfall is installed.
+SKILLS_DIRECTORY: Final = (
+    Path(footfall.__file__).resolve().parent.parent / "plugins" / "footfall" / "skills"
+)
+
+
 @cache
 def _app(domain: str) -> App:
     return App(
@@ -398,6 +408,9 @@ def _app(domain: str) -> App:
         url=f"https://{domain}/mcp",
         website_url=f"https://{domain}",
         tools=TOOLS,
+        # Read when /mcp first answers, not when Django imports the URLs. A skill stdmcp
+        # refuses then fails /mcp and leaves every other page working.
+        skills=Skills.load(SKILLS_DIRECTORY),
         auth=BearerAuth(f"https://{domain}/.well-known/oauth-protected-resource/mcp", authorise),
         # The spec gives no overall burst, so 100 is a call made here.
         limiter=Limiter(per_client=(120, 30), overall=(600, 100)),

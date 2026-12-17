@@ -1,0 +1,16 @@
+{
+  "name": "footfall",
+  "owner": {
+    "name": "Negroni Venture Studios"
+  },
+  "metadata": {
+    "description": "Footfall's plugin for Claude Code."
+  },
+  "plugins": [
+    {
+      "name": "footfall",
+      "source": "./plugins/footfall",
+      "description": "Skills that tell a coding agent when to test a web app with Footfall, how to add Footfall to a repository, and how to work through what the testers found."
+    }
+  ]
+}

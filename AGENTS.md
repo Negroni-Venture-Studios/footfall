@@ -47,6 +47,7 @@ Connecting you to their Footfall over MCP arrives in phase 4.
 |---|---|
 | `footfall/` | The Python package. It holds the orchestrator (`orchestrator/`), the web process (`web/`), the run database's models (`runs/`), the GitHub App, its webhook, and access checks (`accounts.py`, `access.py`, `github.py`, `keyfiles.py`, `webhook.py`), agent tokens and approved clients (`agent_tokens.py`, `client_approvals.py`, `client_metadata.py`, `token_value.py`), the Anthropic key's file (`anthropic_key.py`), the audit log (`audit.py`), the scripted checks (`checks/`), the merge (`merge.py`), spend (`spend.py`), the runner (`runner/`), the egress proxy (`proxy/`), and the tester (`tester/`) |
 | `stdmcp/` | Footfall's MCP handler, a package of its own that uses only the standard library |
+| `plugins/` | Footfall's Claude Code plugin, with its three skills; `.claude-plugin/marketplace.json` lists it |
 | `tests/` | pytest suite; `tests/isolation/` holds the tests that need the real stack, which run only in `.github/workflows/isolation.yml`; `tests/test_screenshots.py` draws `docs/images/screenshots/` from the recorded run in `tests/fixtures/screenshots/` |
 | `deploy/` | The server's compose file, `Caddyfile`, `cloud-init.yaml`, and the `footfall` command on the host; `deploy/dev/` the development stack |
 | `images/` | The container images' Dockerfiles |
