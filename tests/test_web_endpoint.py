@@ -1011,3 +1011,38 @@ def test_every_skill_file_is_served_as_the_plugin_has_it(client: Client, token: 
             assert resource["digest"] == "sha256:" + hashlib.sha256(data).hexdigest()
             served[resource["uri"].split("/", 3)[3]] = data
         assert served == on_disk
+
+
+def test_importing_the_endpoint_does_not_read_the_skills() -> None:
+    """Django imports the endpoint with its URLs. A skill read then would take down every page."""
+    import subprocess
+    import sys
+
+    code = (
+        "import stdmcp\n"
+        "def refuse(cls, directory): raise ValueError('refused')\n"
+        "stdmcp.Skills.load = classmethod(refuse)\n"
+        "import footfall.web.endpoint\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-I", "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={"FOOTFALL_DATABASE": "/nonexistent/never-opened.sqlite3"},
+    )
+    assert done.returncode == 0, done.stderr
+
+
+def test_a_skill_that_will_not_load_fails_only_the_mcp_endpoint(
+    client: Client, token: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    skills = tmp_path / "skills"
+    (skills / "testing").mkdir(parents=True)
+    (skills / "testing" / "SKILL.md").write_text(
+        "---\nname: testing\ndescription: Footfall: a colon and a space\n---\n"
+    )
+    monkeypatch.setattr(endpoint, "SKILLS_DIRECTORY", skills)
+    with pytest.raises(ValueError, match=r"testing/SKILL\.md"):
+        post(client, modern("server/discover"), bearer=token)
+    assert client.get("/health").status_code == 200

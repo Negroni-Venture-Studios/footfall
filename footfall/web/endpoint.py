@@ -56,7 +56,6 @@ from stdmcp import (
 __all__ = [
     "INSTRUCTIONS",
     "ORCHESTRATOR_WAIT",
-    "SKILLS",
     "SKILLS_DIRECTORY",
     "TOOLS",
     "app",
@@ -393,8 +392,6 @@ TOOLS: Final = (
 SKILLS_DIRECTORY: Final = (
     Path(footfall.__file__).resolve().parent.parent / "plugins" / "footfall" / "skills"
 )
-# Read once, when the endpoint is imported. A skill stdmcp refuses stops /mcp from answering.
-SKILLS: Final = Skills.load(SKILLS_DIRECTORY)
 
 
 @cache
@@ -411,7 +408,9 @@ def _app(domain: str) -> App:
         url=f"https://{domain}/mcp",
         website_url=f"https://{domain}",
         tools=TOOLS,
-        skills=SKILLS,
+        # Read when /mcp first answers, not when Django imports the URLs. A skill stdmcp
+        # refuses then fails /mcp and leaves every other page working.
+        skills=Skills.load(SKILLS_DIRECTORY),
         auth=BearerAuth(f"https://{domain}/.well-known/oauth-protected-resource/mcp", authorise),
         # The spec gives no overall burst, so 100 is a call made here.
         limiter=Limiter(per_client=(120, 30), overall=(600, 100)),
