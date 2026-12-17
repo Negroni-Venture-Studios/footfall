@@ -100,6 +100,7 @@ WORK = ["design.md", "plans/", "specs/"]
 INDEX = [
     ("Setting it up", ["deploy-digitalocean.md", "configuration.md"]),
     ("Using it", ["using-footfall.md"]),
+    ("Connecting your agents", ["connecting-agents.md"]),
     ("Testing your app", ["manifest.md", "personas.md"]),
     ("What runs find and what they cost", ["measured-runs.md"]),
     ("Keeping it safe", ["security.md"]),
@@ -125,6 +126,8 @@ def test_the_readme_leads_with_a_run_and_the_server() -> None:
     assert headings[:4] == ["How it works", "Run it for your team", "Test your app", "Status"]
     assert text.index("screenshots/run-light.png") < text.index("## How it works")
     assert "](docs/deploy-digitalocean.md)" in text and "](docs/README.md)" in text
+    team = text.split("## Run it for your team")[1].split("\n## ")[0]
+    assert "](docs/connecting-agents.md)" in team
     assert "docker compose exec" not in text
 
 
@@ -144,7 +147,14 @@ def test_the_designs_table_lists_every_document_there_is() -> None:
     table = read("docs/design.md").split("### Documentation")[1].split("\n\n")[2]
     listed = set(re.findall(r"`docs/([\w-]+\.md)`", table))
     assert {p.name for p in DOCS.glob("*.md")} <= listed
-    assert listed - {p.name for p in DOCS.glob("*.md")} == {"connecting-agents.md"}
+    assert listed - {p.name for p in DOCS.glob("*.md")} == set()
+
+
+def test_the_design_says_where_the_plugin_is_for() -> None:
+    design = read("docs/design.md")
+    paragraph = next(p for p in design.split("\n\n") if "published as a Claude Code plugin" in p)
+    assert "continuous integration" in paragraph
+    assert "cloud sessions" not in paragraph
 
 
 RUN = json.loads(read("tests/fixtures/screenshots/run.json"))
@@ -210,7 +220,7 @@ def test_the_merged_report_says_which_groups_footfall_caused() -> None:
 def test_the_overview_caption_says_when_the_unbuilt_parts_arrive(name: str) -> None:
     text = read(name)
     caption = text.split("overview-light.svg")[1].split("</picture>")[1].strip().split("\n")[0]
-    assert "phase 4" in caption and "phase 5" in caption, caption
+    assert "phase 5" in caption and "phase 4" not in caption, caption
 
 
 def test_the_guide_gives_both_ways_a_reached_ceiling_stops_a_run() -> None:

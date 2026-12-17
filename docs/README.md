@@ -10,6 +10,10 @@ If you run Footfall for your team, start here. [Putting Footfall on DigitalOcean
 
 [Using Footfall](using-footfall.md) shows each of Footfall's pages with a picture. It says how to start a run, how to read what the testers found, and what admins change in Settings.
 
+## Connecting your agents
+
+Your coding agents can test their own changes with Footfall. [Connecting your agents](connecting-agents.md) says how to add Footfall to Claude as a connector. It also says how Claude Code connects from a terminal and how scripts and continuous integration use an agent token.
+
 ## Testing your app
 
 Footfall needs two files in your app's repository before it can test the app. [Writing a manifest and briefs](manifest.md) says how to write them. [Editing the personas](personas.md) describes the twelve personas the testers play and the devices they use. Your manifest chooses which of them test your app.
@@ -31,7 +35,7 @@ Footfall runs other people's code and lets a model drive a browser against it. [
   <img alt="Agents and people reach Footfall through Caddy. The web process serves the pages, sign-in, the MCP endpoint and live updates. The orchestrator runs the queue, clones repositories, runs the testers and merges their findings. It alone talks to the Anthropic API and fetches code from GitHub. The web process and the orchestrator each have a database of their own. The orchestrator writes the screenshots. The web process asks it for them over its socket. Only the runner holds the Docker socket. For each run it starts an app container for every persona and one browser container. All of them run under gVisor and hold no secrets. The orchestrator drives the browsers through Playwright and the browsers reach the app. Anything else either container fetches goes through the egress proxy. The proxy allows only the hosts the run's manifest names." src="images/diagrams/overview-light.svg">
 </picture>
 
-*Footfall's services and the containers of a run. The MCP endpoint arrives in phase 4. Live updates arrive in phase 5.*
+*Footfall's services and the containers of a run. Live updates arrive in phase 5.*
 
 ## Working on Footfall
 

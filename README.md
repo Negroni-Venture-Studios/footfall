@@ -28,7 +28,7 @@ A person starts a run of a branch or a commit from Footfall's Runs page. Footfal
   <img alt="Agents and people reach Footfall through Caddy. The web process serves the pages, sign-in, the MCP endpoint and live updates. The orchestrator runs the queue, clones repositories, runs the testers and merges their findings. It alone talks to the Anthropic API and fetches code from GitHub. The web process and the orchestrator each have a database of their own. The orchestrator writes the screenshots. The web process asks it for them over its socket. Only the runner holds the Docker socket. For each run it starts an app container for every persona and one browser container. All of them run under gVisor and hold no secrets. The orchestrator drives the browsers through Playwright and the browsers reach the app. Anything else either container fetches goes through the egress proxy. The proxy allows only the hosts the run's manifest names." src="docs/images/diagrams/overview-light.svg">
 </picture>
 
-*Footfall's services and the containers of a run. The MCP endpoint arrives in phase 4. Live updates arrive in phase 5.*
+*Footfall's services and the containers of a run. Live updates arrive in phase 5.*
 
 [docs/architecture.md](docs/architecture.md) says how the orchestrator, the runner, the egress proxy, and the testers work. The rest of the documentation starts at [docs/README.md](docs/README.md). It goes from setting up Footfall to working on its code.
 
@@ -39,6 +39,8 @@ Footfall runs on one DigitalOcean droplet for a GitHub organisation or for your 
 [docs/deploy-digitalocean.md](docs/deploy-digitalocean.md) takes you through every step in your web browser. You create the droplet, point a name at it, and run `sudo footfall setup` in DigitalOcean's console. Footfall then creates its GitHub App for you. You add the Anthropic key in Settings and start a run.
 
 [docs/using-footfall.md](docs/using-footfall.md) shows each of Footfall's pages once it is running. Admins change its settings there or as [docs/configuration.md](docs/configuration.md) describes.
+
+[docs/connecting-agents.md](docs/connecting-agents.md) says how to connect your coding agents to Footfall.
 
 ## Test your app
 
