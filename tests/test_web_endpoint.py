@@ -2,6 +2,7 @@
 Django's view."""
 
 import asyncio
+import hashlib
 import json
 from collections.abc import Iterator
 from dataclasses import replace
@@ -44,6 +45,8 @@ __all__ = ["orchestrator", "the_domain"]  # the autouse fixtures of the web test
 MODERN = "2026-07-28"
 LEGACY = "2025-11-25"
 TASKS = "io.modelcontextprotocol/tasks"
+SKILLS_EXTENSION = "io.modelcontextprotocol/skills"
+ROOT = Path(__file__).resolve().parent.parent
 HOLDER = TokenHolder(
     person=583231,
     login="octocat",
@@ -91,7 +94,7 @@ def modern(
         "io.modelcontextprotocol/clientCapabilities": declared,
     }
     headers = {"MCP-Protocol-Version": MODERN, "Mcp-Method": method}
-    named = params.get("name", params.get("taskId"))
+    named = params.get("name", params.get("taskId", params.get("uri")))
     if named is not None:
         headers["Mcp-Name"] = str(named)
     return headers, {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
@@ -965,3 +968,46 @@ def test_a_call_marks_the_approval_used_at_most_once_a_minute(
     offset[0] = 61
     list_apps(client, bearer)
     assert ClientApproval.objects.get().last_used_at == base + timedelta(seconds=61)
+
+
+# ---------------------------------------------------------------- the skills
+
+
+def test_the_endpoint_reads_the_plugins_skills() -> None:
+    assert endpoint.SKILLS_DIRECTORY == ROOT / "plugins" / "footfall" / "skills"
+
+
+def test_discover_lists_the_skills_extension(client: Client, token: str) -> None:
+    result = post(client, modern("server/discover"), bearer=token).json()["result"]
+    assert SKILLS_EXTENSION in result["capabilities"]["extensions"]
+    assert "resources" in result["capabilities"]
+
+
+def test_skills_list_lists_the_three_skills(client: Client, token: str) -> None:
+    result = post(client, modern("skills/list"), bearer=token).json()["result"]
+    assert [skill["uri"] for skill in result["skills"]] == [
+        "skill://manifest/SKILL.md",
+        "skill://testing/SKILL.md",
+        "skill://triage/SKILL.md",
+    ]
+
+
+def test_every_skill_file_is_served_as_the_plugin_has_it(client: Client, token: str) -> None:
+    listed = post(client, modern("skills/list"), bearer=token).json()["result"]["skills"]
+    for skill in listed:
+        name = skill["uri"].removeprefix("skill://").split("/", 1)[0]
+        root = endpoint.SKILLS_DIRECTORY / name
+        on_disk = {
+            path.relative_to(root).as_posix(): path.read_bytes()
+            for path in root.rglob("*")
+            if path.is_file()
+            and not any(part.startswith(".") for part in path.relative_to(root).parts)
+        }
+        served = {}
+        for resource in skill["resources"]:
+            read = post(client, modern("resources/read", {"uri": resource["uri"]}), bearer=token)
+            data = read.json()["result"]["contents"][0]["text"].encode()
+            assert resource["size"] == len(data)
+            assert resource["digest"] == "sha256:" + hashlib.sha256(data).hexdigest()
+            served[resource["uri"].split("/", 3)[3]] = data
+        assert served == on_disk
