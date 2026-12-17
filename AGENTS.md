@@ -29,7 +29,7 @@ Always use `uv run`. Never install into the system Python.
 
 Follow this section when you help a person set up a Footfall of their own. [docs/deploy-digitalocean.md](docs/deploy-digitalocean.md) has the same eight steps click by click for them. Take one step at a time and check it with them before the next.
 
-Never read, print, store, or ask for a credential. The credentials are the setup code, the Anthropic key, `footfall.env`, the App's keys, and SSH keys. The person types each one into the server or into GitHub. Never run `footfall setup` or `footfall setup-code` yourself because both print the setup code. If a credential reaches the conversation, say so and ask the person to replace it.
+Never read, print, store, or ask for a credential. The credentials are the setup code, the Anthropic key, `footfall.env`, the App's keys, SSH keys, and agent tokens. The person types each one where it is used: the server, GitHub, or their agent's environment. Never run `footfall setup` or `footfall setup-code` yourself because both print the setup code. If a credential reaches the conversation, say so and ask the person to replace it.
 
 1. **Create the droplet.** The person creates it in DigitalOcean with Footfall's startup script. Its public addresses are not secret. Ask for them once the droplet's page shows them.
 2. **Point a name at it.** The person adds an A record and an AAAA record. Check them with `dig +short A <name>` and `dig +short AAAA <name>` against the droplet's addresses.

@@ -132,7 +132,14 @@ def test_the_setup_section_comes_after_the_commands() -> None:
 
 def test_the_setup_section_names_every_credential_the_agent_never_handles() -> None:
     section = agents_section()
-    for name in ("setup code", "Anthropic key", "`footfall.env`", "App's keys", "SSH key"):
+    for name in (
+        "setup code",
+        "Anthropic key",
+        "`footfall.env`",
+        "App's keys",
+        "SSH key",
+        "agent token",
+    ):
         assert name in section, name
 
 
