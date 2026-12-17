@@ -231,3 +231,13 @@ def test_isolation_skips_only_what_the_changes_job_rules_out() -> None:
         "git diff --no-renames --name-only HEAD^1 HEAD | python3 -I scripts/isolation_needed.py"
     )
     assert command in changes
+
+
+def test_ci_loads_the_skills_in_the_built_footfall_image() -> None:
+    """The endpoint reads the skills from beside Footfall's code. Only a built image shows
+    that they are there."""
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+    job = ci.split("\n  images:\n", 1)[1]
+    assert "docker run --rm --entrypoint python footfall-footfall:dev -I -c" in job
+    assert "Skills.load(SKILLS_DIRECTORY)" in job
+    assert 'test "$(cat "$RUNNER_TEMP/skills.txt")" = "manifest testing triage"' in job
