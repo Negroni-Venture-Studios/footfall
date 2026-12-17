@@ -15,11 +15,11 @@ Each finding says what got in a tester's way. Some hold up against the code and 
 
 ## Decide which hold up
 
-Check each finding against its screenshots and the code. A finding from one device or one persona can be true only there. Tell the person which findings did not hold up and why.
+Check each finding against its screenshots and the code. A finding from one device or one persona can be true only there. A problem whose `kind` is likely test artefact probably comes from how the tester worked. Check it in the code before you change anything. Tell the person which findings did not hold up and why.
 
 ## Fix and confirm
 
-Fix the ones that hold up, the most severe first. Commit and push the fixes. Start quick runs at the new commit with the `testing` skill until the scripted findings you fixed are gone. Then start one full run with `focus` saying what changed.
+Fix the ones that hold up, the most severe first. Commit the fixes on a branch and push the branch. The scripted checks made the findings whose `tester` is scripted. A quick run repeats those checks. Start quick runs at the new commit with the `testing` skill until the scripted findings you fixed are gone. Then start one full run with `focus` saying what changed.
 
 ## Report
 

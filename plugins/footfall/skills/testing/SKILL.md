@@ -1,6 +1,6 @@
 ---
 name: testing
-description: Test a web app with Footfall, which runs it in a sandbox and sends AI testers who each play a person on an emulated device. Use it when a change to a web app's interface is ready to check, before you ask a person to review a change, or when someone asks for a test with Footfall.
+description: Test a web app with Footfall, which runs it in a sandbox and sends AI testers who each play a person on an emulated device. Use it when a change to the interface of a web app with a footfall.toml is ready to check, before you ask a person to review such a change, or when someone asks for a test with Footfall.
 ---
 
 # Testing a web app with Footfall
@@ -15,9 +15,9 @@ A full run sends the AI testers and costs money. Start one before you ask a pers
 
 ## Push the change
 
-Footfall tests the code on GitHub. Commit and push the change. Give its branch or commit as `ref`.
+Footfall tests the code on GitHub. Commit the change on a branch and push the branch. Give that branch or the commit as `ref`.
 
-The repository needs a `footfall.toml` at that commit. `list_apps` says whether the default branch has one. Where there is none, add one with the `manifest` skill first.
+The repository needs a `footfall.toml` at that commit. `list_apps` says whether the default branch has one. Where there is none, offer to add one with the `manifest` skill.
 
 ## Start the run
 

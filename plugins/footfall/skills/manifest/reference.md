@@ -25,7 +25,7 @@ Footfall refuses an unknown field or a value out of range. It lists every proble
 | `login.code_submit` | The text of the button that sends the code | `login.submit` |
 | `test.pages` | The paths the scripted checks load | `["/"]` |
 | `test.briefs` | The folder in the repository that holds the briefs | `footfall/briefs` |
-| `test.personas` | The ids of the personas a run uses unless it names others | The instance's default personas |
+| `test.personas` | The ids of the personas a run uses unless it names others. `list_personas` lists them, and Footfall refuses any other. An id has up to 32 lower-case letters, digits, and hyphens, and starts with a letter | The instance's default personas, else every persona up to the most a run may have |
 
 A command has at most 2,000 characters. A label has at most 200. A list has at most 64 entries.
 

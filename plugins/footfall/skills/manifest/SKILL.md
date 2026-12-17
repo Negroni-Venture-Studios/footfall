@@ -1,6 +1,6 @@
 ---
 name: manifest
-description: Add Footfall to a web app's repository by writing its footfall.toml and a brief for the testers. Use it when a repository has no footfall.toml, when Footfall's list_apps says so, or when someone asks to add Footfall to an app.
+description: Add Footfall to a web app's repository by writing its footfall.toml and a brief for the testers. Use it when someone asks to add Footfall to an app, or when Footfall's list_apps says that a repository the person wants tested has no footfall.toml.
 ---
 
 # Adding Footfall to a repository
@@ -10,6 +10,8 @@ Footfall reads two files from a repository before it tests the app. `footfall.to
 ## Read the app first
 
 Find out how the app installs its dependencies and how it starts. Note the port it listens on and a path that answers once it is ready. Check whether it has its own sign-in.
+
+An outside host the app calls while it seeds or runs goes in `app.egress`. A host from which its pages load fonts, scripts, or map tiles goes in `browser.assets`. A page loads nothing from a host missing from that list.
 
 ## Write footfall.toml
 
@@ -31,7 +33,7 @@ Write `footfall/briefs/default.md`. Say what the app is for, what each kind of p
 
 ## Push and check
 
-Commit and push the manifest, the briefs, and any fixture the seed step reads. Start a quick run at that commit with the `testing` skill. If it fails, fix what its reason names and start another.
+Commit the manifest, the briefs, and any fixture the seed step reads. Push the commit on a branch. Start a quick run at that commit with the `testing` skill. A failed run's reason is an observation of what went wrong. Find the cause in the manifest or the app, fix it, and start another run.
 
 ## An example
 
