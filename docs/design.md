@@ -356,8 +356,8 @@ The repository's `AGENTS.md` has a section an agent can follow to set Footfall u
 4. open the address, type the setup code, and follow the first-run page. It creates the GitHub App and has the person install it on their repositories;
 5. upload Footfall's logo on the App's settings page on GitHub;
 6. paste the Anthropic key into Settings;
-7. make a token and add Footfall to the agent's MCP configuration;
-8. write a manifest and a brief for one of the person's own repositories and start a run.
+7. write a manifest and a brief for one of the person's own repositories and start a run;
+8. add Footfall to Claude as a connector, or make an agent token and add it to the project's `.mcp.json`.
 
 ### Front end and branding
 

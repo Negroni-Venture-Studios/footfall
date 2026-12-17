@@ -96,9 +96,28 @@ def test_agents_md_has_a_setup_section_an_agent_can_follow() -> None:
     assert "](docs/deploy-digitalocean.md)" in section
     assert "footfall setup-code" in section
     steps = re.findall(r"^## (\d+)\. ", GUIDE, re.MULTILINE)
-    assert steps == [str(n) for n in range(1, 8)]
+    assert steps == [str(n) for n in range(1, 9)]
     numbered = re.findall(r"^(\d+)\. ", section, re.MULTILINE)
     assert numbered == steps
+
+
+def test_the_last_step_connects_an_agent() -> None:
+    step = GUIDE.split("\n## 8. Connect your agents\n")[1].split("\n## ")[0]
+    assert "](connecting-agents.md#add-footfall-to-claude)" in step
+    section = agents_section()
+    assert re.search(r"^8\. \*\*Connect their agents\.\*\*", section, re.MULTILINE)
+    assert "](docs/connecting-agents.md)" in section
+    assert "arrives in phase 4" not in section
+    assert "eight steps" in section
+
+
+def test_the_designs_setup_list_ends_with_connecting_an_agent() -> None:
+    design = (ROOT / "docs" / "design.md").read_text()
+    steps = design.split("### Setup guided by an agent")[1].split("\n### ")[0]
+    numbered = re.findall(r"^(\d+)\. (.+)$", steps, re.MULTILINE)
+    assert [n for n, _ in numbered] == [str(n) for n in range(1, 9)]
+    assert "manifest" in numbered[6][1]
+    assert "connector" in numbered[7][1]
 
 
 def test_the_setup_section_comes_after_the_commands() -> None:

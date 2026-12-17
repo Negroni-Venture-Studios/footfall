@@ -151,6 +151,17 @@ It prints a line for each check. Every line starts with `ok` when Footfall is wo
 
 Footfall shows the run's page. Once a quick run passes, start a **Full** run. The AI testers then use the app.
 
+## 8. Connect your agents
+
+Your coding agents can now test their own changes with Footfall. [Connecting your agents](connecting-agents.md#add-footfall-to-claude) gives these steps in full.
+
+1. In Claude, open [your connectors](https://claude.ai/customize/connectors). Click **+ Add**, then **Add custom connector**.
+2. Type your Footfall's address with `/mcp` at the end, such as `https://footfall.yourcompany.com/mcp`. Click **Continue**, then **Add**, then **Connect**.
+3. Footfall's consent page opens. Choose what Claude can do, the repositories it may reach, and its allowance. Click **Approve**.
+4. Start a new session in Claude Desktop's Code tab and ask it to list your apps with Footfall.
+
+The session lists the repositories Footfall can test. [Connecting your agents](connecting-agents.md) also covers Claude Code in a terminal, scripts, and continuous integration.
+
 ## Who can sign in
 
 On an organisation's instance any member of the organisation may sign in. An admin can name a team in Settings, under **Team that may sign in**. Only its members and the organisation's owners may then sign in. The organisation's owners are Footfall's admins.
