@@ -376,9 +376,9 @@ def sweep(now: datetime | None = None) -> int:
 
     A registered or fetched client made more than 30 days ago goes when no code, access token,
     or refresh token has been made, and no approval given or used, in the last 30 days. A
-    registered client that nobody has approved goes after 24 hours. A client's tokens, codes, and
-    approvals go with it. A client made by hand is never swept. No audit entry is written, as
-    the hourly sweep of expired agent tokens writes none.
+    registered or fetched client that nobody has approved goes after 24 hours. A client's
+    tokens, codes, and approvals go with it. A client made by hand is never swept. No audit
+    entry is written, as the hourly sweep of expired agent tokens writes none.
     """
     now = timezone.now() if now is None else now
     since = now - UNUSED_FOR
