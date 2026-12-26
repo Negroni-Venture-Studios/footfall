@@ -134,6 +134,26 @@ def test_node_image_runs_the_long_term_support_line_its_runtime_names() -> None:
     assert re.search(held, docker), "Dependabot must leave Node majors to a person"
 
 
+def numbers(version: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in version.split("."))
+
+
+def test_both_packages_build_with_the_uv_the_footfall_image_copies_in() -> None:
+    """uv builds a package with the uv_build inside it when the package's range allows that
+    version. Otherwise it downloads another uv_build, which uv.lock does not pin.
+
+    Dependabot moves uv in the image and leaves both ranges as they are.
+    """
+    text = (ROOT / "images" / "footfall" / "Dockerfile").read_text()
+    (uv,) = re.findall(r"^FROM ghcr\.io/astral-sh/uv:([0-9.]+)@sha256:", text, re.MULTILINE)
+    for name in ("pyproject.toml", "stdmcp/pyproject.toml"):
+        (requirement,) = tomllib.loads((ROOT / name).read_text())["build-system"]["requires"]
+        found = re.fullmatch(r"uv_build>=([0-9.]+),<([0-9.]+)", requirement)
+        assert found, f"{name} must give uv_build a lowest version and a limit"
+        lowest, limit = found.groups()
+        assert numbers(lowest) <= numbers(uv) < numbers(limit), f"{name} must allow uv_build {uv}"
+
+
 def locked_playwright_version() -> str:
     lock = tomllib.loads((ROOT / "uv.lock").read_text())
     return str(next(p["version"] for p in lock["package"] if p["name"] == "playwright"))
