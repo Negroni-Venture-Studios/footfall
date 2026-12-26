@@ -20,7 +20,7 @@ classifiers = [
 dependencies = [
     "anthropic>=2.13,<3",
     # Must move together with images/browsers/Dockerfile, and only to a version MCR has published.
-    "playwright==1.66.0",
+    "playwright==1.66.1",
     # django-oauth-toolkit 3.4.2 supports Django 6.0 and not yet 6.1.
     "django>=6.0.11,<6.1",
     # The OAuth server for the MCP endpoint. 3.5 moves its modules (django-oauth-toolkit#1765).
