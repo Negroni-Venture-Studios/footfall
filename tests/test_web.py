@@ -1219,9 +1219,9 @@ def test_an_app_without_a_slug_is_not_sent_to_install(
     client: Client, orchestrator: FakeOrchestrator
 ) -> None:
     state = start_creating(client)
-    orchestrator.creates = App(**{**CREATED.__dict__, "slug": None})
+    orchestrator.creates = replace(CREATED, slug=None)
     assert client.get("/setup/app", {"state": state, "code": "c0de"}).status_code == 400
-    orchestrator.app = App(**{**CREATED.__dict__, "slug": None})
+    orchestrator.app = replace(CREATED, slug=None)
     assert client.get("/setup").status_code == 404
 
 

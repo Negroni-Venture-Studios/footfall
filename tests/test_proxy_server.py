@@ -771,7 +771,7 @@ async def test_an_unexpected_failure_in_a_tunnel_is_logged(
     errors = [r for r in caplog.records if r.levelno == logging.ERROR]
     assert len(errors) == 1
     assert "unexpectedly" in errors[0].getMessage()
-    assert errors[0].exc_info is not None
+    assert errors[0].exc_info
     assert isinstance(errors[0].exc_info[1], RuntimeError)
     assert first.hex() not in caplog.text and repr(first) not in caplog.text
 
