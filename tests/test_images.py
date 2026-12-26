@@ -197,6 +197,13 @@ def test_the_browsers_image_serves_nothing_without_the_runners_command() -> None
     assert "serves nothing" in arguments[2]
 
 
+def dependabot_name(image: str) -> str:
+    """The name Dependabot gives an image, which leaves out its registry, tag, and digest."""
+    name = image.split("@", 1)[0].split(":", 1)[0]
+    registry, _, rest = name.partition("/")
+    return rest if "." in registry else name
+
+
 def test_dependabot_moves_playwright_on_its_own() -> None:
     """A Playwright update needs the browser image in the same pull request.
 
@@ -208,8 +215,13 @@ def test_dependabot_moves_playwright_on_its_own() -> None:
     text = (ROOT / ".github" / "dependabot.yml").read_text()
     uv = text.split('package-ecosystem: "uv"', 1)[1].split("package-ecosystem:", 1)[0]
     assert re.search(r'patterns: \["\*"\]\n\s+exclude-patterns: \["playwright"\]', uv)
-    docker = text.split('package-ecosystem: "docker"', 1)[1]
-    assert re.search(r'- dependency-name: "mcr\.microsoft\.com/playwright"\n', docker)
+    docker = text.split('package-ecosystem: "docker"', 1)[1].split("package-ecosystem:", 1)[0]
+    ignored = set(re.findall(r'- dependency-name: "([^"]+)"', docker))
+    assert "playwright" in ignored
+    ours = {
+        dependabot_name(image) for path in DOCKERFILES for image in from_images(path.read_text())
+    }
+    assert ignored <= ours, "Dependabot ignores an image only by the name it gives the image"
     contributing = (ROOT / "CONTRIBUTING.md").read_text()
     assert "images/browsers/Dockerfile" in contributing
     assert "Dependabot" in contributing
